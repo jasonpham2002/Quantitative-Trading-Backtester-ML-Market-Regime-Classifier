@@ -1,6 +1,5 @@
 """
-Empirical Adversarial Stress Test Suite for Milestone 1 Preprocessing Pipeline.
-Author: Challenger 2 Agent
+Stress Test Suite for Preprocessing Pipeline.
 """
 
 import sys

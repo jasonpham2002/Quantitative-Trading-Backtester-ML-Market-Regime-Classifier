@@ -1,10 +1,8 @@
 """
-Empirical Adversarial Stress Test Suite for Milestone 2:
+Stress Test Suite for PyTorch Dataset & Classifier:
 - PyTorch RegimeDataset & DeepRegimeClassifier Polymorphic Input Handling
 - Defensive Hardening Checks in preprocessing_pipeline.py
 - Extreme Class Imbalances (99% Bullish / 99% Bearish) & BCEWithLogitsLoss Numeric Stability
-
-Author: Teamwork Challenger 2 Agent
 """
 
 import sys

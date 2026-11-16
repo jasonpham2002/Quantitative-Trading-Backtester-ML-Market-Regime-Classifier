@@ -1,5 +1,5 @@
 """
-Milestone 4 Challenge Test Harness: 1D CNN, Small Transformer, and Diagnostic Visuals
+Verification Suite: 1D CNN, Small Transformer, and Diagnostic Visuals
 DATA 3401 Honors Project
 
 Comprehensive verification of:

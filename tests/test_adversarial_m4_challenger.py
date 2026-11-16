@@ -1,8 +1,8 @@
 """
-Milestone 4 Adversarial Challenger Test Suite
+Verification & Stress Test Suite for 1D CNN & Transformer Models
 DATA 3401 Honors Project
 
-Independent Empirical Challenge:
+Independent Empirical Checks:
 - Parameter counting oracles and non-standard architecture configurations
 - Defensive boundary checking (1D, 2D, 4D input rejections)
 - Self-attention normalization (row sum == 1.0 across sequence lengths)

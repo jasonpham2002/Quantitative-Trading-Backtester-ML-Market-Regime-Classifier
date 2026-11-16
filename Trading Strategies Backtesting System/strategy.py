@@ -103,7 +103,7 @@ class RSIMeanReversion(Strategy):
         rs = avg_gains / (avg_losses + 1e-10)
         rsi = 100.0 - (100.0 / (1.0 + rs))
 
-        # Honors rubric rules: Buy when RSI drops below 30; Sell when RSI rises above 70
+        # Entry/exit rules: Buy when RSI drops below 30; Sell when RSI rises above 70
         conditions = [
             rsi < 30,
             rsi > 70

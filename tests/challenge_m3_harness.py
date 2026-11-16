@@ -1,5 +1,5 @@
 """
-Milestone 3 Challenge Test Harness: Recurrent Models (LSTM & GRU)
+Verification Suite: Recurrent Models (LSTM & GRU)
 DATA 3401 Honors Project
 
 Comprehensive verification of:

@@ -1,5 +1,5 @@
 """
-Empirical Challenger Verification & Adversarial Stress Test Suite for Milestone 3 (Recurrent Models)
+Verification & Stress Test Suite for Recurrent Models (LSTM & GRU)
 DATA 3401 Honors Project
 
 Comprehensive Empirical Verification:
@@ -14,8 +14,6 @@ Comprehensive Empirical Verification:
 9. Sequence temporal sensitivity (temporal order non-commutativity and BPTT memory).
 10. MLHybridStrategy robustness: continuous probability warning and thresholding, warmup length mismatch padding and warning.
 11. Real SPY 5-year downstream backtesting: Positive return and Sharpe > 1.40 for both LSTM and GRU.
-
-Author: Teamwork Challenger M3 (teamwork_challenger_m3_1)
 """
 
 import copy

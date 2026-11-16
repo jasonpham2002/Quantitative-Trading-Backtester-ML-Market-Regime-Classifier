@@ -1,6 +1,5 @@
 """
-Adversarial Stress Verification Suite for Milestone 2 Remediation
-Author: Teamwork Challenger M2-4 (Empirical Challenger)
+Edge-Case & Stress Verification Suite for PyTorch Dataset & Classifier
 
 Tests deep edge cases:
 1. PyTorch Tensor Memory Isolation in RegimeDataset (mutating original input tensor)

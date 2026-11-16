@@ -4,7 +4,7 @@ Quantitative & Deep Learning Visualization Suite for Market Regime Prediction.
 Contains modular Matplotlib plotting utilities for:
 - Part A: Exploratory Data Analysis & Feature Dynamics (Correlation Heatmap, Regime Distributions, Timeline)
 - Part B: Deep Learning Diagnostics & Model Interpretability (Training Curves Grid, Confusion Matrix Grid, ROC/PR Curves, Feature Importance Heatmap, Transformer Attention Heatmap)
-- Part C: Multi-Model Strategy Comparison & Portfolio Analytics (Planned Milestone 5)
+- Part C: Multi-Model Strategy Comparison & Portfolio Analytics
 """
 
 import os
@@ -321,7 +321,7 @@ def _compute_pr_curve(y_true, y_prob):
 
 
 # ==============================================================================
-# Part B: Deep Learning Diagnostics & Model Interpretability (Milestone 4)
+# Part B: Deep Learning Diagnostics & Model Interpretability
 # ==============================================================================
 
 def plot_training_curves_grid(models_dict, save_path=None):
@@ -857,7 +857,7 @@ def plot_transformer_attention_heatmap(transformer_model, X_sample=None, seq_len
 
 
 # ==============================================================================
-# Part C: Multi-Model Strategy Comparison & Portfolio Analytics (Milestone 5)
+# Part C: Multi-Model Strategy Comparison & Portfolio Analytics
 # ==============================================================================
 
 def plot_regime_agreement_barcode(test_dates, close_prices, predictions_dict, y_true=None, save_path=None):

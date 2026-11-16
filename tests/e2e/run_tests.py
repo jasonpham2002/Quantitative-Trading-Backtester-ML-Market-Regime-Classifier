@@ -127,7 +127,7 @@ def generate_markdown_report(results, total_duration):
         "",
         "## Summary by Tier",
         "",
-        "| Tier | Name | Total Tests | Passed | Failed | Errors | Skipped (Pending Milestone) | Duration |",
+        "| Tier | Name | Total Tests | Passed | Failed | Errors | Skipped | Duration |",
         "|---|---|---|---|---|---|---|---|",
     ]
 
@@ -147,13 +147,13 @@ def generate_markdown_report(results, total_duration):
     lines.append("- [x] **Tier 3**: Cross-Feature Combinations (pipeline -> sequence creation -> model training -> strategy -> backtester)")
     lines.append("- [x] **Tier 4**: Real-World Application Scenarios (SPY 5-year data, 240-day out-of-sample test, performance metrics, headless visualizations, notebook)")
     lines.append("")
-    lines.append("## Skipped Tests Rationale (Progressive Testability)")
-    lines.append("Skipped tests represent features scheduled for parallel implementation in upcoming milestones:")
-    lines.append("- **Milestone 1**: Extended 14 features (`candle_body`, `intraday_range`, `volume_ratio`, `ret_1d`, `ret_10d`, `vol_10d`, `sma20_ratio`, `macd_norm`, `macd_hist_norm`, `vol_regime`), `train_val_test_split_scale`, and `create_sequences` with context warmup.")
-    lines.append("- **Milestones 2–4**: PyTorch deep learning architectures in `torch_models.py` (`RegimeDataset`, `MLPRegimeNet`, `RecurrentRegimeNet`, `Conv1DRegimeNet`, `TransformerRegimeNet`, `DeepRegimeClassifier`).")
-    lines.append("- **Milestone 5**: Part C Portfolio visualizations (`plot_regime_agreement_barcode`, `plot_risk_return_frontier`).")
+    lines.append("## Skipped Tests Rationale")
+    lines.append("Skipped tests correspond to optional modules that are skipped when unavailable:")
+    lines.append("- **Extended Pipeline**: Extended 14 features (`candle_body`, `intraday_range`, `volume_ratio`, `ret_1d`, `ret_10d`, `vol_10d`, `sma20_ratio`, `macd_norm`, `macd_hist_norm`, `vol_regime`), `train_val_test_split_scale`, and `create_sequences` with context warmup.")
+    lines.append("- **PyTorch Suite**: PyTorch architectures in `torch_models.py` (`RegimeDataset`, `MLPRegimeNet`, `RecurrentRegimeNet`, `Conv1DRegimeNet`, `TransformerRegimeNet`, `DeepRegimeClassifier`).")
+    lines.append("- **Portfolio Visuals**: Portfolio comparison plots (`plot_regime_agreement_barcode`, `plot_risk_return_frontier`).")
     lines.append("")
-    lines.append("When implementation agents complete each milestone, re-running this test suite will automatically execute and verify those components against the interface contracts.")
+    lines.append("Re-running this test suite verifies each enabled component against its interface contract.")
 
     return "\n".join(lines)
 

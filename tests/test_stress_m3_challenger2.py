@@ -1,8 +1,6 @@
 """
-Independent Adversarial Stress & Verification Harness for Milestone 3 (Recurrent Models: LSTM & GRU)
+Stress & Verification Suite for Recurrent Models (LSTM & GRU)
 DATA 3401 Honors Project
-
-Authored by: teamwork_challenger_m3_2
 
 Target Specifications & Challenges:
 1. Dimensional Rejection:

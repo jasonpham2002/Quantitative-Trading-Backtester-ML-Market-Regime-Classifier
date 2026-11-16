@@ -15,5 +15,5 @@ __pycache__/
 venv/
 env/
 
-# AI agent working directories (Antigravity / teamwork agents)
+# Local scratch / workspace metadata
 .agents

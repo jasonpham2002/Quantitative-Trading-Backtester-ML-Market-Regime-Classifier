@@ -1,6 +1,6 @@
 """
-Challenger 1 Empirical Verification Harness for Milestone 1
-Adversarial stress-testing of preprocessing_pipeline.py:
+Preprocessing Pipeline Empirical Verification Suite
+Tests for preprocessing_pipeline.py:
 1. Mathematical precision vs NumPy oracles across all 14 features.
 2. Dimensionless & scale invariance stress test.
 3. Zero-leakage invariance under future perturbations & data tampering.
@@ -18,7 +18,7 @@ from Market_Regime_Prediction.preprocessing_pipeline import Pipeline
 
 def run_tests():
     print("=" * 70)
-    print("CHALLENGER 1: EMPIRICAL STRESS TEST SUITE FOR MILESTONE 1")
+    print("PREPROCESSING PIPELINE EMPIRICAL TEST SUITE")
     print("=" * 70)
 
     # Load SPY real data
