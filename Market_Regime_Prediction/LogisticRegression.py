@@ -67,15 +67,18 @@ class LogisticRegression:
         dj_dw = (1.0 / m) * (X.T @ error)
         return dj_dw
 
-    def gradient_descent(self, X, y):
+    def gradient_descent(self, X, y, progress_callback=None):
         """Runs gradient descent optimization and records cost history."""
         self.cost_history = []
         for i in range(self.epochs):
             grad = self.compute_gradient(X, y)
             self.w = self.w - self.lr * grad
-            self.cost_history.append(self.compute_cost(X, y))
+            cost = self.compute_cost(X, y)
+            self.cost_history.append(cost)
+            if progress_callback is not None and ((i + 1) % 250 == 0 or i + 1 == self.epochs):
+                progress_callback(i + 1, self.epochs, cost)
 
-    def fit(self, X, y):
+    def fit(self, X, y, progress_callback=None):
         """
         Trains model weights on feature matrix X and label vector y.
         Automatically prepends an intercept column of ones to X.
@@ -101,7 +104,7 @@ class LogisticRegression:
 
         # Initialize weights to zeros (shape: (n, 1))
         self.w = np.zeros((n, 1))
-        self.gradient_descent(X_with_bias, y)
+        self.gradient_descent(X_with_bias, y, progress_callback=progress_callback)
 
     def predict_proba(self, X):
         """Returns predicted probability P(y=1|X)."""

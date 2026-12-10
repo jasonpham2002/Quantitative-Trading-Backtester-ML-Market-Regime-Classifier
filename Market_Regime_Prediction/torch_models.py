@@ -385,7 +385,7 @@ class DeepRegimeClassifier:
             return True
         return False
 
-    def fit(self, X_train, y_train, X_val=None, y_val=None):
+    def fit(self, X_train, y_train, X_val=None, y_val=None, progress_callback=None):
         """
         Trains model weights on feature representations X_train and binary targets y_train.
         Optionally evaluates validation loss each epoch, checkpointing the best weights.
@@ -484,6 +484,9 @@ class DeepRegimeClassifier:
                 epoch_val_loss = float(val_running_loss / max(val_samples, 1))
                 self.val_loss_history.append(epoch_val_loss)
 
+                if progress_callback is not None:
+                    progress_callback(epoch + 1, self.n_epochs, epoch_train_loss, epoch_val_loss)
+
                 if epoch_val_loss < best_val_loss - 1e-4:
                     best_val_loss = epoch_val_loss
                     best_weights = copy.deepcopy(self.model.state_dict())
@@ -492,6 +495,9 @@ class DeepRegimeClassifier:
                     patience_counter += 1
                     if self.patience is not None and patience_counter >= self.patience:
                         break
+            else:
+                if progress_callback is not None:
+                    progress_callback(epoch + 1, self.n_epochs, epoch_train_loss, None)
 
         if best_weights is not None:
             self.model.load_state_dict(best_weights)

@@ -1,0 +1,437 @@
+import { useMemo, useState } from "react";
+import { ChevronDown, ChevronRight, Loader2, Play, X } from "lucide-react";
+import type {
+  BacktestConfig,
+  DatasetInfo,
+  ProgressState,
+  StrategyParamSchema,
+  StrategySchema,
+} from "../types/backtest";
+import { DynamicParamField } from "./DynamicParamField";
+
+interface ConfigSidebarProps {
+  datasets: DatasetInfo[];
+  strategies: StrategySchema[];
+  config: BacktestConfig;
+  onChangeConfig: (updater: (prev: BacktestConfig) => BacktestConfig) => void;
+  onSelectStrategy: (strategyId: BacktestConfig["strategy"]) => void;
+  onRun: () => void;
+  isRunning: boolean;
+  progress: ProgressState | null;
+  errorMessage: string | null;
+  isOpen: boolean;
+  onClose: () => void;
+}
+
+function addYearsIso(endIso: string, years: number): string {
+  const dt = new Date(`${endIso}T00:00:00Z`);
+  dt.setUTCFullYear(dt.getUTCFullYear() - years);
+  return dt.toISOString().slice(0, 10);
+}
+
+export function ConfigSidebar({
+  datasets,
+  strategies,
+  config,
+  onChangeConfig,
+  onSelectStrategy,
+  onRun,
+  isRunning,
+  progress,
+  errorMessage,
+  isOpen,
+  onClose,
+}: ConfigSidebarProps) {
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+
+  const activeDataset = useMemo(
+    () => datasets.find((d) => d.id === config.dataset_id) ?? datasets[0] ?? null,
+    [datasets, config.dataset_id]
+  );
+
+  const activeStrategy = useMemo(
+    () => strategies.find((s) => s.id === config.strategy) ?? strategies[0] ?? null,
+    [strategies, config.strategy]
+  );
+
+  const isParamVisible = (param: StrategyParamSchema): boolean => {
+    if (!param.visible_when) return true;
+    return Object.entries(param.visible_when).every(([depKey, allowed]) => {
+      const val = String(config.params[depKey] ?? "");
+      return allowed.includes(val);
+    });
+  };
+
+  const visibleParams = useMemo(() => {
+    if (!activeStrategy) return [];
+    return activeStrategy.params.filter(isParamVisible);
+  }, [activeStrategy, config.params]);
+
+  const coreParams = visibleParams.filter((p) => p.group !== "ML hyperparameters");
+  const hyperParams = visibleParams.filter((p) => p.group === "ML hyperparameters");
+
+  const validationError = useMemo(() => {
+    if (config.start_date && config.end_date && config.end_date < config.start_date) {
+      return "End date must be on or after Start date.";
+    }
+    if (config.starting_capital <= 0) {
+      return "Starting capital must be greater than $0.";
+    }
+    const baseStrat =
+      config.strategy === "MLHybridStrategy"
+        ? String(config.params.base_strategy ?? "MACrossover")
+        : config.strategy;
+
+    if (baseStrat === "MACrossover") {
+      const sw = Number(config.params.short_window ?? 20);
+      const lw = Number(config.params.long_window ?? 50);
+      if (sw >= lw) {
+        return `Short SMA (${sw}) must be smaller than Long SMA (${lw}).`;
+      }
+    }
+    if (baseStrat === "RSIMeanReversion") {
+      const os = Number(config.params.oversold ?? 30);
+      const ob = Number(config.params.overbought ?? 70);
+      if (os >= ob) {
+        return `Oversold threshold (${os}) must be lower than Overbought (${ob}).`;
+      }
+    }
+    return null;
+  }, [config]);
+
+  const activePreset = useMemo(() => {
+    if (!activeDataset) return "MAX";
+    if (config.start_date === activeDataset.start_date && config.end_date === activeDataset.end_date) {
+      return "MAX";
+    }
+    if (config.end_date === activeDataset.end_date) {
+      if (config.start_date === addYearsIso(activeDataset.end_date, 1)) return "1Y";
+      if (config.start_date === addYearsIso(activeDataset.end_date, 3)) return "3Y";
+    }
+    return "CUSTOM";
+  }, [activeDataset, config.start_date, config.end_date]);
+
+  const applyPreset = (preset: "1Y" | "3Y" | "MAX") => {
+    if (!activeDataset) return;
+    const end = activeDataset.end_date;
+    let start = activeDataset.start_date;
+    if (preset === "1Y") {
+      const candidate = addYearsIso(end, 1);
+      start = candidate > activeDataset.start_date ? candidate : activeDataset.start_date;
+    } else if (preset === "3Y") {
+      const candidate = addYearsIso(end, 3);
+      start = candidate > activeDataset.start_date ? candidate : activeDataset.start_date;
+    }
+    onChangeConfig((prev) => ({ ...prev, start_date: start, end_date: end }));
+  };
+
+  const handleParamChange = (name: string, next: number | string) => {
+    onChangeConfig((prev) => {
+      const updated = { ...prev.params, [name]: next };
+      if (name === "model_type") {
+        // Keep train_ratio sensible when toggling between NumPy (80/20) and PyTorch (65/15/20)
+        if (next === "logistic_regression") {
+          updated.train_ratio = 0.8;
+        } else {
+          updated.train_ratio = 0.65;
+          updated.val_ratio = 0.15;
+          if (!updated.feature_set || updated.feature_set === "basic") {
+            updated.feature_set = "extended";
+          }
+        }
+      }
+      return { ...prev, params: updated };
+    });
+  };
+
+  const handleDatasetChange = (datasetId: string) => {
+    const ds = datasets.find((d) => d.id === datasetId);
+    onChangeConfig((prev) => ({
+      ...prev,
+      dataset_id: datasetId,
+      start_date: ds ? ds.start_date : prev.start_date,
+      end_date: ds ? ds.end_date : prev.end_date,
+    }));
+  };
+
+  const modelType = String(config.params.model_type ?? "logistic_regression");
+  const trainPct = Math.round(Number(config.params.train_ratio ?? 0.8) * 100);
+  const valPct =
+    modelType === "logistic_regression" ? 0 : Math.round(Number(config.params.val_ratio ?? 0.15) * 100);
+  const testPct = Math.max(0, 100 - trainPct - valPct);
+
+  return (
+    <aside className={`sidebar ${isOpen ? "sidebar--open" : ""}`} aria-label="Run configuration">
+      <div className="sidebar__scroll">
+        {/* Market Data Section */}
+        <section className="sidebar-section">
+          <div className="sidebar-section__head">
+            <h2 className="sidebar-section__title">Market data</h2>
+            {activeDataset && (
+              <span className="sidebar-section__badge mono">{activeDataset.rows} bars</span>
+            )}
+            <button
+              type="button"
+              className="icon-btn mobile-sidebar-toggle"
+              onClick={onClose}
+              aria-label="Close sidebar"
+              style={{ height: 28, padding: "0 6px" }}
+            >
+              <X size={14} />
+            </button>
+          </div>
+
+          <div className="field">
+            <label className="field__label" htmlFor="dataset-select">
+              Ticker / dataset
+            </label>
+            <select
+              id="dataset-select"
+              className="select"
+              value={config.dataset_id}
+              onChange={(e) => handleDatasetChange(e.target.value)}
+            >
+              {datasets.map((ds) => (
+                <option key={ds.id} value={ds.id}>
+                  {ds.ticker} — {ds.filename} ({ds.start_date.slice(0, 4)}–{ds.end_date.slice(0, 4)})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="field-row-2">
+            <div className="field">
+              <label className="field__label" htmlFor="start-date">
+                Start date
+              </label>
+              <input
+                id="start-date"
+                type="date"
+                className="input input--mono"
+                value={config.start_date ?? ""}
+                min={activeDataset?.start_date}
+                max={activeDataset?.end_date}
+                onChange={(e) =>
+                  onChangeConfig((prev) => ({ ...prev, start_date: e.target.value || null }))
+                }
+              />
+            </div>
+            <div className="field">
+              <label className="field__label" htmlFor="end-date">
+                End date
+              </label>
+              <input
+                id="end-date"
+                type="date"
+                className="input input--mono"
+                value={config.end_date ?? ""}
+                min={activeDataset?.start_date}
+                max={activeDataset?.end_date}
+                onChange={(e) =>
+                  onChangeConfig((prev) => ({ ...prev, end_date: e.target.value || null }))
+                }
+              />
+            </div>
+          </div>
+
+          <div className="preset-row" role="group" aria-label="Date range presets">
+            {(["1Y", "3Y", "MAX"] as const).map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                className={`preset-btn ${activePreset === preset ? "preset-btn--active" : ""}`}
+                onClick={() => applyPreset(preset)}
+              >
+                {preset}
+              </button>
+            ))}
+          </div>
+        </section>
+
+        {/* Strategy & Dynamic Parameters */}
+        <section className="sidebar-section">
+          <div className="sidebar-section__head">
+            <h2 className="sidebar-section__title">Strategy</h2>
+            {activeStrategy && (
+              <span className="sidebar-section__badge">{activeStrategy.category}</span>
+            )}
+          </div>
+
+          <div className="field">
+            <label className="field__label" htmlFor="strategy-select">
+              OOP strategy class
+            </label>
+            <select
+              id="strategy-select"
+              className="select"
+              value={config.strategy}
+              onChange={(e) => onSelectStrategy(e.target.value as BacktestConfig["strategy"])}
+            >
+              {strategies.map((strat) => (
+                <option key={strat.id} value={strat.id}>
+                  {strat.name}
+                </option>
+              ))}
+            </select>
+            {activeStrategy && <span className="field__hint">{activeStrategy.description}</span>}
+          </div>
+
+          {config.strategy === "MLHybridStrategy" && (
+            <div className="split-notice">
+              Chronological split:{" "}
+              <span className="mono">
+                {valPct > 0 ? `${trainPct}% / ${valPct}% / ${testPct}%` : `${trainPct}% / ${testPct}%`}
+              </span>
+              . Backtest runs strictly out-of-sample on the final {testPct}% window.
+            </div>
+          )}
+
+          {coreParams.map((param) => (
+            <DynamicParamField
+              key={param.name}
+              param={param}
+              value={config.params[param.name] ?? param.default}
+              onChange={handleParamChange}
+            />
+          ))}
+
+          {hyperParams.length > 0 && (
+            <div>
+              <button
+                type="button"
+                className="accordion-btn"
+                onClick={() => setAdvancedOpen((v) => !v)}
+                aria-expanded={advancedOpen}
+              >
+                <span>Model hyperparameters ({hyperParams.length})</span>
+                {advancedOpen ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+              </button>
+              {advancedOpen && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 12, paddingTop: 8 }}>
+                  {hyperParams.map((param) => (
+                    <DynamicParamField
+                      key={param.name}
+                      param={param}
+                      value={config.params[param.name] ?? param.default}
+                      onChange={handleParamChange}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+
+        {/* Capital & Execution Friction */}
+        <section className="sidebar-section">
+          <div className="sidebar-section__head">
+            <h2 className="sidebar-section__title">Capital & execution</h2>
+          </div>
+
+          <div className="field">
+            <label className="field__label" htmlFor="starting-capital">
+              Starting capital ($)
+            </label>
+            <input
+              id="starting-capital"
+              type="number"
+              className="input input--mono"
+              min={100}
+              step={1000}
+              value={config.starting_capital}
+              onChange={(e) => {
+                const val = parseFloat(e.target.value);
+                if (!Number.isNaN(val)) {
+                  onChangeConfig((prev) => ({ ...prev, starting_capital: val }));
+                }
+              }}
+            />
+          </div>
+
+          <div className="field-row-2">
+            <div className="field">
+              <label className="field__label" htmlFor="commission-pct">
+                Commission (%)
+              </label>
+              <input
+                id="commission-pct"
+                type="number"
+                className="input input--mono"
+                min={0}
+                max={5}
+                step={0.01}
+                value={config.commission_pct}
+                onChange={(e) => {
+                  const val = parseFloat(e.target.value);
+                  if (!Number.isNaN(val)) {
+                    onChangeConfig((prev) => ({ ...prev, commission_pct: Math.max(0, val) }));
+                  }
+                }}
+              />
+            </div>
+
+            <div className="field">
+              <label className="field__label" htmlFor="slippage-bps">
+                Slippage (bps)
+              </label>
+              <input
+                id="slippage-bps"
+                type="number"
+                className="input input--mono"
+                min={0}
+                max={500}
+                step={1}
+                value={config.slippage_bps}
+                onChange={(e) => {
+                  const val = parseFloat(e.target.value);
+                  if (!Number.isNaN(val)) {
+                    onChangeConfig((prev) => ({ ...prev, slippage_bps: Math.max(0, val) }));
+                  }
+                }}
+              />
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div className="sidebar__footer">
+        {(validationError || errorMessage) && (
+          <div className="validation-banner" role="alert">
+            {validationError || errorMessage}
+          </div>
+        )}
+
+        <button
+          type="button"
+          className="btn-primary"
+          onClick={onRun}
+          disabled={isRunning || Boolean(validationError) || datasets.length === 0}
+        >
+          {isRunning ? (
+            <>
+              <Loader2 size={16} className="spin" />
+              <span>Running simulation...</span>
+            </>
+          ) : (
+            <>
+              <Play size={15} fill="currentColor" />
+              <span>Run backtest</span>
+            </>
+          )}
+        </button>
+
+        {progress && (isRunning || progress.stage === "complete") && (
+          <div className="progress-box" aria-live="polite">
+            <div className="progress-track">
+              <div
+                className="progress-fill"
+                style={{ width: `${Math.min(100, Math.max(4, progress.percent))}%` }}
+              />
+            </div>
+            <div className="progress-text mono">{progress.message}</div>
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+}

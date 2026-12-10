@@ -8,9 +8,11 @@ class Backtest:
     BacktestingEngine simulating daily trading execution, portfolio cash tracking,
     transaction logging, risk-adjusted performance metric calculations, and visualizations.
     """
-    def __init__(self, asset_data, strategy, starting_cash=100000):
+    def __init__(self, asset_data, strategy, starting_cash=100000, commission=0.0, slippage=0.0):
         self.current_cash = starting_cash
         self.starting_cash = starting_cash
+        self.commission = float(commission)
+        self.slippage = float(slippage)
         self.trade_history = {}
         self.cur_own_stocks = 0
         self.money_invested = 0
@@ -19,6 +21,17 @@ class Backtest:
         self.data = Strategy._extract_single_ticker(asset_data, ticker=ticker)
         self.tot_net_worth = {}
         self.trade_profits = []
+        self.trades_list = []
+        self.total_fees = 0.0
+
+    @staticmethod
+    def _compute_holding_days(entry_date, exit_date, entry_idx, exit_idx):
+        """Computes calendar holding days for datetime indices, falling back to bar count."""
+        try:
+            delta = pd.Timestamp(exit_date) - pd.Timestamp(entry_date)
+            return int(max(delta.days, 0))
+        except Exception:
+            return int(max(exit_idx - entry_idx, 0))
 
     def run(self):
         """Executes simulation day-by-day across the historical price series."""
@@ -28,6 +41,10 @@ class Backtest:
         self.money_invested = 0
         self.tot_net_worth = {}
         self.trade_profits = []
+        self.trades_list = []
+        self.total_fees = 0.0
+        open_trade = None
+        trade_counter = 0
 
         self.strat.generate_signal()
         self.strat.execute_trade()
@@ -37,38 +54,98 @@ class Backtest:
             for col in self.strat.data.columns:
                 self.data[col] = self.strat.data[col]
 
-        for index, row in self.data.iterrows():
+        zero_cost = (self.commission == 0.0 and self.slippage == 0.0)
+
+        for bar_idx, (index, row) in enumerate(self.data.iterrows()):
             pos = row.get('position', 0)
-            close_price = row['Close']
+            close_price = float(row['Close'])
 
             # Buy signal (entry or flip from flat)
-            if pos == 1 and self.current_cash >= close_price:
-                new_shares = int(self.current_cash // close_price)
-                if new_shares > 0:
+            if pos == 1 and self.cur_own_stocks == 0:
+                buy_price = close_price if zero_cost else close_price * (1.0 + self.slippage)
+                if zero_cost:
+                    can_afford = self.current_cash >= close_price
+                    new_shares = int(self.current_cash // close_price) if can_afford else 0
+                    entry_fee = 0.0
                     cost = new_shares * close_price
+                else:
+                    unit_cost = buy_price * (1.0 + self.commission)
+                    new_shares = int(self.current_cash // unit_cost) if unit_cost > 0 else 0
+                    entry_notional = new_shares * buy_price
+                    entry_fee = entry_notional * self.commission
+                    cost = entry_notional + entry_fee
+
+                if new_shares > 0:
                     self.cur_own_stocks += new_shares
                     self.current_cash -= cost
                     self.money_invested = cost
+                    self.total_fees += entry_fee
+                    open_trade = {
+                        "entry_date": index,
+                        "entry_idx": bar_idx,
+                        "entry_price": float(buy_price),
+                        "entry_fee": float(entry_fee),
+                        "shares": int(new_shares),
+                    }
                     self.trade_history[index] = {
                         "Action": "Buy",
                         "Shares": new_shares,
-                        "Price": close_price,
-                        "Money spent": cost
+                        "Price": float(buy_price),
+                        "Fees": float(entry_fee),
+                        "Money spent": float(cost)
                     }
 
             # Sell signal (exit to cash)
             elif pos == -1 and self.cur_own_stocks > 0:
-                proceeds = self.cur_own_stocks * close_price
-                profit = proceeds - self.money_invested
-                self.current_cash += proceeds
+                sell_price = close_price if zero_cost else close_price * (1.0 - self.slippage)
+                if zero_cost:
+                    proceeds = self.cur_own_stocks * close_price
+                    exit_fee = 0.0
+                    net_proceeds = proceeds
+                else:
+                    proceeds = self.cur_own_stocks * sell_price
+                    exit_fee = proceeds * self.commission
+                    net_proceeds = proceeds - exit_fee
+
+                profit = net_proceeds - self.money_invested
+                self.current_cash += net_proceeds
+                self.total_fees += exit_fee
                 self.trade_profits.append(profit)
                 self.trade_history[index] = {
                     "Action": "Sell",
                     "Shares": self.cur_own_stocks,
-                    "Price": close_price,
-                    "Money gained": proceeds,
-                    "Profit": profit
+                    "Price": float(sell_price),
+                    "Fees": float(exit_fee),
+                    "Money gained": float(net_proceeds),
+                    "Profit": float(profit)
                 }
+
+                if open_trade is not None:
+                    trade_counter += 1
+                    total_trade_fees = open_trade["entry_fee"] + float(exit_fee)
+                    gross_pnl = (float(sell_price) - open_trade["entry_price"]) * open_trade["shares"]
+                    ret_pct = (profit / self.money_invested) if self.money_invested > 0 else 0.0
+                    self.trades_list.append({
+                        "trade_id": trade_counter,
+                        "entry_date": open_trade["entry_date"],
+                        "exit_date": index,
+                        "side": "Long",
+                        "entry_price": open_trade["entry_price"],
+                        "exit_price": float(sell_price),
+                        "shares": open_trade["shares"],
+                        "entry_fee": open_trade["entry_fee"],
+                        "exit_fee": float(exit_fee),
+                        "fees": float(total_trade_fees),
+                        "gross_pnl": float(gross_pnl),
+                        "net_pnl": float(profit),
+                        "return_pct": float(ret_pct),
+                        "holding_days": self._compute_holding_days(
+                            open_trade["entry_date"], index, open_trade["entry_idx"], bar_idx
+                        ),
+                        "status": "Closed",
+                    })
+                    open_trade = None
+
                 self.cur_own_stocks = 0
                 self.money_invested = 0
 
@@ -77,12 +154,84 @@ class Backtest:
 
         # If a position remains open at the end of the simulation, record its mark-to-market profit
         if self.cur_own_stocks > 0 and len(self.data) > 0:
-            final_close = self.data['Close'].iloc[-1]
+            final_close = float(self.data['Close'].iloc[-1])
             unrealized_profit = (self.cur_own_stocks * final_close) - self.money_invested
             self.trade_profits.append(unrealized_profit)
+            if open_trade is not None:
+                trade_counter += 1
+                final_idx = self.data.index[-1]
+                gross_pnl = (final_close - open_trade["entry_price"]) * open_trade["shares"]
+                ret_pct = (unrealized_profit / self.money_invested) if self.money_invested > 0 else 0.0
+                self.trades_list.append({
+                    "trade_id": trade_counter,
+                    "entry_date": open_trade["entry_date"],
+                    "exit_date": final_idx,
+                    "side": "Long",
+                    "entry_price": open_trade["entry_price"],
+                    "exit_price": final_close,
+                    "shares": open_trade["shares"],
+                    "entry_fee": open_trade["entry_fee"],
+                    "exit_fee": 0.0,
+                    "fees": open_trade["entry_fee"],
+                    "gross_pnl": float(gross_pnl),
+                    "net_pnl": float(unrealized_profit),
+                    "return_pct": float(ret_pct),
+                    "holding_days": self._compute_holding_days(
+                        open_trade["entry_date"], final_idx, open_trade["entry_idx"], len(self.data) - 1
+                    ),
+                    "status": "Open (MTM)",
+                })
 
         # Maintain proper DatetimeIndex
         self.tot_net_worth = pd.Series(self.tot_net_worth)
+
+    def get_trades_dataframe(self):
+        """Returns a structured DataFrame of round-trip and open MTM trades."""
+        columns = [
+            "trade_id", "entry_date", "exit_date", "side",
+            "entry_price", "exit_price", "shares",
+            "entry_fee", "exit_fee", "fees",
+            "gross_pnl", "net_pnl", "return_pct", "holding_days", "status"
+        ]
+        if not self.trades_list:
+            return pd.DataFrame(columns=columns)
+        return pd.DataFrame(self.trades_list, columns=columns)
+
+    def get_equity_dataframe(self):
+        """Returns daily equity, benchmark buy-and-hold equity, drawdowns, prices, and signals."""
+        if not isinstance(self.tot_net_worth, pd.Series) or self.tot_net_worth.empty:
+            return pd.DataFrame(columns=[
+                "equity", "benchmark_equity", "drawdown", "benchmark_drawdown",
+                "close", "signal", "position"
+            ])
+
+        equity = self.tot_net_worth.astype(float)
+        running_max = equity.cummax()
+        drawdown = (equity - running_max) / running_max.replace(0, np.nan)
+        drawdown = drawdown.fillna(0.0)
+
+        close = self.data["Close"].reindex(equity.index).astype(float)
+        if len(close) > 0 and close.iloc[0] > 0:
+            benchmark_equity = float(self.starting_cash) * (close / float(close.iloc[0]))
+        else:
+            benchmark_equity = pd.Series(float(self.starting_cash), index=equity.index)
+
+        bench_max = benchmark_equity.cummax()
+        benchmark_drawdown = (benchmark_equity - bench_max) / bench_max.replace(0, np.nan)
+        benchmark_drawdown = benchmark_drawdown.fillna(0.0)
+
+        signal = self.data["signal"].reindex(equity.index).fillna(0).astype(int) if "signal" in self.data else pd.Series(0, index=equity.index)
+        position = self.data["position"].reindex(equity.index).fillna(0).astype(int) if "position" in self.data else pd.Series(0, index=equity.index)
+
+        return pd.DataFrame({
+            "equity": equity,
+            "benchmark_equity": benchmark_equity,
+            "drawdown": drawdown,
+            "benchmark_drawdown": benchmark_drawdown,
+            "close": close,
+            "signal": signal,
+            "position": position,
+        }, index=equity.index)
 
     def cal_metrics(self):
         """

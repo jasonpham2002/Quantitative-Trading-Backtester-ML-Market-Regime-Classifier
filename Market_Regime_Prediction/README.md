@@ -1,28 +1,26 @@
-# Project 2: ML Market Regime Classifier
+# ML Market Regime Classifier & Deep Learning Benchmark
 
-This folder contains the **Project 2** modules for the **DATA 3401 Honors Contract**. Its core goal is to predict whether the forward 5-day `SPY` market regime will be **Bullish (`1`)** or **Bearish (`0`)** using a **from-scratch NumPy `LogisticRegression`** model (no `scikit-learn`), and to feed those predictions into Project 1’s [`MLHybridStrategy`](../Trading%20Strategies%20Backtesting%20System/README.md).
-
-An optional PyTorch comparison suite (`torch_models.py` and `visualizations.py`) is also included to compare linear logistic regression against neural network baselines on the exact same test window.
+This directory contains the market regime classification pipeline, from-scratch NumPy `LogisticRegression` baseline, PyTorch deep learning benchmark suite, and quantitative visualization helpers. Its goal is to predict whether the forward 5-day `SPY` market regime will be **Bullish (`1`)** or **Bearish (`0`)** and feed those predictions into [`MLHybridStrategy`](../Trading%20Strategies%20Backtesting%20System/README.md) as a dynamic risk filter.
 
 ---
 
 ## Files
 
-| File | Scope | Purpose |
+| File | Component | Purpose |
 | :--- | :--- | :--- |
-| `preprocessing_pipeline.py` | Core | `Pipeline`: technical feature calculation, forward regime target (`Close[t+5] > SMA_50[t]`), chronological splitting, zero-leakage Z-score scaling, and 3D sequence windowing |
-| `LogisticRegression.py` | Core | Pure-NumPy binary logistic regression (clipped sigmoid, class-weighted BCE loss, batch gradient descent, causal smoothing, and NumPy evaluation metrics) |
-| `torch_models.py` | Optional Extension | PyTorch comparison models (`MLP`, `LSTM`, `GRU`, `1D-CNN`, `Transformer`) wrapped in `DeepRegimeClassifier` with the same `fit` / `predict_proba` / `predict` / `evaluate` API |
-| `visualizations.py` | Optional Extension | Matplotlib/NumPy diagnostics (correlation heatmaps, training curves, confusion matrices, ROC/PR curves, permutation importance, attention map, regime barcode, risk-return frontier) |
+| `preprocessing_pipeline.py` | Data & Features | `Pipeline`: technical feature calculation, forward regime target (`Close[t+5] > SMA_50[t]`), chronological splitting, zero-leakage Z-score scaling, and 3D sequence windowing |
+| `LogisticRegression.py` | NumPy Baseline | Pure-NumPy binary logistic regression (clipped sigmoid, class-weighted BCE loss, batch gradient descent, causal smoothing, and NumPy evaluation metrics) |
+| `torch_models.py` | PyTorch Benchmark | PyTorch neural architectures (`MLP`, `LSTM`, `GRU`, `1D-CNN`, `Transformer`) wrapped in `DeepRegimeClassifier` with the same `fit` / `predict_proba` / `predict` / `evaluate` API |
+| `visualizations.py` | Diagnostics & Plots | Matplotlib/NumPy diagnostics (correlation heatmaps, training curves, confusion matrices, ROC/PR curves, permutation importance, attention map, regime barcode, risk-return frontier) |
 
 ---
 
-## Core Project 2: Pipeline & NumPy Logistic Regression
+## Pipeline & From-Scratch NumPy Baseline
 
 ### Objectives
-- Engineer market trend, return, momentum, and volatility features without lookahead leakage.
-- Implement Logistic Regression optimization and classification metrics entirely from first principles in NumPy.
-- Evaluate whether the classifier beats the naive "always bullish" baseline and improves Project 1's backtester when used as a regime filter.
+- Engineer stationary market trend, return, momentum, and volatility features without lookahead leakage.
+- Implement Logistic Regression optimization and classification metrics entirely from first principles in NumPy (no `scikit-learn`).
+- Evaluate whether regime classification beats the naive "always bullish" baseline and improves risk-adjusted returns inside the backtesting engine.
 
 ### Methods (`Pipeline` + `LogisticRegression`)
 1. **Features (`feature_set='basic'`):** `ret_5d` (5-day return), `vol_20d` (20-day rolling volatility), `rsi_14` (14-day RSI), and `sma50_ratio` (`Close / SMA_50`).
@@ -34,7 +32,7 @@ An optional PyTorch comparison suite (`torch_models.py` and `visualizations.py`)
 #### Decision Thresholds & Leakage Note
 Because `class_weight='balanced'` penalizes bearish errors more heavily on a 67.4% bullish training set, predicted probabilities shift downward relative to an unweighted model. In the notebook experiments, `predict()` uses `threshold=0.22` (for 4F LR, LSTM, 1D-CNN, Transformer) and `threshold=0.30` (for 14F LR, MLP, GRU), whereas `MLHybridStrategy` thresholds raw probability inputs at `0.50` by default. Note that in the 80/20 Chapter 3 split there is no separate validation split; in practice, any threshold away from `0.50` should be chosen strictly on a validation split (not tuned on `X_test`) to avoid threshold-selection leakage.
 
-### Core Results (`LogisticRegression` 4F, `240` Test Days)
+### Baseline Results (`LogisticRegression` 4F, `240` Test Days)
 - **Weighted BCE Loss:** `0.6773` → `0.3363`
 - **Accuracy:** **83.75%** vs. **80.83%** Always-Bullish baseline
 - **Precision / Recall / F1:** **86.05%** / **95.36%** / **0.9046**
@@ -44,9 +42,9 @@ Because `class_weight='balanced'` penalizes bearish errors more heavily on a 67.
 
 ---
 
-## Optional Extension: Simplified PyTorch Benchmark
+## PyTorch Deep Learning Benchmark
 
-For comparison in Chapter 6 of [`TradingNotebook.ipynb`](../Trading%20Strategies%20Backtesting%20System/TradingNotebook.ipynb), `Pipeline(..., feature_set='extended')` computes `14` stationary features (OHLCV candle/volume ratios, 1/5/10-day returns, 10/20-day volatility & vol ratio, 20/50-day SMA ratios, RSI-14, and normalized MACD) on a chronological **65% Train / 15% Validation / 20% Test** split (`780 / 180 / 240` days, keeping the exact same `240` test days). Sequence models use 20-day lookback windows (`create_sequences` with `L-1` prior context rows).
+In Chapter 6 of [`TradingNotebook.ipynb`](../Trading%20Strategies%20Backtesting%20System/TradingNotebook.ipynb), `Pipeline(..., feature_set='extended')` computes `14` stationary features (OHLCV candle/volume ratios, 1/5/10-day returns, 10/20-day volatility & vol ratio, 20/50-day SMA ratios, RSI-14, and normalized MACD) on a chronological **65% Train / 15% Validation / 20% Test** split (`780 / 180 / 240` days, keeping the exact same `240` test days). Sequence models use 20-day lookback windows (`create_sequences` with `L-1` prior context rows).
 
 - **Models:** `MLP` (tabular non-linear baseline), `LSTM` and `GRU` (sequential 20-day memory), `1D-CNN` (local multi-day patterns), and `Transformer` (self-attention over the 20-day window).
 - **Training:** `DeepRegimeClassifier` uses balanced `BCEWithLogitsLoss(pos_weight=N_0/N_1)` and early stopping on validation loss.
@@ -63,12 +61,12 @@ For comparison in Chapter 6 of [`TradingNotebook.ipynb`](../Trading%20Strategies
 | 1D-CNN (PyTorch) | 82.08% | 82.97% | **97.94%** | 0.898 | 0.736 | **22.18%** | **1.87** | 5.05% | 2 |
 | Transformer (PyTorch) | 82.50% | 86.54% | 92.78% | 0.896 | 0.852 | 16.23% | 1.48 | 5.97% | 5 |
 
-*\*Includes open mark-to-market positions recorded at the end of the simulation window. Because this is one 240-day test window on a single asset with small trade counts, treat the PyTorch results as exploratory rather than statistically conclusive.*
+*\*Includes open mark-to-market positions recorded at the end of the simulation window. Because this is one 240-day test window on a single asset with small trade counts, treat the deep learning comparison as exploratory rather than statistically conclusive.*
 
 ---
 
 ## Usage & Credits
 
-The complete runnable walkthrough is [`../Trading Strategies Backtesting System/TradingNotebook.ipynb`](../Trading%20Strategies%20Backtesting%20System/TradingNotebook.ipynb) (Chapters 3–5 for core NumPy Logistic Regression and hybrid integration; Chapter 6 for the optional PyTorch suite).
+The complete runnable walkthrough is [`../Trading Strategies Backtesting System/TradingNotebook.ipynb`](../Trading%20Strategies%20Backtesting%20System/TradingNotebook.ipynb) (Chapters 3–5 for the NumPy Logistic Regression baseline and hybrid integration; Chapter 6 for the PyTorch benchmark suite).
 
 - **Credits:** Built with NumPy, Pandas, Matplotlib, and PyTorch. RSI follows Wilder (1978) adapted with a 14-day SMA; MACD follows Appel (`12/26/9` EMA); sinusoidal positional encoding in `torch_models.py` follows Vaswani et al. (2017).

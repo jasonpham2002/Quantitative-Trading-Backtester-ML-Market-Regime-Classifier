@@ -1,0 +1,8 @@
+arXiv API Terms of Use & Paper License Notification
+Timestamp: 2026-12-04T21:19:42-06:00
+
+Please check the arXiv API Terms of Use at https://info.arxiv.org/help/api/index.html
+and always verify the license of any papers retrieved by the literature-search-arxiv skill for any usage restrictions.
+
+Papers retrieved:
+- https://arxiv.org/pdf/2407.04620.pdf (https://arxiv.org/abs/2407.04620)

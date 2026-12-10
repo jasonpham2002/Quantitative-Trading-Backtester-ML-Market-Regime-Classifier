@@ -1,23 +1,28 @@
 # Quantitative Trading Backtester & ML Market Regime Classifier
 
-**Course:** DATA 3401 (Python for Data Science 1) — Honors Contract  
-**Student:** Jason Pham  
-**Instructor:** Dr. Ce Brian Bian  
-**Asset & Sample:** SPDR S&P 500 ETF Trust (`SPY`), 5 years of daily bars (`2021-09-02` to `2026-09-01`, `1,254` trading days)
+**Author:** Jason Pham  
+**Asset & Sample:** SPDR S&P 500 ETF Trust (`SPY`), 5 years of daily bars (`2021-09-02` to `2026-09-01`, `1,254` trading days)  
+**Tech Stack:** Python 3.12+, NumPy, Pandas, PyTorch, Matplotlib, `yfinance`, Jupyter
 
-This repository contains both Honors Contract projects and their integration. Each project has a distinct directory and scope:
+An independent quantitative research and machine learning engineering project that pairs an object-oriented trading backtesting engine with a multi-model market regime classification pipeline. The system evaluates standalone technical strategies, trains both a from-scratch NumPy Logistic Regression baseline and five PyTorch deep learning architectures (`MLP`, `LSTM`, `GRU`, `1D-CNN`, `Transformer`) to predict forward 5-day market regimes, and integrates regime predictions back into the backtester as a dynamic risk filter (`MLHybridStrategy`).
 
-1. **Project 1 ([`Trading Strategies Backtesting System/`](Trading%20Strategies%20Backtesting%20System/README.md)):** An object-oriented backtesting engine that loads historical market data and simulates rule-based trading strategies (`MACrossover`, `RSIMeanReversion`).
-2. **Project 2 ([`Market_Regime_Prediction/`](Market_Regime_Prediction/README.md)):** A from-scratch NumPy `LogisticRegression` classifier that predicts whether the forward 5-day market regime will be Bullish (`1`) or Bearish (`0`), plus a simplified optional PyTorch comparison benchmark.
-3. **System Integration (`MLHybridStrategy`):** Connects Project 2’s regime predictions to Project 1’s backtester as a risk filter so trades are only held when both technical trend rules and the ML classifier agree.
+### Key Results (`240`-Day Out-of-Sample Test Window: `2025-09-11` to `2026-08-25`)
+- **Regime Classification:** Pure-NumPy `LogisticRegression` (4 features) achieves **83.75% accuracy** (F1 `0.905`) vs. the **80.83%** Always-Bullish baseline; expanding to 14 features lifts NumPy accuracy to **85.42%** (F1 `0.914`).
+- **Risk-Adjusted Hybrid Filtering:** Gating `MACrossover` with the 4-feature NumPy regime classifier raises out-of-sample return from **13.72% → 16.96%**, improves annualized Sharpe Ratio from **1.27 → 1.54**, and cuts max drawdown from **5.05% → 4.47%** (nearly half of Buy & Hold's `8.88%` drawdown).
+- **Deep Learning Benchmark:** Across five PyTorch architectures evaluated on the exact same 240-day test window through the same `MLHybridStrategy` interface, sequence models (`LSTM`, `GRU`, `1D-CNN`) reach **18.39%–22.18%** hybrid return and **1.62–1.87** Sharpe Ratio.
+
+### System Architecture
+
+1. **Backtesting Engine ([`Trading Strategies Backtesting System/`](Trading%20Strategies%20Backtesting%20System/README.md)):** Object-oriented market data ingestion (`DataPipeline`), rule-based technical strategies (`MACrossover`, `RSIMeanReversion`), daily portfolio simulation (`Backtest`), and risk-adjusted performance analytics.
+2. **Market Regime Classifier & Deep Learning Benchmark ([`Market_Regime_Prediction/`](Market_Regime_Prediction/README.md)):** Stationary feature engineering and zero-leakage chronological splitting (`Pipeline`), a from-scratch NumPy `LogisticRegression` classifier, a unified PyTorch neural network benchmark (`DeepRegimeClassifier`), and diagnostic visualizations.
+3. **Hybrid Integration (`MLHybridStrategy`):** Bridges regime predictions into the backtesting engine as a two-key trade filter so capital is only deployed when both technical trend rules and the ML regime classifier agree.
 
 ```text
 Historical OHLCV (SPY, 1,254 days)
         │
-        ├── Project 1: DataPipeline + MACrossover / RSIMeanReversion ──┐
-        │                                                              ├──> MLHybridStrategy ──> Backtest ──> Metrics & Charts
-        └── Project 2: Pipeline + NumPy LogisticRegression (core) ─────┘
-                       (+ optional PyTorch benchmark in Chapter 6)
+        ├── Backtesting Engine: DataPipeline + MACrossover / RSIMeanReversion ──────┐
+        │                                                                           ├──> MLHybridStrategy ──> Backtest ──> Metrics & Charts
+        └── Regime Classifier: Pipeline + NumPy LogisticRegression & PyTorch Suite ─┘
 ```
 
 ---
@@ -25,20 +30,20 @@ Historical OHLCV (SPY, 1,254 days)
 ## Repository Structure
 
 ```text
-DATA-3401-Honors-Project/
-├── Trading Strategies Backtesting System/   # Project 1: OOP Backtester + Integrated Notebook
+quant-backtester-regime-classifier/
+├── Trading Strategies Backtesting System/   # Backtesting engine, strategies & integrated notebook
 │   ├── pipeline.py                          # DataPipeline: yfinance / CSV ingestion, df.xs() normalization
 │   ├── strategy.py                          # Strategy base class, MACrossover, RSIMeanReversion, MLHybridStrategy
 │   ├── backtester.py                        # Backtest: day-by-day execution, metrics, equity & drawdown plots
-│   ├── TradingNotebook.ipynb                # Executed notebook (Chapters 1–5 core, Chapter 6 optional PyTorch)
+│   ├── TradingNotebook.ipynb                # Executed 6-chapter research notebook (backtesting, NumPy ML, PyTorch benchmark)
 │   ├── SPY_5_years                          # Cached 5-year daily SPY CSV (1,254 rows; see How to Run)
-│   └── README.md                            # Project 1 documentation
-├── Market_Regime_Prediction/                # Project 2: ML Regime Classifier
+│   └── README.md                            # Backtesting module documentation
+├── Market_Regime_Prediction/                # Feature pipeline, NumPy classifier & PyTorch benchmark
 │   ├── preprocessing_pipeline.py            # Pipeline: features, forward target, chronological splits, scaling
-│   ├── LogisticRegression.py                # Core from-scratch NumPy LogisticRegression & metrics
-│   ├── torch_models.py                      # Optional PyTorch comparison models & DeepRegimeClassifier wrapper
+│   ├── LogisticRegression.py                # From-scratch NumPy LogisticRegression & evaluation metrics
+│   ├── torch_models.py                      # PyTorch architectures (MLP, LSTM, GRU, 1D-CNN, Transformer) & DeepRegimeClassifier
 │   ├── visualizations.py                    # Matplotlib diagnostic & comparison plotting helpers
-│   └── README.md                            # Project 2 documentation
+│   └── README.md                            # Regime classification module documentation
 ├── tests/                                   # Unit, stress, and E2E test suites (tests/e2e/run_tests.py)
 ├── requirements.txt                         # Python dependencies
 └── README.md
@@ -46,7 +51,7 @@ DATA-3401-Honors-Project/
 
 ---
 
-## Project 1: Quantitative Trading Backtesting System
+## Module 1: Quantitative Trading Backtesting System
 
 Detailed module documentation is in [`Trading Strategies Backtesting System/README.md`](Trading%20Strategies%20Backtesting%20System/README.md).
 
@@ -59,7 +64,7 @@ Detailed module documentation is in [`Trading Strategies Backtesting System/READ
 - **Strategy Hierarchy (`strategy.py`):** Base class `Strategy` defines `generate_signal()`, `execute_trade()`, and `calculate_returns()` / `calculate_return()` (shifting signals by 1 day for vectorized return alignment):
   - **`MACrossover`:** Long (`1`) when the 20-day Simple Moving Average (`SMA_20`) is above the 50-day Simple Moving Average (`SMA_50`), otherwise cash (`0`).
   - **`RSIMeanReversion`:** Computes the 14-day Relative Strength Index (`RSI`) manually with NumPy using 14-day rolling average gains and losses. Enters (`1`) when `RSI < 30`, exits (`0`) when `RSI > 70`, and holds the prior state in between.
-- **Simulation & Metrics (`Backtest` in `backtester.py`):** Starts with `\$100,000` cash, converts signal changes (`signal.diff()`) into whole-share Buy/Sell trades at daily `Close`, tracks daily mark-to-market equity (`tot_net_worth`), logs trades (`trade_history`), and computes Total Return, Annualized Sharpe Ratio ($\sqrt{252} \times \mu / \sigma$), Max Drawdown, Win Rate, Profit Factor, and Buy & Hold return (`cal_metrics()`), plus `plot_result()` and `plot_drawdown()`.
+- **Simulation & Metrics (`Backtest` in `backtester.py`):** Starts with `$100,000` cash, converts signal changes (`signal.diff()`) into whole-share Buy/Sell trades at daily `Close`, tracks daily mark-to-market equity (`tot_net_worth`), logs trades (`trade_history`), and computes Total Return, Annualized Sharpe Ratio ($\sqrt{252} \times \mu / \sigma$), Max Drawdown, Win Rate, Profit Factor, and Buy & Hold return (`cal_metrics()`), plus `plot_result()` and `plot_drawdown()`.
 
 ### Standalone 5-Year Results (`2021-09-02` to `2026-09-01`, `$100,000` start)
 From Chapter 2 of [`TradingNotebook.ipynb`](Trading%20Strategies%20Backtesting%20System/TradingNotebook.ipynb):
@@ -72,12 +77,12 @@ From Chapter 2 of [`TradingNotebook.ipynb`](Trading%20Strategies%20Backtesting%2
 
 ---
 
-## Project 2: ML Market Regime Classifier (NumPy Logistic Regression)
+## Module 2: ML Market Regime Classifier (From-Scratch NumPy Baseline)
 
 Detailed module documentation is in [`Market_Regime_Prediction/README.md`](Market_Regime_Prediction/README.md).
 
 ### Objectives
-- Implement binary Logistic Regression **from scratch using only NumPy** (no `scikit-learn` or ML libraries) to classify whether the market regime 5 trading days ahead will be **Bullish (`1`)** or **Bearish (`0`)**.
+- Implement binary Logistic Regression **from scratch using only NumPy** (no `scikit-learn`) to classify whether the market regime 5 trading days ahead will be **Bullish (`1`)** or **Bearish (`0`)**.
 - Interpret learned feature weights economically and evaluate out-of-sample classification accuracy against an "always bullish" majority-class baseline.
 
 ### Methods
@@ -102,15 +107,15 @@ From Chapter 3 of [`TradingNotebook.ipynb`](Trading%20Strategies%20Backtesting%2
 
 ---
 
-## System Integration: How Logistic Regression Integrates with the Backtester
+## System Integration: Hybrid ML-Gated Backtesting
 
-Project 1 and Project 2 meet inside **`MLHybridStrategy`** ([`strategy.py`](Trading%20Strategies%20Backtesting%20System/strategy.py)) and are evaluated on the exact `240`-day out-of-sample test window (`2025-09-11` to `2026-08-25`) in Chapter 4 of [`TradingNotebook.ipynb`](Trading%20Strategies%20Backtesting%20System/TradingNotebook.ipynb):
+The backtesting engine and regime classifier connect inside **`MLHybridStrategy`** ([`strategy.py`](Trading%20Strategies%20Backtesting%20System/strategy.py)) and are evaluated on the exact `240`-day out-of-sample test window (`2025-09-11` to `2026-08-25`) in Chapter 4 of [`TradingNotebook.ipynb`](Trading%20Strategies%20Backtesting%20System/TradingNotebook.ipynb):
 
-1. **Regime Prediction Alignment (Project 2 → `MLHybridStrategy`):** `Pipeline.get_test_dataframe()` returns the unscaled `test_df` (`240` days), and `LogisticRegression.predict(X_test)` outputs an aligned `(240, 1)` binary regime array (`1` = Bullish, `0` = Bearish).
-2. **Indicator Warmup Without Training Trades (Project 1):** `MACrossover` is initialized on `test_df` with `full_data=df_spy`, so its 20-day and 50-day SMAs are warmed up on prior historical bars before Day 1 of the test split, while trading simulation only runs on `test_df`.
+1. **Regime Prediction Alignment:** `Pipeline.get_test_dataframe()` returns the unscaled `test_df` (`240` days), and `LogisticRegression.predict(X_test)` outputs an aligned `(240, 1)` binary regime array (`1` = Bullish, `0` = Bearish).
+2. **Indicator Warmup Without Training Trades:** `MACrossover` is initialized on `test_df` with `full_data=df_spy`, so its 20-day and 50-day SMAs are warmed up on prior historical bars before Day 1 of the test split, while trading simulation only runs on `test_df`.
 3. **Two-Key Gating Rule (`MLHybridStrategy.generate_signal()`):** When `MACrossover` is used as the base strategy (providing `short_average_close` / `SMA_20`), a long position (`signal = 1`) is active **only when both gates hold**:
    - **Technical trend gate:** `MACrossover == 1` **OR** `Close > SMA_20` (allowing faster re-entry after a pullback once price reclaims its 20-day average instead of waiting for the slower 20/50 crossover).
-   - **ML regime gate:** `ml_predictions == 1` (Logistic Regression predicts Bullish).
+   - **ML regime gate:** `ml_predictions == 1` (classifier predicts Bullish).
    - If either condition fails — notably when the ML model flips Bearish (`0`) — the hybrid exits to cash (`0`). As safeguards, continuous probability inputs are thresholded at `0.5` with a warning, and shorter prediction arrays are right-aligned with leading cash days (`0`).
 4. **Daily Execution (`Backtest`):** `Backtest(test_df, strat_hybrid, starting_cash=100000).run()` simulates daily trades from those gated signals and compares the hybrid strategy against standalone strategies on the same 240 days:
 
@@ -127,16 +132,16 @@ Project 1 and Project 2 meet inside **`MLHybridStrategy`** ([`strategy.py`](Trad
 
 ---
 
-## Optional Extension: Simplified PyTorch Regime Benchmark (Chapter 6)
+## Deep Learning Regime Benchmark (PyTorch Suite)
 
-As an optional extension beyond the Honors Contract’s pure-NumPy Logistic Regression requirement, [`torch_models.py`](Market_Regime_Prediction/torch_models.py) and Chapter 6 of [`TradingNotebook.ipynb`](Trading%20Strategies%20Backtesting%20System/TradingNotebook.ipynb) benchmark five PyTorch neural networks through the same `MLHybridStrategy` interface (`DeepRegimeClassifier` exposes the same `fit` / `predict_proba` / `predict` / `evaluate` methods as `LogisticRegression`).
+To benchmark linear regime classification against non-linear and temporal deep learning architectures, [`torch_models.py`](Market_Regime_Prediction/torch_models.py) and Chapter 6 of [`TradingNotebook.ipynb`](Trading%20Strategies%20Backtesting%20System/TradingNotebook.ipynb) evaluate five PyTorch models through the exact same `MLHybridStrategy` interface (`DeepRegimeClassifier` exposes the same `fit` / `predict_proba` / `predict` / `evaluate` API as `LogisticRegression`).
 
-- **Expanded setup:** Uses `14` normalized features (`feature_set='extended'`) and a chronological `65% / 15% / 20%` Train / Validation / Test split (`780 / 180 / 240` days), evaluated on the **exact same `240` test days** (`2025-09-11` to `2026-08-25`). Sequence models look at rolling 20-day windows (`20` days per prediction).
-- **Models compared in plain terms:**
-  - **MLP:** Non-linear neural network using one day of features at a time.
-  - **LSTM / GRU:** Recurrent sequence models that read 20 days in chronological order.
-  - **1D-CNN:** Temporal convolutional model that scans 20-day windows for short multi-day patterns.
-  - **Transformer:** Self-attention model that learns which days in the 20-day lookback matter most.
+- **Expanded setup:** Uses `14` normalized features (`feature_set='extended'`) and a chronological `65% / 15% / 20%` Train / Validation / Test split (`780 / 180 / 240` days), evaluated on the **exact same `240` test days** (`2025-09-11` to `2026-08-25`). Sequence models consume rolling 20-day windows (`20` days per prediction).
+- **Models benchmarked:**
+  - **MLP:** Feed-forward neural network operating on single-day tabular features.
+  - **LSTM / GRU:** Recurrent sequence models reading 20-day windows in chronological order.
+  - **1D-CNN:** Temporal convolutional network scanning 20-day windows for local multi-day patterns.
+  - **Transformer:** Self-attention encoder learning which days in the 20-day lookback matter most.
 
 | Model (240 Test Days) | Class. Accuracy | F1 | ROC-AUC | Hybrid Return | Hybrid Sharpe | Hybrid Max DD | Total Trades* |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -148,7 +153,7 @@ As an optional extension beyond the Honors Contract’s pure-NumPy Logistic Regr
 | 1D-CNN (PyTorch) | 82.08% | 0.898 | 0.736 | **22.18%** | **1.87** | 5.05% | 2 |
 | Transformer (PyTorch) | 82.50% | 0.896 | 0.852 | 16.23% | 1.48 | 5.97% | 5 |
 
-*Note: `LogisticRegression` (4F) and (14F) produced identical hybrid backtest metrics here because the days where their regime calls differed occurred when the technical gate was inactive or did not alter trade transitions. Because this benchmark spans one 240-day period on one ETF with few trades (and classification accuracy only 1.25–4.59 points above the 80.83% majority baseline), the PyTorch results are exploratory rather than statistically conclusive.*
+*Note: `LogisticRegression` (4F) and (14F) produced identical hybrid backtest metrics here because the days where their regime calls differed occurred when the technical gate was inactive or did not alter trade transitions. Because this benchmark spans one 240-day period on one ETF with few trades (and classification accuracy 1.25–4.59 points above the 80.83% majority baseline), treat the deep learning comparison as exploratory rather than statistically conclusive.*
 
 ---
 
@@ -161,7 +166,7 @@ As an optional extension beyond the Honors Contract’s pure-NumPy Logistic Regr
    pip install -r requirements.txt
    ```
 2. Ensure `Trading Strategies Backtesting System/SPY_5_years` is present locally (or call `DataPipeline(...).download_data()` to fetch historical `SPY` bars from Yahoo Finance).
-3. Open [`Trading Strategies Backtesting System/TradingNotebook.ipynb`](Trading%20Strategies%20Backtesting%20System/TradingNotebook.ipynb) in Jupyter (Chapters 1–5 cover the core Honors Contract projects; Chapter 6 covers the optional PyTorch extension).
+3. Open [`Trading Strategies Backtesting System/TradingNotebook.ipynb`](Trading%20Strategies%20Backtesting%20System/TradingNotebook.ipynb) in Jupyter (Chapters 1–5 cover data ingestion, standalone strategies, the NumPy regime classifier, and hybrid backtesting; Chapter 6 benchmarks the PyTorch neural architectures).
 4. Run the test suite from the repository root:
    ```bash
    python tests/e2e/run_tests.py

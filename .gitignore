@@ -17,3 +17,8 @@ env/
 
 # Local scratch / workspace metadata
 .agents
+
+# Web frontend build & dependencies
+web/frontend/node_modules/
+web/frontend/dist/
+.vite/

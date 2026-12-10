@@ -1,13 +1,13 @@
-# Project 1: Quantitative Trading Backtesting System
+# Quantitative Trading Backtesting System
 
-This folder contains the **Project 1** Python modules for the **DATA 3401 Honors Contract** alongside the integrated research notebook ([`TradingNotebook.ipynb`](TradingNotebook.ipynb)). The Project 2 machine learning classifier lives in [`../Market_Regime_Prediction/`](../Market_Regime_Prediction/README.md).
+This directory contains the object-oriented backtesting engine, technical and hybrid trading strategies, and the integrated research notebook ([`TradingNotebook.ipynb`](TradingNotebook.ipynb)). The companion machine learning and deep learning market regime classifiers live in [`../Market_Regime_Prediction/`](../Market_Regime_Prediction/README.md).
 
 ---
 
 ## Objectives & Scope
 
 - **Objective:** Build an object-oriented backtesting engine in Python that ingests historical daily equity prices, executes rule-based trading strategies day by day from `$100,000`, and evaluates performance using risk-adjusted metrics and Matplotlib visualizations.
-- **Distinct Scope:** Project 1 owns data ingestion (`DataPipeline`), technical strategy abstractions (`Strategy`, `MACrossover`, `RSIMeanReversion`), portfolio simulation (`Backtest`), and the bridge class (`MLHybridStrategy`) that consumes binary regime signals from Project 2.
+- **Module Scope:** Owns market data ingestion (`DataPipeline`), technical strategy abstractions (`Strategy`, `MACrossover`, `RSIMeanReversion`), portfolio simulation (`Backtest`), and the hybrid bridge (`MLHybridStrategy`) that consumes binary regime signals from `Market_Regime_Prediction`.
 
 ---
 
@@ -22,7 +22,7 @@ This folder contains the **Project 1** Python modules for the **DATA 3401 Honors
 Base class `Strategy` defines `generate_signal()`, `execute_trade()` (`signal.diff()` position changes: `+1` Buy, `-1` Sell, `0` Hold), and `calculate_returns()` / `calculate_return()` (multiplying tomorrow's return by today's signal to prevent lookahead):
 - **`MACrossover`:** Dual SMA trend-following rule (`short_window=20`, `long_window=50`). Outputs `1` when `SMA_20 > SMA_50`, else `0`.
 - **`RSIMeanReversion`:** Computes the 14-day Relative Strength Index (`RSI`) in NumPy from 14-day rolling average gains and losses. Outputs `1` when `RSI < 30` (oversold entry), `0` when `RSI > 70` (overbought exit), and holds the prior position state in between.
-- **`MLHybridStrategy(asset_data, base_strategy, ml_predictions)`:** Connects Project 2 to Project 1 as a regime filter:
+- **`MLHybridStrategy(asset_data, base_strategy, ml_predictions)`:** Integrates regime classifier predictions into the backtesting engine as a risk filter:
   - When `base_strategy` is `MACrossover` (providing `short_average_close` = `SMA_20`), holds long (`1`) only when **`(MACrossover == 1 OR Close > SMA_20) AND (ml_predictions == 1)`**.
   - Continuous probabilities in `(0, 1)` are automatically thresholded at `0.5` with a `UserWarning`; shorter prediction arrays are right-aligned with leading cash (`0`) days with a `UserWarning`.
 
@@ -44,7 +44,7 @@ Base class `Strategy` defines `generate_signal()`, `execute_trade()` (`signal.di
 | RSI Mean Reversion (14-day, 30/70) | 32.48% | 0.4903 | -18.85% | 76.92% | 3.0821 |
 
 ### Out-of-Sample Hybrid Integration (`2025-09-11` to `2026-08-25`, 240 trading days — Chapter 4)
-Using `MACrossover(..., full_data=df_spy)` for SMA warmup and Project 2's NumPy `LogisticRegression` predictions as the regime gate:
+Using `MACrossover(..., full_data=df_spy)` for SMA warmup and the NumPy `LogisticRegression` predictions from `Market_Regime_Prediction` as the regime gate:
 
 | Strategy | Final Value | Total Return | Sharpe Ratio | Max Drawdown | Total Trades* |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -64,6 +64,6 @@ pip install -r ../requirements.txt
 jupyter notebook TradingNotebook.ipynb
 ```
 
-- Chapters 1–5 cover Project 1, Project 2 (from-scratch NumPy `LogisticRegression`), and the hybrid backtester integration.
-- Chapter 6 covers the optional PyTorch deep learning comparison.
+- Chapters 1–5 cover data ingestion, standalone technical strategies, the from-scratch NumPy `LogisticRegression` classifier, and hybrid backtesting.
+- Chapter 6 benchmarks the PyTorch deep learning architectures (`MLP`, `LSTM`, `GRU`, `1D-CNN`, `Transformer`) through the same `MLHybridStrategy` interface.
 - The `.py` modules here import each other directly (`from strategy import ...`), so run scripts from inside this directory or ensure it is on `sys.path`.

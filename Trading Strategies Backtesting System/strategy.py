@@ -81,9 +81,11 @@ class RSIMeanReversion(Strategy):
     - Entry (Buy = 1): RSI drops below 30 (oversold condition)
     - Exit (Sell = 0): RSI rises above 70 (overbought condition)
     """
-    def __init__(self, asset_data, time_window=14, full_data=None, ticker=None):
+    def __init__(self, asset_data, time_window=14, full_data=None, ticker=None, oversold=30, overbought=70):
         super().__init__(asset_data, full_data=full_data, ticker=ticker)
         self.interval = time_window
+        self.oversold = oversold
+        self.overbought = overbought
 
     def generate_signal(self):
         source = self.full_data.copy() if self.full_data is not None else self.data
@@ -103,10 +105,10 @@ class RSIMeanReversion(Strategy):
         rs = avg_gains / (avg_losses + 1e-10)
         rsi = 100.0 - (100.0 / (1.0 + rs))
 
-        # Entry/exit rules: Buy when RSI drops below 30; Sell when RSI rises above 70
+        # Entry/exit rules: Buy when RSI drops below oversold; Sell when RSI rises above overbought
         conditions = [
-            rsi < 30,
-            rsi > 70
+            rsi < self.oversold,
+            rsi > self.overbought
         ]
         choices = [1, 0]
 

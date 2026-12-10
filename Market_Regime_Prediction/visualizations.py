@@ -14,7 +14,8 @@ import tempfile
 os.environ.setdefault('MPLCONFIGDIR', os.path.join(tempfile.gettempdir(), 'matplotlib'))
 
 import matplotlib
-matplotlib.use('Agg')
+if 'inline' not in matplotlib.get_backend().lower() and 'nbagg' not in matplotlib.get_backend().lower():
+    matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
