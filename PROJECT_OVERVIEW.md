@@ -1,8 +1,6 @@
 # Quantitative Trading Backtester & Market Regime Classifier — Complete Technical Guide
 
-**Course:** DATA 3401 (Python for Data Science 1) — Honors Contract  
-**Student:** Jason Pham  
-**Instructor:** Dr. Ce Brian Bian  
+**Author:** Jason Pham  
 **Primary Asset & Dataset:** SPDR S&P 500 ETF Trust (`SPY`), 5 years of split/dividend-adjusted daily OHLCV bars (`2021-09-02` to `2026-09-01`, `1,254` trading days)
 
 This document is a self-contained technical reference explaining everything built across this repository—from basic Python Object-Oriented Programming (OOP) and Pandas/NumPy data engineering to from-scratch Logistic Regression, hybrid backtesting, PyTorch neural networks, and automated testing. Every technical term is defined concretely when first introduced (in terms of what the code and mathematics actually execute, without oversimplified analogies) and summarized in the [Quick-Reference Technical Glossary](#10-quick-reference-technical-glossary).
@@ -19,14 +17,14 @@ This document is a self-contained technical reference explaining everything buil
 6. [Optional Extension: PyTorch Deep Learning Architectures](#6-optional-extension-pytorch-deep-learning-architectures)
 7. [Visualization & Model Interpretability Suite](#7-visualization--model-interpretability-suite)
 8. [Notebook Walkthrough & Verification Test Suite Summary](#8-notebook-walkthrough--verification-test-suite-summary)
-9. [Self-Check & Oral Defense Q&A](#9-self-check--oral-defense-qa)
+9. [Self-Check & Technical Walkthrough Q&A](#9-self-check--technical-walkthrough-qa)
 10. [Quick-Reference Technical Glossary](#10-quick-reference-technical-glossary)
 
 ---
 
 ## 1. System Overview & End-to-End Architecture
 
-The repository integrates two core Honors Contract projects, an optional PyTorch deep learning comparison suite, a visualization module, an executable research notebook, and an automated verification suite:
+The repository integrates two core quantitative modules, a PyTorch deep learning comparison suite, a visualization module, an executable research notebook, and an automated verification suite:
 
 1. **Project 1 — Object-Oriented Backtesting Engine** ([`Trading Strategies Backtesting System/`](Trading%20Strategies%20Backtesting%20System/README.md)): Loads historical daily stock/ETF price bars, computes technical trading signals (`MACrossover`, `RSIMeanReversion`), simulates daily portfolio execution from \$100,000 initial capital, and reports risk-adjusted metrics and equity/drawdown charts.
 2. **Project 2 — Market Regime Classifier in Pure NumPy** ([`Market_Regime_Prediction/`](Market_Regime_Prediction/README.md)): Engineers stationary (scale-invariant) market indicators from historical OHLCV data, defines a forward 5-day trend-regime target (`1` = Bullish, `0` = Bearish), enforces chronological train/test separation with zero-leakage standardization, and implements binary `LogisticRegression` from scratch using only NumPy (no `scikit-learn`).
@@ -674,8 +672,6 @@ All five PyTorch models trained on Apple Silicon (`mps`) with early stopping res
 | **Chapter 5** | `15` | Written research report synthesizing Project 1, Project 2, and hybrid findings | Complete technical narrative and economic interpretation |
 | **Chapter 6** | `16–28` | Optional PyTorch Benchmark (`14F`, 65/15/20, 3D windows, 5 DL models, `visualizations.py`) | Training curves, CM grid, ROC/PR, permutation importance, attention map, barcode, Pareto frontier |
 
-*(Note: Earlier milestone planning docs such as [`PROJECT.md`](PROJECT.md) referred to the PyTorch benchmark as Chapter 5 before the written report was numbered Chapter 5 and the PyTorch suite became Chapter 6 in the final notebook and READMEs.)*
-
 #### Running the Project Locally
 
 ```bash
@@ -710,11 +706,9 @@ python tests/e2e/run_tests.py
 python -m unittest discover -s tests -p "*.py"
 ```
 
-*(Note: [`TEST_READY.md`](TEST_READY.md) and [`PROJECT.md`](PROJECT.md) capture earlier milestone-tracking snapshots where some M1–M5 components were still marked planned/skipped; all corresponding implementation files are now present in the repository.)*
-
 ---
 
-## 9. Self-Check & Oral Defense Q&A
+## 9. Self-Check & Technical Walkthrough Q&A
 
 Use these 11 technical questions to verify your understanding before a presentation, code walkthrough, or technical interview.
 

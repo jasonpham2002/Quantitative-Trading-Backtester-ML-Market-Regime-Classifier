@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/Lightweight_Charts-v5-131722?style=flat-square" alt="Lightweight Charts v5">
 </p>
 
-An end-to-end quantitative research and strategy evaluation platform built for **DATA 3401 (Python for Data Science 1 — Honors Contract)**. The project pairs a modular Python OOP backtesting engine with a stationary feature pipeline, a from-scratch pure-NumPy `LogisticRegression` classifier, five PyTorch deep learning architectures (`MLP`, `LSTM`, `GRU`, `1D-CNN`, `Transformer`), and a FastAPI + React/TypeScript web application (`v2`) with live training streams, candlestick trade markers, parameter sweep heatmaps, walk-forward cross-validation, separated-set hyperparameter tuning, and persistent SQLite run comparison.
+An end-to-end quantitative research and strategy evaluation platform that pairs a modular Python OOP backtesting engine with a stationary feature pipeline, a from-scratch pure-NumPy `LogisticRegression` classifier, five PyTorch deep learning architectures (`MLP`, `LSTM`, `GRU`, `1D-CNN`, `Transformer`), and a FastAPI + React/TypeScript web application (`v2`) with live training streams, candlestick trade markers, parameter sweep heatmaps, walk-forward cross-validation, separated-set hyperparameter tuning, and persistent SQLite run comparison.
 
 ---
 
@@ -118,7 +118,7 @@ flowchart LR
 | **ML & PyTorch Regime Suite** | [`Market_Regime_Prediction/`](Market_Regime_Prediction/README.md) | `Pipeline` (stationary 4F/14F features, forward `Close[t+5] > SMA_50[t]` label, chronological splitters, zero-leakage Z-score scaling, `create_sequences`), pure-NumPy `LogisticRegression`, PyTorch `DeepRegimeClassifier` (`MLP`, `LSTM`, `GRU`, `1D-CNN`, `Transformer`), `hpo.py`, and Matplotlib diagnostics (`visualizations.py`). |
 | **Full-Stack Web UI & API** | [`web/`](web/README.md) | FastAPI REST + Server-Sent Events (SSE) progress streaming, thread-safe SQLite run persistence (`RunHistoryStore`), schema-driven React 19 UI with Dark/Light modes, Candlestick/Overlay charts, 2D Sweep Heatmap, and Multi-Run Diff Comparison. |
 | **Market Data & Run Store** | [`data/`](data/README.md) | Auto-discovered local OHLCV `.csv`/`.parquet` cache, offline prefetch CLI ([`scripts/fetch_data.py`](scripts/fetch_data.py)), and local WAL SQLite history store (`data/runs.db`, gitignored). |
-| **Deep Technical Reference** | [`PROJECT_OVERVIEW.md`](PROJECT_OVERVIEW.md) | Mathematical derivations, array-shape traces, oral-defense Q&A, and full Python/PyTorch primer. |
+| **Deep Technical Reference** | [`PROJECT_OVERVIEW.md`](PROJECT_OVERVIEW.md) | Mathematical derivations, array-shape traces, technical Q&A, and full Python/PyTorch primer. |
 
 ---
 
@@ -164,8 +164,8 @@ Always-Bullish majority baseline accuracy on the `240`-day test set: **`80.83%`*
 ### 1. Install Dependencies & Build Frontend
 
 ```bash
-git clone https://github.com/jasonpham2002/DATA-3401-Honors-Project.git
-cd DATA-3401-Honors-Project
+git clone https://github.com/jasonpham2002/Quantitative-Trading-Backtester-ML-Market-Regime-Classifier.git
+cd Quantitative-Trading-Backtester-ML-Market-Regime-Classifier
 
 python3 -m venv .venv
 source .venv/bin/activate
@@ -228,7 +228,7 @@ All Python simulation, ML, sweep, HPO, history persistence, and FastAPI endpoint
 ## Repository Structure
 
 ```text
-DATA-3401-Honors-Project/
+Quantitative-Trading-Backtester-ML-Market-Regime-Classifier/
 ├── Trading Strategies Backtesting System/   # OOP engine, strategy classes, decoupled UI facade & grid sweep
 │   ├── pipeline.py                          # DataPipeline: yfinance / CSV ingestion & MultiIndex flattening
 │   ├── strategy.py                          # Strategy base class, MACrossover, RSIMeanReversion, MLHybridStrategy
