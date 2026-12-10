@@ -22,3 +22,11 @@ env/
 web/frontend/node_modules/
 web/frontend/dist/
 .vite/
+
+# Local cached market data & SQLite run history
+data/*.csv
+data/*.parquet
+*_Market
+data/runs.db
+data/runs.db-wal
+data/runs.db-shm

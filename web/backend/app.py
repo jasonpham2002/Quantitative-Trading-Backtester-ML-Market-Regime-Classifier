@@ -17,13 +17,20 @@ FRONTEND_DIST = REPO_ROOT / "web" / "frontend" / "dist"
 
 for _p in (str(BACKEND_DIR), str(BACKTEST_DIR)):
     if _p not in sys.path:
-        sys.path.insert(0, _p)
+        sys.path.insert(0, str(_p))
 
 from engine import get_strategy_schemas, list_datasets, run_backtest
+from sweep import get_sweep_schemas
+from history import RunHistoryStore
 from jobs import BacktestJobManager
-from schemas import BacktestConfigRequest
+from schemas import (
+    BacktestConfigRequest,
+    CompareRunsRequest,
+    ParameterSweepRequest,
+    UpdateRunLabelRequest,
+)
 
-app = FastAPI(title="Quant Backtester API", version="1.0.0")
+app = FastAPI(title="Quant Backtester API", version="2.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -32,13 +39,16 @@ app.add_middleware(
         "http://127.0.0.1:5173",
         "http://localhost:8000",
         "http://127.0.0.1:8000",
+        "http://localhost:8001",
+        "http://127.0.0.1:8001",
     ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-job_manager = BacktestJobManager()
+history_store = RunHistoryStore()
+job_manager = BacktestJobManager(history_store=history_store)
 
 
 @app.get("/api/health")
@@ -70,7 +80,7 @@ def api_backtest(request: BacktestConfigRequest):
 
 @app.post("/api/runs")
 def api_create_run(request: BacktestConfigRequest):
-    run_id = job_manager.submit(request.model_dump())
+    run_id = job_manager.submit(request.model_dump(), kind="backtest")
     return {"run_id": run_id}
 
 
@@ -102,6 +112,77 @@ async def api_stream_run_events(run_id: str):
             "X-Accel-Buffering": "no",
         },
     )
+
+
+# --- Parameter Sweep Endpoints ---
+
+
+@app.get("/api/sweeps/schemas")
+def api_sweep_schemas():
+    return {"sweeps": get_sweep_schemas()}
+
+
+@app.post("/api/sweeps")
+def api_create_sweep(request: ParameterSweepRequest):
+    if request.x_axis.name == request.y_axis.name:
+        raise HTTPException(status_code=422, detail="Axis X and Axis Y must be different parameters.")
+    if request.x_axis.min >= request.x_axis.max or request.y_axis.min >= request.y_axis.max:
+        raise HTTPException(status_code=422, detail="Axis min must be strictly less than max.")
+    run_id = job_manager.submit(request.model_dump(), kind="sweep")
+    return {"run_id": run_id}
+
+
+@app.get("/api/sweeps/{run_id}")
+def api_get_sweep(run_id: str):
+    return api_get_run(run_id)
+
+
+@app.get("/api/sweeps/{run_id}/events")
+async def api_stream_sweep_events(run_id: str):
+    return await api_stream_run_events(run_id)
+
+
+# --- Run History & Comparison Endpoints ---
+
+
+@app.get("/api/history")
+def api_list_history(limit: int = 100):
+    return {"runs": history_store.list_runs(limit=limit)}
+
+
+@app.get("/api/history/{run_id}")
+def api_get_history_run(run_id: str):
+    item = history_store.get_run(run_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail=f"Saved run '{run_id}' not found.")
+    return item
+
+
+@app.post("/api/history/compare")
+def api_compare_history_runs(request: CompareRunsRequest):
+    try:
+        return history_store.get_runs_for_comparison(request.run_ids)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"Saved run '{exc.args[0]}' not found.") from exc
+
+
+@app.patch("/api/history/{run_id}")
+def api_update_history_label(run_id: str, request: UpdateRunLabelRequest):
+    try:
+        updated = history_store.update_label(run_id, request.label)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not updated:
+        raise HTTPException(status_code=404, detail=f"Saved run '{run_id}' not found.")
+    return {"run_id": run_id, "label": request.label.strip()}
+
+
+@app.delete("/api/history/{run_id}")
+def api_delete_history_run(run_id: str):
+    deleted = history_store.delete_run(run_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"Saved run '{run_id}' not found.")
+    return {"deleted": True, "run_id": run_id}
 
 
 if FRONTEND_DIST.exists() and (FRONTEND_DIST / "index.html").exists():

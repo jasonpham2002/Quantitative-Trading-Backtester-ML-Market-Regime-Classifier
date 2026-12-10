@@ -2,22 +2,53 @@ import type { StrategyParamSchema } from "../types/backtest";
 
 interface DynamicParamFieldProps {
   param: StrategyParamSchema;
-  value: number | string;
-  onChange: (name: string, next: number | string) => void;
+  value: number | string | boolean;
+  onChange: (name: string, next: number | string | boolean) => void;
+  disabled?: boolean;
+  disabledNote?: string;
 }
 
-export function DynamicParamField({ param, value, onChange }: DynamicParamFieldProps) {
+export function DynamicParamField({
+  param,
+  value,
+  onChange,
+  disabled = false,
+  disabledNote,
+}: DynamicParamFieldProps) {
   const inputId = `param-${param.name}`;
+
+  if (param.type === "boolean") {
+    const checked = Boolean(value);
+    return (
+      <div className={`toggle-row ${disabled ? "field--disabled" : ""}`}>
+        <label className="field__label" htmlFor={inputId}>
+          {param.label}
+        </label>
+        <button
+          id={inputId}
+          type="button"
+          role="switch"
+          aria-checked={checked}
+          disabled={disabled}
+          className={`switch-btn ${checked ? "switch-btn--on" : ""}`}
+          onClick={() => onChange(param.name, !checked)}
+        >
+          <span className="switch-thumb" />
+        </button>
+      </div>
+    );
+  }
 
   if (param.type === "select" && param.options) {
     return (
-      <div className="field">
+      <div className={`field ${disabled ? "field--disabled" : ""}`}>
         <label className="field__label" htmlFor={inputId}>
           {param.label}
         </label>
         <select
           id={inputId}
           className="select"
+          disabled={disabled}
           value={String(value)}
           onChange={(e) => onChange(param.name, e.target.value)}
         >
@@ -44,17 +75,23 @@ export function DynamicParamField({ param, value, onChange }: DynamicParamFieldP
   };
 
   return (
-    <div className="field">
+    <div className={`field ${disabled ? "field--disabled" : ""}`}>
       <div className="field__label-row">
         <label className="field__label" htmlFor={inputId}>
           {param.label}
         </label>
+        {disabled && disabledNote && (
+          <span className="field__hint" style={{ fontSize: 12 }}>
+            {disabledNote}
+          </span>
+        )}
       </div>
       <div className="slider-pair">
         <input
           type="range"
           className="slider"
           aria-label={`${param.label} slider`}
+          disabled={disabled}
           min={min}
           max={max}
           step={step}
@@ -65,6 +102,7 @@ export function DynamicParamField({ param, value, onChange }: DynamicParamFieldP
           id={inputId}
           type="number"
           className="input input--mono"
+          disabled={disabled}
           min={min}
           max={max}
           step={step}

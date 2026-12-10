@@ -41,6 +41,7 @@ export function LowerWorkbench({ result, theme }: LowerWorkbenchProps) {
 
   const oversold = Number(result.metadata.params.oversold ?? 30);
   const overbought = Number(result.metadata.params.overbought ?? 70);
+  const mlThreshold = Number(result.metadata.params.threshold ?? 0.22);
 
   return (
     <section className="panel" aria-label="Detailed backtest workbench">
@@ -133,6 +134,7 @@ export function LowerWorkbench({ result, theme }: LowerWorkbenchProps) {
           theme={theme}
           oversold={oversold}
           overbought={overbought}
+          mlThreshold={mlThreshold}
         />
       )}
 

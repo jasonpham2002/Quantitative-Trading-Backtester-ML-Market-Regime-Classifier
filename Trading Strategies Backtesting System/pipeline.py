@@ -16,9 +16,12 @@ class DataPipeline:
         if isinstance(ticker, str):  # Wrap single ticker string into a list
             self.ticker = [t.strip() for t in ticker.replace(',', ' ').split() if t.strip()]
         elif isinstance(ticker, list):
-            self.ticker = ticker
+            self.ticker = [str(t).strip() for t in ticker if str(t).strip()]
         else:
             raise TypeError("Ticker must be a list or a string of tickers")
+
+        if not self.ticker:
+            raise ValueError("Ticker symbol cannot be empty.")
 
     @property
     def intervals(self):
@@ -28,7 +31,7 @@ class DataPipeline:
     def intervals(self, value):
         self.interval = value
 
-    def download_data(self):
+    def download_data(self, output_path=None, save_csv=True):
         """Downloads data from yfinance with auto-adjusted prices for stock splits."""
         self.data = yf.download(
             self.ticker,
@@ -39,15 +42,26 @@ class DataPipeline:
             auto_adjust=True
         )
         if self.data is None or self.data.empty:
-            raise ValueError(f"Data didn't download and is empty for the ticker '{self.ticker}'")
+            raise ValueError(f"No market data returned for ticker '{','.join(self.ticker)}'.")
 
         self._normalize_columns()
 
         # Forward fill missing bars (e.g. holidays / halt periods)
         self.data = self.data.ffill().dropna(how='all')
 
+        if self.data.empty or 'Close' not in self.data.columns or self.data['Close'].dropna().empty:
+            raise ValueError(f"No valid Close price data returned for ticker '{','.join(self.ticker)}'.")
+
+        if isinstance(self.data.index, pd.DatetimeIndex) and self.data.index.tz is not None:
+            self.data.index = self.data.index.tz_localize(None)
+        elif not isinstance(self.data.index, pd.DatetimeIndex):
+            self.data.index = pd.to_datetime(self.data.index)
+        self.data = self.data.sort_index()
+
         print(f"Successfully downloaded {len(self.data)} rows for {self.ticker}.")
-        self.data.to_csv(f"{'_'.join(self.ticker)}_Market")
+        if save_csv:
+            target_path = output_path if output_path is not None else f"{'_'.join(self.ticker)}_Market"
+            self.data.to_csv(target_path)
         return self.data
 
     def fetch_data(self, file_path):

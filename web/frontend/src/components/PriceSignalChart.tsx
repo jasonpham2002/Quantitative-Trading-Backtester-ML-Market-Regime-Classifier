@@ -1,7 +1,9 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  CandlestickSeries,
   ColorType,
   CrosshairMode,
+  HistogramSeries,
   LineSeries,
   LineStyle,
   createChart,
@@ -9,6 +11,8 @@ import {
   type IChartApi,
   type ISeriesApi,
   type ISeriesMarkersPluginApi,
+  type LogicalRange,
+  type MouseEventParams,
   type SeriesMarker,
   type Time,
 } from "lightweight-charts";
@@ -19,6 +23,23 @@ interface PriceSignalChartProps {
   theme: ThemeMode;
   oversold?: number;
   overbought?: number;
+  mlThreshold?: number;
+}
+
+interface OhlcReadout {
+  date: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+  mlProb?: number | null;
+}
+
+function formatVol(v: number): string {
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`;
+  if (v >= 1_000) return `${(v / 1_000).toFixed(0)}K`;
+  return String(Math.round(v));
 }
 
 export function PriceSignalChart({
@@ -26,19 +47,55 @@ export function PriceSignalChart({
   theme,
   oversold = 30,
   overbought = 70,
+  mlThreshold = 0.22,
 }: PriceSignalChartProps) {
+  const [chartType, setChartType] = useState<"candles" | "line">("candles");
+  const [showVolume, setShowVolume] = useState(true);
+  const [hover, setHover] = useState<OhlcReadout | null>(null);
+
   const priceElRef = useRef<HTMLDivElement | null>(null);
   const rsiElRef = useRef<HTMLDivElement | null>(null);
+  const mlElRef = useRef<HTMLDivElement | null>(null);
+
   const priceChartRef = useRef<IChartApi | null>(null);
-  const rsiChartRef = useRef<IChartApi | null>(null);
+  const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const closeSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
+  const volumeSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
   const shortMaSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const longMaSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
-  const markersApiRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
+  const candleMarkersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
+  const lineMarkersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
+
+  const rsiChartRef = useRef<IChartApi | null>(null);
   const rsiSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
+  const mlChartRef = useRef<IChartApi | null>(null);
+  const mlSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
 
   const hasMa = equityCurve.some((p) => p.short_ma != null && p.long_ma != null);
   const hasRsi = equityCurve.some((p) => p.rsi != null);
+  const hasMl = equityCurve.some((p) => p.ml_prob != null);
+  const hasVol = equityCurve.some((p) => (p.volume ?? 0) > 0);
+
+  const lookupMap = useMemo(() => {
+    const map = new Map<string, EquityPoint>();
+    for (const pt of equityCurve) map.set(pt.date, pt);
+    return map;
+  }, [equityCurve]);
+
+  const latest = equityCurve.length ? equityCurve[equityCurve.length - 1] : null;
+  const readout: OhlcReadout | null = hover
+    ? hover
+    : latest
+    ? {
+        date: latest.date,
+        open: latest.open ?? latest.close,
+        high: latest.high ?? latest.close,
+        low: latest.low ?? latest.close,
+        close: latest.close,
+        volume: latest.volume ?? 0,
+        mlProb: latest.ml_prob,
+      }
+    : null;
 
   useEffect(() => {
     const el = priceElRef.current;
@@ -50,7 +107,7 @@ export function PriceSignalChart({
     const border = isLight ? "rgba(15, 23, 42, 0.14)" : "rgba(232, 240, 250, 0.12)";
 
     const chart = createChart(el, {
-      height: 290,
+      height: 320,
       width: el.clientWidth || 800,
       layout: {
         background: { type: ColorType.Solid, color: "transparent" },
@@ -60,9 +117,21 @@ export function PriceSignalChart({
         attributionLogo: false,
       },
       grid: { vertLines: { color: grid }, horzLines: { color: grid } },
-      rightPriceScale: { borderColor: border, scaleMargins: { top: 0.14, bottom: 0.12 } },
-      timeScale: { borderColor: border },
-      crosshair: { mode: CrosshairMode.Normal },
+      rightPriceScale: { borderColor: border, scaleMargins: { top: 0.12, bottom: 0.2 } },
+      timeScale: { borderColor: border, rightOffset: 3 },
+      crosshair: { mode: CrosshairMode.Normal, horzLine: { labelVisible: false } },
+    });
+
+    const candleSeries = chart.addSeries(CandlestickSeries, {
+      upColor: isLight ? "#059669" : "#10b981",
+      downColor: isLight ? "#dc2626" : "#ef4444",
+      borderUpColor: isLight ? "#059669" : "#10b981",
+      borderDownColor: isLight ? "#dc2626" : "#ef4444",
+      wickUpColor: isLight ? "#059669" : "#10b981",
+      wickDownColor: isLight ? "#dc2626" : "#ef4444",
+      lastValueVisible: false,
+      priceLineVisible: false,
+      priceFormat: { type: "custom", formatter: (p: number) => `$${p.toFixed(2)}` },
     });
 
     const closeSeries = chart.addSeries(LineSeries, {
@@ -72,6 +141,17 @@ export function PriceSignalChart({
       priceLineVisible: false,
       priceFormat: { type: "custom", formatter: (p: number) => `$${p.toFixed(2)}` },
     });
+
+    const volumeSeries = chart.addSeries(HistogramSeries, {
+      priceFormat: { type: "volume" },
+      priceScaleId: "volume",
+      lastValueVisible: false,
+      priceLineVisible: false,
+    });
+    chart.priceScale("volume").applyOptions({
+      scaleMargins: { top: 0.82, bottom: 0 },
+    });
+
     const shortMaSeries = chart.addSeries(LineSeries, {
       color: isLight ? "#2563eb" : "#3b82f6",
       lineWidth: 1.5 as 1 | 2 | 3 | 4,
@@ -85,13 +165,15 @@ export function PriceSignalChart({
       priceLineVisible: false,
     });
 
-    const markersApi = createSeriesMarkers(closeSeries, []);
+    candleMarkersRef.current = createSeriesMarkers(candleSeries, []);
+    lineMarkersRef.current = createSeriesMarkers(closeSeries, []);
 
     priceChartRef.current = chart;
+    candleSeriesRef.current = candleSeries;
     closeSeriesRef.current = closeSeries;
+    volumeSeriesRef.current = volumeSeries;
     shortMaSeriesRef.current = shortMaSeries;
     longMaSeriesRef.current = longMaSeries;
-    markersApiRef.current = markersApi;
 
     const obs = new ResizeObserver(() => {
       if (el.clientWidth > 0) chart.applyOptions({ width: el.clientWidth });
@@ -102,10 +184,13 @@ export function PriceSignalChart({
       obs.disconnect();
       chart.remove();
       priceChartRef.current = null;
+      candleSeriesRef.current = null;
       closeSeriesRef.current = null;
+      volumeSeriesRef.current = null;
       shortMaSeriesRef.current = null;
       longMaSeriesRef.current = null;
-      markersApiRef.current = null;
+      candleMarkersRef.current = null;
+      lineMarkersRef.current = null;
     };
   }, []);
 
@@ -120,7 +205,7 @@ export function PriceSignalChart({
     const border = isLight ? "rgba(15, 23, 42, 0.14)" : "rgba(232, 240, 250, 0.12)";
 
     const chart = createChart(el, {
-      height: 130,
+      height: 120,
       width: el.clientWidth || 800,
       layout: {
         background: { type: ColorType.Solid, color: "transparent" },
@@ -130,7 +215,7 @@ export function PriceSignalChart({
         attributionLogo: false,
       },
       grid: { vertLines: { color: grid }, horzLines: { color: grid } },
-      rightPriceScale: { borderColor: border, scaleMargins: { top: 0.16, bottom: 0.16 } },
+      rightPriceScale: { borderColor: border, scaleMargins: { top: 0.14, bottom: 0.14 } },
       timeScale: { borderColor: border },
     });
 
@@ -146,7 +231,6 @@ export function PriceSignalChart({
       lineWidth: 1,
       lineStyle: LineStyle.Dashed,
       axisLabelVisible: false,
-      title: `Oversold ${oversold}`,
     });
     rsiSeries.createPriceLine({
       price: overbought,
@@ -154,7 +238,6 @@ export function PriceSignalChart({
       lineWidth: 1,
       lineStyle: LineStyle.Dashed,
       axisLabelVisible: false,
-      title: `Overbought ${overbought}`,
     });
 
     rsiChartRef.current = chart;
@@ -173,40 +256,134 @@ export function PriceSignalChart({
     };
   }, [hasRsi, oversold, overbought]);
 
+  // Optional ML Probability subchart
+  useEffect(() => {
+    const el = mlElRef.current;
+    if (!hasMl || !el) return;
+
+    const isLight = theme === "light";
+    const text = isLight ? "#526071" : "#8a96a6";
+    const grid = isLight ? "rgba(15, 23, 42, 0.06)" : "rgba(232, 240, 250, 0.06)";
+    const border = isLight ? "rgba(15, 23, 42, 0.14)" : "rgba(232, 240, 250, 0.12)";
+
+    const chart = createChart(el, {
+      height: 120,
+      width: el.clientWidth || 800,
+      layout: {
+        background: { type: ColorType.Solid, color: "transparent" },
+        textColor: text,
+        fontFamily: '"JetBrains Mono", monospace',
+        fontSize: 11,
+        attributionLogo: false,
+      },
+      grid: { vertLines: { color: grid }, horzLines: { color: grid } },
+      rightPriceScale: { borderColor: border, scaleMargins: { top: 0.14, bottom: 0.14 } },
+      timeScale: { borderColor: border },
+    });
+
+    const mlSeries = chart.addSeries(LineSeries, {
+      color: isLight ? "#059669" : "#10b981",
+      lineWidth: 1.5 as 1 | 2 | 3 | 4,
+      lastValueVisible: false,
+      priceLineVisible: false,
+      priceFormat: { type: "custom", formatter: (p: number) => `${(p * 100).toFixed(0)}%` },
+    });
+    mlSeries.createPriceLine({
+      price: mlThreshold,
+      color: isLight ? "#d97706" : "#f59e0b",
+      lineWidth: 1,
+      lineStyle: LineStyle.Dashed,
+      axisLabelVisible: false,
+    });
+
+    mlChartRef.current = chart;
+    mlSeriesRef.current = mlSeries;
+
+    const obs = new ResizeObserver(() => {
+      if (el.clientWidth > 0) chart.applyOptions({ width: el.clientWidth });
+    });
+    obs.observe(el);
+
+    return () => {
+      obs.disconnect();
+      chart.remove();
+      mlChartRef.current = null;
+      mlSeriesRef.current = null;
+    };
+  }, [hasMl, mlThreshold]);
+
+  // Apply theme updates cleanly
   useEffect(() => {
     const isLight = theme === "light";
     const text = isLight ? "#526071" : "#8a96a6";
     const grid = isLight ? "rgba(15, 23, 42, 0.06)" : "rgba(232, 240, 250, 0.06)";
     const border = isLight ? "rgba(15, 23, 42, 0.14)" : "rgba(232, 240, 250, 0.12)";
-    if (priceChartRef.current && closeSeriesRef.current) {
-      priceChartRef.current.applyOptions({
-        layout: { textColor: text },
-        grid: { vertLines: { color: grid }, horzLines: { color: grid } },
-        rightPriceScale: { borderColor: border },
-        timeScale: { borderColor: border },
-      });
+    const shared = {
+      layout: { textColor: text },
+      grid: { vertLines: { color: grid }, horzLines: { color: grid } },
+      rightPriceScale: { borderColor: border },
+      timeScale: { borderColor: border },
+    };
+
+    if (priceChartRef.current && closeSeriesRef.current && candleSeriesRef.current) {
+      priceChartRef.current.applyOptions(shared);
       closeSeriesRef.current.applyOptions({ color: isLight ? "#111827" : "#e2e8f0" });
-    }
-    if (rsiChartRef.current) {
-      rsiChartRef.current.applyOptions({
-        layout: { textColor: text },
-        grid: { vertLines: { color: grid }, horzLines: { color: grid } },
-        rightPriceScale: { borderColor: border },
-        timeScale: { borderColor: border },
+      candleSeriesRef.current.applyOptions({
+        upColor: isLight ? "#059669" : "#10b981",
+        downColor: isLight ? "#dc2626" : "#ef4444",
+        borderUpColor: isLight ? "#059669" : "#10b981",
+        borderDownColor: isLight ? "#dc2626" : "#ef4444",
+        wickUpColor: isLight ? "#059669" : "#10b981",
+        wickDownColor: isLight ? "#dc2626" : "#ef4444",
       });
     }
+    if (rsiChartRef.current) rsiChartRef.current.applyOptions(shared);
+    if (mlChartRef.current) mlChartRef.current.applyOptions(shared);
   }, [theme]);
 
+  // Update data, markers, visibility toggles, and range sync
   useEffect(() => {
+    const priceChart = priceChartRef.current;
+    const candleSeries = candleSeriesRef.current;
     const closeSeries = closeSeriesRef.current;
+    const volumeSeries = volumeSeriesRef.current;
     const shortSeries = shortMaSeriesRef.current;
     const longSeries = longMaSeriesRef.current;
-    const markersApi = markersApiRef.current;
-    const priceChart = priceChartRef.current;
-    if (!closeSeries || !shortSeries || !longSeries || !markersApi || !priceChart) return;
+    const candleMarkers = candleMarkersRef.current;
+    const lineMarkers = lineMarkersRef.current;
+    if (
+      !priceChart ||
+      !candleSeries ||
+      !closeSeries ||
+      !volumeSeries ||
+      !shortSeries ||
+      !longSeries ||
+      !candleMarkers ||
+      !lineMarkers
+    ) {
+      return;
+    }
 
-    closeSeries.setData(
-      equityCurve.map((pt) => ({ time: pt.date as Time, value: pt.close }))
+    candleSeries.setData(
+      equityCurve.map((pt) => ({
+        time: pt.date as Time,
+        open: pt.open ?? pt.close,
+        high: pt.high ?? pt.close,
+        low: pt.low ?? pt.close,
+        close: pt.close,
+      }))
+    );
+    closeSeries.setData(equityCurve.map((pt) => ({ time: pt.date as Time, value: pt.close })));
+
+    volumeSeries.setData(
+      equityCurve.map((pt) => {
+        const up = pt.close >= (pt.open ?? pt.close);
+        return {
+          time: pt.date as Time,
+          value: pt.volume ?? 0,
+          color: up ? "rgba(16, 185, 129, 0.28)" : "rgba(239, 68, 68, 0.28)",
+        };
+      })
     );
 
     if (hasMa) {
@@ -245,27 +422,87 @@ export function PriceSignalChart({
         });
       }
     }
-    markersApi.setMarkers(markers);
-    priceChart.timeScale().fitContent();
+    candleMarkers.setMarkers(markers);
+    lineMarkers.setMarkers(markers);
+
+    const fitWithPad = (chart: IChartApi, count: number) => {
+      if (count > 0) {
+        chart.timeScale().setVisibleLogicalRange({ from: -2, to: count + 14 });
+      }
+    };
+
+    candleSeries.applyOptions({ visible: chartType === "candles" });
+    closeSeries.applyOptions({ visible: chartType === "line" });
+    volumeSeries.applyOptions({ visible: showVolume && hasVol });
+    fitWithPad(priceChart, equityCurve.length);
 
     if (hasRsi && rsiSeriesRef.current && rsiChartRef.current) {
-      rsiSeriesRef.current.setData(
-        equityCurve
-          .filter((pt) => pt.rsi != null)
-          .map((pt) => ({ time: pt.date as Time, value: Number(pt.rsi) }))
-      );
-      rsiChartRef.current.timeScale().fitContent();
+      const rsiPts = equityCurve
+        .filter((pt) => pt.rsi != null)
+        .map((pt) => ({ time: pt.date as Time, value: Number(pt.rsi) }));
+      rsiSeriesRef.current.setData(rsiPts);
+      fitWithPad(rsiChartRef.current, rsiPts.length);
     }
-  }, [equityCurve, hasMa, hasRsi]);
+
+    if (hasMl && mlSeriesRef.current && mlChartRef.current) {
+      const mlPts = equityCurve
+        .filter((pt) => pt.ml_prob != null)
+        .map((pt) => ({ time: pt.date as Time, value: Number(pt.ml_prob) }));
+      mlSeriesRef.current.setData(mlPts);
+      fitWithPad(mlChartRef.current, mlPts.length);
+    }
+
+    const onCrosshair = (param: MouseEventParams<Time>) => {
+      if (!param.time) {
+        setHover(null);
+        return;
+      }
+      const pt = lookupMap.get(String(param.time));
+      if (pt) {
+        setHover({
+          date: pt.date,
+          open: pt.open ?? pt.close,
+          high: pt.high ?? pt.close,
+          low: pt.low ?? pt.close,
+          close: pt.close,
+          volume: pt.volume ?? 0,
+          mlProb: pt.ml_prob,
+        });
+      }
+    };
+
+    const syncSubcharts = (range: LogicalRange | null) => {
+      if (!range) return;
+      if (rsiChartRef.current) rsiChartRef.current.timeScale().setVisibleLogicalRange(range);
+      if (mlChartRef.current) mlChartRef.current.timeScale().setVisibleLogicalRange(range);
+    };
+
+    priceChart.subscribeCrosshairMove(onCrosshair);
+    priceChart.timeScale().subscribeVisibleLogicalRangeChange(syncSubcharts);
+
+    return () => {
+      priceChart.unsubscribeCrosshairMove(onCrosshair);
+      priceChart.timeScale().unsubscribeVisibleLogicalRangeChange(syncSubcharts);
+    };
+  }, [equityCurve, hasMa, hasRsi, hasMl, hasVol, chartType, showVolume, lookupMap]);
 
   return (
     <div>
       <div className="table-toolbar">
         <div className="legend-row">
-          <span className="legend-item">
-            <span className="legend-swatch" style={{ background: "var(--ink)" }} />
-            <span>Close price</span>
-          </span>
+          {readout && (
+            <div className="legend-row mono" style={{ fontSize: 12.5 }}>
+              <span style={{ color: "var(--muted)" }}>{readout.date}</span>
+              <span>O ${readout.open.toFixed(2)}</span>
+              <span>H ${readout.high.toFixed(2)}</span>
+              <span>L ${readout.low.toFixed(2)}</span>
+              <span>C ${readout.close.toFixed(2)}</span>
+              {readout.volume > 0 && <span style={{ color: "var(--muted)" }}>Vol {formatVol(readout.volume)}</span>}
+              {readout.mlProb != null && (
+                <span style={{ color: "var(--pos)" }}>P(Bull) {(readout.mlProb * 100).toFixed(1)}%</span>
+              )}
+            </div>
+          )}
           {hasMa && (
             <>
               <span className="legend-item">
@@ -279,11 +516,41 @@ export function PriceSignalChart({
             </>
           )}
           <span className="legend-item" style={{ color: "var(--pos)" }}>
-            ▲ Buy entry
+            ▲ Buy
           </span>
           <span className="legend-item" style={{ color: "var(--neg)" }}>
-            ▼ Sell exit
+            ▼ Sell
           </span>
+        </div>
+
+        <div className="chart-controls">
+          <div className="range-group" role="group" aria-label="Price series display">
+            <button
+              type="button"
+              className={`range-btn ${chartType === "candles" ? "range-btn--active" : ""}`}
+              onClick={() => setChartType("candles")}
+            >
+              Candles
+            </button>
+            <button
+              type="button"
+              className={`range-btn ${chartType === "line" ? "range-btn--active" : ""}`}
+              onClick={() => setChartType("line")}
+            >
+              Line
+            </button>
+          </div>
+
+          {hasVol && (
+            <button
+              type="button"
+              className={`toggle-chip ${showVolume ? "toggle-chip--active" : ""}`}
+              aria-pressed={showVolume}
+              onClick={() => setShowVolume((v) => !v)}
+            >
+              Volume
+            </button>
+          )}
         </div>
       </div>
 
@@ -298,6 +565,16 @@ export function PriceSignalChart({
             </span>
           </div>
           <div className="chart-container" ref={rsiElRef} />
+        </>
+      )}
+
+      {hasMl && (
+        <>
+          <div className="chart-subbar">
+            <span>ML Regime Bullish Probability</span>
+            <span className="mono">Threshold {(mlThreshold * 100).toFixed(0)}%</span>
+          </div>
+          <div className="chart-container" ref={mlElRef} />
         </>
       )}
     </div>

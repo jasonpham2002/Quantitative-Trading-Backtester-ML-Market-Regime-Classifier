@@ -1,9 +1,12 @@
-import { Activity, PanelLeft, Sun, Moon } from "lucide-react";
-import type { BacktestMetadata, ThemeMode } from "../types/backtest";
+import { Activity, Grid3x3, History, LineChart, Moon, PanelLeft, Sun } from "lucide-react";
+import type { AppMode, BacktestMetadata, ThemeMode } from "../types/backtest";
 
 interface TopBarProps {
   theme: ThemeMode;
   onToggleTheme: () => void;
+  activeMode: AppMode;
+  onSelectMode: (mode: AppMode) => void;
+  historyCount: number;
   metadata: BacktestMetadata | null;
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
@@ -12,6 +15,9 @@ interface TopBarProps {
 export function TopBar({
   theme,
   onToggleTheme,
+  activeMode,
+  onSelectMode,
+  historyCount,
   metadata,
   sidebarOpen,
   onToggleSidebar,
@@ -19,31 +25,57 @@ export function TopBar({
   return (
     <header className="topbar">
       <div className="topbar__left">
-        <button
-          type="button"
-          className="icon-btn mobile-sidebar-toggle"
-          onClick={onToggleSidebar}
-          aria-expanded={sidebarOpen}
-          aria-label="Toggle configuration sidebar"
-        >
-          <PanelLeft size={16} />
-          <span>Config</span>
-        </button>
+        {activeMode === "backtest" && (
+          <button
+            type="button"
+            className="icon-btn mobile-sidebar-toggle"
+            onClick={onToggleSidebar}
+            aria-expanded={sidebarOpen}
+            aria-label="Toggle configuration sidebar"
+          >
+            <PanelLeft size={16} />
+            <span>Config</span>
+          </button>
+        )}
 
         <div className="brand-mark" aria-hidden="true">
           <Activity size={16} strokeWidth={2.2} />
         </div>
         <h1 className="topbar__title">Quant Backtester</h1>
 
-        {metadata && (
+        <nav className="mode-nav" aria-label="Workspace modes">
+          <button
+            type="button"
+            className={`mode-tab ${activeMode === "backtest" ? "mode-tab--active" : ""}`}
+            onClick={() => onSelectMode("backtest")}
+          >
+            <LineChart size={14} />
+            <span>Backtest</span>
+          </button>
+          <button
+            type="button"
+            className={`mode-tab ${activeMode === "sweep" ? "mode-tab--active" : ""}`}
+            onClick={() => onSelectMode("sweep")}
+          >
+            <Grid3x3 size={14} />
+            <span>Parameter sweep</span>
+          </button>
+          <button
+            type="button"
+            className={`mode-tab ${activeMode === "history" ? "mode-tab--active" : ""}`}
+            onClick={() => onSelectMode("history")}
+          >
+            <History size={14} />
+            <span>History &amp; compare</span>
+            <span className="tab-count">{historyCount}</span>
+          </button>
+        </nav>
+
+        {activeMode === "backtest" && metadata && (
           <div className="topbar__meta" aria-label="Active simulation context">
             <span className="meta-pill">
               <span className="meta-pill__label">Asset</span>
               <span className="mono">{metadata.ticker}</span>
-            </span>
-            <span className="meta-pill">
-              <span className="meta-pill__label">Strategy</span>
-              <span>{metadata.strategy_label}</span>
             </span>
             <span className="meta-pill meta-pill--hide-md">
               <span className="meta-pill__label">Window</span>

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 import math
+import re
 import sys
 import time
 import warnings
@@ -27,8 +28,39 @@ from backtester import Backtest
 from preprocessing_pipeline import Pipeline
 from LogisticRegression import LogisticRegression
 from torch_models import DeepRegimeClassifier
+from hpo import SEQUENTIAL_MODELS, tune_pytorch_model
 
 ProgressCallback = Callable[[dict[str, Any]], None]
+
+WATCHLIST_TICKERS: list[tuple[str, str]] = [
+    ("SPY", "SPDR S&P 500 ETF"),
+    ("QQQ", "Invesco QQQ Trust (Nasdaq-100)"),
+    ("IWM", "iShares Russell 2000 ETF"),
+    ("AAPL", "Apple Inc."),
+    ("MSFT", "Microsoft Corp."),
+    ("NVDA", "NVIDIA Corp."),
+    ("AMZN", "Amazon.com Inc."),
+    ("GOOGL", "Alphabet Inc."),
+    ("META", "Meta Platforms Inc."),
+    ("TLT", "iShares 20+ Year Treasury Bond ETF"),
+    ("GLD", "SPDR Gold Shares"),
+]
+_WATCHLIST_MAP = dict(WATCHLIST_TICKERS)
+_TICKER_RE = re.compile(r"^[A-Z0-9.\-^=]{1,20}$")
+
+
+def normalize_ticker(raw: str | None) -> str:
+    """Validates and normalizes a single ticker or dataset ID."""
+    if raw is None:
+        raise ValueError("Ticker symbol cannot be empty.")
+    cleaned = str(raw).strip().upper()
+    if not cleaned:
+        raise ValueError("Ticker symbol cannot be empty.")
+    if not _TICKER_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"Invalid ticker symbol '{raw}'. Use a single symbol such as SPY, AAPL, or BRK-B."
+        )
+    return cleaned
 
 
 def _sanitize_value(val: Any) -> Any:
@@ -172,41 +204,179 @@ def _load_df_from_path(ticker: str, path: Path, fmt: str) -> pd.DataFrame:
 
 
 def list_datasets() -> list[dict[str, Any]]:
-    """Lists all available local CSV/Parquet OHLCV datasets."""
-    datasets = []
+    """Lists locally cached CSV/Parquet datasets followed by uncached Yahoo Finance watchlist tickers."""
+    datasets: list[dict[str, Any]] = []
+    cached_tickers: set[str] = set()
+
     for dataset_id, (ticker, path, fmt) in _discover_dataset_paths().items():
         try:
             df = _load_df_from_path(ticker, path, fmt)
             if df.empty:
                 continue
+            cached_tickers.add(ticker.upper())
+            label = _WATCHLIST_MAP.get(ticker.upper())
+            display_name = f"{ticker} — {label}" if label else f"{ticker} ({path.name})"
             datasets.append({
                 "id": dataset_id,
                 "ticker": ticker,
-                "name": f"{ticker} ({path.name})",
+                "name": display_name,
                 "filename": path.name,
                 "format": fmt,
+                "cached": True,
+                "source": "local",
                 "rows": int(len(df)),
                 "start_date": df.index.min().strftime("%Y-%m-%d"),
                 "end_date": df.index.max().strftime("%Y-%m-%d"),
             })
         except Exception:
             continue
+
+    for ticker, label in WATCHLIST_TICKERS:
+        if ticker.upper() in cached_tickers:
+            continue
+        datasets.append({
+            "id": ticker,
+            "ticker": ticker,
+            "name": f"{ticker} — {label}",
+            "filename": None,
+            "format": "yfinance",
+            "cached": False,
+            "source": "yfinance",
+            "rows": None,
+            "start_date": None,
+            "end_date": None,
+        })
+
     return datasets
 
 
-def load_dataset(dataset_id: str) -> tuple[str, pd.DataFrame]:
-    """Loads a local dataset by ID (case-insensitive) and returns (ticker, DataFrame)."""
+def _parse_optional_date(raw: str | None, field_name: str) -> pd.Timestamp | None:
+    if raw is None or str(raw).strip() == "":
+        return None
+    try:
+        ts = pd.Timestamp(str(raw).strip())
+        if pd.isna(ts):
+            raise ValueError()
+        return ts.tz_localize(None) if ts.tzinfo is not None else ts
+    except Exception as exc:
+        raise ValueError(f"Invalid {field_name} '{raw}'. Expected YYYY-MM-DD.") from exc
+
+
+def _fetch_and_cache_ticker(
+    ticker: str,
+    fetch_start: pd.Timestamp,
+    fetch_end_incl: pd.Timestamp,
+    cache_path: Path,
+    progress_cb: ProgressCallback | None = None,
+) -> pd.DataFrame:
+    start_str = fetch_start.strftime("%Y-%m-%d")
+    end_incl_str = fetch_end_incl.strftime("%Y-%m-%d")
+    # yfinance `end` is exclusive; add 1 day so the user's chosen end date is included
+    end_excl_str = (fetch_end_incl + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+
+    _emit(progress_cb, {
+        "stage": "fetching",
+        "percent": 10,
+        "message": f"Fetching {ticker} ({start_str} → {end_incl_str}) via yfinance...",
+    })
+
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    dp = DataPipeline(
+        start_date=start_str,
+        end_date=end_excl_str,
+        intervals="1d",
+        ticker=ticker,
+    )
+    try:
+        df = dp.download_data(output_path=cache_path, save_csv=True)
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"Unable to fetch market data for ticker '{ticker}': {exc}") from exc
+
+    _emit(progress_cb, {
+        "stage": "loading",
+        "percent": 16,
+        "message": f"Cached {len(df)} bars for {ticker} in data/{cache_path.name}",
+    })
+    return df
+
+
+def load_dataset(
+    dataset_id: str,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    progress_cb: ProgressCallback | None = None,
+) -> tuple[str, pd.DataFrame]:
+    """
+    Loads a local dataset by ID or ticker. If the ticker is uncached or the requested
+    date range falls outside the cached bounds, fetches split-adjusted data via DataPipeline
+    (yfinance) and caches the cleaned CSV under data/.
+    """
+    key = normalize_ticker(dataset_id)
+    req_start = _parse_optional_date(start_date, "start_date")
+    req_end = _parse_optional_date(end_date, "end_date")
+    if req_start is not None and req_end is not None and req_end < req_start:
+        raise ValueError("End date must be on or after Start date.")
+
     catalog = _discover_dataset_paths()
-    key = dataset_id.upper()
-    if key not in catalog:
-        # Also allow lookup by ticker symbol if unique
-        for cid, (tkr, path, fmt) in catalog.items():
+    matched: tuple[str, Path, str] | None = catalog.get(key)
+    if matched is None:
+        for _, (tkr, path, fmt) in catalog.items():
             if tkr.upper() == key:
-                return tkr, _load_df_from_path(tkr, path, fmt)
-        available = ", ".join(sorted(catalog.keys())) or "none"
-        raise ValueError(f"Unknown dataset '{dataset_id}'. Available datasets: {available}")
-    ticker, path, fmt = catalog[key]
-    return ticker, _load_df_from_path(ticker, path, fmt)
+                matched = (tkr, path, fmt)
+                break
+
+    today = pd.Timestamp.today().normalize()
+
+    if matched is not None:
+        ticker, path, fmt = matched
+        df = _load_df_from_path(ticker, path, fmt)
+        cached_start = df.index.min().normalize()
+        cached_end = df.index.max().normalize()
+
+        tolerance = pd.Timedelta(days=5)
+        needs_earlier = req_start is not None and req_start < (cached_start - tolerance)
+        needs_later = req_end is not None and min(req_end, today) > (cached_end + tolerance)
+
+        if not needs_earlier and not needs_later:
+            return ticker, df
+
+        fetch_start = min(req_start, cached_start) if req_start is not None else cached_start
+        fetch_end_incl = max(min(req_end, today), cached_end) if req_end is not None else cached_end
+        target_path = path if (path.parent == DATA_DIR and fmt == "csv") else (DATA_DIR / f"{ticker.upper()}.csv")
+        expanded_df = _fetch_and_cache_ticker(
+            ticker=ticker,
+            fetch_start=fetch_start,
+            fetch_end_incl=fetch_end_incl,
+            cache_path=target_path,
+            progress_cb=progress_cb,
+        )
+        return ticker, expanded_df
+
+    # Uncached watchlist ticker or custom ticker symbol
+    if req_start is not None and req_end is not None:
+        fetch_start = req_start
+        fetch_end_incl = req_end
+    elif req_start is not None:
+        fetch_start = req_start
+        fetch_end_incl = today
+    elif req_end is not None:
+        fetch_end_incl = req_end
+        fetch_start = fetch_end_incl - pd.DateOffset(years=5)
+    else:
+        fetch_end_incl = today
+        fetch_start = fetch_end_incl - pd.DateOffset(years=5)
+
+    cache_path = DATA_DIR / f"{key}.csv"
+    df = _fetch_and_cache_ticker(
+        ticker=key,
+        fetch_start=fetch_start,
+        fetch_end_incl=fetch_end_incl,
+        cache_path=cache_path,
+        progress_cb=progress_cb,
+    )
+    return key, df
 
 
 def get_strategy_schemas() -> list[dict[str, Any]]:
@@ -494,6 +664,86 @@ def get_strategy_schemas() -> list[dict[str, Any]]:
                     "group": "ML hyperparameters",
                     "visible_when": {"model_type": ["mlp", "lstm", "gru", "cnn1d", "transformer"]},
                 },
+                {
+                    "name": "enable_cv",
+                    "label": "Walk-forward cross-validation",
+                    "type": "boolean",
+                    "default": False,
+                    "group": "Cross-validation",
+                },
+                {
+                    "name": "cv_mode",
+                    "label": "CV window mode",
+                    "type": "select",
+                    "default": "expanding",
+                    "options": [
+                        {"value": "expanding", "label": "Expanding window"},
+                        {"value": "rolling", "label": "Rolling window"},
+                    ],
+                    "group": "Cross-validation",
+                    "visible_when": {"enable_cv": ["true"]},
+                },
+                {
+                    "name": "cv_folds",
+                    "label": "Walk-forward folds",
+                    "type": "integer",
+                    "default": 4,
+                    "min": 3,
+                    "max": 5,
+                    "step": 1,
+                    "group": "Cross-validation",
+                    "visible_when": {"enable_cv": ["true"]},
+                },
+                {
+                    "name": "cv_purge_gap",
+                    "label": "Purge gap (trading days)",
+                    "type": "integer",
+                    "default": 5,
+                    "min": 0,
+                    "max": 20,
+                    "step": 1,
+                    "group": "Cross-validation",
+                    "visible_when": {"enable_cv": ["true"]},
+                },
+                {
+                    "name": "enable_hpo",
+                    "label": "Tune PyTorch hyperparameters (separated set)",
+                    "type": "boolean",
+                    "default": False,
+                    "group": "Hyperparameter tuning",
+                    "visible_when": {"model_type": ["mlp", "lstm", "gru", "cnn1d", "transformer"]},
+                },
+                {
+                    "name": "hpo_budget",
+                    "label": "Tuning search budget",
+                    "type": "select",
+                    "default": "quick",
+                    "options": [
+                        {"value": "quick", "label": "Quick (6 trials)"},
+                        {"value": "thorough", "label": "Thorough (12 trials)"},
+                    ],
+                    "group": "Hyperparameter tuning",
+                    "visible_when": {
+                        "model_type": ["mlp", "lstm", "gru", "cnn1d", "transformer"],
+                        "enable_hpo": ["true"],
+                    },
+                },
+                {
+                    "name": "hpo_metric",
+                    "label": "Tuning selection metric",
+                    "type": "select",
+                    "default": "roc_auc",
+                    "options": [
+                        {"value": "roc_auc", "label": "ROC-AUC (higher better)"},
+                        {"value": "f1_score", "label": "F1 Score (higher better)"},
+                        {"value": "log_loss", "label": "Log Loss (lower better)"},
+                    ],
+                    "group": "Hyperparameter tuning",
+                    "visible_when": {
+                        "model_type": ["mlp", "lstm", "gru", "cnn1d", "transformer"],
+                        "enable_hpo": ["true"],
+                    },
+                },
             ],
         },
     ]
@@ -535,6 +785,218 @@ def _downsample_series(values: list[float], max_points: int = 200) -> list[dict[
 def _emit(progress_cb: ProgressCallback | None, payload: dict[str, Any]) -> None:
     if progress_cb is not None:
         progress_cb(payload)
+
+
+def _build_base_strategy(
+    base_name: str,
+    target_df: pd.DataFrame,
+    full_df: pd.DataFrame,
+    ticker: str,
+    params: dict[str, Any],
+) -> tuple[Any, dict[str, Any]]:
+    """Shared factory for standalone/hybrid technical base strategies."""
+    if base_name == "MACrossover":
+        short_w = int(params.get("short_window", 20))
+        long_w = int(params.get("long_window", 50))
+        strat = MACrossover(
+            target_df.copy(),
+            short_window=short_w,
+            long_window=long_w,
+            full_data=full_df,
+            ticker=ticker,
+        )
+        return strat, {"short_window": short_w, "long_window": long_w}
+
+    win = int(params.get("time_window", 14))
+    oversold = float(params.get("oversold", 30))
+    overbought = float(params.get("overbought", 70))
+    strat = RSIMeanReversion(
+        target_df.copy(),
+        time_window=win,
+        full_data=full_df,
+        ticker=ticker,
+        oversold=oversold,
+        overbought=overbought,
+    )
+    return strat, {"time_window": win, "oversold": oversold, "overbought": overbought}
+
+
+def _prior_scaled_context(
+    clean_df: pd.DataFrame,
+    feature_names: list[str],
+    train_df: pd.DataFrame,
+    target_first_ts: Any,
+    seq_len: int,
+) -> np.ndarray | None:
+    """Returns `seq_len - 1` past feature rows strictly before target_first_ts, scaled by train_df."""
+    if seq_len <= 1:
+        return None
+    prior_raw = clean_df.loc[clean_df.index < target_first_ts, feature_names].tail(seq_len - 1).values
+    if len(prior_raw) < seq_len - 1:
+        return None
+    tr_raw = train_df[feature_names].values
+    mu = np.mean(tr_raw, axis=0)
+    sd = np.std(tr_raw, axis=0)
+    sd[sd == 0] = 1e-10
+    return (prior_raw - mu) / sd
+
+
+def _run_walk_forward_cv(
+    *,
+    ml_pipe: Pipeline,
+    full_df: pd.DataFrame,
+    ticker: str,
+    base_name: str,
+    model_type: str,
+    params: dict[str, Any],
+    cv_mode: str,
+    cv_folds: int,
+    cv_purge_gap: int,
+    threshold: float,
+    smooth_window: int,
+    starting_capital: float,
+    commission_frac: float,
+    slippage_frac: float,
+    progress_cb: ProgressCallback | None = None,
+) -> dict[str, Any]:
+    """Evaluates ML + hybrid trading performance chronologically across walk-forward folds."""
+    is_torch = model_type != "logistic_regression"
+    is_seq = model_type in SEQUENTIAL_MODELS
+    folds = ml_pipe.generate_walk_forward_splits(
+        n_folds=cv_folds,
+        mode=cv_mode,
+        min_train_ratio=0.45,
+        purge_gap=cv_purge_gap,
+        val_ratio=0.15 if is_torch else 0.0,
+    )
+
+    fold_rows: list[dict[str, Any]] = []
+    for idx, fold in enumerate(folds, start=1):
+        _emit(progress_cb, {
+            "stage": "cv",
+            "percent": min(86, 76 + int(10 * (idx / len(folds)))),
+            "message": f"Walk-Forward CV Fold {idx}/{len(folds)} ({cv_mode})...",
+        })
+
+        X_tr, y_tr = fold["X_train"], fold["y_train"]
+        X_val, y_val = fold["X_val"], fold["y_val"]
+        X_te, y_te = fold["X_test"], fold["y_test"]
+        f_train_df = fold["train_df"]
+        f_test_df = fold["test_df"]
+
+        if not is_torch:
+            clf = LogisticRegression(
+                learning_rate=float(params.get("learning_rate", 0.05)),
+                n_epochs=int(params.get("n_epochs", 3000)),
+                class_weight="balanced",
+            )
+            clf.fit(X_tr, y_tr)
+            probs = clf.predict_proba(X_te).ravel()
+            preds = clf.predict(X_te, threshold=threshold, smooth_window=smooth_window).ravel()
+            eval_d = clf.evaluate(y_te, preds)
+            roc_auc = _roc_auc_numpy(y_te, probs)
+        else:
+            seq_len = int(params.get("seq_len") or 20)
+            if is_seq:
+                if len(X_tr) < seq_len + 1:
+                    raise ValueError(
+                        f"CV Fold {idx} training split ({len(X_tr)} rows) is smaller than seq_len={seq_len}."
+                    )
+                X_tr_in, y_tr_in = Pipeline.create_sequences(X_tr, y_tr, seq_len=seq_len)
+                val_ctx = X_tr if (X_val is not None and len(X_tr) >= seq_len - 1) else None
+                X_val_in, y_val_in = (
+                    Pipeline.create_sequences(X_val, y_val, seq_len=seq_len, prev_features_2d=val_ctx)
+                    if X_val is not None
+                    else (None, None)
+                )
+                te_ctx = _prior_scaled_context(
+                    ml_pipe.clean_df, ml_pipe.feature_names, f_train_df, f_test_df.index[0], seq_len
+                )
+                if te_ctx is None:
+                    te_ctx = np.vstack([X_tr, X_val]) if X_val is not None else X_tr
+                X_te_in, y_te_in = Pipeline.create_sequences(X_te, y_te, seq_len=seq_len, prev_features_2d=te_ctx)
+            else:
+                X_tr_in, y_tr_in = X_tr, y_tr
+                X_val_in, y_val_in = X_val, y_val
+                X_te_in, y_te_in = X_te, y_te
+
+            clf = DeepRegimeClassifier(
+                model_name=model_type,
+                input_dim=X_tr.shape[1],
+                seq_len=seq_len,
+                hidden_dim=int(params.get("hidden_dim", 32)),
+                num_layers=int(params.get("num_layers", 1 if model_type in {"lstm", "gru", "transformer"} else 2)),
+                dropout=float(params.get("dropout", 0.2)),
+                learning_rate=float(params.get("torch_lr", params.get("learning_rate", 0.001))),
+                n_epochs=int(params.get("torch_epochs", 60)),
+                patience=int(params.get("patience", 12)),
+                filters=int(params.get("filters", 32)),
+                nhead=4,
+                class_weight="balanced",
+            )
+            clf.fit(X_tr_in, y_tr_in, X_val=X_val_in, y_val=y_val_in)
+            probs = clf.predict_proba(X_te_in).ravel()
+            preds = clf.predict(X_te_in, threshold=threshold, smooth_window=smooth_window).ravel()
+            eval_d = clf.evaluate(y_te_in, preds, y_prob=probs)
+            roc_auc = float(eval_d.get("ROC-AUC", 0.5))
+
+        base_strat, _ = _build_base_strategy(base_name, f_test_df, full_df, ticker, params)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            hyb = MLHybridStrategy(f_test_df.copy(), base_strat, preds)
+        f_bt = Backtest(
+            f_test_df.copy(),
+            hyb,
+            starting_cash=starting_capital,
+            commission=commission_frac,
+            slippage=slippage_frac,
+        )
+        f_bt.run()
+        f_metrics = f_bt.cal_metrics()
+        f_trades = f_bt.get_trades_dataframe()
+
+        fold_rows.append({
+            "fold": idx,
+            "train_days": int(len(f_train_df) + (len(fold["val_df"]) if fold["val_df"] is not None else 0)),
+            "train_start": f_train_df.index.min().strftime("%Y-%m-%d"),
+            "train_end": (
+                fold["val_df"].index.max() if fold["val_df"] is not None else f_train_df.index.max()
+            ).strftime("%Y-%m-%d"),
+            "purge_gap": int(cv_purge_gap),
+            "test_days": int(len(f_test_df)),
+            "test_start": f_test_df.index.min().strftime("%Y-%m-%d"),
+            "test_end": f_test_df.index.max().strftime("%Y-%m-%d"),
+            "accuracy": float(eval_d["Accuracy"]),
+            "baseline_accuracy": float(eval_d["Baseline (Always Bullish)"]),
+            "f1_score": float(eval_d["F1-Score"]),
+            "roc_auc": float(roc_auc),
+            "total_return": float(f_metrics["Total returns"]),
+            "benchmark_return": float(f_metrics["Baseline score (buy-hold)"]),
+            "sharpe_ratio": float(f_metrics["Sharpe Ratio"]),
+            "max_drawdown": float(f_metrics["Max drawdown"]),
+            "win_rate": float(f_metrics["Win rate"]),
+            "total_trades": int(len(f_trades)),
+        })
+
+    def _agg(key: str) -> dict[str, float]:
+        vals = [r[key] for r in fold_rows]
+        return {"mean": float(np.mean(vals)), "std": float(np.std(vals))}
+
+    return {
+        "mode": cv_mode,
+        "n_folds": len(fold_rows),
+        "purge_gap": int(cv_purge_gap),
+        "folds": fold_rows,
+        "summary": {
+            "accuracy": _agg("accuracy"),
+            "baseline_accuracy": _agg("baseline_accuracy"),
+            "f1_score": _agg("f1_score"),
+            "roc_auc": _agg("roc_auc"),
+            "total_return": _agg("total_return"),
+            "sharpe_ratio": _agg("sharpe_ratio"),
+            "max_drawdown": _agg("max_drawdown"),
+        },
+    }
 
 
 def _validate_technical_params(strategy_name: str, params: dict[str, Any]) -> None:
@@ -581,8 +1043,13 @@ def run_backtest(config: dict[str, Any], progress_cb: ProgressCallback | None = 
     if strategy_id not in {"MACrossover", "RSIMeanReversion", "MLHybridStrategy"}:
         raise ValueError(f"Unsupported strategy '{strategy_id}'.")
 
-    _emit(progress_cb, {"stage": "loading", "percent": 8, "message": f"Loading {dataset_id} market data..."})
-    ticker, full_df = load_dataset(dataset_id)
+    _emit(progress_cb, {"stage": "loading", "percent": 6, "message": f"Resolving {dataset_id} market data..."})
+    ticker, full_df = load_dataset(
+        dataset_id,
+        start_date=start_date,
+        end_date=end_date,
+        progress_cb=progress_cb,
+    )
 
     # Slice date range while keeping full_df for leak-free indicator warmup
     window_df = full_df.copy()
@@ -610,34 +1077,14 @@ def run_backtest(config: dict[str, Any], progress_cb: ProgressCallback | None = 
 
     if strategy_id == "MACrossover":
         _validate_technical_params("MACrossover", params)
-        short_w = int(params.get("short_window", 20))
-        long_w = int(params.get("long_window", 50))
-        resolved_params = {"short_window": short_w, "long_window": long_w}
-        _emit(progress_cb, {"stage": "signals", "percent": 40, "message": f"Computing {short_w}/{long_w} SMA signals..."})
-        strat = MACrossover(
-            window_df.copy(),
-            short_window=short_w,
-            long_window=long_w,
-            full_data=full_df,
-            ticker=ticker,
-        )
+        _emit(progress_cb, {"stage": "signals", "percent": 40, "message": "Computing SMA crossover signals..."})
+        strat, resolved_params = _build_base_strategy("MACrossover", window_df, full_df, ticker, params)
         sim_df = window_df.copy()
 
     elif strategy_id == "RSIMeanReversion":
         _validate_technical_params("RSIMeanReversion", params)
-        win = int(params.get("time_window", 14))
-        oversold = float(params.get("oversold", 30))
-        overbought = float(params.get("overbought", 70))
-        resolved_params = {"time_window": win, "oversold": oversold, "overbought": overbought}
-        _emit(progress_cb, {"stage": "signals", "percent": 40, "message": f"Computing {win}-day RSI ({oversold}/{overbought}) signals..."})
-        strat = RSIMeanReversion(
-            window_df.copy(),
-            time_window=win,
-            full_data=full_df,
-            ticker=ticker,
-            oversold=oversold,
-            overbought=overbought,
-        )
+        _emit(progress_cb, {"stage": "signals", "percent": 40, "message": "Computing RSI mean reversion signals..."})
+        strat, resolved_params = _build_base_strategy("RSIMeanReversion", window_df, full_df, ticker, params)
         sim_df = window_df.copy()
 
     else:
@@ -654,12 +1101,20 @@ def run_backtest(config: dict[str, Any], progress_cb: ProgressCallback | None = 
         smooth_window = int(params.get("smooth_window", 3))
         is_torch = model_type != "logistic_regression"
 
+        enable_cv = bool(params.get("enable_cv", False))
+        cv_mode = str(params.get("cv_mode", "expanding")).lower()
+        cv_folds = int(params.get("cv_folds", 4))
+        cv_purge_gap = int(params.get("cv_purge_gap", 5))
+
+        enable_hpo = bool(params.get("enable_hpo", False)) and is_torch
+        hpo_budget = str(params.get("hpo_budget", "quick")).lower()
+        hpo_metric = str(params.get("hpo_metric", "roc_auc")).lower()
+
         default_train = 0.65 if is_torch else 0.80
         train_ratio = float(params.get("train_ratio", default_train))
         val_ratio = float(params.get("val_ratio", 0.15))
 
-        if is_torch and (train_ratio + val_ratio >= 0.95):
-            # Auto-clamp train_ratio when user switched from 0.80 default to PyTorch
+        if is_torch and not enable_hpo and (train_ratio + val_ratio >= 0.95):
             if "train_ratio" not in params or train_ratio >= 0.80:
                 train_ratio = 0.65
             else:
@@ -673,12 +1128,15 @@ def run_backtest(config: dict[str, Any], progress_cb: ProgressCallback | None = 
         ml_pipe.generate_target(horizon=5)
         clean_df = ml_pipe.clean_and_prepare()
 
-        min_rows = 80 if is_torch else 50
+        min_rows = 120 if enable_hpo else (80 if is_torch else 50)
         if len(clean_df) < min_rows:
             raise ValueError(
                 f"After 50-day indicator warmup and 5-day horizon trimming, only {len(clean_df)} rows remain "
-                f"(minimum {min_rows} required for {model_type}). Widen your date range."
+                f"(minimum {min_rows} required for this configuration). Widen your date range."
             )
+
+        cv_params = dict(params)
+        hpo_info: dict[str, Any] | None = None
 
         if model_type == "logistic_regression":
             lr = float(params.get("learning_rate", 0.05))
@@ -690,7 +1148,7 @@ def run_backtest(config: dict[str, Any], progress_cb: ProgressCallback | None = 
             model = LogisticRegression(learning_rate=lr, n_epochs=n_epochs, class_weight="balanced")
 
             def _lr_cb(epoch: int, total: int, cost: float) -> None:
-                pct = 25 + int(55 * (epoch / max(total, 1)))
+                pct = 25 + int(50 * (epoch / max(total, 1)))
                 _emit(progress_cb, {
                     "stage": "training",
                     "percent": pct,
@@ -706,12 +1164,11 @@ def run_backtest(config: dict[str, Any], progress_cb: ProgressCallback | None = 
 
             probs = model.predict_proba(X_test).ravel()
             preds = model.predict(X_test, threshold=threshold, smooth_window=smooth_window).ravel()
-            eval_dict = model.evaluate(y_test, preds, )
+            eval_dict = model.evaluate(y_test, preds)
             cm = eval_dict["Confusion Matrix"]
             roc_auc = _roc_auc_numpy(y_test, probs)
 
             train_curve = _downsample_series(model.cost_history, max_points=180)
-            val_curve: list[dict[str, Any]] = []
             loss_history = [
                 {"epoch": pt["epoch"], "train_loss": pt["loss"], "val_loss": None}
                 for pt in train_curve
@@ -740,6 +1197,10 @@ def run_backtest(config: dict[str, Any], progress_cb: ProgressCallback | None = 
                     "val_days": 0,
                     "val_start": None,
                     "val_end": None,
+                    "tune_days": 0,
+                    "tune_start": None,
+                    "tune_end": None,
+                    "purge_gap": 0,
                     "test_days": int(len(test_df)),
                     "test_start": test_df.index.min().strftime("%Y-%m-%d"),
                     "test_end": test_df.index.max().strftime("%Y-%m-%d"),
@@ -762,6 +1223,8 @@ def run_backtest(config: dict[str, Any], progress_cb: ProgressCallback | None = 
                 },
                 "loss_history": loss_history,
                 "feature_weights": feature_weights,
+                "hpo": None,
+                "cross_validation": None,
             }
             resolved_params = {
                 "base_strategy": base_name,
@@ -772,69 +1235,155 @@ def run_backtest(config: dict[str, Any], progress_cb: ProgressCallback | None = 
                 "train_ratio": train_ratio,
                 "learning_rate": lr,
                 "n_epochs": n_epochs,
+                "enable_cv": enable_cv,
             }
         else:
-            # PyTorch DeepRegimeClassifier
-            torch_epochs = int(params.get("torch_epochs", 80))
-            torch_lr = float(params.get("torch_lr", 0.001))
-            hidden_dim = int(params.get("hidden_dim", 32))
-            seq_len = int(params.get("seq_len", 20))
-            patience = int(params.get("patience", 15))
+            # PyTorch DeepRegimeClassifier (manual vs separated-set HPO)
+            is_seq = model_type in SEQUENTIAL_MODELS
+            model_labels = {
+                "mlp": "MLP (PyTorch)",
+                "lstm": "LSTM (PyTorch)",
+                "gru": "GRU (PyTorch)",
+                "cnn1d": "1D-CNN (PyTorch)",
+                "transformer": "Transformer (PyTorch)",
+            }
 
-            X_tr, X_val, X_te, y_tr, y_val, y_te = ml_pipe.train_val_test_split_scale(
-                train_ratio=train_ratio,
-                val_ratio=val_ratio,
-            )
-            train_df = ml_pipe.train_df
-            val_df = ml_pipe.val_df
-            test_df = ml_pipe.get_test_dataframe().copy()
+            if enable_hpo:
+                n_trials = 12 if hpo_budget == "thorough" else 6
+                hpo_epochs = int(params.get("torch_epochs", 60))
+                hpo_patience = int(params.get("patience", 12))
+                X_tr, X_val, X_tune, X_te, y_tr, y_val, y_tune, y_te = ml_pipe.train_val_tune_test_split_scale(
+                    train_ratio=0.55,
+                    val_ratio=0.12,
+                    tune_ratio=0.13,
+                    purge_gap=5,
+                )
+                train_df = ml_pipe.train_df
+                val_df = ml_pipe.val_df
+                tune_df = ml_pipe.get_tune_dataframe()
+                test_df = ml_pipe.get_test_dataframe().copy()
 
-            is_seq = model_type in {"lstm", "gru", "cnn1d", "transformer"}
-            if is_seq:
-                if len(X_tr) < seq_len + 1:
-                    raise ValueError(
-                        f"Training split ({len(X_tr)} rows) is too small for sequence length {seq_len}."
-                    )
-                X_tr_in, y_tr_in = Pipeline.create_sequences(X_tr, y_tr, seq_len=seq_len)
-                val_ctx = X_tr if len(X_tr) >= seq_len - 1 else None
-                X_val_in, y_val_in = Pipeline.create_sequences(X_val, y_val, seq_len=seq_len, prev_features_2d=val_ctx)
-                test_ctx = np.vstack([X_tr, X_val])
-                X_te_in, y_te_in = Pipeline.create_sequences(X_te, y_te, seq_len=seq_len, prev_features_2d=test_ctx)
-            else:
-                X_tr_in, y_tr_in = X_tr, y_tr
-                X_val_in, y_val_in = X_val, y_val
-                X_te_in, y_te_in = X_te, y_te
-
-            clf = DeepRegimeClassifier(
-                model_name=model_type,
-                input_dim=X_tr.shape[1],
-                seq_len=seq_len,
-                hidden_dim=hidden_dim,
-                learning_rate=torch_lr,
-                n_epochs=torch_epochs,
-                patience=patience,
-                class_weight="balanced",
-            )
-
-            def _torch_cb(epoch: int, total: int, tr_loss: float, v_loss: float | None) -> None:
-                pct = 25 + int(55 * (epoch / max(total, 1)))
-                v_str = f" · val {v_loss:.4f}" if v_loss is not None else ""
                 _emit(progress_cb, {
-                    "stage": "training",
-                    "percent": pct,
-                    "epoch": epoch,
-                    "total_epochs": total,
-                    "train_loss": float(tr_loss),
-                    "val_loss": float(v_loss) if v_loss is not None else None,
-                    "message": f"Training {model_type.upper()} · Epoch {epoch}/{total} · train {tr_loss:.4f}{v_str}",
+                    "stage": "tuning",
+                    "percent": 20,
+                    "message": f"Running {n_trials}-trial HPO on separated tuning split...",
+                })
+                tune_res = tune_pytorch_model(
+                    model_type,
+                    X_tr,
+                    y_tr,
+                    X_val,
+                    y_val,
+                    X_tune,
+                    y_tune,
+                    threshold=threshold,
+                    smooth_window=smooth_window,
+                    n_trials=n_trials,
+                    metric=hpo_metric,
+                    n_epochs=hpo_epochs,
+                    patience=hpo_patience,
+                    progress_cb=progress_cb,
+                )
+                clf = tune_res["best_model"]
+                best_p = tune_res["best_params"]
+                seq_len = int(best_p.get("seq_len") or 20)
+                hidden_dim = int(best_p["hidden_dim"])
+                torch_lr = float(best_p["learning_rate"])
+                torch_epochs = hpo_epochs
+                patience = hpo_patience
+
+                cv_params.update({
+                    "hidden_dim": hidden_dim,
+                    "torch_lr": torch_lr,
+                    "dropout": float(best_p["dropout"]),
+                    "num_layers": int(best_p["num_layers"]),
+                    "filters": int(best_p["filters"]),
+                    "seq_len": seq_len,
                 })
 
-            _emit(progress_cb, {
-                "stage": "training",
-                "percent": 25,
-                "message": f"Training PyTorch {model_type.upper()} ({len(X_tr_in)} samples)...",
-            })
-            clf.fit(X_tr_in, y_tr_in, X_val=X_val_in, y_val=y_val_in, progress_callback=_torch_cb)
+                if is_seq:
+                    te_ctx = _prior_scaled_context(
+                        ml_pipe.clean_df, ml_pipe.feature_names, train_df, test_df.index[0], seq_len
+                    )
+                    if te_ctx is None:
+                        te_ctx = np.vstack([X_tr, X_val, X_tune])
+                    X_te_in, y_te_in = Pipeline.create_sequences(
+                        X_te, y_te, seq_len=seq_len, prev_features_2d=te_ctx
+                    )
+                else:
+                    X_te_in, y_te_in = X_te, y_te
+
+                hpo_info = {
+                    "enabled": True,
+                    "budget": hpo_budget,
+                    "n_trials": len(tune_res["trials"]),
+                    "metric": hpo_metric,
+                    "best_trial_id": tune_res["best_trial_id"],
+                    "best_score": tune_res["best_score"],
+                    "best_params": best_p,
+                    "trials": tune_res["trials"],
+                }
+            else:
+                torch_epochs = int(params.get("torch_epochs", 80))
+                torch_lr = float(params.get("torch_lr", 0.001))
+                hidden_dim = int(params.get("hidden_dim", 32))
+                seq_len = int(params.get("seq_len", 20))
+                patience = int(params.get("patience", 15))
+                tune_df = None
+
+                X_tr, X_val, X_te, y_tr, y_val, y_te = ml_pipe.train_val_test_split_scale(
+                    train_ratio=train_ratio,
+                    val_ratio=val_ratio,
+                )
+                train_df = ml_pipe.train_df
+                val_df = ml_pipe.val_df
+                test_df = ml_pipe.get_test_dataframe().copy()
+
+                if is_seq:
+                    if len(X_tr) < seq_len + 1:
+                        raise ValueError(
+                            f"Training split ({len(X_tr)} rows) is too small for sequence length {seq_len}."
+                        )
+                    X_tr_in, y_tr_in = Pipeline.create_sequences(X_tr, y_tr, seq_len=seq_len)
+                    val_ctx = X_tr if len(X_tr) >= seq_len - 1 else None
+                    X_val_in, y_val_in = Pipeline.create_sequences(X_val, y_val, seq_len=seq_len, prev_features_2d=val_ctx)
+                    test_ctx = np.vstack([X_tr, X_val])
+                    X_te_in, y_te_in = Pipeline.create_sequences(X_te, y_te, seq_len=seq_len, prev_features_2d=test_ctx)
+                else:
+                    X_tr_in, y_tr_in = X_tr, y_tr
+                    X_val_in, y_val_in = X_val, y_val
+                    X_te_in, y_te_in = X_te, y_te
+
+                clf = DeepRegimeClassifier(
+                    model_name=model_type,
+                    input_dim=X_tr.shape[1],
+                    seq_len=seq_len,
+                    hidden_dim=hidden_dim,
+                    learning_rate=torch_lr,
+                    n_epochs=torch_epochs,
+                    patience=patience,
+                    class_weight="balanced",
+                )
+
+                def _torch_cb(epoch: int, total: int, tr_loss: float, v_loss: float | None) -> None:
+                    pct = 25 + int(50 * (epoch / max(total, 1)))
+                    v_str = f" · val {v_loss:.4f}" if v_loss is not None else ""
+                    _emit(progress_cb, {
+                        "stage": "training",
+                        "percent": pct,
+                        "epoch": epoch,
+                        "total_epochs": total,
+                        "train_loss": float(tr_loss),
+                        "val_loss": float(v_loss) if v_loss is not None else None,
+                        "message": f"Training {model_type.upper()} · Epoch {epoch}/{total} · train {tr_loss:.4f}{v_str}",
+                    })
+
+                _emit(progress_cb, {
+                    "stage": "training",
+                    "percent": 25,
+                    "message": f"Training PyTorch {model_type.upper()} ({len(X_tr_in)} samples)...",
+                })
+                clf.fit(X_tr_in, y_tr_in, X_val=X_val_in, y_val=y_val_in, progress_callback=_torch_cb)
 
             probs = clf.predict_proba(X_te_in).ravel()
             preds = clf.predict(X_te_in, threshold=threshold, smooth_window=smooth_window).ravel()
@@ -850,13 +1399,6 @@ def run_backtest(config: dict[str, Any], progress_cb: ProgressCallback | None = 
                 for idx, tr_l in enumerate(clf.train_loss_history)
             ]
 
-            model_labels = {
-                "mlp": "MLP (PyTorch)",
-                "lstm": "LSTM (PyTorch)",
-                "gru": "GRU (PyTorch)",
-                "cnn1d": "1D-CNN (PyTorch)",
-                "transformer": "Transformer (PyTorch)",
-            }
             ml_diagnostics = {
                 "model_type": model_type,
                 "model_label": model_labels.get(model_type, model_type.upper()),
@@ -871,6 +1413,10 @@ def run_backtest(config: dict[str, Any], progress_cb: ProgressCallback | None = 
                     "val_days": int(len(val_df)),
                     "val_start": val_df.index.min().strftime("%Y-%m-%d"),
                     "val_end": val_df.index.max().strftime("%Y-%m-%d"),
+                    "tune_days": int(len(tune_df)) if tune_df is not None else 0,
+                    "tune_start": tune_df.index.min().strftime("%Y-%m-%d") if tune_df is not None else None,
+                    "tune_end": tune_df.index.max().strftime("%Y-%m-%d") if tune_df is not None else None,
+                    "purge_gap": 5 if tune_df is not None else 0,
                     "test_days": int(len(test_df)),
                     "test_start": test_df.index.min().strftime("%Y-%m-%d"),
                     "test_end": test_df.index.max().strftime("%Y-%m-%d"),
@@ -893,6 +1439,8 @@ def run_backtest(config: dict[str, Any], progress_cb: ProgressCallback | None = 
                 },
                 "loss_history": loss_history,
                 "feature_weights": None,
+                "hpo": hpo_info,
+                "cross_validation": None,
             }
             resolved_params = {
                 "base_strategy": base_name,
@@ -900,40 +1448,43 @@ def run_backtest(config: dict[str, Any], progress_cb: ProgressCallback | None = 
                 "feature_set": feature_set,
                 "threshold": threshold,
                 "smooth_window": smooth_window,
-                "train_ratio": train_ratio,
-                "val_ratio": val_ratio,
+                "train_ratio": 0.55 if enable_hpo else train_ratio,
+                "val_ratio": 0.12 if enable_hpo else val_ratio,
                 "torch_epochs": torch_epochs,
                 "torch_lr": torch_lr,
                 "hidden_dim": hidden_dim,
                 "seq_len": seq_len if is_seq else None,
                 "patience": patience,
+                "enable_hpo": enable_hpo,
+                "enable_cv": enable_cv,
             }
 
-        # Build base technical strategy on test_df with full_df warmup
-        if base_name == "MACrossover":
-            short_w = int(params.get("short_window", 20))
-            long_w = int(params.get("long_window", 50))
-            resolved_params.update({"short_window": short_w, "long_window": long_w})
-            base_strat = MACrossover(
-                test_df.copy(),
-                short_window=short_w,
-                long_window=long_w,
-                full_data=full_df,
+        if enable_cv:
+            ml_diagnostics["cross_validation"] = _run_walk_forward_cv(
+                ml_pipe=ml_pipe,
+                full_df=full_df,
                 ticker=ticker,
+                base_name=base_name,
+                model_type=model_type,
+                params=cv_params,
+                cv_mode=cv_mode,
+                cv_folds=cv_folds,
+                cv_purge_gap=cv_purge_gap,
+                threshold=threshold,
+                smooth_window=smooth_window,
+                starting_capital=starting_capital,
+                commission_frac=commission_frac,
+                slippage_frac=slippage_frac,
+                progress_cb=progress_cb,
             )
-        else:
-            win = int(params.get("time_window", 14))
-            oversold = float(params.get("oversold", 30))
-            overbought = float(params.get("overbought", 70))
-            resolved_params.update({"time_window": win, "oversold": oversold, "overbought": overbought})
-            base_strat = RSIMeanReversion(
-                test_df.copy(),
-                time_window=win,
-                full_data=full_df,
-                ticker=ticker,
-                oversold=oversold,
-                overbought=overbought,
-            )
+            resolved_params.update({
+                "cv_mode": cv_mode,
+                "cv_folds": cv_folds,
+                "cv_purge_gap": cv_purge_gap,
+            })
+
+        base_strat, base_resolved = _build_base_strategy(base_name, test_df, full_df, ticker, params)
+        resolved_params.update(base_resolved)
 
         ml_prob_series = pd.Series(probs, index=test_df.index)
         ml_pred_series = pd.Series(preds, index=test_df.index)

@@ -43,7 +43,9 @@ function LossConvergenceChart({
     const xOf = (ep: number) => padL + ((ep - minEp) / epSpan) * plotW;
     const yOf = (val: number) => padT + (1 - (val - yMin) / (yMax - yMin)) * plotH;
 
-    const trainPoints = lossHistory.map((pt) => `${xOf(pt.epoch).toFixed(1)},${yOf(pt.train_loss).toFixed(1)}`).join(" ");
+    const trainPoints = lossHistory
+      .map((pt) => `${xOf(pt.epoch).toFixed(1)},${yOf(pt.train_loss).toFixed(1)}`)
+      .join(" ");
     const valPoints = lossHistory
       .filter((pt) => pt.val_loss !== null)
       .map((pt) => `${xOf(pt.epoch).toFixed(1)},${yOf(Number(pt.val_loss)).toFixed(1)}`)
@@ -204,17 +206,20 @@ export function MlDiagnosticsPanel({ diagnostics, theme }: MlDiagnosticsPanelPro
   if (!diagnostics) {
     return (
       <div className="empty-state">
-        Select <strong>ML Regime Hybrid (MLHybridStrategy)</strong> in the left sidebar and run a
-        backtest to inspect out-of-sample classification accuracy, confusion matrix, and training
-        convergence.
+        Select <strong>ML Regime Hybrid</strong> in the left sidebar and run a backtest to inspect
+        out-of-sample classification accuracy, Walk-Forward CV, PyTorch hyperparameter tuning, and
+        training convergence.
       </div>
     );
   }
 
-  const { split, classification, confusion_matrix: cm, feature_weights } = diagnostics;
-  const totalDays = Math.max(1, split.train_days + split.val_days + split.test_days);
+  const { split, classification, confusion_matrix: cm, feature_weights, hpo, cross_validation: cv } =
+    diagnostics;
+  const tuneDays = split.tune_days ?? 0;
+  const totalDays = Math.max(1, split.train_days + split.val_days + tuneDays + split.test_days);
   const trainWidth = (split.train_days / totalDays) * 100;
   const valWidth = (split.val_days / totalDays) * 100;
+  const tuneWidth = (tuneDays / totalDays) * 100;
   const testWidth = (split.test_days / totalDays) * 100;
 
   const accDelta = (classification.accuracy - classification.baseline_accuracy) * 100;
@@ -241,6 +246,9 @@ export function MlDiagnosticsPanel({ diagnostics, theme }: MlDiagnosticsPanelPro
           {split.val_days > 0 && (
             <div className="ml-split-seg--val" style={{ width: `${valWidth}%` }} />
           )}
+          {tuneDays > 0 && (
+            <div className="ml-split-seg--tune" style={{ width: `${tuneWidth}%` }} />
+          )}
           <div className="ml-split-seg--test" style={{ width: `${testWidth}%` }} />
         </div>
 
@@ -255,8 +263,14 @@ export function MlDiagnosticsPanel({ diagnostics, theme }: MlDiagnosticsPanelPro
               {split.val_start} → {split.val_end})
             </span>
           )}
+          {tuneDays > 0 && (
+            <span>
+              <strong style={{ color: "#0ea5e9" }}>Tune (HPO):</strong> {tuneDays}d (
+              {split.tune_start} → {split.tune_end} · purge {split.purge_gap ?? 5}d)
+            </span>
+          )}
           <span>
-            <strong style={{ color: "var(--pos)" }}>Test (Backtest):</strong> {split.test_days}d (
+            <strong style={{ color: "var(--pos)" }}>Test (Sealed):</strong> {split.test_days}d (
             {split.test_start} → {split.test_end})
           </span>
         </div>
@@ -357,6 +371,151 @@ export function MlDiagnosticsPanel({ diagnostics, theme }: MlDiagnosticsPanelPro
           <LossConvergenceChart lossHistory={diagnostics.loss_history} theme={theme} />
         </div>
       </div>
+
+      {/* PyTorch Hyperparameter Tuning Leaderboard (Separated Set) */}
+      {hpo && hpo.enabled && (
+        <div className="panel">
+          <div className="panel__header">
+            <div className="panel__title-group">
+              <h3 className="panel__title">PyTorch hyperparameter tuning (separated Tune set)</h3>
+              <span className="badge badge--pos">
+                Best Trial #{hpo.best_trial_id} · {hpo.metric} {hpo.best_score.toFixed(4)}
+              </span>
+            </div>
+            <span className="field__hint mono">
+              {hpo.n_trials} trials ({hpo.budget}) · Test set untouched
+            </span>
+          </div>
+          <div className="table-wrap">
+            <table className="trade-table trade-table--compact">
+              <thead>
+                <tr>
+                  <th className="num">Trial</th>
+                  <th className="num">Hid</th>
+                  <th className="num">LR</th>
+                  <th className="num">Drop</th>
+                  <th className="num">Lyr</th>
+                  <th className="num">Seq</th>
+                  <th className="num">AUC</th>
+                  <th className="num">F1</th>
+                  <th className="num">Loss</th>
+                  <th className="num">Ep</th>
+                  <th className="num">Time</th>
+                </tr>
+              </thead>
+              <tbody>
+                {hpo.trials.map((tr) => (
+                  <tr key={tr.trial_id}>
+                    <td className="num">
+                      {tr.is_best ? (
+                        <span className="badge badge--pos">#{tr.trial_id} Best</span>
+                      ) : (
+                        `#${tr.trial_id}`
+                      )}
+                    </td>
+                    <td className="num">{tr.hidden_dim}</td>
+                    <td className="num">{tr.learning_rate}</td>
+                    <td className="num">{tr.dropout}</td>
+                    <td className="num">{tr.num_layers}</td>
+                    <td className="num">{tr.seq_len ?? "—"}</td>
+                    <td className="num">{tr.tune_roc_auc.toFixed(3)}</td>
+                    <td className="num">{tr.tune_f1.toFixed(3)}</td>
+                    <td className="num">{tr.tune_log_loss.toFixed(4)}</td>
+                    <td className="num">{tr.epochs_run}</td>
+                    <td className="num">{tr.duration_ms.toFixed(0)} ms</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Walk-Forward Cross-Validation */}
+      {cv && (
+        <div className="panel">
+          <div className="panel__header">
+            <div className="panel__title-group">
+              <h3 className="panel__title">
+                Walk-forward cross-validation ({cv.n_folds} {cv.mode} folds)
+              </h3>
+              <span className="badge badge--neutral">Purge gap: {cv.purge_gap}d</span>
+            </div>
+            <div className="legend-row mono" style={{ fontSize: 12.5 }}>
+              <span>
+                Mean Acc:{" "}
+                <strong style={{ color: "var(--pos)" }}>
+                  {(cv.summary.accuracy.mean * 100).toFixed(1)}% ±{" "}
+                  {(cv.summary.accuracy.std * 100).toFixed(1)}%
+                </strong>
+              </span>
+              <span>
+                Mean Sharpe:{" "}
+                <strong style={{ color: "var(--ink)" }}>
+                  {cv.summary.sharpe_ratio.mean.toFixed(2)} ±{" "}
+                  {cv.summary.sharpe_ratio.std.toFixed(2)}
+                </strong>
+              </span>
+              <span>
+                Mean Return:{" "}
+                <strong style={{ color: cv.summary.total_return.mean >= 0 ? "var(--pos)" : "var(--neg)" }}>
+                  {(cv.summary.total_return.mean * 100).toFixed(2)}%
+                </strong>
+              </span>
+            </div>
+          </div>
+
+          <div className="table-wrap">
+            <table className="trade-table trade-table--compact">
+              <thead>
+                <tr>
+                  <th className="num">#</th>
+                  <th>Train</th>
+                  <th>Test</th>
+                  <th className="num">Acc</th>
+                  <th className="num">F1</th>
+                  <th className="num">AUC</th>
+                  <th className="num">Return</th>
+                  <th className="num">SR</th>
+                  <th className="num">Max DD</th>
+                  <th className="num">Trades</th>
+                </tr>
+              </thead>
+              <tbody>
+                {cv.folds.map((f) => (
+                  <tr key={f.fold}>
+                    <td className="num">#{f.fold}</td>
+                    <td className="mono" title={`${f.train_start} → ${f.train_end} (${f.train_days}d)`}>
+                      {f.train_start.slice(2, 7)}..{f.train_end.slice(2, 7)}
+                    </td>
+                    <td className="mono" title={`${f.test_start} → ${f.test_end} (${f.test_days}d)`}>
+                      {f.test_start.slice(2, 7)}..{f.test_end.slice(2, 7)}
+                    </td>
+                    <td className="num" title={`Baseline: ${(f.baseline_accuracy * 100).toFixed(1)}%`}>
+                      {(f.accuracy * 100).toFixed(1)}%
+                    </td>
+                    <td className="num">{f.f1_score.toFixed(2)}</td>
+                    <td className="num">{f.roc_auc.toFixed(2)}</td>
+                    <td className="num">
+                      <span
+                        className={`badge ${f.total_return >= 0 ? "badge--pos" : "badge--neg"}`}
+                      >
+                        {f.total_return >= 0 ? "+" : ""}
+                        {(f.total_return * 100).toFixed(1)}%
+                      </span>
+                    </td>
+                    <td className="num">{f.sharpe_ratio.toFixed(2)}</td>
+                    <td className="num" style={{ color: "var(--neg)" }}>
+                      {(f.max_drawdown * 100).toFixed(1)}%
+                    </td>
+                    <td className="num">{f.total_trades}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {/* Feature Weights (Logistic Regression) */}
       {feature_weights && feature_weights.length > 0 && (

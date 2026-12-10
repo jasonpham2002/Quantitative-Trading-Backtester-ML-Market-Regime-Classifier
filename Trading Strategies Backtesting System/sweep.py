@@ -1,0 +1,319 @@
+from __future__ import annotations
+
+import time
+import warnings
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from backtester import Backtest
+from engine import (
+    ProgressCallback,
+    _build_base_strategy,
+    _emit,
+    _sanitize_value,
+    load_dataset,
+)
+from hpo import SEQUENTIAL_MODELS
+from LogisticRegression import LogisticRegression
+from preprocessing_pipeline import Pipeline
+from strategy import MLHybridStrategy
+from torch_models import DeepRegimeClassifier
+
+
+def get_sweep_schemas() -> list[dict[str, Any]]:
+    """Sweepable numeric parameter definitions and defaults per strategy."""
+    return [
+        {
+            "strategy": "MACrossover",
+            "default_x": "short_window",
+            "default_y": "long_window",
+            "axes": [
+                {"name": "short_window", "label": "Short SMA window", "type": "integer", "min": 5, "max": 35, "steps": 7, "bound_min": 2, "bound_max": 150},
+                {"name": "long_window", "label": "Long SMA window", "type": "integer", "min": 30, "max": 120, "steps": 7, "bound_min": 5, "bound_max": 300},
+            ],
+        },
+        {
+            "strategy": "RSIMeanReversion",
+            "default_x": "oversold",
+            "default_y": "overbought",
+            "axes": [
+                {"name": "oversold", "label": "Oversold threshold", "type": "integer", "min": 15, "max": 40, "steps": 6, "bound_min": 5, "bound_max": 49},
+                {"name": "overbought", "label": "Overbought threshold", "type": "integer", "min": 60, "max": 85, "steps": 6, "bound_min": 51, "bound_max": 95},
+                {"name": "time_window", "label": "RSI lookback (days)", "type": "integer", "min": 7, "max": 28, "steps": 5, "bound_min": 2, "bound_max": 60},
+            ],
+        },
+        {
+            "strategy": "MLHybridStrategy",
+            "default_x": "threshold",
+            "default_y": "smooth_window",
+            "axes": [
+                {"name": "threshold", "label": "Bullish probability threshold", "type": "number", "min": 0.15, "max": 0.65, "steps": 6, "bound_min": 0.05, "bound_max": 0.95},
+                {"name": "smooth_window", "label": "Probability smoothing (days)", "type": "integer", "min": 1, "max": 9, "steps": 5, "bound_min": 1, "bound_max": 15},
+                {"name": "short_window", "label": "Short SMA window", "type": "integer", "min": 10, "max": 30, "steps": 5, "bound_min": 2, "bound_max": 150},
+                {"name": "long_window", "label": "Long SMA window", "type": "integer", "min": 35, "max": 95, "steps": 5, "bound_min": 5, "bound_max": 300},
+            ],
+        },
+    ]
+
+
+def _build_axis_values(spec: dict[str, Any], axis_label: str) -> list[int | float]:
+    vmin = float(spec["min"])
+    vmax = float(spec["max"])
+    steps = int(spec["steps"])
+    if steps < 2 or steps > 12:
+        raise ValueError(f"Axis {axis_label} steps must be between 2 and 12 (got {steps}).")
+    if vmin >= vmax:
+        raise ValueError(f"Axis {axis_label} min ({vmin}) must be strictly less than max ({vmax}).")
+    raw = np.linspace(vmin, vmax, steps)
+    if spec.get("type", "number") == "integer":
+        vals = sorted({int(round(v)) for v in raw})
+        if len(vals) < 2:
+            raise ValueError(f"Axis {axis_label} integer range produces fewer than 2 distinct values.")
+        return vals
+    return [round(float(v), 4) for v in raw]
+
+
+def _is_valid_cell(strategy_id: str, params: dict[str, Any]) -> bool:
+    base = str(params.get("base_strategy", "MACrossover")) if strategy_id == "MLHybridStrategy" else strategy_id
+    if base == "MACrossover":
+        return int(params.get("short_window", 20)) < int(params.get("long_window", 50))
+    if base == "RSIMeanReversion":
+        os_val = float(params.get("oversold", 30))
+        ob_val = float(params.get("overbought", 70))
+        return 0 < os_val < ob_val < 100 and int(params.get("time_window", 14)) >= 2
+    return True
+
+
+def _apply_smoothing_and_threshold(probs: np.ndarray, threshold: float, smooth_window: int) -> np.ndarray:
+    p = np.asarray(probs, dtype=float).ravel()
+    if smooth_window > 1:
+        p = np.array([
+            np.mean(p[max(0, i - smooth_window + 1):i + 1])
+            for i in range(len(p))
+        ])
+    return (p >= threshold).astype(int)
+
+
+def run_parameter_sweep(config: dict[str, Any], progress_cb: ProgressCallback | None = None) -> dict[str, Any]:
+    """
+    Executes a 2D grid search across two strategy parameters and returns a matrix + top combinations.
+    For MLHybridStrategy, trains the ML model once and sweeps fast post-model / base parameters.
+    """
+    t0 = time.perf_counter()
+
+    dataset_id = str(config.get("dataset_id", "SPY"))
+    strategy_id = str(config.get("strategy", "MACrossover"))
+    start_date = config.get("start_date")
+    end_date = config.get("end_date")
+    starting_capital = float(config.get("starting_capital", 100_000.0))
+    commission_pct = float(config.get("commission_pct", 0.0))
+    slippage_bps = float(config.get("slippage_bps", 0.0))
+    base_params = dict(config.get("params") or {})
+    x_axis = dict(config.get("x_axis") or {})
+    y_axis = dict(config.get("y_axis") or {})
+
+    if strategy_id not in {"MACrossover", "RSIMeanReversion", "MLHybridStrategy"}:
+        raise ValueError(f"Unsupported sweep strategy '{strategy_id}'.")
+    if not x_axis.get("name") or not y_axis.get("name"):
+        raise ValueError("Both x_axis and y_axis parameter names are required.")
+    if x_axis["name"] == y_axis["name"]:
+        raise ValueError("Axis X and Axis Y must select two different parameters.")
+
+    x_vals = _build_axis_values(x_axis, "X")
+    y_vals = _build_axis_values(y_axis, "Y")
+    total_cells = len(x_vals) * len(y_vals)
+    if total_cells > 144:
+        raise ValueError(f"Grid size ({total_cells} cells) exceeds maximum 144.")
+
+    _emit(progress_cb, {"stage": "loading", "percent": 6, "message": f"Resolving {dataset_id} market data..."})
+    ticker, full_df = load_dataset(dataset_id, start_date=start_date, end_date=end_date, progress_cb=progress_cb)
+
+    window_df = full_df.copy()
+    if start_date:
+        window_df = window_df.loc[window_df.index >= pd.Timestamp(start_date)]
+    if end_date:
+        window_df = window_df.loc[window_df.index <= pd.Timestamp(end_date)]
+    if len(window_df) < 10:
+        raise ValueError(f"Selected date window has only {len(window_df)} trading days; widen the range.")
+
+    commission_frac = commission_pct / 100.0
+    slippage_frac = slippage_bps / 10_000.0
+
+    ml_probs: np.ndarray | None = None
+    sim_df = window_df.copy()
+
+    if strategy_id == "MLHybridStrategy":
+        model_type = str(base_params.get("model_type", "logistic_regression")).lower()
+        default_feat = "basic" if model_type == "logistic_regression" else "extended"
+        feature_set = str(base_params.get("feature_set", default_feat))
+        is_torch = model_type != "logistic_regression"
+        train_ratio = float(base_params.get("train_ratio", 0.65 if is_torch else 0.80))
+        val_ratio = float(base_params.get("val_ratio", 0.15))
+        if is_torch and (train_ratio + val_ratio >= 0.95):
+            train_ratio = 0.65
+
+        _emit(progress_cb, {"stage": "training", "percent": 15, "message": f"Training {model_type} once before 2D sweep..."})
+        ml_pipe = Pipeline(window_df.copy(), ticker=ticker, feature_set=feature_set)
+        ml_pipe.generate_features()
+        ml_pipe.generate_target(horizon=5)
+        clean_df = ml_pipe.clean_and_prepare()
+        if len(clean_df) < (80 if is_torch else 50):
+            raise ValueError("Insufficient rows in date window for MLHybridStrategy sweep.")
+
+        if not is_torch:
+            X_tr, X_te, y_tr, _ = ml_pipe.train_test_split_scale(train_ratio=train_ratio)
+            sim_df = ml_pipe.get_test_dataframe().copy()
+            clf = LogisticRegression(
+                learning_rate=float(base_params.get("learning_rate", 0.05)),
+                n_epochs=int(base_params.get("n_epochs", 3000)),
+                class_weight="balanced",
+            )
+            clf.fit(X_tr, y_tr)
+            ml_probs = clf.predict_proba(X_te).ravel()
+        else:
+            X_tr, X_val, X_te, y_tr, y_val, _ = ml_pipe.train_val_test_split_scale(
+                train_ratio=train_ratio, val_ratio=val_ratio
+            )
+            sim_df = ml_pipe.get_test_dataframe().copy()
+            seq_len = int(base_params.get("seq_len", 20))
+            if model_type in SEQUENTIAL_MODELS:
+                X_tr_in, y_tr_in = Pipeline.create_sequences(X_tr, y_tr, seq_len=seq_len)
+                val_ctx = X_tr if len(X_tr) >= seq_len - 1 else None
+                X_val_in, y_val_in = Pipeline.create_sequences(X_val, y_val, seq_len=seq_len, prev_features_2d=val_ctx)
+                X_te_in = Pipeline.create_sequences(X_te, seq_len=seq_len, prev_features_2d=np.vstack([X_tr, X_val]))
+            else:
+                X_tr_in, y_tr_in = X_tr, y_tr
+                X_val_in, y_val_in = X_val, y_val
+                X_te_in = X_te
+
+            clf = DeepRegimeClassifier(
+                model_name=model_type,
+                input_dim=X_tr.shape[1],
+                seq_len=seq_len,
+                hidden_dim=int(base_params.get("hidden_dim", 32)),
+                learning_rate=float(base_params.get("torch_lr", 0.001)),
+                n_epochs=int(base_params.get("torch_epochs", 60)),
+                patience=int(base_params.get("patience", 12)),
+                class_weight="balanced",
+            )
+            clf.fit(X_tr_in, y_tr_in, X_val=X_val_in, y_val=y_val_in)
+            ml_probs = clf.predict_proba(X_te_in).ravel()
+
+    cells: list[dict[str, Any]] = []
+    valid_cells: list[dict[str, Any]] = []
+    done = 0
+
+    for yi, y_val_cur in enumerate(y_vals):
+        for xi, x_val_cur in enumerate(x_vals):
+            done += 1
+            cell_params = dict(base_params)
+            cell_params[x_axis["name"]] = x_val_cur
+            cell_params[y_axis["name"]] = y_val_cur
+
+            if not _is_valid_cell(strategy_id, cell_params):
+                cells.append({
+                    "x_idx": xi,
+                    "y_idx": yi,
+                    "x_val": x_val_cur,
+                    "y_val": y_val_cur,
+                    "valid": False,
+                    "sharpe_ratio": None,
+                    "total_return": None,
+                    "max_drawdown": None,
+                    "win_rate": None,
+                    "profit_factor": None,
+                    "total_trades": 0,
+                })
+                continue
+
+            if strategy_id == "MLHybridStrategy":
+                base_name = str(cell_params.get("base_strategy", "MACrossover"))
+                base_strat, _ = _build_base_strategy(base_name, sim_df, full_df, ticker, cell_params)
+                preds = _apply_smoothing_and_threshold(
+                    ml_probs,
+                    threshold=float(cell_params.get("threshold", 0.22)),
+                    smooth_window=int(cell_params.get("smooth_window", 3)),
+                )
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    strat = MLHybridStrategy(sim_df.copy(), base_strat, preds)
+            else:
+                strat, _ = _build_base_strategy(strategy_id, sim_df, full_df, ticker, cell_params)
+
+            bt = Backtest(
+                sim_df.copy(),
+                strat,
+                starting_cash=starting_capital,
+                commission=commission_frac,
+                slippage=slippage_frac,
+            )
+            bt.run()
+            m = bt.cal_metrics()
+            pf_raw = float(m["Profit factor"])
+            pf_inf = bool(np.isinf(pf_raw))
+
+            cell = {
+                "x_idx": xi,
+                "y_idx": yi,
+                "x_val": x_val_cur,
+                "y_val": y_val_cur,
+                "valid": True,
+                "sharpe_ratio": float(m["Sharpe Ratio"]),
+                "total_return": float(m["Total returns"]),
+                "max_drawdown": float(m["Max drawdown"]),
+                "win_rate": float(m["Win rate"]),
+                "profit_factor": None if pf_inf else pf_raw,
+                "profit_factor_infinite": pf_inf,
+                "total_trades": int(len(bt.get_trades_dataframe())),
+            }
+            cells.append(cell)
+            valid_cells.append(cell)
+
+            if done == 1 or done % 5 == 0 or done == total_cells:
+                pct = 20 + int(78 * (done / total_cells))
+                _emit(progress_cb, {
+                    "stage": "sweeping",
+                    "percent": pct,
+                    "message": f"Sweeping grid cell {done}/{total_cells} ({x_axis['name']}={x_val_cur}, {y_axis['name']}={y_val_cur})...",
+                })
+
+    # Compute neighbor-average Sharpe robustness score per valid cell
+    coord_map = {(c["x_idx"], c["y_idx"]): c for c in cells if c["valid"]}
+    for c in valid_cells:
+        neighbors = []
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                nb = coord_map.get((c["x_idx"] + dx, c["y_idx"] + dy))
+                if nb is not None and nb["sharpe_ratio"] is not None:
+                    neighbors.append(nb["sharpe_ratio"])
+        c["robustness_sharpe"] = float(np.mean(neighbors)) if neighbors else c["sharpe_ratio"]
+
+    top_combos = sorted(
+        valid_cells,
+        key=lambda c: (c["sharpe_ratio"] or -999.0, c["total_return"] or -999.0),
+        reverse=True,
+    )[:5]
+
+    runtime_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    _emit(progress_cb, {"stage": "complete", "percent": 100, "message": f"Sweep completed ({total_cells} cells) in {runtime_ms:.0f} ms"})
+
+    return _sanitize_value({
+        "metadata": {
+            "dataset_id": dataset_id,
+            "ticker": ticker,
+            "strategy": strategy_id,
+            "start_date": sim_df.index.min().strftime("%Y-%m-%d"),
+            "end_date": sim_df.index.max().strftime("%Y-%m-%d"),
+            "simulated_days": int(len(sim_df)),
+            "total_cells": total_cells,
+            "valid_cells": len(valid_cells),
+            "runtime_ms": runtime_ms,
+            "base_params": base_params,
+        },
+        "x_axis": {"name": x_axis["name"], "label": x_axis.get("label", x_axis["name"]), "values": x_vals},
+        "y_axis": {"name": y_axis["name"], "label": y_axis.get("label", y_axis["name"]), "values": y_vals},
+        "cells": cells,
+        "top_combos": top_combos,
+    })

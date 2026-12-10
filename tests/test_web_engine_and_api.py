@@ -1,7 +1,9 @@
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -231,6 +233,104 @@ class TestFastApiEndpoints(unittest.TestCase):
         self.assertIsNotNone(job)
         self.assertEqual(job["status"], "completed")
         self.assertIn("metrics", job["result"])
+
+
+class TestOnDemandYfinanceCaching(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.client = TestClient(fastapi_app)
+
+    def test_datasets_endpoint_lists_cached_and_watchlist(self):
+        r = self.client.get("/api/datasets")
+        self.assertEqual(r.status_code, 200)
+        datasets = r.json()["datasets"]
+        by_id = {d["id"]: d for d in datasets}
+        self.assertIn("SPY", by_id)
+        self.assertTrue(by_id["SPY"]["cached"])
+        self.assertEqual(by_id["SPY"]["source"], "local")
+        for sym in ("QQQ", "AAPL", "MSFT", "NVDA", "GLD"):
+            self.assertIn(sym, by_id)
+            self.assertIn("cached", by_id[sym])
+
+    def test_on_demand_fetch_caches_csv_and_reuses_cache(self):
+        df_mock = _make_synthetic_ohlcv(90)
+        # Simulate MultiIndex response as yf.download(..., group_by='ticker') returns
+        multi_cols = pd.MultiIndex.from_product([["TSLA"], df_mock.columns])
+        df_multi = pd.DataFrame(df_mock.values, index=df_mock.index, columns=multi_cols)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_data = Path(tmpdir)
+            with patch.object(engine, "DATA_DIR", tmp_data), patch("pipeline.yf.download", return_value=df_multi) as dl_mock:
+                events = []
+                res1 = engine.run_backtest(
+                    {
+                        "dataset_id": "tsla",
+                        "strategy": "MACrossover",
+                        "start_date": df_mock.index.min().strftime("%Y-%m-%d"),
+                        "end_date": df_mock.index.max().strftime("%Y-%m-%d"),
+                        "params": {"short_window": 5, "long_window": 15},
+                    },
+                    progress_cb=events.append,
+                )
+                self.assertEqual(dl_mock.call_count, 1)
+                _, kwargs = dl_mock.call_args
+                self.assertTrue(kwargs.get("auto_adjust"))
+                self.assertTrue((tmp_data / "TSLA.csv").exists())
+                self.assertTrue(any(ev.get("stage") == "fetching" for ev in events))
+                self.assertEqual(res1.metadata["ticker"], "TSLA")
+
+                # Second run within cached dates must read locally with 0 yf.download calls
+                res2 = engine.run_backtest({
+                    "dataset_id": "TSLA",
+                    "strategy": "MACrossover",
+                    "start_date": df_mock.index.min().strftime("%Y-%m-%d"),
+                    "end_date": df_mock.index.max().strftime("%Y-%m-%d"),
+                    "params": {"short_window": 5, "long_window": 15},
+                })
+                self.assertEqual(dl_mock.call_count, 1)
+                self.assertAlmostEqual(res1.metrics["total_return"], res2.metrics["total_return"], places=6)
+
+                # Catalog now reflects TSLA as cached locally
+                catalog = {d["id"]: d for d in engine.list_datasets()}
+                self.assertIn("TSLA", catalog)
+                self.assertTrue(catalog["TSLA"]["cached"])
+
+                # Expanding dates outside cached range (>5 days earlier) triggers re-fetch
+                wider_dates = pd.date_range("2022-09-01", periods=180, freq="B")
+                wider_df = _make_synthetic_ohlcv(180)
+                wider_df.index = wider_dates
+                wider_multi = pd.DataFrame(
+                    wider_df.values,
+                    index=wider_df.index,
+                    columns=pd.MultiIndex.from_product([["TSLA"], wider_df.columns]),
+                )
+                dl_mock.return_value = wider_multi
+                engine.run_backtest({
+                    "dataset_id": "TSLA",
+                    "strategy": "MACrossover",
+                    "start_date": "2022-09-01",
+                    "end_date": df_mock.index.max().strftime("%Y-%m-%d"),
+                    "params": {"short_window": 5, "long_window": 15},
+                })
+                self.assertEqual(dl_mock.call_count, 2)
+
+    def test_invalid_or_empty_ticker_returns_422(self):
+        # Empty & malformed symbols fail Pydantic validation with 422 on both endpoints
+        for bad in ("", "   ", "INVALID TICKER!!"):
+            r_sync = self.client.post("/api/backtest", json={"dataset_id": bad, "strategy": "MACrossover"})
+            self.assertEqual(r_sync.status_code, 422)
+            r_async = self.client.post("/api/runs", json={"dataset_id": bad, "strategy": "MACrossover"})
+            self.assertEqual(r_async.status_code, 422)
+
+        # Valid-looking unknown ticker where yfinance returns empty returns 422 from /api/backtest
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(engine, "DATA_DIR", Path(tmpdir)), patch("pipeline.yf.download", return_value=pd.DataFrame()):
+                r_unknown = self.client.post("/api/backtest", json={
+                    "dataset_id": "BADSYMBOL99",
+                    "strategy": "MACrossover",
+                })
+                self.assertEqual(r_unknown.status_code, 422)
+                self.assertIn("BADSYMBOL99", r_unknown.json()["detail"])
 
 
 if __name__ == "__main__":

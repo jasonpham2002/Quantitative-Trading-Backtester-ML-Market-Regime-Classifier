@@ -1,9 +1,14 @@
 import type {
   BacktestConfig,
   BacktestResultPayload,
+  CompareRunsResponse,
   DatasetInfo,
   ProgressState,
+  SavedRunSummary,
   StrategySchema,
+  SweepRequest,
+  SweepResultPayload,
+  SweepSchema,
 } from "../types/backtest";
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -33,21 +38,28 @@ export async function getStrategies(): Promise<StrategySchema[]> {
   return data.strategies;
 }
 
-export async function runBacktestStream(
-  config: BacktestConfig,
+export async function getSweepSchemas(): Promise<SweepSchema[]> {
+  const data = await fetchJson<{ sweeps: SweepSchema[] }>("/api/sweeps/schemas");
+  return data.sweeps;
+}
+
+async function streamJob<TResult>(
+  postUrl: string,
+  jobUrlPrefix: string,
+  body: unknown,
   onProgress: (progress: ProgressState) => void,
   signal?: AbortSignal
-): Promise<BacktestResultPayload> {
-  const { run_id } = await fetchJson<{ run_id: string }>("/api/runs", {
+): Promise<TResult> {
+  const { run_id } = await fetchJson<{ run_id: string }>(postUrl, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(config),
+    body: JSON.stringify(body),
     signal,
   });
 
-  return new Promise<BacktestResultPayload>((resolve, reject) => {
+  return new Promise<TResult>((resolve, reject) => {
     let settled = false;
-    const es = new EventSource(`/api/runs/${run_id}/events`);
+    const es = new EventSource(`${jobUrlPrefix}/${run_id}/events`);
 
     const cleanup = () => {
       es.close();
@@ -58,15 +70,14 @@ export async function runBacktestStream(
       if (settled) return;
       settled = true;
       cleanup();
-      reject(new DOMException("Backtest run cancelled", "AbortError"));
+      reject(new DOMException("Job cancelled", "AbortError"));
     };
 
     signal?.addEventListener("abort", onAbort);
 
     es.addEventListener("progress", (ev: MessageEvent) => {
       try {
-        const data = JSON.parse(ev.data) as ProgressState;
-        onProgress(data);
+        onProgress(JSON.parse(ev.data) as ProgressState);
       } catch {
         // ignore malformed progress frame
       }
@@ -77,37 +88,31 @@ export async function runBacktestStream(
       settled = true;
       cleanup();
       try {
-        const payload = JSON.parse(ev.data) as { result: BacktestResultPayload };
-        onProgress({ stage: "complete", percent: 100, message: "Backtest complete" });
+        const payload = JSON.parse(ev.data) as { result: TResult; message?: string };
+        onProgress({ stage: "complete", percent: 100, message: payload.message || "Complete" });
         resolve(payload.result);
       } catch (err) {
-        reject(err instanceof Error ? err : new Error("Failed to parse backtest result"));
+        reject(err instanceof Error ? err : new Error("Failed to parse job result"));
       }
     });
 
     es.addEventListener("error", (ev: Event) => {
       if (settled) return;
-      // Custom server error event carries JSON data
       const msgEv = ev as MessageEvent;
       if (typeof msgEv.data === "string" && msgEv.data.length > 0) {
         settled = true;
         cleanup();
         try {
           const payload = JSON.parse(msgEv.data) as { error?: string; message?: string };
-          reject(new Error(payload.error || payload.message || "Backtest failed"));
+          reject(new Error(payload.error || payload.message || "Job failed"));
         } catch {
-          reject(new Error("Backtest failed"));
+          reject(new Error("Job failed"));
         }
         return;
       }
 
-      // Network drop fallback: poll /api/runs/{run_id} once before failing
       es.close();
-      fetchJson<{
-        status: string;
-        result?: BacktestResultPayload;
-        error?: string;
-      }>(`/api/runs/${run_id}`)
+      fetchJson<{ status: string; result?: TResult; error?: string }>(`${jobUrlPrefix}/${run_id}`)
         .then((job) => {
           if (settled) return;
           settled = true;
@@ -115,7 +120,7 @@ export async function runBacktestStream(
           if (job.status === "completed" && job.result) {
             resolve(job.result);
           } else {
-            reject(new Error(job.error || "Connection to backtest stream lost"));
+            reject(new Error(job.error || "Connection to stream lost"));
           }
         })
         .catch((err) => {
@@ -126,4 +131,45 @@ export async function runBacktestStream(
         });
     });
   });
+}
+
+export function runBacktestStream(
+  config: BacktestConfig,
+  onProgress: (progress: ProgressState) => void,
+  signal?: AbortSignal
+): Promise<BacktestResultPayload> {
+  return streamJob<BacktestResultPayload>("/api/runs", "/api/runs", config, onProgress, signal);
+}
+
+export function runSweepStream(
+  request: SweepRequest,
+  onProgress: (progress: ProgressState) => void,
+  signal?: AbortSignal
+): Promise<SweepResultPayload> {
+  return streamJob<SweepResultPayload>("/api/sweeps", "/api/sweeps", request, onProgress, signal);
+}
+
+export async function getHistory(limit = 100): Promise<SavedRunSummary[]> {
+  const data = await fetchJson<{ runs: SavedRunSummary[] }>(`/api/history?limit=${limit}`);
+  return data.runs;
+}
+
+export async function compareHistoryRuns(runIds: string[]): Promise<CompareRunsResponse> {
+  return fetchJson<CompareRunsResponse>("/api/history/compare", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ run_ids: runIds }),
+  });
+}
+
+export async function updateHistoryLabel(runId: string, label: string): Promise<void> {
+  await fetchJson(`/api/history/${runId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ label }),
+  });
+}
+
+export async function deleteHistoryRun(runId: string): Promise<void> {
+  await fetchJson(`/api/history/${runId}`, { method: "DELETE" });
 }

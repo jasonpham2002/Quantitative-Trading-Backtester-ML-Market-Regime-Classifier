@@ -16,12 +16,15 @@ if str(BACKTEST_DIR) not in sys.path:
     sys.path.insert(0, str(BACKTEST_DIR))
 
 from engine import run_backtest
+from sweep import run_parameter_sweep
+from history import RunHistoryStore
 
 
 @dataclass
 class BacktestJob:
     run_id: str
     config: dict[str, Any]
+    kind: str = "backtest"
     status: str = "queued"
     created_at: float = field(default_factory=time.time)
     events: list[dict[str, Any]] = field(default_factory=list)
@@ -30,22 +33,24 @@ class BacktestJob:
 
 
 class BacktestJobManager:
-    """Thread-pooled backtest runner with real-time progress event history for SSE streaming."""
+    """Thread-pooled backtest & sweep runner with real-time progress history for SSE streaming."""
 
-    def __init__(self, max_workers: int = 2, max_retained: int = 25):
+    def __init__(self, max_workers: int = 2, max_retained: int = 25, history_store: RunHistoryStore | None = None):
         self._executor = ThreadPoolExecutor(max_workers=max_workers)
         self._lock = threading.Lock()
         self._jobs: dict[str, BacktestJob] = {}
         self._max_retained = max_retained
         self._subscribers: dict[str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue]]] = {}
+        self.history_store = history_store
 
-    def submit(self, config: dict[str, Any]) -> str:
+    def submit(self, config: dict[str, Any], kind: str = "backtest") -> str:
         run_id = uuid.uuid4().hex[:12]
         job = BacktestJob(
             run_id=run_id,
             config=config,
+            kind=kind,
             status="queued",
-            events=[{"stage": "queued", "percent": 2, "message": "Queued backtest job..."}],
+            events=[{"stage": "queued", "percent": 2, "message": f"Queued {kind} job..."}],
         )
         with self._lock:
             self._jobs[run_id] = job
@@ -87,13 +92,27 @@ class BacktestJobManager:
                 return
             job.status = "running"
             config = dict(job.config)
+            kind = job.kind
 
         def on_progress(payload: dict[str, Any]) -> None:
             self._push_event(run_id, "progress", payload)
 
         try:
-            res = run_backtest(config, progress_cb=on_progress)
-            res_dict = res.to_dict()
+            if kind == "sweep":
+                res_dict = run_parameter_sweep(config, progress_cb=on_progress)
+                history_id = None
+            else:
+                res = run_backtest(config, progress_cb=on_progress)
+                res_dict = res.to_dict()
+                history_id = None
+                if self.history_store is not None and config.get("save_to_history", True):
+                    history_id = self.history_store.save_run(
+                        run_id=run_id,
+                        config=config,
+                        result_dict=res_dict,
+                        label=config.get("run_label"),
+                    )
+
             with self._lock:
                 job = self._jobs.get(run_id)
                 if job is not None:
@@ -105,7 +124,8 @@ class BacktestJobManager:
                 {
                     "stage": "complete",
                     "percent": 100,
-                    "message": "Backtest complete",
+                    "message": "Sweep complete" if kind == "sweep" else "Backtest complete",
+                    "history_id": history_id,
                     "result": res_dict,
                 },
             )
@@ -134,6 +154,7 @@ class BacktestJobManager:
                 return None
             return {
                 "run_id": job.run_id,
+                "kind": job.kind,
                 "status": job.status,
                 "latest_event": job.events[-1] if job.events else None,
                 "result": job.result,

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, Loader2, Play, X } from "lucide-react";
 import type {
   BacktestConfig,
@@ -23,6 +23,9 @@ interface ConfigSidebarProps {
   onClose: () => void;
 }
 
+const TICKER_PATTERN = /^[A-Z0-9.\-^=]{1,20}$/;
+const HPO_TUNED_FIELDS = new Set(["hidden_dim", "torch_lr", "seq_len"]);
+
 function addYearsIso(endIso: string, years: number): string {
   const dt = new Date(`${endIso}T00:00:00Z`);
   dt.setUTCFullYear(dt.getUTCFullYear() - years);
@@ -43,9 +46,29 @@ export function ConfigSidebar({
   onClose,
 }: ConfigSidebarProps) {
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [customTicker, setCustomTicker] = useState("");
+  const [dropdownId, setDropdownId] = useState(config.dataset_id);
+
+  useEffect(() => {
+    const match = datasets.find(
+      (d) => d.id === config.dataset_id || d.ticker === config.dataset_id
+    );
+    if (match) {
+      setDropdownId(match.id);
+      if (customTicker && match.cached) {
+        setCustomTicker("");
+      }
+    }
+  }, [datasets, config.dataset_id, customTicker]);
+
+  const cachedDatasets = useMemo(() => datasets.filter((d) => d.cached), [datasets]);
+  const watchlistDatasets = useMemo(() => datasets.filter((d) => !d.cached), [datasets]);
 
   const activeDataset = useMemo(
-    () => datasets.find((d) => d.id === config.dataset_id) ?? datasets[0] ?? null,
+    () =>
+      datasets.find(
+        (d) => d.id === config.dataset_id || d.ticker === config.dataset_id
+      ) ?? null,
     [datasets, config.dataset_id]
   );
 
@@ -57,8 +80,8 @@ export function ConfigSidebar({
   const isParamVisible = (param: StrategyParamSchema): boolean => {
     if (!param.visible_when) return true;
     return Object.entries(param.visible_when).every(([depKey, allowed]) => {
-      const val = String(config.params[depKey] ?? "");
-      return allowed.includes(val);
+      const val = config.params[depKey] ?? false;
+      return allowed.includes(String(val));
     });
   };
 
@@ -67,10 +90,20 @@ export function ConfigSidebar({
     return activeStrategy.params.filter(isParamVisible);
   }, [activeStrategy, config.params]);
 
-  const coreParams = visibleParams.filter((p) => p.group !== "ML hyperparameters");
+  const coreParams = visibleParams.filter(
+    (p) =>
+      p.group !== "ML hyperparameters" &&
+      p.group !== "Cross-validation" &&
+      p.group !== "Hyperparameter tuning"
+  );
+  const cvParams = visibleParams.filter((p) => p.group === "Cross-validation");
+  const hpoParams = visibleParams.filter((p) => p.group === "Hyperparameter tuning");
   const hyperParams = visibleParams.filter((p) => p.group === "ML hyperparameters");
 
   const validationError = useMemo(() => {
+    if (!config.dataset_id || !TICKER_PATTERN.test(config.dataset_id)) {
+      return "Enter a valid ticker symbol (e.g. SPY, AAPL, TSLA, BRK-B).";
+    }
     if (config.start_date && config.end_date && config.end_date < config.start_date) {
       return "End date must be on or after Start date.";
     }
@@ -100,38 +133,39 @@ export function ConfigSidebar({
   }, [config]);
 
   const activePreset = useMemo(() => {
-    if (!activeDataset) return "MAX";
-    if (config.start_date === activeDataset.start_date && config.end_date === activeDataset.end_date) {
+    const maxEnd = activeDataset?.end_date ?? new Date().toISOString().slice(0, 10);
+    const maxStart = activeDataset?.start_date ?? addYearsIso(maxEnd, 5);
+    if (config.start_date === maxStart && config.end_date === maxEnd) {
       return "MAX";
     }
-    if (config.end_date === activeDataset.end_date) {
-      if (config.start_date === addYearsIso(activeDataset.end_date, 1)) return "1Y";
-      if (config.start_date === addYearsIso(activeDataset.end_date, 3)) return "3Y";
+    if (config.end_date === maxEnd) {
+      if (config.start_date === addYearsIso(maxEnd, 1)) return "1Y";
+      if (config.start_date === addYearsIso(maxEnd, 3)) return "3Y";
     }
     return "CUSTOM";
   }, [activeDataset, config.start_date, config.end_date]);
 
   const applyPreset = (preset: "1Y" | "3Y" | "MAX") => {
-    if (!activeDataset) return;
-    const end = activeDataset.end_date;
-    let start = activeDataset.start_date;
+    const end = activeDataset?.end_date ?? new Date().toISOString().slice(0, 10);
+    const floorStart = activeDataset?.start_date ?? addYearsIso(end, 5);
+    let start = floorStart;
     if (preset === "1Y") {
       const candidate = addYearsIso(end, 1);
-      start = candidate > activeDataset.start_date ? candidate : activeDataset.start_date;
+      start = activeDataset?.start_date && candidate < floorStart ? floorStart : candidate;
     } else if (preset === "3Y") {
       const candidate = addYearsIso(end, 3);
-      start = candidate > activeDataset.start_date ? candidate : activeDataset.start_date;
+      start = activeDataset?.start_date && candidate < floorStart ? floorStart : candidate;
     }
     onChangeConfig((prev) => ({ ...prev, start_date: start, end_date: end }));
   };
 
-  const handleParamChange = (name: string, next: number | string) => {
+  const handleParamChange = (name: string, next: number | string | boolean) => {
     onChangeConfig((prev) => {
       const updated = { ...prev.params, [name]: next };
       if (name === "model_type") {
-        // Keep train_ratio sensible when toggling between NumPy (80/20) and PyTorch (65/15/20)
         if (next === "logistic_regression") {
           updated.train_ratio = 0.8;
+          updated.enable_hpo = false;
         } else {
           updated.train_ratio = 0.65;
           updated.val_ratio = 0.15;
@@ -145,20 +179,48 @@ export function ConfigSidebar({
   };
 
   const handleDatasetChange = (datasetId: string) => {
+    setDropdownId(datasetId);
+    setCustomTicker("");
     const ds = datasets.find((d) => d.id === datasetId);
     onChangeConfig((prev) => ({
       ...prev,
       dataset_id: datasetId,
-      start_date: ds ? ds.start_date : prev.start_date,
-      end_date: ds ? ds.end_date : prev.end_date,
+      start_date: ds && ds.start_date ? ds.start_date : prev.start_date,
+      end_date: ds && ds.end_date ? ds.end_date : prev.end_date,
     }));
   };
 
+  const handleCustomTickerChange = (raw: string) => {
+    const cleaned = raw.toUpperCase().replace(/\s+/g, "");
+    setCustomTicker(cleaned);
+    if (cleaned.length > 0) {
+      onChangeConfig((prev) => ({ ...prev, dataset_id: cleaned }));
+    } else {
+      const fallback = dropdownId || (datasets[0]?.id ?? "SPY");
+      const ds = datasets.find((d) => d.id === fallback);
+      onChangeConfig((prev) => ({
+        ...prev,
+        dataset_id: fallback,
+        start_date: ds && ds.start_date ? ds.start_date : prev.start_date,
+        end_date: ds && ds.end_date ? ds.end_date : prev.end_date,
+      }));
+    }
+  };
+
   const modelType = String(config.params.model_type ?? "logistic_regression");
-  const trainPct = Math.round(Number(config.params.train_ratio ?? 0.8) * 100);
+  const isTorch = config.strategy === "MLHybridStrategy" && modelType !== "logistic_regression";
+  const hpoEnabled = isTorch && Boolean(config.params.enable_hpo);
+  const trainPct = hpoEnabled ? 55 : Math.round(Number(config.params.train_ratio ?? 0.8) * 100);
   const valPct =
-    modelType === "logistic_regression" ? 0 : Math.round(Number(config.params.val_ratio ?? 0.15) * 100);
-  const testPct = Math.max(0, 100 - trainPct - valPct);
+    modelType === "logistic_regression"
+      ? 0
+      : hpoEnabled
+      ? 12
+      : Math.round(Number(config.params.val_ratio ?? 0.15) * 100);
+  const tunePct = hpoEnabled ? 13 : 0;
+  const testPct = Math.max(0, 100 - trainPct - valPct - tunePct);
+
+  const isCached = Boolean(activeDataset?.cached);
 
   return (
     <aside className={`sidebar ${isOpen ? "sidebar--open" : ""}`} aria-label="Run configuration">
@@ -167,9 +229,15 @@ export function ConfigSidebar({
         <section className="sidebar-section">
           <div className="sidebar-section__head">
             <h2 className="sidebar-section__title">Market data</h2>
-            {activeDataset && (
-              <span className="sidebar-section__badge mono">{activeDataset.rows} bars</span>
-            )}
+            <span
+              className={`sidebar-section__badge mono ${
+                isCached ? "sidebar-section__badge--cached" : "sidebar-section__badge--remote"
+              }`}
+            >
+              {isCached && activeDataset?.rows
+                ? `${activeDataset.rows} bars · cached`
+                : "yfinance · on demand"}
+            </span>
             <button
               type="button"
               className="icon-btn mobile-sidebar-toggle"
@@ -188,15 +256,71 @@ export function ConfigSidebar({
             <select
               id="dataset-select"
               className="select"
-              value={config.dataset_id}
+              value={customTicker ? dropdownId : config.dataset_id}
               onChange={(e) => handleDatasetChange(e.target.value)}
             >
-              {datasets.map((ds) => (
-                <option key={ds.id} value={ds.id}>
-                  {ds.ticker} — {ds.filename} ({ds.start_date.slice(0, 4)}–{ds.end_date.slice(0, 4)})
-                </option>
-              ))}
+              {cachedDatasets.length > 0 && (
+                <optgroup label="Cached locally">
+                  {cachedDatasets.map((ds) => (
+                    <option key={ds.id} value={ds.id}>
+                      {ds.name} (Cached · {ds.rows}d)
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {watchlistDatasets.length > 0 && (
+                <optgroup label="Yahoo Finance watchlist (fetch on demand)">
+                  {watchlistDatasets.map((ds) => (
+                    <option key={ds.id} value={ds.id}>
+                      {ds.name} (yfinance)
+                    </option>
+                  ))}
+                </optgroup>
+              )}
             </select>
+          </div>
+
+          <div className="field">
+            <div className="field__label-row">
+              <label className="field__label" htmlFor="custom-ticker" style={{ whiteSpace: "nowrap" }}>
+                Custom ticker
+              </label>
+              {customTicker && (
+                <span
+                  className="field__hint mono"
+                  style={{ color: "var(--action)", whiteSpace: "nowrap", fontSize: 12 }}
+                >
+                  Active: {customTicker}
+                </span>
+              )}
+            </div>
+            <div className="custom-ticker-row">
+              <input
+                id="custom-ticker"
+                type="text"
+                className="input input--mono"
+                placeholder="e.g. TSLA, AMD, BTC-USD"
+                value={customTicker}
+                style={{ paddingRight: customTicker ? 28 : 10 }}
+                onChange={(e) => handleCustomTickerChange(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !isRunning && !validationError) {
+                    e.preventDefault();
+                    onRun();
+                  }
+                }}
+              />
+              {customTicker && (
+                <button
+                  type="button"
+                  className="custom-ticker-clear"
+                  aria-label="Clear custom ticker"
+                  onClick={() => handleCustomTickerChange("")}
+                >
+                  <X size={13} />
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="field-row-2">
@@ -209,8 +333,6 @@ export function ConfigSidebar({
                 type="date"
                 className="input input--mono"
                 value={config.start_date ?? ""}
-                min={activeDataset?.start_date}
-                max={activeDataset?.end_date}
                 onChange={(e) =>
                   onChangeConfig((prev) => ({ ...prev, start_date: e.target.value || null }))
                 }
@@ -225,8 +347,6 @@ export function ConfigSidebar({
                 type="date"
                 className="input input--mono"
                 value={config.end_date ?? ""}
-                min={activeDataset?.start_date}
-                max={activeDataset?.end_date}
                 onChange={(e) =>
                   onChangeConfig((prev) => ({ ...prev, end_date: e.target.value || null }))
                 }
@@ -280,9 +400,13 @@ export function ConfigSidebar({
             <div className="split-notice">
               Chronological split:{" "}
               <span className="mono">
-                {valPct > 0 ? `${trainPct}% / ${valPct}% / ${testPct}%` : `${trainPct}% / ${testPct}%`}
+                {hpoEnabled
+                  ? `${trainPct}% / ${valPct}% / ${tunePct}% / ${testPct}%`
+                  : valPct > 0
+                  ? `${trainPct}% / ${valPct}% / ${testPct}%`
+                  : `${trainPct}% / ${testPct}%`}
               </span>
-              . Backtest runs strictly out-of-sample on the final {testPct}% window.
+              . {hpoEnabled ? "HPO ranks trials on Tune; Test stays sealed." : `Backtest runs on final ${testPct}%.`}
             </div>
           )}
 
@@ -292,8 +416,38 @@ export function ConfigSidebar({
               param={param}
               value={config.params[param.name] ?? param.default}
               onChange={handleParamChange}
+              disabled={hpoEnabled && (param.name === "train_ratio" || param.name === "val_ratio")}
+              disabledNote="4-way split"
             />
           ))}
+
+          {hpoParams.length > 0 && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10, paddingTop: 4 }}>
+              <span className="sidebar-section__title">Hyperparameter tuning</span>
+              {hpoParams.map((param) => (
+                <DynamicParamField
+                  key={param.name}
+                  param={param}
+                  value={config.params[param.name] ?? param.default}
+                  onChange={handleParamChange}
+                />
+              ))}
+            </div>
+          )}
+
+          {cvParams.length > 0 && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10, paddingTop: 4 }}>
+              <span className="sidebar-section__title">Cross-validation</span>
+              {cvParams.map((param) => (
+                <DynamicParamField
+                  key={param.name}
+                  param={param}
+                  value={config.params[param.name] ?? param.default}
+                  onChange={handleParamChange}
+                />
+              ))}
+            </div>
+          )}
 
           {hyperParams.length > 0 && (
             <div>
@@ -314,6 +468,11 @@ export function ConfigSidebar({
                       param={param}
                       value={config.params[param.name] ?? param.default}
                       onChange={handleParamChange}
+                      disabled={
+                        hpoEnabled &&
+                        (HPO_TUNED_FIELDS.has(param.name) || param.name === "val_ratio")
+                      }
+                      disabledNote="Tuned by HPO"
                     />
                   ))}
                 </div>
@@ -325,7 +484,7 @@ export function ConfigSidebar({
         {/* Capital & Execution Friction */}
         <section className="sidebar-section">
           <div className="sidebar-section__head">
-            <h2 className="sidebar-section__title">Capital & execution</h2>
+            <h2 className="sidebar-section__title">Capital &amp; execution</h2>
           </div>
 
           <div className="field">

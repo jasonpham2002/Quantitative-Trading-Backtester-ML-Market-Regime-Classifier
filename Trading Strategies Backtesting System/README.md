@@ -1,69 +1,111 @@
-# Quantitative Trading Backtesting System
+# Quantitative Trading Backtesting & Sweep Engine
 
-This directory contains the object-oriented backtesting engine, technical and hybrid trading strategies, and the integrated research notebook ([`TradingNotebook.ipynb`](TradingNotebook.ipynb)). The companion machine learning and deep learning market regime classifiers live in [`../Market_Regime_Prediction/`](../Market_Regime_Prediction/README.md).
-
----
-
-## Objectives & Scope
-
-- **Objective:** Build an object-oriented backtesting engine in Python that ingests historical daily equity prices, executes rule-based trading strategies day by day from `$100,000`, and evaluates performance using risk-adjusted metrics and Matplotlib visualizations.
-- **Module Scope:** Owns market data ingestion (`DataPipeline`), technical strategy abstractions (`Strategy`, `MACrossover`, `RSIMeanReversion`), portfolio simulation (`Backtest`), and the hybrid bridge (`MLHybridStrategy`) that consumes binary regime signals from `Market_Regime_Prediction`.
+This directory houses the object-oriented market data loader, technical and hybrid trading strategies, daily portfolio simulator, decoupled web/API execution engine, 2D parameter sweep grid search, and executed research notebook ([`TradingNotebook.ipynb`](TradingNotebook.ipynb)). Companion ML and PyTorch regime classifiers live in [`../Market_Regime_Prediction/`](../Market_Regime_Prediction/README.md).
 
 ---
 
-## Methods & Module Architecture
+## Module Architecture & Files
 
-### 1. `pipeline.py` (`DataPipeline`)
-- Downloads split-adjusted historical OHLCV bars via `yfinance` (`auto_adjust=True`) or parses cached CSV files (`SPY_5_years`).
-- Normalizes single-string ticker arguments into lists using `isinstance()` and exposes `self.interval` / `self.intervals` (default `"1d"`).
-- Handles MultiIndex DataFrames with `df.xs()` to isolate single-ticker OHLCV columns and forward-fills missing bars (`.ffill()`).
-
-### 2. `strategy.py` (`Strategy` Hierarchy)
-Base class `Strategy` defines `generate_signal()`, `execute_trade()` (`signal.diff()` position changes: `+1` Buy, `-1` Sell, `0` Hold), and `calculate_returns()` / `calculate_return()` (multiplying tomorrow's return by today's signal to prevent lookahead):
-- **`MACrossover`:** Dual SMA trend-following rule (`short_window=20`, `long_window=50`). Outputs `1` when `SMA_20 > SMA_50`, else `0`.
-- **`RSIMeanReversion`:** Computes the 14-day Relative Strength Index (`RSI`) in NumPy from 14-day rolling average gains and losses. Outputs `1` when `RSI < 30` (oversold entry), `0` when `RSI > 70` (overbought exit), and holds the prior position state in between.
-- **`MLHybridStrategy(asset_data, base_strategy, ml_predictions)`:** Integrates regime classifier predictions into the backtesting engine as a risk filter:
-  - When `base_strategy` is `MACrossover` (providing `short_average_close` = `SMA_20`), holds long (`1`) only when **`(MACrossover == 1 OR Close > SMA_20) AND (ml_predictions == 1)`**.
-  - Continuous probabilities in `(0, 1)` are automatically thresholded at `0.5` with a `UserWarning`; shorter prediction arrays are right-aligned with leading cash (`0`) days with a `UserWarning`.
-
-### 3. `backtester.py` (`Backtest`)
-- Simulates daily trading from `starting_cash=100000`, buying whole shares (`int(cash // Close)`) on `+1` signals and liquidating all shares on `-1` signals, recording transactions in `self.trade_history` and daily mark-to-market equity in `self.tot_net_worth`.
-- **`cal_metrics()`** returns Total Return, Annualized Sharpe Ratio ($\sqrt{252} \times \mu / \sigma$), Max Drawdown, Win Rate, Profit Factor, and the Buy & Hold benchmark return.
-- **`plot_result()`** and **`plot_drawdown()`** generate equity curves, price charts shaded by active positions, and drawdown severity plots.
+| File | Primary Symbols | Responsibility |
+| :--- | :--- | :--- |
+| [`pipeline.py`](pipeline.py) | `DataPipeline` | Fetches split/dividend-adjusted daily OHLCV bars from `yfinance` (`auto_adjust=True`) or parses local CSVs (including two-row Yahoo MultiIndex headers like `SPY_5_years`), flattens MultiIndex columns via `df.xs()`, forward-fills missing bars, and normalizes naive `DatetimeIndex` timestamps. |
+| [`strategy.py`](strategy.py) | `Strategy`, `MACrossover`, `RSIMeanReversion`, `MLHybridStrategy` | Defines the template lifecycle (`generate_signal()`, `execute_trade()`, `calculate_return()`), dual SMA crossover rules, manual NumPy RSI mean reversion (`oversold`/`overbought` hysteresis), and two-key ML regime gating. |
+| [`backtester.py`](backtester.py) | `Backtest` | Simulates daily discrete whole-share execution with optional proportional commissions (`commission`) and slippage (`slippage`), tracks daily mark-to-market equity (`tot_net_worth`), builds structured trade/OHLCV DataFrames (`get_trades_dataframe()`, `get_equity_dataframe()`), calculates risk-adjusted metrics (`cal_metrics()`), and plots Matplotlib curves. |
+| [`engine.py`](engine.py) | `BacktestResult`, `run_backtest`, `load_dataset`, `list_datasets`, `get_strategy_schemas` | Decoupled facade turning a plain `config` dictionary into a JSON-safe `BacktestResult`, handling local dataset discovery, on-demand `yfinance` caching into `data/`, schema generation, Walk-Forward CV orchestration, and separated-set PyTorch HPO integration. |
+| [`sweep.py`](sweep.py) | `get_sweep_schemas`, `run_parameter_sweep` | Runs 2D parameter grid searches (up to `144` cells), marks invalid combinations (e.g., `short_window >= long_window` or `oversold >= overbought`), trains ML models once prior to sweeping post-model/SMA thresholds, and ranks Top-5 combinations alongside 3×3 neighborhood plateau `robustness_sharpe`. |
+| [`TradingNotebook.ipynb`](TradingNotebook.ipynb) | — | Executed 6-chapter research notebook covering data ingestion, standalone strategies, pure-NumPy Logistic Regression, hybrid backtesting, and PyTorch neural benchmarks. |
+| [`SPY_5_years`](SPY_5_years) | — | Cached 5-year `SPY` daily OHLCV dataset (`2021-09-02` → `2026-09-01`, `1,254` bars). |
 
 ---
 
-## Results (`SPY`, `$100,000` initial capital)
+## Core Design Details
 
-### Standalone 5-Year Backtest (`2021-09-02` to `2026-09-01`, 1,254 trading days — Chapter 2)
+### 1. Data Ingestion & On-Demand Caching (`pipeline.py` & `engine.py`)
+- **Normalization:** `DataPipeline.__init__` accepts comma/space-separated ticker strings or lists via `isinstance()`, exposes `interval` / `intervals` (default `"1d"`), and uses `df.xs()` to extract single-ticker OHLCV tables from Yahoo MultiIndex columns.
+- **Auto-Caching Watchlist:** `list_datasets()` scans [`SPY_5_years`](SPY_5_years) and `.csv`/`.parquet` files under [`../data/`](../data/README.md) first, then appends uncached tickers from `WATCHLIST_TICKERS` (`SPY`, `QQQ`, `IWM`, `AAPL`, `MSFT`, `NVDA`, `AMZN`, `GOOGL`, `META`, `TLT`, `GLD`). Calling `load_dataset()` with any custom symbol (or dates outside local file bounds) automatically fetches split-adjusted data via `DataPipeline` and caches `<TICKER>.csv` inside `data/`.
+
+### 2. OOP Strategy Hierarchy (`strategy.py`)
+Every strategy implements the `Strategy` contract (`generate_signal()` → `execute_trade()` → `calculate_return()`):
+- **`MACrossover(short_window=20, long_window=50)`:** Long (`1`) when `SMA(short) > SMA(long)`, cash (`0`) otherwise. Supports `full_data` to pre-warm rolling windows prior to a sliced test start date without lookahead bias.
+- **`RSIMeanReversion(time_window=14, oversold=30, overbought=70)`:** Computes Relative Strength Index in NumPy from simple moving averages of daily gains/losses; enters (`1`) when `RSI < oversold`, exits (`0`) when `RSI > overbought`, and holds its prior state (`ffill().fillna(0)`) inside `[oversold, overbought]`.
+- **`MLHybridStrategy(asset_data, base_strategy, ml_predictions)`:** Combines a technical base strategy with aligned ML regime predictions:
+  - With `MACrossover`, enters/holds long (`1`) iff `(MACrossover == 1 OR Close > SMA_short) AND (ml_predictions == 1)`.
+  - Safeguards automatically threshold continuous probabilities in `(0, 1)` at `0.5` (`UserWarning`) and right-align shorter prediction arrays with leading cash days (`0`).
+
+### 3. Simulation & Friction Accounting (`backtester.py`)
+- Executes whole-share fills (`int(cash // effective_unit_cost)`) on `position == +1` and full liquidations on `position == -1`, applying directional slippage (`close * (1 ± slippage)`) and notional fees (`notional * commission`) when non-zero while preserving exact arithmetic parity at `0.0`.
+- `get_trades_dataframe()` pairs entry/exit fills into closed round-trips plus any end-of-window `Open (MTM)` position.
+- `get_equity_dataframe()` returns aligned `equity`, `benchmark_equity`, `drawdown`, `benchmark_drawdown`, OHLC bounds (`high >= max(open, close)`, `low <= min(open, close)` with Close-only fallback), `volume`, `signal`, and `position`.
+- `cal_metrics()` computes Total Return, Annualized Sharpe Ratio ($\sqrt{252} \times \mu / \sigma$), Max Drawdown, Win Rate, Profit Factor, and Buy & Hold benchmark return.
+
+---
+
+## Programmatic Usage (`config dict → BacktestResult`)
+
+Run individual backtests or 2D parameter sweeps directly from Python without launching the web server:
+
+```python
+import sys
+sys.path.insert(0, "Trading Strategies Backtesting System")
+
+from engine import run_backtest
+from sweep import run_parameter_sweep
+
+# 1. Single backtest via clean config dictionary
+result = run_backtest({
+    "dataset_id": "SPY",
+    "strategy": "MACrossover",
+    "start_date": "2021-09-02",
+    "end_date": "2026-09-01",
+    "starting_capital": 100_000,
+    "commission_pct": 0.05,   # 0.05% per side
+    "slippage_bps": 2.0,      # 2 bps slippage
+    "params": {"short_window": 20, "long_window": 50},
+})
+
+print(result.metrics["total_return"], result.metrics["sharpe_ratio"])
+print(result.trades.head())
+
+# 2. 2D parameter grid sweep
+grid = run_parameter_sweep({
+    "dataset_id": "SPY",
+    "strategy": "MACrossover",
+    "x_axis": {"name": "short_window", "type": "integer", "min": 5, "max": 35, "steps": 7},
+    "y_axis": {"name": "long_window", "type": "integer", "min": 30, "max": 120, "steps": 7},
+})
+print("Top combination:", grid["top_combos"][0])
+```
+
+<sub>Note: Because internal scripts use intra-directory imports (`from strategy import ...`), keep <code>Trading Strategies Backtesting System/</code> on <code>sys.path</code> (as <code>engine.py</code> and the backend do automatically).</sub>
+
+---
+
+## Notebook Results (`SPY`, `$100,000` Initial Capital, Zero Friction)
+
+### Standalone 5-Year Backtest (`2021-09-02` → `2026-09-01`, `1,254` Days — Chapter 2)
 
 | Strategy | Total Return | Sharpe Ratio | Max Drawdown | Win Rate | Profit Factor |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | Buy & Hold (`SPY` baseline) | 79.85% | — | — | — | — |
-| Dual MA Crossover (20/50) | 18.54% | 0.3623 | -28.80% | 50.00% | 1.6409 |
-| RSI Mean Reversion (14-day, 30/70) | 32.48% | 0.4903 | -18.85% | 76.92% | 3.0821 |
+| Dual MA Crossover (`20/50`) | 18.54% | 0.3623 | -28.80% | 50.00% | 1.6409 |
+| RSI Mean Reversion (`14d`, `30/70`) | 32.48% | 0.4903 | -18.85% | 76.92% | 3.0821 |
 
-### Out-of-Sample Hybrid Integration (`2025-09-11` to `2026-08-25`, 240 trading days — Chapter 4)
-Using `MACrossover(..., full_data=df_spy)` for SMA warmup and the NumPy `LogisticRegression` predictions from `Market_Regime_Prediction` as the regime gate:
+### Out-of-Sample Hybrid Integration (`2025-09-11` → `2026-08-25`, `240` Days — Chapter 4)
 
-| Strategy | Final Value | Total Return | Sharpe Ratio | Max Drawdown | Total Trades* |
+| Strategy | Final Portfolio | Total Return | Sharpe Ratio | Max Drawdown | Total Trades\* |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | Buy & Hold (`SPY`) | \$117,755.64 | 17.76% | 1.39 | 8.88% | 1 |
-| Dual MA Crossover (20/50) | \$113,719.77 | 13.72% | 1.27 | 5.05% | 2 |
-| RSI Mean Reversion (14-d, 30/70) | \$108,915.73 | 8.92% | 1.50 | 4.55% | 2 |
-| **ML Hybrid (MA + NumPy LogReg)** | **\$116,955.17** | **16.96%** | **1.54** | **4.47%** | **3** |
+| Dual MA Crossover (`20/50`) | \$113,719.77 | 13.72% | 1.27 | 5.05% | 2 |
+| RSI Mean Reversion (`14d`, `30/70`) | \$108,915.73 | 8.92% | 1.50 | 4.55% | 2 |
+| **ML Hybrid (`MA + NumPy LogReg`)** | **\$116,955.17** | **16.96%** | **1.54** | **4.47%** | **3** |
 
-*\*Includes open mark-to-market positions recorded at the end of the simulation window.*
+<sub>\*Includes any open mark-to-market position at the end of the 240-day test window.</sub>
 
 ---
 
-## Running
+## Launching the Notebook
 
 ```bash
 pip install -r ../requirements.txt
 jupyter notebook TradingNotebook.ipynb
 ```
-
-- Chapters 1–5 cover data ingestion, standalone technical strategies, the from-scratch NumPy `LogisticRegression` classifier, and hybrid backtesting.
-- Chapter 6 benchmarks the PyTorch deep learning architectures (`MLP`, `LSTM`, `GRU`, `1D-CNN`, `Transformer`) through the same `MLHybridStrategy` interface.
-- The `.py` modules here import each other directly (`from strategy import ...`), so run scripts from inside this directory or ensure it is on `sys.path`.

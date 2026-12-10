@@ -45,6 +45,7 @@ class Pipeline:
         self.clean_df = None
         self.train_df = None
         self.val_df = None
+        self.tune_df = None
         self.test_df = None
         self.mean_ = None
         self.std_ = None
@@ -296,6 +297,142 @@ class Pipeline:
             return X_seq, y_seq
         return X_seq
 
+    @staticmethod
+    def _fit_transform_arrays(train_raw, *other_raws):
+        """Fits Z-score parameters strictly on train_raw and transforms all splits."""
+        mean_ = np.mean(train_raw, axis=0)
+        std_ = np.std(train_raw, axis=0)
+        std_[std_ == 0] = 1e-10
+        scaled = [(arr - mean_) / std_ for arr in (train_raw, *other_raws)]
+        return mean_, std_, scaled
+
+    def train_val_tune_test_split_scale(self, train_ratio=0.55, val_ratio=0.12, tune_ratio=0.13, purge_gap=5):
+        """
+        Chronological 4-way split (Train / Early-Stop Val / Separated Tune / Sealed Test)
+        with an embargo `purge_gap` immediately before Test to prevent target lookahead overlap.
+        """
+        if not (train_ratio > 0 and val_ratio > 0 and tune_ratio > 0 and (train_ratio + val_ratio + tune_ratio) < 1.0):
+            raise ValueError("train_ratio, val_ratio, and tune_ratio must be positive and sum to < 1.0.")
+        if purge_gap < 0:
+            raise ValueError("purge_gap must be >= 0.")
+
+        if self.clean_df is None:
+            self.clean_and_prepare()
+
+        n = len(self.clean_df)
+        train_end = int(n * train_ratio)
+        val_end = train_end + int(n * val_ratio)
+        tune_end = val_end + int(n * tune_ratio)
+        test_start = tune_end + purge_gap
+
+        if min(train_end, val_end - train_end, tune_end - val_end, n - test_start) < 10:
+            raise ValueError(
+                f"Insufficient rows ({n}) for 4-way HPO split with purge_gap={purge_gap}. Widen the date range."
+            )
+
+        self.train_df = self.clean_df.iloc[:train_end].copy()
+        self.val_df = self.clean_df.iloc[train_end:val_end].copy()
+        self.tune_df = self.clean_df.iloc[val_end:tune_end].copy()
+        self.test_df = self.clean_df.iloc[test_start:].copy()
+
+        self.mean_, self.std_, (X_tr_s, X_val_s, X_tune_s, X_te_s) = self._fit_transform_arrays(
+            self.train_df[self.feature_names].values,
+            self.val_df[self.feature_names].values,
+            self.tune_df[self.feature_names].values,
+            self.test_df[self.feature_names].values,
+        )
+        return (
+            X_tr_s,
+            X_val_s,
+            X_tune_s,
+            X_te_s,
+            self.train_df['target'].values.reshape(-1, 1),
+            self.val_df['target'].values.reshape(-1, 1),
+            self.tune_df['target'].values.reshape(-1, 1),
+            self.test_df['target'].values.reshape(-1, 1),
+        )
+
+    def generate_walk_forward_splits(self, n_folds=4, mode='expanding', min_train_ratio=0.45, purge_gap=5, val_ratio=0.0):
+        """
+        Generates leak-free chronological walk-forward CV folds ('expanding' or 'rolling')
+        with an embargo `purge_gap` between each fold's training end and test start.
+        """
+        if not (2 <= n_folds <= 10):
+            raise ValueError("n_folds must be between 2 and 10.")
+        mode_norm = str(mode).lower()
+        if mode_norm not in {'expanding', 'rolling'}:
+            raise ValueError(f"Unsupported CV mode '{mode}'. Use 'expanding' or 'rolling'.")
+        if purge_gap < 0 or not (0.0 <= val_ratio < 0.5):
+            raise ValueError("purge_gap must be >= 0 and val_ratio in [0.0, 0.5).")
+
+        if self.clean_df is None:
+            self.clean_and_prepare()
+
+        n = len(self.clean_df)
+        min_train_end = int(n * min_train_ratio)
+        fold_size = (n - min_train_end) // n_folds
+        if fold_size < 10:
+            raise ValueError(
+                f"Insufficient rows ({n}) for {n_folds} walk-forward folds. Reduce folds or widen date range."
+            )
+
+        rolling_width = max(15, min_train_end - purge_gap)
+        folds = []
+
+        for k in range(n_folds):
+            test_start = min_train_end + k * fold_size
+            test_end = n if k == n_folds - 1 else test_start + fold_size
+            raw_train_end = test_start - purge_gap
+            raw_train_start = 0 if mode_norm == 'expanding' else max(0, raw_train_end - rolling_width)
+
+            train_span = raw_train_end - raw_train_start
+            if train_span < 15 or (test_end - test_start) < 10:
+                raise ValueError(
+                    f"Fold {k + 1} has insufficient rows (train={train_span}, test={test_end - test_start})."
+                )
+
+            if val_ratio > 0 and train_span >= 25:
+                val_len = max(10, int(train_span * val_ratio))
+                train_end = raw_train_end - val_len
+                if train_end - raw_train_start < 15:
+                    raise ValueError(f"Fold {k + 1} training window too small after carving validation split.")
+                train_df = self.clean_df.iloc[raw_train_start:train_end].copy()
+                val_df = self.clean_df.iloc[train_end:raw_train_end].copy()
+            else:
+                train_df = self.clean_df.iloc[raw_train_start:raw_train_end].copy()
+                val_df = None
+
+            test_df = self.clean_df.iloc[test_start:test_end].copy()
+            if val_df is not None:
+                _, _, (X_tr_s, X_val_s, X_te_s) = self._fit_transform_arrays(
+                    train_df[self.feature_names].values,
+                    val_df[self.feature_names].values,
+                    test_df[self.feature_names].values,
+                )
+                y_val = val_df['target'].values.reshape(-1, 1)
+            else:
+                _, _, (X_tr_s, X_te_s) = self._fit_transform_arrays(
+                    train_df[self.feature_names].values,
+                    test_df[self.feature_names].values,
+                )
+                X_val_s, y_val = None, None
+
+            folds.append({
+                "fold": k + 1,
+                "X_train": X_tr_s,
+                "y_train": train_df['target'].values.reshape(-1, 1),
+                "X_val": X_val_s,
+                "y_val": y_val,
+                "X_test": X_te_s,
+                "y_test": test_df['target'].values.reshape(-1, 1),
+                "train_df": train_df,
+                "val_df": val_df,
+                "test_df": test_df,
+                "purge_gap": int(purge_gap),
+            })
+
+        return folds
+
     def get_test_dataframe(self):
         """Returns the unscaled test DataFrame with intact dates and prices."""
         return self.test_df
@@ -303,3 +440,7 @@ class Pipeline:
     def get_val_dataframe(self):
         """Returns the unscaled validation DataFrame with intact dates and prices."""
         return self.val_df
+
+    def get_tune_dataframe(self):
+        """Returns the unscaled separated tuning DataFrame with intact dates and prices."""
+        return self.tune_df

@@ -1,72 +1,72 @@
 # ML Market Regime Classifier & Deep Learning Benchmark
 
-This directory contains the market regime classification pipeline, from-scratch NumPy `LogisticRegression` baseline, PyTorch deep learning benchmark suite, and quantitative visualization helpers. Its goal is to predict whether the forward 5-day `SPY` market regime will be **Bullish (`1`)** or **Bearish (`0`)** and feed those predictions into [`MLHybridStrategy`](../Trading%20Strategies%20Backtesting%20System/README.md) as a dynamic risk filter.
+This directory contains the stationary feature engineering and chronological splitting pipeline, the from-scratch pure-NumPy `LogisticRegression` classifier, the PyTorch deep learning suite (`MLP`, `LSTM`, `GRU`, `1D-CNN`, `Transformer`), the separated-set hyperparameter tuner (`hpo.py`), and quantitative Matplotlib diagnostic visualizers. Predicted forward 5-day regimes (`1` = Bullish, `0` = Bearish) plug into [`MLHybridStrategy`](../Trading%20Strategies%20Backtesting%20System/README.md) as a dynamic risk filter.
 
 ---
 
-## Files
+## Files & Responsibilities
 
-| File | Component | Purpose |
+| File | Key Components | Purpose |
 | :--- | :--- | :--- |
-| `preprocessing_pipeline.py` | Data & Features | `Pipeline`: technical feature calculation, forward regime target (`Close[t+5] > SMA_50[t]`), chronological splitting, zero-leakage Z-score scaling, and 3D sequence windowing |
-| `LogisticRegression.py` | NumPy Baseline | Pure-NumPy binary logistic regression (clipped sigmoid, class-weighted BCE loss, batch gradient descent, causal smoothing, and NumPy evaluation metrics) |
-| `torch_models.py` | PyTorch Benchmark | PyTorch neural architectures (`MLP`, `LSTM`, `GRU`, `1D-CNN`, `Transformer`) wrapped in `DeepRegimeClassifier` with the same `fit` / `predict_proba` / `predict` / `evaluate` API |
-| `visualizations.py` | Diagnostics & Plots | Matplotlib/NumPy diagnostics (correlation heatmaps, training curves, confusion matrices, ROC/PR curves, permutation importance, attention map, regime barcode, risk-return frontier) |
+| [`preprocessing_pipeline.py`](preprocessing_pipeline.py) | `Pipeline` | Computes `basic` (`4`) or `extended` (`14`) stationary market features, constructs forward 5-day regime targets (`Close[t+5] > SMA_50[t]`), enforces chronological splitting (`80/20`, `65/15/20`, `4-way HPO`, and `Walk-Forward CV`), fits zero-leakage Z-score statistics on training slices only (`_fit_transform_arrays`), and builds strided 3D sliding windows (`create_sequences`). |
+| [`LogisticRegression.py`](LogisticRegression.py) | `LogisticRegression` | Pure-NumPy binary Logistic Regression from first principles: clipped sigmoid (`sigmoid_`), inverse-frequency class weights (`0.5 / p_c`), weighted Binary Cross-Entropy loss (`compute_cost`), batch gradient descent with optional SSE progress callback, causal rolling probability smoothing (`predict`), and pure-NumPy classification metrics. |
+| [`torch_models.py`](torch_models.py) | `RegimeDataset`, `MLPRegimeNet`, `RecurrentRegimeNet`, `Conv1DRegimeNet`, `TransformerRegimeNet`, `DeepRegimeClassifier` | Five PyTorch neural architectures wrapped behind a unified `DeepRegimeClassifier` API matching `LogisticRegression` (`fit`, `predict_proba`, `predict`, `evaluate`), with automatic CPU/MPS/CUDA device placement, balanced `pos_weight`, and validation early stopping. |
+| [`hpo.py`](hpo.py) | `sample_trials`, `tune_pytorch_model`, `SEQUENTIAL_MODELS` | Deterministic hyperparameter sampler and evaluator (`6` Quick or `12` Thorough trials; Trial 1 is always the baseline configuration) ranked strictly on the separated `Tune` split (`roc_auc`, `f1_score`, or `log_loss`) so `Test` remains untouched. |
+| [`visualizations.py`](visualizations.py) | EDA, Diagnostics & Portfolio Plots | Matplotlib helpers for correlation heatmaps, regime distributions, training/val curves, confusion matrix grids, ROC/PR curves, permutation feature importance, Transformer attention maps, regime agreement barcodes, and risk-return frontiers. |
 
 ---
 
-## Pipeline & From-Scratch NumPy Baseline
+## Feature Engineering & Chronological Splits (`Pipeline`)
 
-### Objectives
-- Engineer stationary market trend, return, momentum, and volatility features without lookahead leakage.
-- Implement Logistic Regression optimization and classification metrics entirely from first principles in NumPy (no `scikit-learn`).
-- Evaluate whether regime classification beats the naive "always bullish" baseline and improves risk-adjusted returns inside the backtesting engine.
+### Stationary Feature Sets
+- **`basic` (`4` features):** `ret_5d` (5-day return), `vol_20d` (20-day return volatility), `rsi_14` (14-day NumPy RSI), and `sma50_ratio` (`Close / SMA_50`).
+- **`extended` (`14` features):** Adds intraday candle & range (`candle_body`, `intraday_range`), volume spike (`volume_ratio`), multi-horizon returns (`ret_1d`, `ret_10d`), short volatility & volatility regime (`vol_10d`, `vol_regime`), 20-day trend ratio (`sma20_ratio`), and normalized MACD (`macd_norm`, `macd_hist_norm`).
+- **Forward Regime Target (`horizon=5`):** `1` if `Close[t+5] > SMA_50[t]`, else `0`. Anchoring against `SMA_50[t]` avoids short-term 5-day return mean-reversion noise that otherwise inverts momentum weights. Dropping `49` warmup bars and `5` tail rows leaves `1,200` clean rows on the 5-year `SPY` dataset (`2021-11-11` → `2026-08-25`).
 
-### Methods (`Pipeline` + `LogisticRegression`)
-1. **Features (`feature_set='basic'`):** `ret_5d` (5-day return), `vol_20d` (20-day rolling volatility), `rsi_14` (14-day RSI), and `sma50_ratio` (`Close / SMA_50`).
-2. **Target (`horizon=5`):** `1` if `Close[t+5] > SMA_50[t]`, else `0`. Using `SMA_50[t]` as the reference threshold captures sustained market regime shifts instead of short-term 5-day return mean reversion.
-3. **Chronological 80/20 Split & Zero-Leakage Scaling (`train_test_split_scale`):** After dropping 54 boundary rows (`49` SMA-50 warmup + `5` forward-target tail rows), `1,200` clean days are split chronologically into `960` training days (`67.40%` Bullish) and `240` out-of-sample test days (`2025-09-11` to `2026-08-25`, `80.83%` Bullish). Mean and standard deviation are fit strictly on the training set.
-4. **Pure-NumPy Training:** `LogisticRegression` optimizes weights via batch gradient descent (`learning_rate=0.05`, `n_epochs=3000`) minimizing weighted Binary Cross-Entropy loss. When `class_weight='balanced'`, samples are weighted by `_w1 = 0.5 / p1` and `_w0 = 0.5 / p0` so bearish mistakes are not ignored in an upward-trending dataset.
-5. **Smoothing & Decision Threshold:** `predict()` applies a 3-day causal rolling average (`smooth_window=3`) over predicted probabilities to reduce single-day noise before applying the probability cutoff.
+### Chronological Split Modes (Zero Leakage)
 
-#### Decision Thresholds & Leakage Note
-Because `class_weight='balanced'` penalizes bearish errors more heavily on a 67.4% bullish training set, predicted probabilities shift downward relative to an unweighted model. In the notebook experiments, `predict()` uses `threshold=0.22` (for 4F LR, LSTM, 1D-CNN, Transformer) and `threshold=0.30` (for 14F LR, MLP, GRU), whereas `MLHybridStrategy` thresholds raw probability inputs at `0.50` by default. Note that in the 80/20 Chapter 3 split there is no separate validation split; in practice, any threshold away from `0.50` should be chosen strictly on a validation split (not tuned on `X_test`) to avoid threshold-selection leakage.
+| Method | Layout | Usage |
+| :--- | :--- | :--- |
+| `train_test_split_scale(0.8)` | `80%` Train / `20%` Test (`960 / 240` on `SPY`) | NumPy `LogisticRegression` notebooks & standard UI backtests. |
+| `train_val_test_split_scale(0.65, 0.15)` | `65%` Train / `15%` Val / `20%` Test (`780 / 180 / 240`) | PyTorch models with validation early stopping (HPO OFF). |
+| `train_val_tune_test_split_scale(0.55, 0.12, 0.13, purge_gap=5)` | `55%` Train / `12%` Early-Stop Val / `13%` Tune / `5d` Purge / `20%` Sealed Test | PyTorch HPO (`enable_hpo=True`): trials train on `Train`, early-stop on `Val`, rank on `Tune`, and evaluate once on `Test`. |
+| `generate_walk_forward_splits(n_folds=4, mode='expanding', purge_gap=5)` | `3–5` sequential folds (`expanding` or `rolling`) with embargo gap before each OOS test slice | Walk-Forward Cross-Validation (`enable_cv=True`), fitting fresh Z-score scalers inside every fold. |
 
-### Baseline Results (`LogisticRegression` 4F, `240` Test Days)
-- **Weighted BCE Loss:** `0.6773` → `0.3363`
-- **Accuracy:** **83.75%** vs. **80.83%** Always-Bullish baseline
-- **Precision / Recall / F1:** **86.05%** / **95.36%** / **0.9046**
-- **Confusion Matrix:** `TN = 16`, `FP = 30`, `FN = 9`, `TP = 185`
-- **Learned Weights:** `sma50_ratio` (`+2.28`), `rsi_14` (`+0.58`), `ret_5d` (`+0.05`), `vol_20d` (`-0.04`)
-- **Backtest Integration (`MLHybridStrategy`):** **16.96%** return, **1.54** Sharpe, **4.47%** max drawdown (vs. unconstrained `MACrossover`: `13.72%` return, `1.27` Sharpe, `5.05%` max drawdown).
+Sequential architectures (`lstm`, `gru`, `cnn1d`, `transformer`) consume 3D strided windows generated by `Pipeline.create_sequences(..., seq_len=L, prev_features_2d=...)`, prepending `L - 1` scaled context rows from the preceding chronological split so validation, tune, and test lengths align 1-to-1 with backtester price bars.
 
 ---
 
-## PyTorch Deep Learning Benchmark
+## Hyperparameter Tuning & Decision Thresholds
 
-In Chapter 6 of [`TradingNotebook.ipynb`](../Trading%20Strategies%20Backtesting%20System/TradingNotebook.ipynb), `Pipeline(..., feature_set='extended')` computes `14` stationary features (OHLCV candle/volume ratios, 1/5/10-day returns, 10/20-day volatility & vol ratio, 20/50-day SMA ratios, RSI-14, and normalized MACD) on a chronological **65% Train / 15% Validation / 20% Test** split (`780 / 180 / 240` days, keeping the exact same `240` test days). Sequence models use 20-day lookback windows (`create_sequences` with `L-1` prior context rows).
+### Separated-Set PyTorch HPO (`hpo.py`)
+When **Tune PyTorch hyperparameters** is enabled in the UI or via `config["params"]["enable_hpo"] = True`:
+1. `sample_trials()` builds deterministic configurations across `hidden_dim` (`[16, 32, 64]`), `learning_rate` (`[0.0005, 0.001, 0.003]`), `dropout` (`[0.1, 0.2, 0.35]`), `num_layers` (`[1, 2]` or `[1]` for `cnn1d`), `filters` (`[16, 32, 64]` for `cnn1d`), and `seq_len` (`[10, 20, 30]` for sequential models). Trial `1` is always the baseline configuration.
+2. Each trial trains cleanly on `Train`, early-stops on `Val`, and scores on the separated `Tune` split by `roc_auc`, `f1_score`, or `log_loss`.
+3. Only the winning checkpoint evaluates once on the purged `Test` window and feeds [`Backtest`](../Trading%20Strategies%20Backtesting%20System/README.md).
 
-- **Models:** `MLP` (tabular non-linear baseline), `LSTM` and `GRU` (sequential 20-day memory), `1D-CNN` (local multi-day patterns), and `Transformer` (self-attention over the 20-day window).
-- **Training:** `DeepRegimeClassifier` uses balanced `BCEWithLogitsLoss(pos_weight=N_0/N_1)` and early stopping on validation loss.
+### Decision Thresholds & Leakage Note
+Because `class_weight='balanced'` penalizes Bearish errors roughly twice as heavily on a `67.40%` Bullish `SPY` training slice, predicted probabilities shift downward relative to unweighted logistic regression. Notebook benchmarks evaluate `predict()` at `threshold=0.22` (`4F` LR, `LSTM`, `1D-CNN`, `Transformer`) and `0.30` (`14F` LR, `MLP`, `GRU`), whereas `MLHybridStrategy` defaults to `0.50` when fed raw probabilities. In production or multi-period evaluations, calibrate any threshold away from `0.50` strictly on the validation or tuning split rather than `Test`.
 
-### Comparison on the 240-Day Out-of-Sample Window (`SPY`, `80.83%` Bullish Baseline)
+---
 
-| Model | Accuracy | Precision | Recall | F1 | ROC-AUC | Hybrid Return | Hybrid Sharpe | Hybrid Max DD | Total Trades* |
+## Out-of-Sample Benchmark (`240` `SPY` Test Days: `2025-09-11` → `2026-08-25`)
+
+Always-Bullish baseline accuracy: **`80.83%`**. Results match [`TradingNotebook.ipynb`](../Trading%20Strategies%20Backtesting%20System/TradingNotebook.ipynb) (Chapters 3, 4, and 6).
+
+| Model | Accuracy | Precision | Recall | F1 | ROC-AUC | Hybrid Return | Hybrid Sharpe | Hybrid Max DD | Total Trades\* |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `LogisticRegression` (4F, NumPy) | 83.75% | 86.05% | 95.36% | 0.905 | 0.856 | 16.96% | 1.54 | 4.47% | 3 |
-| `LogisticRegression` (14F, NumPy) | **85.42%** | 87.68% | 95.36% | **0.914** | 0.876 | 16.96% | 1.54 | 4.47% | 3 |
-| MLP (PyTorch) | 83.33% | **91.85%** | 87.11% | 0.894 | 0.861 | 7.85% | 0.84 | 7.44% | 8 |
-| LSTM (PyTorch) | 84.17% | 86.45% | 95.36% | 0.907 | **0.885** | 18.39% | 1.62 | 4.75% | 4 |
-| GRU (PyTorch) | 83.75% | 91.01% | 88.66% | 0.898 | 0.870 | 19.74% | 1.84 | 4.49% | 7 |
-| 1D-CNN (PyTorch) | 82.08% | 82.97% | **97.94%** | 0.898 | 0.736 | **22.18%** | **1.87** | 5.05% | 2 |
-| Transformer (PyTorch) | 82.50% | 86.54% | 92.78% | 0.896 | 0.852 | 16.23% | 1.48 | 5.97% | 5 |
+| `LogisticRegression` (`4F`, NumPy) | 83.75% | 86.05% | 95.36% | 0.905 | 0.856 | 16.96% | 1.54 | **4.47%** | 3 |
+| `LogisticRegression` (`14F`, NumPy) | **85.42%** | 87.68% | 95.36% | **0.914** | 0.876 | 16.96% | 1.54 | **4.47%** | 3 |
+| `MLP` (PyTorch) | 83.33% | **91.85%** | 87.11% | 0.894 | 0.861 | 7.85% | 0.84 | 7.44% | 8 |
+| `LSTM` (PyTorch) | 84.17% | 86.45% | 95.36% | 0.907 | **0.885** | 18.39% | 1.62 | 4.75% | 4 |
+| `GRU` (PyTorch) | 83.75% | 91.01% | 88.66% | 0.898 | 0.870 | 19.74% | 1.84 | 4.49% | 7 |
+| `1D-CNN` (PyTorch) | 82.08% | 82.97% | **97.94%** | 0.898 | 0.736 | **22.18%** | **1.87** | 5.05% | 2 |
+| `Transformer` (PyTorch) | 82.50% | 86.54% | 92.78% | 0.896 | 0.852 | 16.23% | 1.48 | 5.97% | 5 |
 
-*\*Includes open mark-to-market positions recorded at the end of the simulation window. Because this is one 240-day test window on a single asset with small trade counts, treat the deep learning comparison as exploratory rather than statistically conclusive.*
+<sub>\*Includes open mark-to-market positions at window close. Because this evaluates one 240-day period on a single asset with small trade counts, treat the deep learning comparison as exploratory.</sub>
 
 ---
 
-## Usage & Credits
+## Credits
 
-The complete runnable walkthrough is [`../Trading Strategies Backtesting System/TradingNotebook.ipynb`](../Trading%20Strategies%20Backtesting%20System/TradingNotebook.ipynb) (Chapters 3–5 for the NumPy Logistic Regression baseline and hybrid integration; Chapter 6 for the PyTorch benchmark suite).
-
-- **Credits:** Built with NumPy, Pandas, Matplotlib, and PyTorch. RSI follows Wilder (1978) adapted with a 14-day SMA; MACD follows Appel (`12/26/9` EMA); sinusoidal positional encoding in `torch_models.py` follows Vaswani et al. (2017).
+Built with NumPy, Pandas, Matplotlib, and PyTorch. RSI follows Wilder (1978, 14-day SMA variant); MACD follows Appel (`12/26/9` EMA); `SinusoidalPositionalEncoding` follows Vaswani et al. (2017).

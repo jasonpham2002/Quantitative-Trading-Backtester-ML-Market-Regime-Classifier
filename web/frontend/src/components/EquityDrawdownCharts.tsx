@@ -134,7 +134,7 @@ export function EquityDrawdownCharts({
       },
       rightPriceScale: {
         borderColor: colors.border,
-        scaleMargins: { top: 0.12, bottom: 0.16 },
+        scaleMargins: { top: 0.16, bottom: 0.16 },
       },
       timeScale: {
         borderColor: colors.border,
@@ -143,7 +143,7 @@ export function EquityDrawdownCharts({
       crosshair: {
         mode: CrosshairMode.Normal,
         vertLine: { color: colors.crosshair, width: 1, style: LineStyle.Dashed },
-        horzLine: { color: colors.crosshair, width: 1, style: LineStyle.Dashed },
+        horzLine: { color: colors.crosshair, width: 1, style: LineStyle.Dashed, labelVisible: false },
       },
     });
 
@@ -163,7 +163,7 @@ export function EquityDrawdownCharts({
       },
       rightPriceScale: {
         borderColor: colors.border,
-        scaleMargins: { top: 0.1, bottom: 0.14 },
+        scaleMargins: { top: 0.14, bottom: 0.14 },
       },
       timeScale: {
         borderColor: colors.border,
@@ -172,7 +172,7 @@ export function EquityDrawdownCharts({
       crosshair: {
         mode: CrosshairMode.Normal,
         vertLine: { color: colors.crosshair, width: 1, style: LineStyle.Dashed },
-        horzLine: { color: colors.crosshair, width: 1, style: LineStyle.Dashed },
+        horzLine: { color: colors.crosshair, width: 1, style: LineStyle.Dashed, labelVisible: false },
       },
     });
 

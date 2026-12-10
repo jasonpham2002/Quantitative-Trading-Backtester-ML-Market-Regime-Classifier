@@ -198,11 +198,11 @@ class Backtest:
         return pd.DataFrame(self.trades_list, columns=columns)
 
     def get_equity_dataframe(self):
-        """Returns daily equity, benchmark buy-and-hold equity, drawdowns, prices, and signals."""
+        """Returns daily equity, benchmark equity, drawdowns, OHLCV prices, and signals."""
         if not isinstance(self.tot_net_worth, pd.Series) or self.tot_net_worth.empty:
             return pd.DataFrame(columns=[
                 "equity", "benchmark_equity", "drawdown", "benchmark_drawdown",
-                "close", "signal", "position"
+                "open", "high", "low", "close", "volume", "signal", "position"
             ])
 
         equity = self.tot_net_worth.astype(float)
@@ -211,6 +211,15 @@ class Backtest:
         drawdown = drawdown.fillna(0.0)
 
         close = self.data["Close"].reindex(equity.index).astype(float)
+        open_p = self.data["Open"].reindex(equity.index).astype(float) if "Open" in self.data else close.copy()
+        high_p = self.data["High"].reindex(equity.index).astype(float) if "High" in self.data else close.copy()
+        low_p = self.data["Low"].reindex(equity.index).astype(float) if "Low" in self.data else close.copy()
+        volume = self.data["Volume"].reindex(equity.index).fillna(0.0).astype(float) if "Volume" in self.data else pd.Series(0.0, index=equity.index)
+
+        # Clamp OHLC bounds so candlesticks never invert on synthetic/partial datasets
+        high_p = np.maximum(high_p, np.maximum(open_p, close))
+        low_p = np.minimum(low_p, np.minimum(open_p, close))
+
         if len(close) > 0 and close.iloc[0] > 0:
             benchmark_equity = float(self.starting_cash) * (close / float(close.iloc[0]))
         else:
@@ -228,7 +237,11 @@ class Backtest:
             "benchmark_equity": benchmark_equity,
             "drawdown": drawdown,
             "benchmark_drawdown": benchmark_drawdown,
+            "open": open_p,
+            "high": high_p,
+            "low": low_p,
             "close": close,
+            "volume": volume,
             "signal": signal,
             "position": position,
         }, index=equity.index)
