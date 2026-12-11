@@ -12,6 +12,7 @@ import { runWalkForwardStream } from "../api/client";
 import type {
   BacktestConfig,
   DatasetInfo,
+  ParamValue,
   ProgressState,
   ThemeMode,
   WalkForwardFold,
@@ -28,7 +29,7 @@ interface WalkForwardViewProps {
   onLaunchFold: (
     datasetId: string,
     strategy: BacktestConfig["strategy"],
-    params: Record<string, number | string | boolean>,
+    params: Record<string, ParamValue>,
     startDate: string,
     endDate: string,
     startingCapital: number,
@@ -37,7 +38,7 @@ interface WalkForwardViewProps {
   ) => void;
 }
 
-function fmtParamsCompact(p: Record<string, number | string | boolean | null>): string {
+function fmtParamsCompact(p: Record<string, ParamValue | null>): string {
   return Object.entries(p)
     .filter(([, v]) => v !== null && v !== undefined)
     .map(([k, v]) => {
@@ -50,9 +51,14 @@ function fmtParamsCompact(p: Record<string, number | string | boolean | null>): 
         .replace("base_strategy", "Base")
         .replace("model_type", "M")
         .replace("threshold", "Thr")
+        .replace("entry_threshold", "En")
+        .replace("exit_threshold", "Ex")
         .replace("smooth_window", "Sm")
         .replace("hidden_dim", "H")
-        .replace("seq_len", "Seq");
+        .replace("seq_len", "Seq")
+        .replace("max_depth", "D")
+        .replace("tree_lr", "LR")
+        .replace("trees", "T");
       return `${shortK}:${v}`;
     })
     .join(" ");
@@ -81,8 +87,11 @@ export function WalkForwardView({
   const [optimizeMetric, setOptimizeMetric] = useState<"sharpe_ratio" | "total_return">("sharpe_ratio");
 
   const [mlBase, setMlBase] = useState<"MACrossover" | "RSIMeanReversion">("MACrossover");
-  const [mlModel, setMlModel] = useState<string>("logistic_regression");
+  const [mlModel, setMlModel] = useState<string>("xgboost");
   const [mlThreshold, setMlThreshold] = useState<number>(0.22);
+  const [mlEntryThreshold, setMlEntryThreshold] = useState<number>(0.45);
+  const [mlExitThreshold, setMlExitThreshold] = useState<number>(0.35);
+  const [mlMembers, setMlMembers] = useState<string[]>(["xgboost", "lightgbm", "logistic_regression"]);
   const [mlHpo, setMlHpo] = useState(false);
 
   const [isRunning, setIsRunning] = useState(false);
@@ -97,17 +106,19 @@ export function WalkForwardView({
     setError(null);
     setProgress({ stage: "queued", percent: 4, message: "Submitting Walk-Forward Analysis..." });
     try {
-      const params: Record<string, number | string | boolean> =
-        strategy === "MLHybridStrategy"
-          ? {
-              base_strategy: mlBase,
-              model_type: mlModel,
-              feature_set: mlModel === "logistic_regression" ? "basic" : "extended",
-              threshold: mlThreshold,
-              smooth_window: 3,
-              enable_hpo: mlHpo,
-            }
-          : {};
+      const isMl = strategy === "MLHybridStrategy" || strategy === "PureMLStrategy";
+      const params: Record<string, ParamValue> = isMl
+        ? {
+            ...(strategy === "MLHybridStrategy"
+              ? { base_strategy: mlBase, threshold: mlThreshold }
+              : { entry_threshold: mlEntryThreshold, exit_threshold: mlExitThreshold }),
+            model_type: mlModel,
+            feature_set: mlModel === "logistic_regression" ? "basic" : "extended",
+            smooth_window: 3,
+            enable_hpo: mlHpo,
+            ...(mlModel === "voting_ensemble" ? { ensemble_members: mlMembers } : {}),
+          }
+        : {};
 
       const payload = await runWalkForwardStream(
         {
@@ -219,7 +230,7 @@ export function WalkForwardView({
   const handleOpenFold = (f: WalkForwardFold) => {
     if (!wfaResult) return;
     const strat = wfaResult.metadata.strategy as BacktestConfig["strategy"];
-    const merged: Record<string, number | string | boolean> = {};
+    const merged: Record<string, ParamValue> = {};
     for (const [k, v] of Object.entries(f.best_params)) {
       if (v !== null && v !== undefined) merged[k] = v;
     }
@@ -279,6 +290,7 @@ export function WalkForwardView({
               <option value="MACrossover">Dual MA Crossover</option>
               <option value="RSIMeanReversion">RSI Mean Reversion</option>
               <option value="MLHybridStrategy">ML Regime Hybrid</option>
+              <option value="PureMLStrategy">Pure ML Regime</option>
             </select>
           </div>
 
@@ -347,35 +359,84 @@ export function WalkForwardView({
             </div>
           </div>
 
-          {strategy === "MLHybridStrategy" && (
+          {(strategy === "MLHybridStrategy" || strategy === "PureMLStrategy") && (
             <div className="field-group" style={{ marginTop: 6 }}>
               <div className="field">
                 <label className="field__label" htmlFor="wfa-ml-model">Regime model</label>
                 <select id="wfa-ml-model" className="select" value={mlModel} onChange={(e) => setMlModel(e.target.value)}>
                   <option value="logistic_regression">Logistic Regression (NumPy)</option>
+                  <option value="xgboost">XGBoost (GBDT)</option>
+                  <option value="lightgbm">LightGBM (GBDT)</option>
+                  <option value="random_forest">Random Forest (Ensemble)</option>
+                  <option value="voting_ensemble">Soft-Voting Meta-Ensemble</option>
                   <option value="mlp">MLP (PyTorch)</option>
                   <option value="lstm">LSTM (PyTorch)</option>
                   <option value="gru">GRU (PyTorch)</option>
                   <option value="cnn1d">1D-CNN (PyTorch)</option>
+                  <option value="transformer">Transformer (PyTorch)</option>
                 </select>
               </div>
-              <div className="field-row">
+              {mlModel === "voting_ensemble" && (
                 <div className="field">
-                  <label className="field__label" htmlFor="wfa-ml-base">Base</label>
-                  <select id="wfa-ml-base" className="select" value={mlBase} onChange={(e) => setMlBase(e.target.value as "MACrossover" | "RSIMeanReversion")}>
-                    <option value="MACrossover">Dual MA</option>
-                    <option value="RSIMeanReversion">RSI</option>
-                  </select>
+                  <span className="field__label">Ensemble members (min 2)</span>
+                  <div className="multiselect-grid">
+                    {[
+                      ["xgboost", "XGBoost"],
+                      ["lightgbm", "LightGBM"],
+                      ["random_forest", "Random Forest"],
+                      ["logistic_regression", "LogReg"],
+                      ["mlp", "MLP"],
+                      ["lstm", "LSTM"],
+                    ].map(([val, lbl]) => {
+                      const checked = mlMembers.includes(val);
+                      return (
+                        <label key={val} className={`multiselect-chip ${checked ? "multiselect-chip--active" : ""}`}>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setMlMembers((prev) =>
+                                prev.includes(val) ? prev.filter((v) => v !== val) : [...prev, val]
+                              )
+                            }
+                          />
+                          <span>{lbl}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
                 </div>
-                <div className="field">
-                  <label className="field__label" htmlFor="wfa-ml-thr">Threshold</label>
-                  <input id="wfa-ml-thr" className="input" type="number" min={0.05} max={0.95} step={0.01} value={mlThreshold} onChange={(e) => setMlThreshold(Number(e.target.value) || 0.22)} />
+              )}
+              {strategy === "MLHybridStrategy" ? (
+                <div className="field-row">
+                  <div className="field">
+                    <label className="field__label" htmlFor="wfa-ml-base">Base</label>
+                    <select id="wfa-ml-base" className="select" value={mlBase} onChange={(e) => setMlBase(e.target.value as "MACrossover" | "RSIMeanReversion")}>
+                      <option value="MACrossover">Dual MA</option>
+                      <option value="RSIMeanReversion">RSI</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label className="field__label" htmlFor="wfa-ml-thr">Threshold</label>
+                    <input id="wfa-ml-thr" className="input" type="number" min={0.05} max={0.95} step={0.01} value={mlThreshold} onChange={(e) => setMlThreshold(Number(e.target.value) || 0.22)} />
+                  </div>
                 </div>
-              </div>
-              {mlModel !== "logistic_regression" && (
+              ) : (
+                <div className="field-row">
+                  <div className="field">
+                    <label className="field__label" htmlFor="wfa-ml-entry">Entry &gt;=</label>
+                    <input id="wfa-ml-entry" className="input" type="number" min={0.05} max={0.95} step={0.01} value={mlEntryThreshold} onChange={(e) => setMlEntryThreshold(Number(e.target.value) || 0.45)} />
+                  </div>
+                  <div className="field">
+                    <label className="field__label" htmlFor="wfa-ml-exit">Exit &lt;=</label>
+                    <input id="wfa-ml-exit" className="input" type="number" min={0.05} max={0.95} step={0.01} value={mlExitThreshold} onChange={(e) => setMlExitThreshold(Number(e.target.value) || 0.35)} />
+                  </div>
+                </div>
+              )}
+              {mlModel !== "logistic_regression" && mlModel !== "voting_ensemble" && (
                 <label className="toggle-field" style={{ marginTop: 4 }}>
                   <input type="checkbox" checked={mlHpo} onChange={(e) => setMlHpo(e.target.checked)} />
-                  <span className="field__label">Per-fold PyTorch HPO</span>
+                  <span className="field__label">Per-fold HPO</span>
                 </label>
               )}
             </div>

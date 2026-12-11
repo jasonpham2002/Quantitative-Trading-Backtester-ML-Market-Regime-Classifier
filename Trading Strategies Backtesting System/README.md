@@ -9,11 +9,11 @@ This directory houses the object-oriented market data loader, technical and hybr
 | File | Primary Symbols | Responsibility |
 | :--- | :--- | :--- |
 | [`pipeline.py`](pipeline.py) | `DataPipeline` | Fetches split/dividend-adjusted daily OHLCV bars from `yfinance` (`auto_adjust=True`) or parses local CSVs (including two-row Yahoo MultiIndex headers like `SPY_5_years`), flattens MultiIndex columns via `df.xs()`, forward-fills missing bars, and normalizes naive `DatetimeIndex` timestamps. |
-| [`strategy.py`](strategy.py) | `Strategy`, `MACrossover`, `RSIMeanReversion`, `MLHybridStrategy` | Defines the template lifecycle (`generate_signal()`, `execute_trade()`, `calculate_return()`), dual SMA crossover rules, manual NumPy RSI mean reversion (`oversold`/`overbought` hysteresis), and two-key ML regime gating. |
+| [`strategy.py`](strategy.py) | `Strategy`, `MACrossover`, `RSIMeanReversion`, `MLHybridStrategy`, `PureMLStrategy` | Defines the template lifecycle (`generate_signal()`, `execute_trade()`, `calculate_return()`), dual SMA crossover rules, manual NumPy RSI mean reversion (`oversold`/`overbought` hysteresis), two-key ML regime gating (`MLHybridStrategy`), and standalone probability hysteresis trading (`PureMLStrategy`). |
 | [`backtester.py`](backtester.py) | `Backtest` | Simulates daily discrete whole-share execution with optional proportional commissions (`commission`) and slippage (`slippage`), tracks daily mark-to-market equity (`tot_net_worth`), builds structured trade/OHLCV DataFrames (`get_trades_dataframe()`, `get_equity_dataframe()`), calculates risk-adjusted metrics (`cal_metrics()`), and plots Matplotlib curves. |
-| [`engine.py`](engine.py) | `BacktestResult`, `JobCancelledError`, `run_backtest`, `load_dataset`, `list_datasets`, `get_strategy_schemas` | Decoupled facade turning a plain `config` dictionary into a JSON-safe `BacktestResult`, handling local dataset discovery, on-demand `yfinance` caching into `data/`, schema generation, Walk-Forward CV orchestration, separated-set PyTorch HPO integration, cooperative cancellation, and V3 regime/ML payloads. |
-| [`sweep.py`](sweep.py) | `get_sweep_schemas`, `run_parameter_sweep` | Runs cancellable 2D parameter grid searches (up to `144` cells), marks invalid combinations (e.g., `short_window >= long_window` or `oversold >= overbought`), trains ML models once prior to sweeping post-model/SMA thresholds, and ranks Top-5 combinations alongside 3×3 neighborhood plateau `robustness_sharpe`. |
-| [`walk_forward.py`](walk_forward.py) | `run_walk_forward_analysis` | Runs rolling or expanding In-Sample optimization / per-fold ML retraining across `3–8` chronological folds with configurable purge gaps, zero-lookahead warmup slicing, stitched OOS equity curves, and Walk-Forward Efficiency (`WFE`). |
+| [`engine.py`](engine.py) | `BacktestResult`, `JobCancelledError`, `run_backtest`, `load_dataset`, `list_datasets`, `get_strategy_schemas` | Decoupled facade turning a plain `config` dictionary into a JSON-safe `BacktestResult`, handling local dataset discovery, on-demand `yfinance` caching into `data/`, schema generation across all 4 strategies & 10 classifiers (`LogReg`, `XGBoost`, `LightGBM`, `Random Forest`, `Soft-Voting`, 5 PyTorch nets), Walk-Forward CV, PyTorch/Tree HPO, cooperative cancellation, and V3 regime/ML payloads. |
+| [`sweep.py`](sweep.py) | `get_sweep_schemas`, `run_parameter_sweep` | Runs cancellable 2D parameter grid searches (up to `144` cells), marks invalid combinations (e.g., `short_window >= long_window`, `oversold >= overbought`, or `exit_threshold > entry_threshold`), trains any ML/ensemble classifier once prior to sweeping post-model/SMA thresholds, and ranks Top-5 combinations alongside 3×3 neighborhood plateau `robustness_sharpe`. |
+| [`walk_forward.py`](walk_forward.py) | `run_walk_forward_analysis` | Runs rolling or expanding In-Sample optimization / per-fold ML retraining (`MLHybridStrategy` and `PureMLStrategy` across all 10 models, with optional per-fold PyTorch/Tree HPO) across `3–8` chronological folds with purge gaps, zero-lookahead warmup slicing, stitched OOS equity curves, and Walk-Forward Efficiency (`WFE`). |
 | [`stress.py`](stress.py) | `run_monte_carlo`, `run_friction_stress` | Runs vectorized Monte Carlo tail-risk simulations (`trade_bootstrap`, `trade_permutation`, `daily_block_bootstrap`) reporting `VaR`/`CVaR 95%` and DD histograms, plus zero-retrain cached-signal friction sweeps (`0–max_bps` breakeven markers + 5×5 Commission × Slippage matrix). |
 | [`regimes.py`](regimes.py) | `compute_regime_breakdown` | Classifies historical bars by trend/volatility regime using Wilder `ADX(14)` + `SMA_50` + 20-day realized volatility (with Kaufman ER fallback on Close-only series), producing timeline ribbons and 4-quadrant performance breakdowns. |
 | [`portfolio.py`](portfolio.py) | `run_portfolio_simulation` | Combines `2–6` saved backtest sleeves with `Equal`, `Inverse-Vol`, or `Custom` weights, `None`/`Daily`/`Monthly`/`Quarterly` rebalancing, `Overlap`/`Union` alignment, Diversification Ratio, correlation matrices, and marginal risk contributions. |
@@ -36,6 +36,7 @@ Every strategy implements the `Strategy` contract (`generate_signal()` → `exec
 - **`MLHybridStrategy(asset_data, base_strategy, ml_predictions)`:** Combines a technical base strategy with aligned ML regime predictions:
   - With `MACrossover`, enters/holds long (`1`) iff `(MACrossover == 1 OR Close > SMA_short) AND (ml_predictions == 1)`.
   - Safeguards automatically threshold continuous probabilities in `(0, 1)` at `0.5` (`UserWarning`) and right-align shorter prediction arrays with leading cash days (`0`).
+- **`PureMLStrategy(asset_data, ml_probabilities, entry_threshold=0.45, exit_threshold=0.35, smooth_window=3)`:** Trades Long (`1`) / Cash (`0`) directly from causally smoothed `P(Bull)` using a hysteresis band (entering at `>= entry_threshold`, exiting at `<= exit_threshold`, holding inside; collapsing cleanly to a single threshold when equal) and validating `0 < exit_threshold <= entry_threshold < 1`.
 
 ### 3. Simulation & Friction Accounting (`backtester.py`)
 - Executes whole-share fills (`int(cash // effective_unit_cost)`) on `position == +1` and full liquidations on `position == -1`, applying directional slippage (`close * (1 ± slippage)`) and notional fees (`notional * commission`) when non-zero while preserving exact arithmetic parity at `0.0`.
@@ -71,7 +72,22 @@ result = run_backtest({
 print(result.metrics["total_return"], result.metrics["sharpe_ratio"])
 print(result.trades.head())
 
-# 2. 2D parameter grid sweep
+# 2. Pure ML Strategy with XGBoost & separated-set Tree HPO
+pure_res = run_backtest({
+    "dataset_id": "SPY",
+    "strategy": "PureMLStrategy",
+    "params": {
+        "model_type": "xgboost",
+        "feature_set": "extended",
+        "entry_threshold": 0.45,
+        "exit_threshold": 0.35,
+        "smooth_window": 3,
+        "enable_hpo": True,
+        "hpo_budget": "quick",
+    },
+})
+
+# 3. 2D parameter grid sweep
 grid = run_parameter_sweep({
     "dataset_id": "SPY",
     "strategy": "MACrossover",

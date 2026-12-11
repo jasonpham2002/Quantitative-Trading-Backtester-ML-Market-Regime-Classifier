@@ -3,6 +3,7 @@ import { ChevronDown, ChevronRight, Loader2, Play, X } from "lucide-react";
 import type {
   BacktestConfig,
   DatasetInfo,
+  ParamValue,
   ProgressState,
   StrategyParamSchema,
   StrategySchema,
@@ -24,7 +25,20 @@ interface ConfigSidebarProps {
 }
 
 const TICKER_PATTERN = /^[A-Z0-9.\-^=]{1,20}$/;
-const HPO_TUNED_FIELDS = new Set(["hidden_dim", "torch_lr", "seq_len"]);
+const HPO_TUNED_FIELDS = new Set([
+  "hidden_dim",
+  "torch_lr",
+  "seq_len",
+  "tree_n_estimators",
+  "tree_max_depth",
+  "tree_lr",
+  "tree_subsample",
+  "tree_colsample",
+  "lgb_num_leaves",
+  "rf_min_samples_leaf",
+]);
+const VAL_SPLIT_MODELS = new Set(["mlp", "lstm", "gru", "cnn1d", "transformer", "xgboost", "lightgbm", "voting_ensemble"]);
+const HPO_CAPABLE_MODELS = new Set(["mlp", "lstm", "gru", "cnn1d", "transformer", "xgboost", "lightgbm", "random_forest"]);
 
 function addYearsIso(endIso: string, years: number): string {
   const dt = new Date(`${endIso}T00:00:00Z`);
@@ -129,6 +143,19 @@ export function ConfigSidebar({
         return `Oversold threshold (${os}) must be lower than Overbought (${ob}).`;
       }
     }
+    if (config.strategy === "PureMLStrategy") {
+      const entryT = Number(config.params.entry_threshold ?? 0.45);
+      const exitT = Number(config.params.exit_threshold ?? 0.35);
+      if (!(exitT > 0 && exitT <= entryT && entryT < 1)) {
+        return `Entry P(Bull) (${entryT.toFixed(2)}) must be >= Exit P(Bull) (${exitT.toFixed(2)}) within (0, 1).`;
+      }
+    }
+    if ((config.strategy === "MLHybridStrategy" || config.strategy === "PureMLStrategy") && String(config.params.model_type ?? "") === "voting_ensemble") {
+      const members = config.params.ensemble_members;
+      if (!Array.isArray(members) || members.length < 2) {
+        return "Soft-Voting Meta-Ensemble requires at least 2 member models.";
+      }
+    }
     return null;
   }, [config]);
 
@@ -159,19 +186,26 @@ export function ConfigSidebar({
     onChangeConfig((prev) => ({ ...prev, start_date: start, end_date: end }));
   };
 
-  const handleParamChange = (name: string, next: number | string | boolean) => {
+  const handleParamChange = (name: string, next: ParamValue) => {
     onChangeConfig((prev) => {
       const updated = { ...prev.params, [name]: next };
       if (name === "model_type") {
-        if (next === "logistic_regression") {
+        const m = String(next);
+        if (m === "logistic_regression" || m === "random_forest") {
           updated.train_ratio = 0.8;
-          updated.enable_hpo = false;
+          if (m === "logistic_regression") updated.enable_hpo = false;
         } else {
           updated.train_ratio = 0.65;
           updated.val_ratio = 0.15;
           if (!updated.feature_set || updated.feature_set === "basic") {
             updated.feature_set = "extended";
           }
+        }
+        if (m === "random_forest" && (!updated.feature_set || updated.feature_set === "basic")) {
+          updated.feature_set = "extended";
+        }
+        if (!HPO_CAPABLE_MODELS.has(m)) {
+          updated.enable_hpo = false;
         }
       }
       return { ...prev, params: updated };
@@ -207,16 +241,12 @@ export function ConfigSidebar({
     }
   };
 
-  const modelType = String(config.params.model_type ?? "logistic_regression");
-  const isTorch = config.strategy === "MLHybridStrategy" && modelType !== "logistic_regression";
-  const hpoEnabled = isTorch && Boolean(config.params.enable_hpo);
-  const trainPct = hpoEnabled ? 55 : Math.round(Number(config.params.train_ratio ?? 0.8) * 100);
-  const valPct =
-    modelType === "logistic_regression"
-      ? 0
-      : hpoEnabled
-      ? 12
-      : Math.round(Number(config.params.val_ratio ?? 0.15) * 100);
+  const isMlStrategy = config.strategy === "MLHybridStrategy" || config.strategy === "PureMLStrategy";
+  const modelType = String(config.params.model_type ?? (config.strategy === "PureMLStrategy" ? "xgboost" : "logistic_regression"));
+  const usesValSplit = isMlStrategy && VAL_SPLIT_MODELS.has(modelType);
+  const hpoEnabled = isMlStrategy && HPO_CAPABLE_MODELS.has(modelType) && Boolean(config.params.enable_hpo);
+  const trainPct = hpoEnabled ? 55 : Math.round(Number(config.params.train_ratio ?? (usesValSplit ? 0.65 : 0.8)) * 100);
+  const valPct = usesValSplit ? (hpoEnabled ? 12 : Math.round(Number(config.params.val_ratio ?? 0.15) * 100)) : 0;
   const tunePct = hpoEnabled ? 13 : 0;
   const testPct = Math.max(0, 100 - trainPct - valPct - tunePct);
 

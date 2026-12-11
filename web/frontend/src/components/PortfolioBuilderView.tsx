@@ -101,6 +101,8 @@ export function PortfolioBuilderView({
           ? { short_window: 20, long_window: 50 }
           : quickStrategy === "RSIMeanReversion"
           ? { time_window: 14, oversold: 30, overbought: 70 }
+          : quickStrategy === "PureMLStrategy"
+          ? { model_type: "xgboost", feature_set: "extended", entry_threshold: 0.45, exit_threshold: 0.35, smooth_window: 3 }
           : { base_strategy: "MACrossover", model_type: "logistic_regression" };
 
       await runBacktestStream(
@@ -275,6 +277,7 @@ export function PortfolioBuilderView({
                   <option value="MACrossover">Dual MA</option>
                   <option value="RSIMeanReversion">RSI</option>
                   <option value="MLHybridStrategy">ML Hybrid</option>
+                  <option value="PureMLStrategy">Pure ML (XGBoost)</option>
                 </select>
               </div>
             </div>

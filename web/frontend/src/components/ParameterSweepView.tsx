@@ -4,6 +4,7 @@ import { runSweepStream } from "../api/client";
 import type {
   BacktestConfig,
   DatasetInfo,
+  ParamValue,
   ProgressState,
   SweepCell,
   SweepResultPayload,
@@ -17,7 +18,7 @@ interface ParameterSweepViewProps {
   onLaunchCell: (
     datasetId: string,
     strategy: BacktestConfig["strategy"],
-    params: Record<string, number | string | boolean>,
+    params: Record<string, ParamValue>,
     startDate: string | null,
     endDate: string | null,
     startingCapital: number,
@@ -82,7 +83,12 @@ export function ParameterSweepView({
   const [startingCapital, setStartingCapital] = useState(baseConfig.starting_capital);
   const [commissionPct, setCommissionPct] = useState(baseConfig.commission_pct);
   const [slippageBps, setSlippageBps] = useState(baseConfig.slippage_bps);
-  const [mlModelType, setMlModelType] = useState("logistic_regression");
+  const [mlModelType, setMlModelType] = useState("xgboost");
+  const [ensembleMembers, setEnsembleMembers] = useState<string[]>([
+    "xgboost",
+    "lightgbm",
+    "logistic_regression",
+  ]);
 
   const activeSchema = useMemo(
     () => sweepSchemas.find((s) => s.strategy === strategy) ?? sweepSchemas[0] ?? null,
@@ -161,20 +167,20 @@ export function ParameterSweepView({
     setErrorMsg(null);
     setProgress({ stage: "starting", percent: 4, message: "Submitting parameter sweep..." });
 
-    const fixedParams: Record<string, number | string | boolean> =
-      strategy === "MLHybridStrategy"
-        ? {
-            base_strategy: "MACrossover",
-            short_window: 20,
-            long_window: 50,
-            model_type: mlModelType,
-            feature_set: mlModelType === "logistic_regression" ? "basic" : "extended",
-            threshold: 0.22,
-            smooth_window: 3,
-          }
-        : strategy === "RSIMeanReversion"
-        ? { time_window: 14, oversold: 30, overbought: 70 }
-        : { short_window: 20, long_window: 50 };
+    const isMlSweep = strategy === "MLHybridStrategy" || strategy === "PureMLStrategy";
+    const fixedParams: Record<string, ParamValue> = isMlSweep
+      ? {
+          ...(strategy === "MLHybridStrategy"
+            ? { base_strategy: "MACrossover", short_window: 20, long_window: 50, threshold: 0.22 }
+            : { entry_threshold: 0.45, exit_threshold: 0.35 }),
+          model_type: mlModelType,
+          feature_set: mlModelType === "logistic_regression" ? "basic" : "extended",
+          smooth_window: 3,
+          ...(mlModelType === "voting_ensemble" ? { ensemble_members: ensembleMembers } : {}),
+        }
+      : strategy === "RSIMeanReversion"
+      ? { time_window: 14, oversold: 30, overbought: 70 }
+      : { short_window: 20, long_window: 50 };
 
     try {
       const payload = await runSweepStream(
@@ -302,26 +308,64 @@ export function ParameterSweepView({
                 <option value="MACrossover">Dual MA Crossover</option>
                 <option value="RSIMeanReversion">RSI Mean Reversion</option>
                 <option value="MLHybridStrategy">ML Regime Hybrid (train once)</option>
+                <option value="PureMLStrategy">Pure ML Regime (train once)</option>
               </select>
             </div>
 
-            {strategy === "MLHybridStrategy" && (
-              <div className="field">
-                <label className="field__label" htmlFor="sweep-ml-model">
-                  ML regime classifier
-                </label>
-                <select
-                  id="sweep-ml-model"
-                  className="select"
-                  value={mlModelType}
-                  onChange={(e) => setMlModelType(e.target.value)}
-                >
-                  <option value="logistic_regression">Logistic Regression (NumPy)</option>
-                  <option value="mlp">MLP (PyTorch)</option>
-                  <option value="lstm">LSTM (PyTorch)</option>
-                  <option value="gru">GRU (PyTorch)</option>
-                </select>
-              </div>
+            {(strategy === "MLHybridStrategy" || strategy === "PureMLStrategy") && (
+              <>
+                <div className="field">
+                  <label className="field__label" htmlFor="sweep-ml-model">
+                    ML regime classifier
+                  </label>
+                  <select
+                    id="sweep-ml-model"
+                    className="select"
+                    value={mlModelType}
+                    onChange={(e) => setMlModelType(e.target.value)}
+                  >
+                    <option value="logistic_regression">Logistic Regression (NumPy)</option>
+                    <option value="xgboost">XGBoost (GBDT)</option>
+                    <option value="lightgbm">LightGBM (GBDT)</option>
+                    <option value="random_forest">Random Forest (Ensemble)</option>
+                    <option value="voting_ensemble">Soft-Voting Meta-Ensemble</option>
+                    <option value="mlp">MLP (PyTorch)</option>
+                    <option value="lstm">LSTM (PyTorch)</option>
+                    <option value="gru">GRU (PyTorch)</option>
+                  </select>
+                </div>
+                {mlModelType === "voting_ensemble" && (
+                  <div className="field">
+                    <span className="field__label">Ensemble members (min 2)</span>
+                    <div className="multiselect-grid">
+                      {[
+                        ["xgboost", "XGBoost"],
+                        ["lightgbm", "LightGBM"],
+                        ["random_forest", "Random Forest"],
+                        ["logistic_regression", "LogReg"],
+                        ["mlp", "MLP"],
+                        ["lstm", "LSTM"],
+                      ].map(([val, lbl]) => {
+                        const checked = ensembleMembers.includes(val);
+                        return (
+                          <label key={val} className={`multiselect-chip ${checked ? "multiselect-chip--active" : ""}`}>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                setEnsembleMembers((prev) =>
+                                  prev.includes(val) ? prev.filter((v) => v !== val) : [...prev, val]
+                                )
+                              }
+                            />
+                            <span>{lbl}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </>
             )}
 
             <div className="field-row-2">

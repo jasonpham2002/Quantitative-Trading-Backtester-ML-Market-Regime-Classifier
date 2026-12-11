@@ -28,10 +28,12 @@ def _build_job_label(kind: str, config: dict[str, Any]) -> str:
         return str(config["label"])
     ticker = str(config.get("dataset_id", "SPY")).upper()
     strat = str(config.get("strategy", ""))
+    params = config.get("params") or {}
+    model_tag = f" ({params['model_type']})" if strat in {"MLHybridStrategy", "PureMLStrategy"} and params.get("model_type") else ""
     if kind == "backtest":
-        return f"{ticker} · {strat or 'Backtest'}"
+        return f"{ticker} · {strat or 'Backtest'}{model_tag}"
     if kind == "sweep":
-        return f"{ticker} · Sweep ({strat})"
+        return f"{ticker} · Sweep ({strat}{model_tag})"
     if kind == "wfa":
         folds = config.get("n_folds", 5)
         return f"{ticker} · WFA ({folds} folds)"

@@ -19,11 +19,14 @@ export interface StrategyParamOption {
   label: string;
 }
 
+export type StrategyId = "MACrossover" | "RSIMeanReversion" | "MLHybridStrategy" | "PureMLStrategy";
+export type ParamValue = number | string | boolean | string[];
+
 export interface StrategyParamSchema {
   name: string;
   label: string;
-  type: "integer" | "number" | "select" | "boolean";
-  default: number | string | boolean;
+  type: "integer" | "number" | "select" | "multiselect" | "boolean";
+  default: ParamValue;
   min?: number;
   max?: number;
   step?: number;
@@ -33,7 +36,7 @@ export interface StrategyParamSchema {
 }
 
 export interface StrategySchema {
-  id: "MACrossover" | "RSIMeanReversion" | "MLHybridStrategy";
+  id: StrategyId;
   name: string;
   category: string;
   description: string;
@@ -42,13 +45,13 @@ export interface StrategySchema {
 
 export interface BacktestConfig {
   dataset_id: string;
-  strategy: "MACrossover" | "RSIMeanReversion" | "MLHybridStrategy";
+  strategy: StrategyId;
   start_date: string | null;
   end_date: string | null;
   starting_capital: number;
   commission_pct: number;
   slippage_bps: number;
-  params: Record<string, number | string | boolean>;
+  params: Record<string, ParamValue>;
   save_to_history?: boolean;
   run_label?: string | null;
 }
@@ -129,19 +132,27 @@ export interface BacktestMetadata {
   starting_capital: number;
   commission_pct: number;
   slippage_bps: number;
-  params: Record<string, number | string | boolean | null>;
+  params: Record<string, ParamValue | null>;
   runtime_ms: number;
 }
 
 export interface HpoTrialRow {
   trial_id: number;
   is_best: boolean;
-  hidden_dim: number;
+  hpo_family?: "pytorch" | "tree";
+  hidden_dim?: number;
   learning_rate: number;
-  dropout: number;
-  num_layers: number;
-  filters: number | null;
-  seq_len: number | null;
+  dropout?: number;
+  num_layers?: number;
+  filters?: number | null;
+  seq_len?: number | null;
+  n_estimators?: number;
+  max_depth?: number;
+  subsample?: number;
+  colsample_bytree?: number;
+  num_leaves?: number | null;
+  min_samples_leaf?: number | null;
+  best_iteration?: number | null;
   tune_roc_auc: number;
   tune_f1: number;
   tune_accuracy: number;
@@ -153,6 +164,7 @@ export interface HpoTrialRow {
 
 export interface HpoDiagnostics {
   enabled: boolean;
+  hpo_family?: "pytorch" | "tree";
   budget: string;
   n_trials: number;
   metric: string;
@@ -160,6 +172,29 @@ export interface HpoDiagnostics {
   best_score: number;
   best_params: Record<string, number | null>;
   trials: HpoTrialRow[];
+}
+
+export interface NativeImportanceRow {
+  feature: string;
+  importance: number;
+}
+
+export interface EnsembleMemberRow {
+  model_type: string;
+  label: string;
+  weight: number;
+  val_auc: number;
+  test_auc: number;
+  test_accuracy: number;
+  test_f1: number;
+}
+
+export interface EnsembleSummary {
+  weighting: "equal" | "val_auc";
+  agreement_rate: number;
+  pairwise_prob_corr: number;
+  ensemble_test_auc: number;
+  members: EnsembleMemberRow[];
 }
 
 export interface CvFoldRow {
@@ -313,6 +348,8 @@ export interface MlDiagnostics {
     feature: string;
     weight: number;
   }> | null;
+  native_importance?: NativeImportanceRow[] | null;
+  ensemble_summary?: EnsembleSummary | null;
   feature_correlation?: FeatureCorrelationData | null;
   quant_metrics?: QuantMlMetrics | null;
   permutation_importance?: PermutationImportanceRow[] | null;
@@ -353,7 +390,7 @@ export interface SweepAxisOption {
 }
 
 export interface SweepSchema {
-  strategy: "MACrossover" | "RSIMeanReversion" | "MLHybridStrategy";
+  strategy: StrategyId;
   default_x: string;
   default_y: string;
   axes: SweepAxisOption[];
@@ -361,13 +398,13 @@ export interface SweepSchema {
 
 export interface SweepRequest {
   dataset_id: string;
-  strategy: "MACrossover" | "RSIMeanReversion" | "MLHybridStrategy";
+  strategy: StrategyId;
   start_date: string | null;
   end_date: string | null;
   starting_capital: number;
   commission_pct: number;
   slippage_bps: number;
-  params: Record<string, number | string | boolean>;
+  params: Record<string, ParamValue>;
   x_axis: {
     name: string;
     label: string;
@@ -413,7 +450,7 @@ export interface SweepResultPayload {
     total_cells: number;
     valid_cells: number;
     runtime_ms: number;
-    base_params: Record<string, number | string | boolean>;
+    base_params: Record<string, ParamValue>;
   };
   x_axis: { name: string; label: string; values: number[] };
   y_axis: { name: string; label: string; values: number[] };
@@ -472,7 +509,7 @@ export interface CompareRunsResponse {
 
 export interface WalkForwardRequest {
   dataset_id: string;
-  strategy: "MACrossover" | "RSIMeanReversion" | "MLHybridStrategy";
+  strategy: StrategyId;
   start_date: string | null;
   end_date: string | null;
   starting_capital: number;
@@ -483,7 +520,7 @@ export interface WalkForwardRequest {
   train_ratio: number;
   purge_gap: number;
   optimize_metric: "sharpe_ratio" | "total_return";
-  params: Record<string, number | string | boolean>;
+  params: Record<string, ParamValue>;
 }
 
 export interface WalkForwardFold {
@@ -494,7 +531,7 @@ export interface WalkForwardFold {
   oos_end: string;
   is_days: number;
   oos_days: number;
-  best_params: Record<string, number | string | boolean | null>;
+  best_params: Record<string, ParamValue | null>;
   is_return: number;
   is_sharpe: number;
   oos_return: number;

@@ -29,9 +29,13 @@ interface MlDiagnosticsPanelProps {
 function LossConvergenceChart({
   lossHistory,
   theme,
+  stepLabel = "Epoch",
+  tickPrefix = "E",
 }: {
   lossHistory: MlDiagnostics["loss_history"];
   theme: ThemeMode;
+  stepLabel?: string;
+  tickPrefix?: string;
 }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
@@ -108,7 +112,7 @@ function LossConvergenceChart({
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
       <div className="mono" style={{ fontSize: 12.5, color: "var(--muted)", display: "flex", gap: 14, flexWrap: "wrap" }}>
-        <span>Epoch {activePt.epoch}</span>
+        <span>{stepLabel} {activePt.epoch}</span>
         <span style={{ color: "var(--action)" }}>Train {activePt.train_loss.toFixed(4)}</span>
         {activePt.val_loss !== null && (
           <span style={{ color: "var(--warn)" }}>Val {activePt.val_loss.toFixed(4)}</span>
@@ -166,7 +170,7 @@ function LossConvergenceChart({
             fontSize={11}
             fontFamily="JetBrains Mono, monospace"
           >
-            E{tk.ep}
+            {tickPrefix}{tk.ep}
           </text>
         ))}
 
@@ -240,12 +244,16 @@ export function MlDiagnosticsPanel({ diagnostics, theme }: MlDiagnosticsPanelPro
     classification,
     confusion_matrix: cm,
     feature_weights,
+    native_importance: nativeImp,
+    ensemble_summary: ensembleSummary,
     feature_correlation: featCorr,
     quant_metrics: qm,
     permutation_importance: permImp,
     hpo,
     cross_validation: cv,
   } = diagnostics;
+  const isBoosting = diagnostics.model_type === "xgboost" || diagnostics.model_type === "lightgbm";
+  const isTreeHpo = hpo?.hpo_family === "tree";
   const tuneDays = split.tune_days ?? 0;
   const totalDays = Math.max(1, split.train_days + split.val_days + tuneDays + split.test_days);
   const trainWidth = (split.train_days / totalDays) * 100;
@@ -399,16 +407,67 @@ export function MlDiagnosticsPanel({ diagnostics, theme }: MlDiagnosticsPanelPro
               )}
             </div>
           </div>
-          <LossConvergenceChart lossHistory={diagnostics.loss_history} theme={theme} />
+          <LossConvergenceChart
+            lossHistory={diagnostics.loss_history}
+            theme={theme}
+            stepLabel={isBoosting ? "Round" : "Epoch"}
+            tickPrefix={isBoosting ? "R" : "E"}
+          />
         </div>
       </div>
 
-      {/* PyTorch Hyperparameter Tuning Leaderboard (Separated Set) */}
+      {/* Soft-Voting Meta-Ensemble Breakdown */}
+      {ensembleSummary && (
+        <div className="panel">
+          <div className="panel__header">
+            <div className="panel__title-group">
+              <h3 className="panel__title">Soft-Voting Meta-Ensemble member breakdown</h3>
+              <span className="badge badge--pos">
+                {ensembleSummary.weighting === "val_auc" ? "Val-AUC weighted" : "Equal weighted"}
+              </span>
+            </div>
+            <div className="legend-row mono" style={{ fontSize: 12 }}>
+              <span>Agreement: <strong>{(ensembleSummary.agreement_rate * 100).toFixed(1)}%</strong></span>
+              <span>Pairwise corr: <strong>{ensembleSummary.pairwise_prob_corr.toFixed(2)}</strong></span>
+            </div>
+          </div>
+          <div className="table-wrap">
+            <table className="trade-table trade-table--compact">
+              <thead>
+                <tr>
+                  <th>Member</th>
+                  <th className="num">Weight</th>
+                  <th className="num">Val AUC</th>
+                  <th className="num">Test AUC</th>
+                  <th className="num">Test Acc</th>
+                  <th className="num">Test F1</th>
+                </tr>
+              </thead>
+              <tbody>
+                {ensembleSummary.members.map((mem) => (
+                  <tr key={mem.model_type}>
+                    <td>{mem.label}</td>
+                    <td className="num mono">{(mem.weight * 100).toFixed(1)}%</td>
+                    <td className="num mono">{mem.val_auc.toFixed(3)}</td>
+                    <td className="num mono">{mem.test_auc.toFixed(3)}</td>
+                    <td className="num mono">{(mem.test_accuracy * 100).toFixed(1)}%</td>
+                    <td className="num mono">{mem.test_f1.toFixed(3)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Hyperparameter Tuning Leaderboard (Separated Set) */}
       {hpo && hpo.enabled && (
         <div className="panel">
           <div className="panel__header">
             <div className="panel__title-group">
-              <h3 className="panel__title">PyTorch hyperparameter tuning (separated Tune set)</h3>
+              <h3 className="panel__title">
+                {isTreeHpo ? "Tree ensemble" : "PyTorch"} hyperparameter tuning (separated Tune set)
+              </h3>
               <span className="badge badge--pos">
                 Best Trial #{hpo.best_trial_id} · {hpo.metric} {hpo.best_score.toFixed(4)}
               </span>
@@ -420,19 +479,35 @@ export function MlDiagnosticsPanel({ diagnostics, theme }: MlDiagnosticsPanelPro
           <div className="table-wrap">
             <table className="trade-table trade-table--compact">
               <thead>
-                <tr>
-                  <th className="num">Trial</th>
-                  <th className="num">Hid</th>
-                  <th className="num">LR</th>
-                  <th className="num">Drop</th>
-                  <th className="num">Lyr</th>
-                  <th className="num">Seq</th>
-                  <th className="num">AUC</th>
-                  <th className="num">F1</th>
-                  <th className="num">Loss</th>
-                  <th className="num">Ep</th>
-                  <th className="num">Time</th>
-                </tr>
+                {isTreeHpo ? (
+                  <tr>
+                    <th className="num">Trial</th>
+                    <th className="num">Trees</th>
+                    <th className="num">Depth</th>
+                    <th className="num">LR</th>
+                    <th className="num">Sub</th>
+                    <th className="num">Col</th>
+                    <th className="num">Leaves/Leaf</th>
+                    <th className="num">AUC</th>
+                    <th className="num">F1</th>
+                    <th className="num">Loss</th>
+                    <th className="num">Time</th>
+                  </tr>
+                ) : (
+                  <tr>
+                    <th className="num">Trial</th>
+                    <th className="num">Hid</th>
+                    <th className="num">LR</th>
+                    <th className="num">Drop</th>
+                    <th className="num">Lyr</th>
+                    <th className="num">Seq</th>
+                    <th className="num">AUC</th>
+                    <th className="num">F1</th>
+                    <th className="num">Loss</th>
+                    <th className="num">Ep</th>
+                    <th className="num">Time</th>
+                  </tr>
+                )}
               </thead>
               <tbody>
                 {hpo.trials.map((tr) => (
@@ -444,15 +519,28 @@ export function MlDiagnosticsPanel({ diagnostics, theme }: MlDiagnosticsPanelPro
                         `#${tr.trial_id}`
                       )}
                     </td>
-                    <td className="num">{tr.hidden_dim}</td>
-                    <td className="num">{tr.learning_rate}</td>
-                    <td className="num">{tr.dropout}</td>
-                    <td className="num">{tr.num_layers}</td>
-                    <td className="num">{tr.seq_len ?? "—"}</td>
+                    {isTreeHpo ? (
+                      <>
+                        <td className="num">{tr.best_iteration ?? tr.n_estimators ?? "—"}</td>
+                        <td className="num">{tr.max_depth ?? "—"}</td>
+                        <td className="num">{tr.learning_rate}</td>
+                        <td className="num">{tr.subsample ?? "—"}</td>
+                        <td className="num">{tr.colsample_bytree ?? "—"}</td>
+                        <td className="num">{tr.num_leaves ?? tr.min_samples_leaf ?? "—"}</td>
+                      </>
+                    ) : (
+                      <>
+                        <td className="num">{tr.hidden_dim ?? "—"}</td>
+                        <td className="num">{tr.learning_rate}</td>
+                        <td className="num">{tr.dropout ?? "—"}</td>
+                        <td className="num">{tr.num_layers ?? "—"}</td>
+                        <td className="num">{tr.seq_len ?? "—"}</td>
+                      </>
+                    )}
                     <td className="num">{tr.tune_roc_auc.toFixed(3)}</td>
                     <td className="num">{tr.tune_f1.toFixed(3)}</td>
                     <td className="num">{tr.tune_log_loss.toFixed(4)}</td>
-                    <td className="num">{tr.epochs_run}</td>
+                    {!isTreeHpo && <td className="num">{tr.epochs_run}</td>}
                     <td className="num">{tr.duration_ms.toFixed(0)} ms</td>
                   </tr>
                 ))}
@@ -847,7 +935,44 @@ export function MlDiagnosticsPanel({ diagnostics, theme }: MlDiagnosticsPanelPro
         </div>
       )}
 
-      {/* PyTorch Permutation Feature Importance */}
+      {/* Native Tree Feature Importance */}
+      {nativeImp && nativeImp.length > 0 && (
+        <div className="panel" style={{ padding: 14 }}>
+          <div className="panel__header" style={{ marginBottom: 10 }}>
+            <h3 className="panel__title">Native feature importance ({diagnostics.model_label})</h3>
+            <span className="badge badge--neutral">Gain / Split Share</span>
+          </div>
+          <div className="weights-list">
+            {(() => {
+              const maxImp = Math.max(0.0001, ...nativeImp.map((p) => p.importance));
+              return nativeImp.slice(0, 14).map((item) => {
+                const pct = (item.importance / maxImp) * 100;
+                return (
+                  <div key={item.feature} className="weight-row">
+                    <span className="mono" style={{ color: "var(--ink-secondary)" }}>
+                      {item.feature}
+                    </span>
+                    <div className="weight-bar-track">
+                      <div
+                        className="weight-bar-fill"
+                        style={{
+                          width: `${Math.max(2, pct)}%`,
+                          background: "var(--pos)",
+                        }}
+                      />
+                    </div>
+                    <span className="mono" style={{ textAlign: "right", color: "var(--pos)" }}>
+                      {(item.importance * 100).toFixed(1)}%
+                    </span>
+                  </div>
+                );
+              });
+            })()}
+          </div>
+        </div>
+      )}
+
+      {/* Out-of-Sample Permutation Feature Importance */}
       {permImp && permImp.length > 0 && (
         <div className="panel" style={{ padding: 14 }}>
           <div className="panel__header" style={{ marginBottom: 10 }}>

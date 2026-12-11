@@ -192,7 +192,7 @@ class TestFastApiEndpoints(unittest.TestCase):
         r_st = self.client.get("/api/strategies")
         self.assertEqual(r_st.status_code, 200)
         ids = [s["id"] for s in r_st.json()["strategies"]]
-        self.assertEqual(ids, ["MACrossover", "RSIMeanReversion", "MLHybridStrategy"])
+        self.assertEqual(ids, ["MACrossover", "RSIMeanReversion", "MLHybridStrategy", "PureMLStrategy"])
 
     def test_sync_backtest_and_validation_error(self):
         r_ok = self.client.post("/api/backtest", json={

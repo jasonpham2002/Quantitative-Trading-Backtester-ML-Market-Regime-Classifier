@@ -1,18 +1,19 @@
 # Quant Backtester & ML Market Regime Classifier
 
 <p align="center">
-  <strong>Object-Oriented Trading Simulation Engine · From-Scratch NumPy &amp; PyTorch Regime Classifiers · Interactive Full-Stack Quant Workbench</strong>
+  <strong>Object-Oriented Trading Simulation Engine · NumPy, Tree Ensembles (XGBoost / LightGBM / Random Forest), Soft-Voting &amp; PyTorch Classifiers · Interactive Full-Stack Quant Workbench</strong>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+">
+  <img src="https://img.shields.io/badge/XGBoost_%26_LightGBM-Ensembles-10B981?style=flat-square" alt="XGBoost & LightGBM">
   <img src="https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C?style=flat-square&logo=pytorch&logoColor=white" alt="PyTorch 2.2+">
   <img src="https://img.shields.io/badge/FastAPI-0.115%2B-009688?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI">
   <img src="https://img.shields.io/badge/React_19-TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="React + TypeScript">
   <img src="https://img.shields.io/badge/Lightweight_Charts-v5-131722?style=flat-square" alt="Lightweight Charts v5">
 </p>
 
-An end-to-end quantitative research and strategy evaluation platform that pairs a modular Python OOP backtesting engine with a stationary feature pipeline, a from-scratch pure-NumPy `LogisticRegression` classifier, five PyTorch deep learning architectures (`MLP`, `LSTM`, `GRU`, `1D-CNN`, `Transformer`), and a FastAPI + React/TypeScript web application (`v3`) featuring live SSE streams, persistent SQLite job queues with cooperative cancellation, candlestick trade markers, parameter sweep heatmaps, walk-forward analysis, Monte Carlo & friction stress-testing, market regime attribution, multi-strategy portfolio construction, and quant ML diagnostics.
+An end-to-end quantitative research and strategy evaluation platform that pairs a modular Python OOP backtesting engine (`MACrossover`, `RSIMeanReversion`, `MLHybridStrategy`, and standalone `PureMLStrategy`) with a stationary feature pipeline, `10` regime classifiers spanning pure-NumPy `LogisticRegression`, tree ensembles (`XGBoost`, `LightGBM`, `Random Forest`), a customizable mixed `Soft-Voting Meta-Ensemble`, and five PyTorch deep learning architectures (`MLP`, `LSTM`, `GRU`, `1D-CNN`, `Transformer`), backed by a FastAPI + React/TypeScript web application (`v3`) with live SSE streams, persistent SQLite job queues, walk-forward analysis, Monte Carlo & friction stress-testing, market regime attribution, portfolio construction, and quant ML diagnostics.
 
 ---
 
@@ -25,7 +26,8 @@ An end-to-end quantitative research and strategy evaluation platform that pairs 
 - **Full-Stack Quantitative Workbench (`web/`):**
   - **Clean Boundary:** The FastAPI backend passes a single JSON config dictionary into `run_backtest(config) -> BacktestResult` ([`engine.py`](Trading%20Strategies%20Backtesting%20System/engine.py)) and `run_parameter_sweep(config)` ([`sweep.py`](Trading%20Strategies%20Backtesting%20System/sweep.py)), keeping the OOP Python simulation engine completely decoupled from the UI.
   - **On-Demand Market Data Caching:** Reads local `.csv`/`.parquet` datasets under [`data/`](data/README.md) and [`SPY_5_years`](Trading%20Strategies%20Backtesting%20System/SPY_5_years), or fetches any valid Yahoo Finance symbol (and out-of-range dates) on demand via `DataPipeline`, caching clean CSVs locally for instant repeat runs.
-  - **Strict Validation & Quantitative Risk Analytics (`v3`):** Supports **Walk-Forward Analysis (WFA)** (rolling/expanding optimization folds with purge gap and Walk-Forward Efficiency), **Monte Carlo Tail-Risk Simulation** (`500–10,000` trade/block-bootstrap paths with `VaR 95%`, `CVaR 95%`, and DD distributions), **Friction Stress-Testing** (breakeven cost decay + Commission × Slippage matrix), **Market Regime Breakdown** (Wilder ADX(14) + realized volatility attribution), **Multi-Strategy Portfolio Builder** (Equal, Inverse-Vol, and Custom weighting with correlation & risk contribution), **Quant ML Diagnostics** (train-only Pearson correlation heatmap, Spearman Rank `IC`, `Q1→Q5` spread, Calibration `ECE`, `MCC`, and permutation importance), **Toggleable PyTorch HPO** (`55/12/13/5d/20`), and a persistent SQLite **Jobs Queue** with cooperative cancellation.
+  - **Standalone `PureMLStrategy` & Ensemble Classifiers:** Supports direct Long/Cash trading off smoothed `P(Bull)` hysteresis bands (`entry_threshold >= exit_threshold`) without a technical rule base (`PureMLStrategy`), alongside `XGBoost` (`scale_pos_weight` + Val early stopping), `LightGBM`, `Random Forest`, and customizable **Soft-Voting Meta-Ensembles** blending `2+` tabular or PyTorch members via Equal or zero-leakage Validation-AUC weights.
+  - **Strict Validation & Quantitative Risk Analytics (`v3`):** Supports **Walk-Forward Analysis (WFA)** (rolling/expanding optimization folds with purge gap and Walk-Forward Efficiency), **Monte Carlo Tail-Risk Simulation** (`500–10,000` trade/block-bootstrap paths with `VaR 95%`, `CVaR 95%`, and DD distributions), **Friction Stress-Testing** (breakeven cost decay + Commission × Slippage matrix), **Market Regime Breakdown** (Wilder ADX(14) + realized volatility attribution), **Multi-Strategy Portfolio Builder** (Equal, Inverse-Vol, and Custom weighting with correlation & risk contribution), **Quant ML Diagnostics** (train-only Pearson correlation heatmap, Spearman Rank `IC`, `Q1→Q5` spread, Calibration `ECE`, `MCC`, native gain share & permutation importance), **Toggleable PyTorch & Tree HPO** (`55/12/13/5d/20`), and a persistent SQLite **Jobs Queue** with cooperative cancellation.
 
 ---
 
@@ -130,6 +132,34 @@ An end-to-end quantitative research and strategy evaluation platform that pairs 
       <img src="docs/images/background-jobs-drawer.png" alt="Background Jobs Drawer">
     </td>
   </tr>
+  <tr>
+    <td width="50%">
+      <strong>Pure ML Regime (`PureMLStrategy`) &amp; Hysteresis Entry/Exit</strong><br>
+      <sub>Direct Long/Cash trading driven by smoothed <code>P(Bull)</code> crossing green <code>Entry</code> and red <code>Exit</code> hysteresis thresholds with XGBoost.</sub>
+      <br><br>
+      <img src="docs/images/pureml-xgb-signals.png" alt="PureMLStrategy XGBoost Entry and Exit Signals">
+    </td>
+    <td width="50%">
+      <strong>Separated-Set Tree HPO &amp; Boosting Convergence</strong><br>
+      <sub>4-way chronological split (<code>Train / Val / Tune / 5d Purge / Test</code>), Confusion Matrix, and XGBoost round-by-round logloss convergence.</sub>
+      <br><br>
+      <img src="docs/images/pureml-xgb-hpo.png" alt="Tree Ensemble HPO and Boosting Loss Convergence">
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>Soft-Voting Meta-Ensemble Breakdown</strong><br>
+      <sub>Mix 2+ tabular or PyTorch models with Validation-AUC or Equal weights, agreement rate, pairwise correlation, and per-member AUC/F1.</sub>
+      <br><br>
+      <img src="docs/images/voting-ensemble-breakdown.png" alt="Soft-Voting Meta-Ensemble Member Breakdown">
+    </td>
+    <td width="50%">
+      <strong>Pure ML 2D Hysteresis Threshold Sweep (`LightGBM`)</strong><br>
+      <sub>Sweeps <code>entry_threshold</code> &times; <code>exit_threshold</code> with invalid combinations (<code>exit &gt; entry</code>) masked automatically.</sub>
+      <br><br>
+      <img src="docs/images/pureml-sweep-hysteresis.png" alt="PureML LightGBM Hysteresis Sweep">
+    </td>
+  </tr>
 </table>
 
 <details>
@@ -150,14 +180,27 @@ flowchart LR
     DP --> ML_PIPE["Feature &amp; Split Pipeline<br/>4F Basic / 14F Extended<br/>80/20 · 65/15/20 · 4-Way HPO · WF-CV"]
 
     ML_PIPE --> NUMPY_ML["NumPy LogisticRegression<br/>From-scratch BCE + GD<br/>LogisticRegression.py"]
+    ML_PIPE --> TREE_ML["Tree Ensembles<br/>XGBoost · LightGBM · Random Forest<br/>ensemble_models.py + hpo.py"]
     ML_PIPE --> TORCH_ML["PyTorch DeepRegimeClassifier<br/>MLP, LSTM, GRU, 1D-CNN, Transformer<br/>torch_models.py + hpo.py"]
+
+    NUMPY_ML --> VOTE["Soft-Voting Meta-Ensemble<br/>Equal / Val-AUC Blend"]
+    TREE_ML --> VOTE
+    TORCH_ML --> VOTE
 
     ST --> HYB["MLHybridStrategy<br/>Two-Key Trend + Regime Gate"]
     NUMPY_ML --> HYB
+    TREE_ML --> HYB
     TORCH_ML --> HYB
+    VOTE --> HYB
+
+    NUMPY_ML --> PURE["PureMLStrategy<br/>Hysteresis Entry &gt;= Exit"]
+    TREE_ML --> PURE
+    TORCH_ML --> PURE
+    VOTE --> PURE
 
     ST --> BT["Backtest Simulation<br/>Whole Shares + Commission + Slippage<br/>backtester.py"]
     HYB --> BT
+    PURE --> BT
 
     BT --> ENG["Application Boundary<br/>engine.py &amp; sweep.py"]
     ENG --> V3["V3 Analytics &amp; Risk<br/>walk_forward.py · stress.py · regimes.py<br/>portfolio.py · ml_metrics.py"]
@@ -172,8 +215,8 @@ flowchart LR
 
 | Component | Documentation | Responsibility |
 | :--- | :--- | :--- |
-| **Backtesting, Stress & Portfolio Engine** | [`Trading Strategies Backtesting System/`](Trading%20Strategies%20Backtesting%20System/README.md) | `DataPipeline` (`yfinance`/CSV), OOP `Strategy` hierarchy, `Backtest` simulator (commission/slippage, OHLCV & trade DataFrames), `engine.py` (`run_backtest`, schemas, caching, `JobCancelledError`), `sweep.py` (2D grid search), `walk_forward.py` (rolling/expanding WFA), `stress.py` (Monte Carlo & friction sweeps), `regimes.py` (`ADX`/volatility regimes), `portfolio.py` (multi-strategy combination), and `ml_metrics.py` (quant ML diagnostics). |
-| **ML & PyTorch Regime Suite** | [`Market_Regime_Prediction/`](Market_Regime_Prediction/README.md) | `Pipeline` (stationary 4F/14F features, forward `Close[t+5] > SMA_50[t]` label, chronological splitters, zero-leakage Z-score scaling, `create_sequences`), pure-NumPy `LogisticRegression`, PyTorch `DeepRegimeClassifier` (`MLP`, `LSTM`, `GRU`, `1D-CNN`, `Transformer`), `hpo.py` (cancellable separated-set HPO), and Matplotlib diagnostics (`visualizations.py`). |
+| **Backtesting, Stress & Portfolio Engine** | [`Trading Strategies Backtesting System/`](Trading%20Strategies%20Backtesting%20System/README.md) | `DataPipeline` (`yfinance`/CSV), OOP `Strategy` hierarchy (`MACrossover`, `RSIMeanReversion`, `MLHybridStrategy`, `PureMLStrategy`), `Backtest` simulator (commission/slippage, OHLCV & trade DataFrames), `engine.py` (`run_backtest`, schemas, caching, `JobCancelledError`), `sweep.py` (2D grid search), `walk_forward.py` (rolling/expanding WFA), `stress.py` (Monte Carlo & friction sweeps), `regimes.py` (`ADX`/volatility regimes), `portfolio.py` (multi-strategy combination), and `ml_metrics.py` (quant ML diagnostics). |
+| **ML, Ensemble & PyTorch Suite** | [`Market_Regime_Prediction/`](Market_Regime_Prediction/README.md) | `Pipeline` (stationary 4F/14F features, forward `Close[t+5] > SMA_50[t]` label, chronological splitters, zero-leakage Z-score scaling, `create_sequences`), pure-NumPy `LogisticRegression`, `ensemble_models.py` (`TreeRegimeClassifier` for `XGBoost`/`LightGBM`/`Random Forest`, `SoftVotingRegimeEnsemble`), PyTorch `DeepRegimeClassifier` (`MLP`, `LSTM`, `GRU`, `1D-CNN`, `Transformer`), `hpo.py` (cancellable separated-set PyTorch & Tree HPO), and Matplotlib diagnostics (`visualizations.py`). |
 | **Full-Stack Web UI & API** | [`web/`](web/README.md) | FastAPI REST + global/per-job Server-Sent Events (SSE), WAL SQLite run & job persistence (`RunHistoryStore`), cooperative job cancellation (`BacktestJobManager`), schema-driven React 19 UI (`Backtest`, `Parameter sweep`, `Walk-forward`, `Portfolio`, `History`, and `Jobs` drawer) with Dark/Light modes. |
 | **Market Data, Run & Job Store** | [`data/`](data/README.md) | Auto-discovered local OHLCV `.csv`/`.parquet` cache, offline prefetch CLI ([`scripts/fetch_data.py`](scripts/fetch_data.py)), and local WAL SQLite history + background jobs database (`data/runs.db`, gitignored). |
 | **Deep Technical Reference** | [`PROJECT_OVERVIEW.md`](PROJECT_OVERVIEW.md) | Mathematical derivations, array-shape traces, technical Q&A, and full Python/PyTorch primer. |
@@ -278,7 +321,7 @@ All Python simulation, ML, sweep, HPO, history persistence, and FastAPI endpoint
 | Suite | Command | Verified Result |
 | :--- | :--- | :--- |
 | **E2E Multi-Tier Suite (Tiers 1–4)** | `.venv/bin/python tests/e2e/run_tests.py` | **89 / 89 passed** (`0` skipped, `0` failed, `0` errors) |
-| **Full Unit, Stress, Adversarial & API Suite** | `.venv/bin/python -m unittest discover -s tests -p "test_*.py"` | **220 / 220 passed** (includes `89` E2E tests plus [`test_web_engine_and_api.py`](tests/test_web_engine_and_api.py), [`test_v2_features.py`](tests/test_v2_features.py), and [`test_v3_features.py`](tests/test_v3_features.py)) |
+| **Full Unit, Stress, Adversarial & API Suite** | `.venv/bin/python -m unittest discover -s tests -p "test_*.py"` | **225 / 225 passed** (includes `89` E2E tests plus [`test_web_engine_and_api.py`](tests/test_web_engine_and_api.py), [`test_v2_features.py`](tests/test_v2_features.py), [`test_v3_features.py`](tests/test_v3_features.py), and [`test_ml_ensembles_and_pure_ml.py`](tests/test_ml_ensembles_and_pure_ml.py)) |
 | **Frontend Typecheck & Production Build** | `cd web/frontend && npm run build` | **Exit 0** (`tsc && vite build`) |
 
 ---
@@ -289,10 +332,10 @@ All Python simulation, ML, sweep, HPO, history persistence, and FastAPI endpoint
 Quantitative-Trading-Backtester-ML-Market-Regime-Classifier/
 ├── Trading Strategies Backtesting System/   # OOP engine, strategies, decoupled UI facade & V3 quant modules
 │   ├── pipeline.py                          # DataPipeline: yfinance / CSV ingestion & MultiIndex flattening
-│   ├── strategy.py                          # Strategy base class, MACrossover, RSIMeanReversion, MLHybridStrategy
+│   ├── strategy.py                          # Strategy base class, MACrossover, RSIMeanReversion, MLHybridStrategy, PureMLStrategy
 │   ├── backtester.py                        # Backtest simulator (commission/slippage, OHLCV & trade DataFrames)
-│   ├── engine.py                            # BacktestResult, on-demand ticker cache, WF-CV, HPO & cancellation
-│   ├── sweep.py                             # 2D parameter grid sweep engine & neighbor Sharpe robustness
+│   ├── engine.py                            # BacktestResult, on-demand ticker cache, unified 10-model ML/CV/HPO facade
+│   ├── sweep.py                             # 2D parameter grid sweep engine (including PureML hysteresis sweeps)
 │   ├── walk_forward.py                      # Rolling/expanding Walk-Forward Analysis (WFA) with purge gap
 │   ├── stress.py                            # Monte Carlo simulator & cached-signal friction stress testing
 │   ├── regimes.py                           # Wilder ADX(14) + volatility market regime attribution
@@ -301,11 +344,12 @@ Quantitative-Trading-Backtester-ML-Market-Regime-Classifier/
 │   ├── TradingNotebook.ipynb                # Executed 6-chapter Jupyter research notebook
 │   ├── SPY_5_years                          # Cached 5-year daily SPY CSV (1,254 trading days)
 │   └── README.md
-├── Market_Regime_Prediction/                # Feature pipeline, NumPy LogisticRegression, PyTorch & HPO
+├── Market_Regime_Prediction/                # Feature pipeline, NumPy LogisticRegression, Ensembles, PyTorch & HPO
 │   ├── preprocessing_pipeline.py            # Pipeline: 4F/14F features, forward label, 2/3/4-way & WF-CV splits
 │   ├── LogisticRegression.py                # Pure-NumPy LogisticRegression (balanced BCE loss & gradient descent)
+│   ├── ensemble_models.py                   # TreeRegimeClassifier (XGBoost, LightGBM, RF) & SoftVotingRegimeEnsemble
 │   ├── torch_models.py                      # MLP, LSTM, GRU, 1D-CNN, Transformer & DeepRegimeClassifier wrapper
-│   ├── hpo.py                               # Seeded PyTorch HPO sampler & evaluator on separated Tune split
+│   ├── hpo.py                               # Seeded PyTorch & Tree HPO sampler/evaluator on separated Tune split
 │   ├── visualizations.py                    # Matplotlib/NumPy EDA, diagnostics & portfolio plots
 │   └── README.md
 ├── web/                                     # FastAPI + React/TypeScript web application
@@ -315,7 +359,7 @@ Quantitative-Trading-Backtester-ML-Market-Regime-Classifier/
 ├── data/                                    # Local CSV/Parquet OHLCV cache & gitignored SQLite runs.db
 ├── scripts/fetch_data.py                    # Offline CLI dataset downloader/cleaner
 ├── docs/images/                             # Verified UI screenshots for documentation
-├── tests/                                   # 220 automated unit, E2E, stress, API, v2 & v3 tests
+├── tests/                                   # 225 automated unit, E2E, stress, API, v2, v3 & ensemble tests
 ├── requirements.txt                         # Core Python, ML, and PyTorch dependencies
 ├── requirements-web.txt                     # FastAPI, Uvicorn, Pydantic dependencies
 ├── PROJECT_OVERVIEW.md                      # In-depth technical reference & mathematical walkthrough
@@ -328,5 +372,5 @@ Quantitative-Trading-Backtester-ML-Market-Regime-Classifier/
 
 - **Market Data:** Daily OHLCV equities/ETF data retrieved from Yahoo Finance via [`yfinance`](https://github.com/ranaroussi/yfinance) (`auto_adjust=True`).
 - **Technical Indicators:** RSI based on J. Welles Wilder Jr., *New Concepts in Technical Trading Systems* (1978, adapted with 14-day simple moving averages in NumPy); Dual SMA Crossover (`20/50`) and MACD (`12/26/9` EMA, Gerald Appel).
-- **ML & Deep Learning:** Binary Logistic Regression gradient descent implemented from scratch in NumPy (`class_weight='balanced'` via `0.5 / p_c`); Transformer sinusoidal positional encoding follows Vaswani et al., *"Attention Is All You Need"* (2017).
+- **ML & Deep Learning:** Binary Logistic Regression gradient descent implemented from scratch in NumPy (`class_weight='balanced'` via `0.5 / p_c`); gradient-boosted trees and bagging ensembles via [XGBoost](https://xgboost.readthedocs.io/), [LightGBM](https://lightgbm.readthedocs.io/), and [scikit-learn](https://scikit-learn.org/); Transformer sinusoidal positional encoding follows Vaswani et al., *"Attention Is All You Need"* (2017).
 - **Stack:** [NumPy](https://numpy.org/), [Pandas](https://pandas.pydata.org/), [PyTorch](https://pytorch.org/), [Matplotlib](https://matplotlib.org/), [FastAPI](https://fastapi.tiangolo.com/), [React](https://react.dev/), [TypeScript](https://www.typescriptlang.org/), and [TradingView Lightweight Charts](https://www.tradingview.com/lightweight-charts/).

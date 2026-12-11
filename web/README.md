@@ -31,19 +31,19 @@ web/
         └── components/
             ├── TopBar.tsx                # Mode tabs, active run metadata pills, Jobs drawer trigger & Dark/Light toggle
             ├── JobsDrawer.tsx            # Global background job slide-over drawer with live SSE & cancel controls
-            ├── ConfigSidebar.tsx         # Ticker/watchlist/custom input, dates, friction & dynamic params
-            ├── DynamicParamField.tsx     # Schema-driven sliders, numeric inputs, selects & toggles
+            ├── ConfigSidebar.tsx         # Ticker/watchlist/custom input, dates, PureML/MLHybrid/Ensemble controls
+            ├── DynamicParamField.tsx     # Schema-driven sliders, numeric inputs, selects, toggles & multiselects
             ├── KpiStrip.tsx              # 6 headline performance cards + Buy & Hold context
             ├── EquityDrawdownCharts.tsx  # Synced Equity + Benchmark curve stacked above Drawdown (%)
             ├── LowerWorkbench.tsx        # Tabs: Trade log, Price & signals, Regime breakdown, Stress/MC, ML diagnostics
             ├── TradeLogTable.tsx         # Filterable/sortable round-trip + Open MTM table + CSV export
-            ├── PriceSignalChart.tsx      # Candlestick/Line + Volume + BUY/SELL + SMA/RSI/ML Prob overlays
+            ├── PriceSignalChart.tsx      # Candlestick/Line + Volume + BUY/SELL + SMA/RSI/Entry-Exit ML Prob overlays
             ├── RegimeBreakdownPanel.tsx  # Regime timeline ribbon, 4-quadrant matrix & Volatility/Trend tables
             ├── StressMonteCarloPanel.tsx # Monte Carlo equity fan / DD histogram & Friction breakeven / 5x5 matrix
-            ├── MlDiagnosticsPanel.tsx    # Split bar, CM, Loss, HPO, CV, Feature Correlation Heatmap & Quant ML metrics
-            ├── ParameterSweepView.tsx    # 2D Sweep heatmap UI, metric switcher & Top-5 plateau click-through
-            ├── WalkForwardView.tsx       # Rolling/expanding WFA config, stitched OOS equity, IS vs OOS Sharpe & folds
-            ├── PortfolioBuilderView.tsx  # 2–6 sleeve portfolio builder, correlation matrix & risk contribution
+            ├── MlDiagnosticsPanel.tsx    # Split bar, CM, Loss, HPO (PyTorch/Tree), Voting breakdown, Native/Perm Imp & Quant ML
+            ├── ParameterSweepView.tsx    # 2D Sweep heatmap UI across 4 strategies / 10 models & Top-5 click-through
+            ├── WalkForwardView.tsx       # Rolling/expanding WFA across technical, Hybrid ML & Pure ML strategies
+            ├── PortfolioBuilderView.tsx  # 2–6 sleeve portfolio builder (with PureML Quick-run), corr & risk contrib
             └── HistoryCompareView.tsx    # Saved runs sidebar, 2–4 run %/$ equity overlay & parameter diff
 ```
 
@@ -55,7 +55,7 @@ web/
 | :--- | :--- | :--- |
 | `GET /api/health` | `health()` | Returns service status and active Torch device (`cpu` or `mps`). |
 | `GET /api/datasets` | `api_datasets()` | Lists locally cached `.csv`/`.parquet` datasets first, then uncached `yfinance` watchlist symbols. |
-| `GET /api/strategies` | `api_strategies()` | Returns declarative parameter schemas (`MACrossover`, `RSIMeanReversion`, `MLHybridStrategy`) driving sidebar controls. |
+| `GET /api/strategies` | `api_strategies()` | Returns declarative parameter schemas (`MACrossover`, `RSIMeanReversion`, `MLHybridStrategy`, `PureMLStrategy`) and 10 ML classifier options driving sidebar controls. |
 | `POST /api/backtest` | `api_backtest()` | Synchronous single-run execution returning serialized `BacktestResult` (`422` on invalid symbol/params). |
 | `POST /api/runs` | `api_create_run()` | Queues an asynchronous backtest job (`BacktestJobManager`) and returns `{"run_id": ...}`. |
 | `GET /api/runs/{run_id}` | `api_get_run()` | Polls current status, latest progress event, or completed `BacktestResult`. |
@@ -114,11 +114,12 @@ cd web/frontend && npm run dev
 
 ## Tests
 
-Backend engine, API validation, SQLite history & job queue CRUD, parameter sweeps, Walk-Forward Analysis, Monte Carlo/friction stress, portfolio simulation, market regimes, quant ML metrics, and PyTorch HPO endpoints are tested in:
+Backend engine, API validation, SQLite history & job queue CRUD, parameter sweeps, Walk-Forward Analysis, Monte Carlo/friction stress, portfolio simulation, market regimes, quant ML metrics, ensemble classifiers, `PureMLStrategy`, and PyTorch/Tree HPO endpoints are tested in:
 - [`tests/test_web_engine_and_api.py`](../tests/test_web_engine_and_api.py)
 - [`tests/test_v2_features.py`](../tests/test_v2_features.py)
 - [`tests/test_v3_features.py`](../tests/test_v3_features.py)
+- [`tests/test_ml_ensembles_and_pure_ml.py`](../tests/test_ml_ensembles_and_pure_ml.py)
 
 ```bash
-.venv/bin/python -m unittest tests/test_web_engine_and_api.py tests/test_v2_features.py tests/test_v3_features.py -v
+.venv/bin/python -m unittest tests/test_web_engine_and_api.py tests/test_v2_features.py tests/test_v3_features.py tests/test_ml_ensembles_and_pure_ml.py -v
 ```

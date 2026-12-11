@@ -4,11 +4,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 import math
+import os
 import re
 import sys
 import threading
 import time
 import warnings
+
+# Prevent macOS Apple Silicon double-libomp abort when PyTorch + XGBoost/LightGBM share a process.
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 import numpy as np
 import pandas as pd
@@ -24,7 +29,7 @@ for _p in (str(THIS_DIR), str(ML_DIR)):
         sys.path.insert(0, _p)
 
 from pipeline import DataPipeline
-from strategy import MACrossover, RSIMeanReversion, MLHybridStrategy
+from strategy import MACrossover, RSIMeanReversion, MLHybridStrategy, PureMLStrategy
 from backtester import Backtest
 from regimes import compute_regime_breakdown
 from ml_metrics import (
@@ -34,8 +39,17 @@ from ml_metrics import (
 )
 from preprocessing_pipeline import Pipeline
 from LogisticRegression import LogisticRegression
+from ensemble_models import (
+    ALL_INDIVIDUAL_MODELS,
+    ENSEMBLE_MODELS,
+    MODEL_LABELS,
+    SoftVotingRegimeEnsemble,
+    TORCH_MODELS,
+    TREE_MODELS,
+    TreeRegimeClassifier,
+)
 from torch_models import DeepRegimeClassifier
-from hpo import SEQUENTIAL_MODELS, tune_pytorch_model
+from hpo import SEQUENTIAL_MODELS, tune_pytorch_model, tune_tree_model
 
 
 class JobCancelledError(RuntimeError):
@@ -466,305 +480,496 @@ def get_strategy_schemas() -> list[dict[str, Any]]:
                 },
             ],
         },
+
+
         {
             "id": "MLHybridStrategy",
             "name": "ML Regime Hybrid",
             "category": "Hybrid ML",
-            "description": "Gates technical entries with an out-of-sample ML regime classifier (NumPy Logistic Regression or PyTorch deep models).",
-            "params": [
-                {
-                    "name": "base_strategy",
-                    "label": "Technical base strategy",
-                    "type": "select",
-                    "default": "MACrossover",
-                    "options": [
-                        {"value": "MACrossover", "label": "Dual MA Crossover"},
-                        {"value": "RSIMeanReversion", "label": "RSI Mean Reversion"},
-                    ],
-                    "group": "Technical base",
-                },
-                {
-                    "name": "short_window",
-                    "label": "Short SMA window (days)",
-                    "type": "integer",
-                    "default": 20,
-                    "min": 2,
-                    "max": 150,
-                    "step": 1,
-                    "group": "Technical base",
-                    "visible_when": {"base_strategy": ["MACrossover"]},
-                },
-                {
-                    "name": "long_window",
-                    "label": "Long SMA window (days)",
-                    "type": "integer",
-                    "default": 50,
-                    "min": 5,
-                    "max": 300,
-                    "step": 1,
-                    "group": "Technical base",
-                    "visible_when": {"base_strategy": ["MACrossover"]},
-                },
-                {
-                    "name": "time_window",
-                    "label": "RSI lookback window (days)",
-                    "type": "integer",
-                    "default": 14,
-                    "min": 2,
-                    "max": 60,
-                    "step": 1,
-                    "group": "Technical base",
-                    "visible_when": {"base_strategy": ["RSIMeanReversion"]},
-                },
-                {
-                    "name": "oversold",
-                    "label": "Oversold entry threshold",
-                    "type": "number",
-                    "default": 30,
-                    "min": 5,
-                    "max": 49,
-                    "step": 1,
-                    "group": "Technical base",
-                    "visible_when": {"base_strategy": ["RSIMeanReversion"]},
-                },
-                {
-                    "name": "overbought",
-                    "label": "Overbought exit threshold",
-                    "type": "number",
-                    "default": 70,
-                    "min": 51,
-                    "max": 95,
-                    "step": 1,
-                    "group": "Technical base",
-                    "visible_when": {"base_strategy": ["RSIMeanReversion"]},
-                },
-                {
-                    "name": "model_type",
-                    "label": "Regime classifier model",
-                    "type": "select",
-                    "default": "logistic_regression",
-                    "options": [
-                        {"value": "logistic_regression", "label": "Logistic Regression (NumPy)"},
-                        {"value": "mlp", "label": "MLP (PyTorch)"},
-                        {"value": "lstm", "label": "LSTM (PyTorch)"},
-                        {"value": "gru", "label": "GRU (PyTorch)"},
-                        {"value": "cnn1d", "label": "1D-CNN (PyTorch)"},
-                        {"value": "transformer", "label": "Transformer (PyTorch)"},
-                    ],
-                    "group": "ML classifier",
-                },
-                {
-                    "name": "feature_set",
-                    "label": "Feature set",
-                    "type": "select",
-                    "default": "basic",
-                    "options": [
-                        {"value": "basic", "label": "Basic (4 features)"},
-                        {"value": "extended", "label": "Extended (14 stationary features)"},
-                    ],
-                    "group": "ML classifier",
-                },
-                {
-                    "name": "threshold",
-                    "label": "Bullish probability threshold",
-                    "type": "number",
-                    "default": 0.22,
-                    "min": 0.05,
-                    "max": 0.95,
-                    "step": 0.01,
-                    "group": "ML classifier",
-                },
-                {
-                    "name": "smooth_window",
-                    "label": "Probability smoothing (days)",
-                    "type": "integer",
-                    "default": 3,
-                    "min": 1,
-                    "max": 15,
-                    "step": 1,
-                    "group": "ML classifier",
-                },
-                {
-                    "name": "train_ratio",
-                    "label": "Train split ratio",
-                    "type": "number",
-                    "default": 0.80,
-                    "min": 0.40,
-                    "max": 0.85,
-                    "step": 0.05,
-                    "group": "ML classifier",
-                },
-                {
-                    "name": "val_ratio",
-                    "label": "Validation split ratio (PyTorch)",
-                    "type": "number",
-                    "default": 0.15,
-                    "min": 0.05,
-                    "max": 0.30,
-                    "step": 0.05,
-                    "group": "ML hyperparameters",
-                    "visible_when": {"model_type": ["mlp", "lstm", "gru", "cnn1d", "transformer"]},
-                },
-                {
-                    "name": "n_epochs",
-                    "label": "Training epochs",
-                    "type": "integer",
-                    "default": 3000,
-                    "min": 20,
-                    "max": 5000,
-                    "step": 50,
-                    "group": "ML hyperparameters",
-                    "visible_when": {"model_type": ["logistic_regression"]},
-                },
-                {
-                    "name": "torch_epochs",
-                    "label": "Max PyTorch epochs",
-                    "type": "integer",
-                    "default": 80,
-                    "min": 10,
-                    "max": 200,
-                    "step": 5,
-                    "group": "ML hyperparameters",
-                    "visible_when": {"model_type": ["mlp", "lstm", "gru", "cnn1d", "transformer"]},
-                },
-                {
-                    "name": "learning_rate",
-                    "label": "Learning rate",
-                    "type": "number",
-                    "default": 0.05,
-                    "min": 0.0001,
-                    "max": 0.5,
-                    "step": 0.005,
-                    "group": "ML hyperparameters",
-                    "visible_when": {"model_type": ["logistic_regression"]},
-                },
-                {
-                    "name": "torch_lr",
-                    "label": "PyTorch learning rate",
-                    "type": "number",
-                    "default": 0.001,
-                    "min": 0.0001,
-                    "max": 0.05,
-                    "step": 0.0002,
-                    "group": "ML hyperparameters",
-                    "visible_when": {"model_type": ["mlp", "lstm", "gru", "cnn1d", "transformer"]},
-                },
-                {
-                    "name": "hidden_dim",
-                    "label": "Hidden dimension",
-                    "type": "integer",
-                    "default": 32,
-                    "min": 8,
-                    "max": 128,
-                    "step": 8,
-                    "group": "ML hyperparameters",
-                    "visible_when": {"model_type": ["mlp", "lstm", "gru", "cnn1d", "transformer"]},
-                },
-                {
-                    "name": "seq_len",
-                    "label": "Sequence lookback (days)",
-                    "type": "integer",
-                    "default": 20,
-                    "min": 5,
-                    "max": 60,
-                    "step": 1,
-                    "group": "ML hyperparameters",
-                    "visible_when": {"model_type": ["lstm", "gru", "cnn1d", "transformer"]},
-                },
-                {
-                    "name": "patience",
-                    "label": "Early stopping patience",
-                    "type": "integer",
-                    "default": 15,
-                    "min": 3,
-                    "max": 50,
-                    "step": 1,
-                    "group": "ML hyperparameters",
-                    "visible_when": {"model_type": ["mlp", "lstm", "gru", "cnn1d", "transformer"]},
-                },
-                {
-                    "name": "enable_cv",
-                    "label": "Walk-forward cross-validation",
-                    "type": "boolean",
-                    "default": False,
-                    "group": "Cross-validation",
-                },
-                {
-                    "name": "cv_mode",
-                    "label": "CV window mode",
-                    "type": "select",
-                    "default": "expanding",
-                    "options": [
-                        {"value": "expanding", "label": "Expanding window"},
-                        {"value": "rolling", "label": "Rolling window"},
-                    ],
-                    "group": "Cross-validation",
-                    "visible_when": {"enable_cv": ["true"]},
-                },
-                {
-                    "name": "cv_folds",
-                    "label": "Walk-forward folds",
-                    "type": "integer",
-                    "default": 4,
-                    "min": 3,
-                    "max": 5,
-                    "step": 1,
-                    "group": "Cross-validation",
-                    "visible_when": {"enable_cv": ["true"]},
-                },
-                {
-                    "name": "cv_purge_gap",
-                    "label": "Purge gap (trading days)",
-                    "type": "integer",
-                    "default": 5,
-                    "min": 0,
-                    "max": 20,
-                    "step": 1,
-                    "group": "Cross-validation",
-                    "visible_when": {"enable_cv": ["true"]},
-                },
-                {
-                    "name": "enable_hpo",
-                    "label": "Tune PyTorch hyperparameters (separated set)",
-                    "type": "boolean",
-                    "default": False,
-                    "group": "Hyperparameter tuning",
-                    "visible_when": {"model_type": ["mlp", "lstm", "gru", "cnn1d", "transformer"]},
-                },
-                {
-                    "name": "hpo_budget",
-                    "label": "Tuning search budget",
-                    "type": "select",
-                    "default": "quick",
-                    "options": [
-                        {"value": "quick", "label": "Quick (6 trials)"},
-                        {"value": "thorough", "label": "Thorough (12 trials)"},
-                    ],
-                    "group": "Hyperparameter tuning",
-                    "visible_when": {
-                        "model_type": ["mlp", "lstm", "gru", "cnn1d", "transformer"],
-                        "enable_hpo": ["true"],
-                    },
-                },
-                {
-                    "name": "hpo_metric",
-                    "label": "Tuning selection metric",
-                    "type": "select",
-                    "default": "roc_auc",
-                    "options": [
-                        {"value": "roc_auc", "label": "ROC-AUC (higher better)"},
-                        {"value": "f1_score", "label": "F1 Score (higher better)"},
-                        {"value": "log_loss", "label": "Log Loss (lower better)"},
-                    ],
-                    "group": "Hyperparameter tuning",
-                    "visible_when": {
-                        "model_type": ["mlp", "lstm", "gru", "cnn1d", "transformer"],
-                        "enable_hpo": ["true"],
-                    },
-                },
-            ],
+            "description": "Gates technical entries with an out-of-sample ML regime classifier (NumPy, Tree Ensembles, Soft-Voting, or PyTorch).",
+            "params": _shared_ml_param_schemas(is_pure=False),
+        },
+        {
+            "id": "PureMLStrategy",
+            "name": "Pure ML Regime",
+            "category": "Pure ML",
+            "description": "Trades Long/Cash directly from smoothed ML bullish probabilities using an entry/exit hysteresis band.",
+            "params": _shared_ml_param_schemas(is_pure=True),
         },
     ]
+
+
+
+def _shared_ml_param_schemas(is_pure: bool) -> list[dict[str, Any]]:
+    """Shared ML classifier, ensemble, tree, PyTorch, CV, and HPO schema definitions."""
+    val_models = ["mlp", "lstm", "gru", "cnn1d", "transformer", "xgboost", "lightgbm", "voting_ensemble"]
+    torch_models = ["mlp", "lstm", "gru", "cnn1d", "transformer"]
+    tree_models = ["xgboost", "lightgbm", "random_forest"]
+    tree_or_ens = ["xgboost", "lightgbm", "random_forest", "voting_ensemble"]
+    gbdt_or_ens = ["xgboost", "lightgbm", "voting_ensemble"]
+    hpo_models = torch_models + tree_models
+
+    params: list[dict[str, Any]] = []
+    if is_pure:
+        params.extend([
+            {
+                "name": "entry_threshold",
+                "label": "Long entry P(Bull) >= ",
+                "type": "number",
+                "default": 0.45,
+                "min": 0.05,
+                "max": 0.95,
+                "step": 0.01,
+                "group": "Signal rules",
+            },
+            {
+                "name": "exit_threshold",
+                "label": "Cash exit P(Bull) <= ",
+                "type": "number",
+                "default": 0.35,
+                "min": 0.05,
+                "max": 0.95,
+                "step": 0.01,
+                "group": "Signal rules",
+            },
+            {
+                "name": "smooth_window",
+                "label": "Probability smoothing (days)",
+                "type": "integer",
+                "default": 3,
+                "min": 1,
+                "max": 15,
+                "step": 1,
+                "group": "Signal rules",
+            },
+        ])
+    else:
+        params.extend([
+            {
+                "name": "base_strategy",
+                "label": "Technical base strategy",
+                "type": "select",
+                "default": "MACrossover",
+                "options": [
+                    {"value": "MACrossover", "label": "Dual MA Crossover"},
+                    {"value": "RSIMeanReversion", "label": "RSI Mean Reversion"},
+                ],
+                "group": "Technical base",
+            },
+            {
+                "name": "short_window",
+                "label": "Short SMA window (days)",
+                "type": "integer",
+                "default": 20,
+                "min": 2,
+                "max": 150,
+                "step": 1,
+                "group": "Technical base",
+                "visible_when": {"base_strategy": ["MACrossover"]},
+            },
+            {
+                "name": "long_window",
+                "label": "Long SMA window (days)",
+                "type": "integer",
+                "default": 50,
+                "min": 5,
+                "max": 300,
+                "step": 1,
+                "group": "Technical base",
+                "visible_when": {"base_strategy": ["MACrossover"]},
+            },
+            {
+                "name": "time_window",
+                "label": "RSI lookback window (days)",
+                "type": "integer",
+                "default": 14,
+                "min": 2,
+                "max": 60,
+                "step": 1,
+                "group": "Technical base",
+                "visible_when": {"base_strategy": ["RSIMeanReversion"]},
+            },
+            {
+                "name": "oversold",
+                "label": "Oversold entry threshold",
+                "type": "number",
+                "default": 30,
+                "min": 5,
+                "max": 49,
+                "step": 1,
+                "group": "Technical base",
+                "visible_when": {"base_strategy": ["RSIMeanReversion"]},
+            },
+            {
+                "name": "overbought",
+                "label": "Overbought exit threshold",
+                "type": "number",
+                "default": 70,
+                "min": 51,
+                "max": 95,
+                "step": 1,
+                "group": "Technical base",
+                "visible_when": {"base_strategy": ["RSIMeanReversion"]},
+            },
+        ])
+
+    params.extend([
+        {
+            "name": "model_type",
+            "label": "Regime classifier model",
+            "type": "select",
+            "default": "xgboost" if is_pure else "logistic_regression",
+            "options": [
+                {"value": "logistic_regression", "label": "Logistic Regression (NumPy)"},
+                {"value": "xgboost", "label": "XGBoost (GBDT)"},
+                {"value": "lightgbm", "label": "LightGBM (GBDT)"},
+                {"value": "random_forest", "label": "Random Forest (Ensemble)"},
+                {"value": "voting_ensemble", "label": "Soft-Voting Meta-Ensemble"},
+                {"value": "mlp", "label": "MLP (PyTorch)"},
+                {"value": "lstm", "label": "LSTM (PyTorch)"},
+                {"value": "gru", "label": "GRU (PyTorch)"},
+                {"value": "cnn1d", "label": "1D-CNN (PyTorch)"},
+                {"value": "transformer", "label": "Transformer (PyTorch)"},
+            ],
+            "group": "ML classifier",
+        },
+        {
+            "name": "ensemble_members",
+            "label": "Soft-Voting ensemble members (min 2)",
+            "type": "multiselect",
+            "default": ["xgboost", "lightgbm", "logistic_regression"],
+            "options": [
+                {"value": "xgboost", "label": "XGBoost"},
+                {"value": "lightgbm", "label": "LightGBM"},
+                {"value": "random_forest", "label": "Random Forest"},
+                {"value": "logistic_regression", "label": "LogReg (NumPy)"},
+                {"value": "mlp", "label": "MLP"},
+                {"value": "lstm", "label": "LSTM"},
+                {"value": "gru", "label": "GRU"},
+                {"value": "cnn1d", "label": "1D-CNN"},
+                {"value": "transformer", "label": "Transformer"},
+            ],
+            "group": "ML classifier",
+            "visible_when": {"model_type": ["voting_ensemble"]},
+        },
+        {
+            "name": "ensemble_weighting",
+            "label": "Ensemble weighting",
+            "type": "select",
+            "default": "val_auc",
+            "options": [
+                {"value": "val_auc", "label": "Validation-AUC weighted"},
+                {"value": "equal", "label": "Equal weights (1/M)"},
+            ],
+            "group": "ML classifier",
+            "visible_when": {"model_type": ["voting_ensemble"]},
+        },
+        {
+            "name": "feature_set",
+            "label": "Feature set",
+            "type": "select",
+            "default": "extended" if is_pure else "basic",
+            "options": [
+                {"value": "basic", "label": "Basic (4 features)"},
+                {"value": "extended", "label": "Extended (14 stationary features)"},
+            ],
+            "group": "ML classifier",
+        },
+    ])
+
+    if not is_pure:
+        params.extend([
+            {
+                "name": "threshold",
+                "label": "Bullish probability threshold",
+                "type": "number",
+                "default": 0.22,
+                "min": 0.05,
+                "max": 0.95,
+                "step": 0.01,
+                "group": "ML classifier",
+            },
+            {
+                "name": "smooth_window",
+                "label": "Probability smoothing (days)",
+                "type": "integer",
+                "default": 3,
+                "min": 1,
+                "max": 15,
+                "step": 1,
+                "group": "ML classifier",
+            },
+        ])
+
+    params.extend([
+        {
+            "name": "train_ratio",
+            "label": "Train split ratio",
+            "type": "number",
+            "default": 0.65 if is_pure else 0.80,
+            "min": 0.40,
+            "max": 0.85,
+            "step": 0.05,
+            "group": "ML classifier",
+        },
+        {
+            "name": "val_ratio",
+            "label": "Validation split ratio (Val/Early-Stop)",
+            "type": "number",
+            "default": 0.15,
+            "min": 0.05,
+            "max": 0.30,
+            "step": 0.05,
+            "group": "ML hyperparameters",
+            "visible_when": {"model_type": val_models},
+        },
+        {
+            "name": "n_epochs",
+            "label": "Training epochs",
+            "type": "integer",
+            "default": 3000,
+            "min": 20,
+            "max": 5000,
+            "step": 50,
+            "group": "ML hyperparameters",
+            "visible_when": {"model_type": ["logistic_regression"]},
+        },
+        {
+            "name": "learning_rate",
+            "label": "Learning rate",
+            "type": "number",
+            "default": 0.05,
+            "min": 0.0001,
+            "max": 0.5,
+            "step": 0.005,
+            "group": "ML hyperparameters",
+            "visible_when": {"model_type": ["logistic_regression"]},
+        },
+        {
+            "name": "tree_n_estimators",
+            "label": "Trees / boosting rounds",
+            "type": "integer",
+            "default": 200,
+            "min": 20,
+            "max": 600,
+            "step": 20,
+            "group": "ML hyperparameters",
+            "visible_when": {"model_type": tree_or_ens},
+        },
+        {
+            "name": "tree_max_depth",
+            "label": "Max tree depth",
+            "type": "integer",
+            "default": 4,
+            "min": 2,
+            "max": 12,
+            "step": 1,
+            "group": "ML hyperparameters",
+            "visible_when": {"model_type": tree_or_ens},
+        },
+        {
+            "name": "tree_lr",
+            "label": "Boosting learning rate",
+            "type": "number",
+            "default": 0.05,
+            "min": 0.005,
+            "max": 0.30,
+            "step": 0.005,
+            "group": "ML hyperparameters",
+            "visible_when": {"model_type": gbdt_or_ens},
+        },
+        {
+            "name": "tree_subsample",
+            "label": "Row subsample ratio",
+            "type": "number",
+            "default": 0.85,
+            "min": 0.50,
+            "max": 1.00,
+            "step": 0.05,
+            "group": "ML hyperparameters",
+            "visible_when": {"model_type": gbdt_or_ens},
+        },
+        {
+            "name": "tree_colsample",
+            "label": "Feature subsample ratio",
+            "type": "number",
+            "default": 0.85,
+            "min": 0.30,
+            "max": 1.00,
+            "step": 0.05,
+            "group": "ML hyperparameters",
+            "visible_when": {"model_type": tree_or_ens},
+        },
+        {
+            "name": "lgb_num_leaves",
+            "label": "LightGBM max leaves",
+            "type": "integer",
+            "default": 15,
+            "min": 4,
+            "max": 64,
+            "step": 1,
+            "group": "ML hyperparameters",
+            "visible_when": {"model_type": ["lightgbm"]},
+        },
+        {
+            "name": "rf_min_samples_leaf",
+            "label": "Min samples per leaf",
+            "type": "integer",
+            "default": 5,
+            "min": 1,
+            "max": 30,
+            "step": 1,
+            "group": "ML hyperparameters",
+            "visible_when": {"model_type": ["random_forest"]},
+        },
+        {
+            "name": "tree_patience",
+            "label": "Early stopping rounds",
+            "type": "integer",
+            "default": 20,
+            "min": 5,
+            "max": 80,
+            "step": 5,
+            "group": "ML hyperparameters",
+            "visible_when": {"model_type": gbdt_or_ens},
+        },
+        {
+            "name": "torch_epochs",
+            "label": "Max PyTorch epochs",
+            "type": "integer",
+            "default": 80,
+            "min": 10,
+            "max": 200,
+            "step": 5,
+            "group": "ML hyperparameters",
+            "visible_when": {"model_type": torch_models},
+        },
+        {
+            "name": "torch_lr",
+            "label": "PyTorch learning rate",
+            "type": "number",
+            "default": 0.001,
+            "min": 0.0001,
+            "max": 0.05,
+            "step": 0.0002,
+            "group": "ML hyperparameters",
+            "visible_when": {"model_type": torch_models},
+        },
+        {
+            "name": "hidden_dim",
+            "label": "Hidden dimension",
+            "type": "integer",
+            "default": 32,
+            "min": 8,
+            "max": 128,
+            "step": 8,
+            "group": "ML hyperparameters",
+            "visible_when": {"model_type": torch_models},
+        },
+        {
+            "name": "seq_len",
+            "label": "Sequence lookback (days)",
+            "type": "integer",
+            "default": 20,
+            "min": 5,
+            "max": 60,
+            "step": 1,
+            "group": "ML hyperparameters",
+            "visible_when": {"model_type": ["lstm", "gru", "cnn1d", "transformer"]},
+        },
+        {
+            "name": "patience",
+            "label": "Early stopping patience",
+            "type": "integer",
+            "default": 15,
+            "min": 3,
+            "max": 50,
+            "step": 1,
+            "group": "ML hyperparameters",
+            "visible_when": {"model_type": torch_models},
+        },
+        {
+            "name": "enable_cv",
+            "label": "Walk-forward cross-validation",
+            "type": "boolean",
+            "default": False,
+            "group": "Cross-validation",
+        },
+        {
+            "name": "cv_mode",
+            "label": "CV window mode",
+            "type": "select",
+            "default": "expanding",
+            "options": [
+                {"value": "expanding", "label": "Expanding window"},
+                {"value": "rolling", "label": "Rolling window"},
+            ],
+            "group": "Cross-validation",
+            "visible_when": {"enable_cv": ["true"]},
+        },
+        {
+            "name": "cv_folds",
+            "label": "Walk-forward folds",
+            "type": "integer",
+            "default": 4,
+            "min": 3,
+            "max": 5,
+            "step": 1,
+            "group": "Cross-validation",
+            "visible_when": {"enable_cv": ["true"]},
+        },
+        {
+            "name": "cv_purge_gap",
+            "label": "Purge gap (trading days)",
+            "type": "integer",
+            "default": 5,
+            "min": 0,
+            "max": 20,
+            "step": 1,
+            "group": "Cross-validation",
+            "visible_when": {"enable_cv": ["true"]},
+        },
+        {
+            "name": "enable_hpo",
+            "label": "Tune hyperparameters (separated set)",
+            "type": "boolean",
+            "default": False,
+            "group": "Hyperparameter tuning",
+            "visible_when": {"model_type": hpo_models},
+        },
+        {
+            "name": "hpo_budget",
+            "label": "Tuning search budget",
+            "type": "select",
+            "default": "quick",
+            "options": [
+                {"value": "quick", "label": "Quick (6 trials)"},
+                {"value": "thorough", "label": "Thorough (12 trials)"},
+            ],
+            "group": "Hyperparameter tuning",
+            "visible_when": {
+                "model_type": hpo_models,
+                "enable_hpo": ["true"],
+            },
+        },
+        {
+            "name": "hpo_metric",
+            "label": "Tuning selection metric",
+            "type": "select",
+            "default": "roc_auc",
+            "options": [
+                {"value": "roc_auc", "label": "ROC-AUC (higher better)"},
+                {"value": "f1_score", "label": "F1 Score (higher better)"},
+                {"value": "log_loss", "label": "Log Loss (lower better)"},
+            ],
+            "group": "Hyperparameter tuning",
+            "visible_when": {
+                "model_type": hpo_models,
+                "enable_hpo": ["true"],
+            },
+        },
+    ])
+    return params
 
 
 def _roc_auc_numpy(y_true: np.ndarray, y_prob: np.ndarray) -> float:
@@ -859,12 +1064,726 @@ def _prior_scaled_context(
     return (prior_raw - mu) / sd
 
 
+ALL_ML_MODEL_TYPES = {"logistic_regression", *TREE_MODELS, *ENSEMBLE_MODELS, *TORCH_MODELS}
+VAL_SPLIT_MODELS = TORCH_MODELS | {"xgboost", "lightgbm"} | ENSEMBLE_MODELS
+HPO_CAPABLE_MODELS = TORCH_MODELS | TREE_MODELS
+
+
+def _validate_ml_strategy_params(strategy_id: str, params: dict[str, Any]) -> None:
+    """Validates MLHybridStrategy and PureMLStrategy settings up front."""
+    model_type = str(params.get("model_type", "logistic_regression")).lower()
+    if model_type not in ALL_ML_MODEL_TYPES:
+        raise ValueError(f"Unsupported regime classifier '{model_type}'.")
+
+    if model_type in ENSEMBLE_MODELS:
+        raw_members = list(params.get("ensemble_members") or ["xgboost", "lightgbm", "logistic_regression"])
+        deduped = list(dict.fromkeys(str(m).lower() for m in raw_members))
+        if len(deduped) < 2:
+            raise ValueError("Soft-Voting Meta-Ensemble requires at least 2 distinct member models.")
+        bad = [m for m in deduped if m not in ALL_INDIVIDUAL_MODELS]
+        if bad:
+            raise ValueError(f"Unsupported ensemble member model(s): {bad}")
+
+    smooth_w = int(params.get("smooth_window", 3))
+    if smooth_w < 1:
+        raise ValueError("Probability smoothing window must be at least 1 day.")
+
+    if strategy_id == "PureMLStrategy":
+        entry_t = float(params.get("entry_threshold", 0.45))
+        exit_t = float(params.get("exit_threshold", 0.35))
+        if not (0.0 < exit_t <= entry_t < 1.0):
+            raise ValueError(
+                f"PureMLStrategy thresholds must satisfy 0 < exit_threshold ({exit_t}) <= entry_threshold ({entry_t}) < 1."
+            )
+    elif strategy_id == "MLHybridStrategy":
+        base_name = str(params.get("base_strategy", "MACrossover"))
+        if base_name not in {"MACrossover", "RSIMeanReversion"}:
+            raise ValueError(f"Unsupported base_strategy '{base_name}'.")
+        _validate_technical_params(base_name, params)
+
+
+def _build_ml_strategy(
+    strategy_id: str,
+    target_df: pd.DataFrame,
+    full_df: pd.DataFrame,
+    ticker: str,
+    params: dict[str, Any],
+    probs: np.ndarray,
+    preds: np.ndarray,
+) -> tuple[Any, dict[str, Any]]:
+    """Constructs either MLHybridStrategy or PureMLStrategy uniformly."""
+    if strategy_id == "PureMLStrategy":
+        entry_t = float(params.get("entry_threshold", 0.45))
+        exit_t = float(params.get("exit_threshold", 0.35))
+        smooth_w = int(params.get("smooth_window", 3))
+        strat = PureMLStrategy(
+            target_df.copy(),
+            probs,
+            entry_threshold=entry_t,
+            exit_threshold=exit_t,
+            smooth_window=smooth_w,
+            full_data=full_df,
+            ticker=ticker,
+        )
+        return strat, {"entry_threshold": entry_t, "exit_threshold": exit_t, "smooth_window": smooth_w}
+
+    base_name = str(params.get("base_strategy", "MACrossover"))
+    base_strat, base_resolved = _build_base_strategy(base_name, target_df, full_df, ticker, params)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        hyb = MLHybridStrategy(target_df.copy(), base_strat, preds)
+    return hyb, {"base_strategy": base_name, **base_resolved}
+
+
+def _tree_instance(model_type: str, params: dict[str, Any]) -> TreeRegimeClassifier:
+    default_depth = 6 if model_type == "random_forest" else 4
+    return TreeRegimeClassifier(
+        model_name=model_type,
+        n_estimators=int(params.get("tree_n_estimators", 200)),
+        max_depth=int(params.get("tree_max_depth", default_depth)),
+        learning_rate=float(params.get("tree_lr", 0.05)),
+        subsample=float(params.get("tree_subsample", 0.85)),
+        colsample_bytree=float(params.get("tree_colsample", 0.85)),
+        num_leaves=int(params.get("lgb_num_leaves", 15)),
+        min_samples_leaf=int(params.get("rf_min_samples_leaf", 5)),
+        patience=int(params.get("tree_patience", 20)),
+        random_state=int(params.get("random_state", 42)),
+    )
+
+
+def _format_tree_loss_history(clf: TreeRegimeClassifier) -> list[dict[str, Any]]:
+    tr_h = clf.train_loss_history or []
+    val_h = clf.val_loss_history or []
+    if not tr_h:
+        return []
+    indices = np.unique(np.linspace(0, len(tr_h) - 1, min(180, len(tr_h)), dtype=int))
+    return [
+        {
+            "epoch": int(i + 1),
+            "train_loss": float(tr_h[i]),
+            "val_loss": float(val_h[i]) if i < len(val_h) else None,
+        }
+        for i in indices
+    ]
+
+
+def _fit_predict_fold_ml(
+    *,
+    ml_pipe: Pipeline,
+    model_type: str,
+    params: dict[str, Any],
+    threshold: float,
+    smooth_window: int,
+    X_tr: np.ndarray,
+    y_tr: np.ndarray,
+    X_val: np.ndarray | None,
+    y_val: np.ndarray | None,
+    X_te: np.ndarray,
+    y_te: np.ndarray,
+    f_train_df: pd.DataFrame,
+    f_test_df: pd.DataFrame,
+    enable_hpo: bool = False,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Fits any supported ML classifier on a CV/WFA fold and computes IS & OOS probabilities/preds."""
+    m = str(model_type).lower()
+    is_seq = m in SEQUENTIAL_MODELS
+
+    if m == "logistic_regression":
+        clf = LogisticRegression(
+            learning_rate=float(params.get("learning_rate", 0.05)),
+            n_epochs=int(params.get("n_epochs", 2000)),
+            class_weight="balanced",
+        )
+        clf.fit(X_tr, y_tr)
+        is_probs = clf.predict_proba(X_tr).ravel()
+        is_preds = clf.predict(X_tr, threshold=threshold, smooth_window=smooth_window).ravel()
+        oos_probs = clf.predict_proba(X_te).ravel()
+        oos_preds = clf.predict(X_te, threshold=threshold, smooth_window=smooth_window).ravel()
+        eval_d = clf.evaluate(y_te, oos_preds)
+        roc_auc = _roc_auc_numpy(y_te, oos_probs)
+        best_p: dict[str, Any] = {"model_type": m}
+
+    elif m in TREE_MODELS:
+        if enable_hpo and X_val is not None and len(X_tr) >= 35 and len(X_val) >= 12:
+            split_t = max(15, int(len(X_tr) * 0.8))
+            tune_res = tune_tree_model(
+                m,
+                X_tr[:split_t], y_tr[:split_t],
+                X_tr[split_t:], y_tr[split_t:],
+                X_val, y_val,
+                threshold=threshold,
+                smooth_window=smooth_window,
+                n_trials=4,
+                patience=min(15, int(params.get("tree_patience", 20))),
+                cancel_event=cancel_event,
+            )
+            clf = tune_res["best_model"]
+            bp = tune_res["best_params"]
+            best_p = {
+                "model_type": m,
+                "max_depth": int(bp["max_depth"]),
+                "tree_lr": float(bp["learning_rate"]),
+                "trees": int(bp["n_estimators"]),
+            }
+        else:
+            clf = _tree_instance(m, params)
+            clf.fit(X_tr, y_tr, X_val=X_val, y_val=y_val)
+            best_p = {
+                "model_type": m,
+                "max_depth": clf.max_depth,
+                "trees": clf.n_estimators,
+            }
+        is_probs = clf.predict_proba(X_tr).ravel()
+        is_preds = clf.predict(X_tr, threshold=threshold, smooth_window=smooth_window).ravel()
+        oos_probs = clf.predict_proba(X_te).ravel()
+        oos_preds = clf.predict(X_te, threshold=threshold, smooth_window=smooth_window).ravel()
+        eval_d = clf.evaluate(y_te, oos_preds, y_prob=oos_probs)
+        roc_auc = float(eval_d.get("ROC-AUC", 0.5))
+
+    elif m in ENSEMBLE_MODELS:
+        members = list(params.get("ensemble_members") or ["xgboost", "lightgbm", "logistic_regression"])
+        weighting = str(params.get("ensemble_weighting", "val_auc")).lower()
+        ens_params = dict(params)
+        ens_params.setdefault("n_epochs", 1500)
+        ens_params.setdefault("torch_epochs", min(50, int(params.get("torch_epochs", 50))))
+        clf = SoftVotingRegimeEnsemble(member_models=members, weighting=weighting)
+        clf.fit_members(X_tr, y_tr, X_val, y_val, params=ens_params, cancel_event=cancel_event)
+
+        seq_len = int(ens_params.get("seq_len", 20))
+        te_ctx = _prior_scaled_context(ml_pipe.clean_df, ml_pipe.feature_names, f_train_df, f_test_df.index[0], seq_len)
+        if te_ctx is None:
+            te_ctx = np.vstack([X_tr, X_val]) if X_val is not None else X_tr
+
+        is_probs = clf.predict_proba(X_tr).ravel()
+        is_preds = clf.predict(X_tr, threshold=threshold, smooth_window=smooth_window).ravel()
+        oos_probs = clf.predict_proba(X_te, prev_ctx_2d=te_ctx).ravel()
+        oos_preds = clf.predict(X_te, threshold=threshold, smooth_window=smooth_window, prev_ctx_2d=te_ctx).ravel()
+        eval_d = clf.evaluate(y_te, oos_preds, y_prob=oos_probs)
+        roc_auc = float(eval_d.get("ROC-AUC", 0.5))
+        best_p = {"model_type": m, "members": "+".join(members), "weighting": weighting}
+
+    else:  # TORCH_MODELS
+        seq_len = int(params.get("seq_len") or 20)
+        if is_seq:
+            if len(X_tr) < seq_len + 1:
+                raise ValueError(f"Fold training split ({len(X_tr)} rows) < seq_len={seq_len}.")
+            X_tr_in, y_tr_in = Pipeline.create_sequences(X_tr, y_tr, seq_len=seq_len)
+            val_ctx = X_tr if (X_val is not None and len(X_tr) >= seq_len - 1) else None
+            X_val_in, y_val_in = (
+                Pipeline.create_sequences(X_val, y_val, seq_len=seq_len, prev_features_2d=val_ctx)
+                if X_val is not None else (None, None)
+            )
+            te_ctx = _prior_scaled_context(ml_pipe.clean_df, ml_pipe.feature_names, f_train_df, f_test_df.index[0], seq_len)
+            if te_ctx is None:
+                te_ctx = np.vstack([X_tr, X_val]) if X_val is not None else X_tr
+            X_te_in, y_te_in = Pipeline.create_sequences(X_te, y_te, seq_len=seq_len, prev_features_2d=te_ctx)
+        else:
+            X_tr_in, y_tr_in = X_tr, y_tr
+            X_val_in, y_val_in = X_val, y_val
+            X_te_in, y_te_in = X_te, y_te
+
+        if enable_hpo and X_val is not None and len(X_tr) >= 35 and len(X_val) >= 12:
+            split_t = max(15, int(len(X_tr) * 0.8))
+            tune_res = tune_pytorch_model(
+                m,
+                X_tr[:split_t], y_tr[:split_t],
+                X_tr[split_t:], y_tr[split_t:],
+                X_val, y_val,
+                threshold=threshold,
+                smooth_window=smooth_window,
+                n_trials=4,
+                n_epochs=min(40, int(params.get("torch_epochs", 50))),
+                patience=8,
+                cancel_event=cancel_event,
+            )
+            clf = tune_res["best_model"]
+            bp = tune_res["best_params"]
+            sl_win = int(bp.get("seq_len") or 20)
+            if is_seq:
+                X_tr_in, _ = Pipeline.create_sequences(X_tr, y_tr, seq_len=sl_win)
+                te_ctx = _prior_scaled_context(ml_pipe.clean_df, ml_pipe.feature_names, f_train_df, f_test_df.index[0], sl_win)
+                if te_ctx is None:
+                    te_ctx = np.vstack([X_tr, X_val])
+                X_te_in, y_te_in = Pipeline.create_sequences(X_te, y_te, seq_len=sl_win, prev_features_2d=te_ctx)
+            best_p = {
+                "model_type": m,
+                "hidden_dim": int(bp["hidden_dim"]),
+                "lr": float(bp["learning_rate"]),
+                "seq_len": bp["seq_len"],
+            }
+        else:
+            clf = DeepRegimeClassifier(
+                model_name=m,
+                input_dim=X_tr.shape[1],
+                seq_len=seq_len,
+                hidden_dim=int(params.get("hidden_dim", 32)),
+                num_layers=int(params.get("num_layers", 1 if m in {"lstm", "gru", "transformer"} else 2)),
+                dropout=float(params.get("dropout", 0.2)),
+                learning_rate=float(params.get("torch_lr", params.get("learning_rate", 0.001))),
+                n_epochs=int(params.get("torch_epochs", 60)),
+                patience=int(params.get("patience", 12)),
+                filters=int(params.get("filters", 32)),
+                nhead=4,
+                class_weight="balanced",
+            )
+            clf.fit(X_tr_in, y_tr_in, X_val=X_val_in, y_val=y_val_in)
+            best_p = {"model_type": m, "hidden_dim": int(params.get("hidden_dim", 32)), "seq_len": seq_len if is_seq else None}
+
+        is_probs = clf.predict_proba(X_tr_in).ravel()
+        is_preds = clf.predict(X_tr_in, threshold=threshold, smooth_window=smooth_window).ravel()
+        oos_probs = clf.predict_proba(X_te_in).ravel()
+        oos_preds = clf.predict(X_te_in, threshold=threshold, smooth_window=smooth_window).ravel()
+        eval_d = clf.evaluate(y_te_in, oos_preds, y_prob=oos_probs)
+        roc_auc = float(eval_d.get("ROC-AUC", 0.5))
+
+    return {
+        "is_probs": is_probs,
+        "is_preds": is_preds,
+        "oos_probs": oos_probs,
+        "oos_preds": oos_preds,
+        "eval_oos": eval_d,
+        "roc_auc": float(roc_auc),
+        "best_fold_params": best_p,
+    }
+
+
+def _fit_regime_model_split(
+    *,
+    ml_pipe: Pipeline,
+    strategy_id: str,
+    model_type: str,
+    feature_set: str,
+    params: dict[str, Any],
+    eval_threshold: float,
+    smooth_window: int,
+    train_ratio: float,
+    val_ratio: float,
+    enable_hpo: bool,
+    hpo_budget: str,
+    hpo_metric: str,
+    progress_cb: ProgressCallback | None = None,
+    cancel_event: threading.Event | None = None,
+    compute_diagnostics: bool = True,
+) -> dict[str, Any]:
+    """
+    Unified single-split trainer for Backtest and Parameter Sweep across all 10 ML models
+    (LogReg, XGBoost, LightGBM, Random Forest, Soft-Voting Ensemble, and PyTorch models).
+    """
+    m = str(model_type).lower()
+    uses_val = m in VAL_SPLIT_MODELS
+    supports_hpo = m in HPO_CAPABLE_MODELS
+    run_hpo = bool(enable_hpo) and supports_hpo
+    is_seq = m in SEQUENTIAL_MODELS
+
+    cv_params = dict(params)
+    hpo_info: dict[str, Any] | None = None
+    tune_df = None
+    val_df = None
+    feature_weights: list[dict[str, Any]] | None = None
+    native_importance: list[dict[str, Any]] | None = None
+    ensemble_summary: dict[str, Any] | None = None
+    perm_imp: list[dict[str, Any]] | None = None
+    loss_history: list[dict[str, Any]] = []
+    resolved_extra: dict[str, Any] = {}
+    epochs_completed: int | None = None
+
+    if run_hpo:
+        n_trials = 12 if hpo_budget == "thorough" else 6
+        X_tr, X_val, X_tune, X_te, y_tr, y_val, y_tune, y_te = ml_pipe.train_val_tune_test_split_scale(
+            train_ratio=0.55, val_ratio=0.12, tune_ratio=0.13, purge_gap=5
+        )
+        train_df = ml_pipe.train_df
+        val_df = ml_pipe.val_df
+        tune_df = ml_pipe.get_tune_dataframe()
+        test_df = ml_pipe.get_test_dataframe().copy()
+
+        _emit(progress_cb, {
+            "stage": "tuning",
+            "percent": 20,
+            "message": f"Running {n_trials}-trial HPO on separated tuning split...",
+        })
+
+        if m in TREE_MODELS:
+            tree_patience = int(params.get("tree_patience", 20))
+            tune_res = tune_tree_model(
+                m, X_tr, y_tr, X_val, y_val, X_tune, y_tune,
+                threshold=eval_threshold, smooth_window=smooth_window,
+                n_trials=n_trials, metric=hpo_metric, patience=tree_patience,
+                progress_cb=progress_cb, cancel_event=cancel_event,
+            )
+            clf = tune_res["best_model"]
+            bp = tune_res["best_params"]
+            cv_params.update({
+                "tree_n_estimators": int(bp["n_estimators"]),
+                "tree_max_depth": int(bp["max_depth"]),
+                "tree_lr": float(bp["learning_rate"]),
+                "tree_subsample": float(bp["subsample"]),
+                "tree_colsample": float(bp["colsample_bytree"]),
+                **({"lgb_num_leaves": int(bp["num_leaves"])} if bp.get("num_leaves") is not None else {}),
+                **({"rf_min_samples_leaf": int(bp["min_samples_leaf"])} if bp.get("min_samples_leaf") is not None else {}),
+            })
+            X_te_in, y_te_in = X_te, y_te
+            probs = clf.predict_proba(X_te_in).ravel()
+            preds = clf.predict(X_te_in, threshold=eval_threshold, smooth_window=smooth_window).ravel()
+            eval_dict = clf.evaluate(y_te_in, preds, y_prob=probs)
+            roc_auc = float(eval_dict.get("ROC-AUC", 0.5))
+            loss_history = _format_tree_loss_history(clf)
+            epochs_completed = clf.best_iteration or clf.n_estimators
+            if clf.feature_importances_ is not None:
+                native_importance = [
+                    {"feature": fn, "importance": float(val)}
+                    for fn, val in sorted(zip(ml_pipe.feature_names, clf.feature_importances_), key=lambda item: item[1], reverse=True)
+                ]
+            resolved_extra = {
+                "tree_n_estimators": clf.n_estimators,
+                "tree_max_depth": clf.max_depth,
+                "tree_lr": clf.learning_rate,
+                "tree_subsample": clf.subsample,
+                "tree_colsample": clf.colsample_bytree,
+            }
+        else:
+            hpo_epochs = int(params.get("torch_epochs", 60))
+            hpo_patience = int(params.get("patience", 12))
+            tune_res = tune_pytorch_model(
+                m, X_tr, y_tr, X_val, y_val, X_tune, y_tune,
+                threshold=eval_threshold, smooth_window=smooth_window,
+                n_trials=n_trials, metric=hpo_metric, n_epochs=hpo_epochs,
+                patience=hpo_patience, progress_cb=progress_cb, cancel_event=cancel_event,
+            )
+            clf = tune_res["best_model"]
+            bp = tune_res["best_params"]
+            seq_len = int(bp.get("seq_len") or 20)
+            cv_params.update({
+                "hidden_dim": int(bp["hidden_dim"]),
+                "torch_lr": float(bp["learning_rate"]),
+                "dropout": float(bp["dropout"]),
+                "num_layers": int(bp["num_layers"]),
+                "filters": int(bp["filters"]),
+                "seq_len": seq_len,
+            })
+            if is_seq:
+                te_ctx = _prior_scaled_context(ml_pipe.clean_df, ml_pipe.feature_names, train_df, test_df.index[0], seq_len)
+                if te_ctx is None:
+                    te_ctx = np.vstack([X_tr, X_val, X_tune])
+                X_te_in, y_te_in = Pipeline.create_sequences(X_te, y_te, seq_len=seq_len, prev_features_2d=te_ctx)
+            else:
+                X_te_in, y_te_in = X_te, y_te
+            probs = clf.predict_proba(X_te_in).ravel()
+            preds = clf.predict(X_te_in, threshold=eval_threshold, smooth_window=smooth_window).ravel()
+            eval_dict = clf.evaluate(y_te_in, preds, y_prob=probs)
+            roc_auc = float(eval_dict.get("ROC-AUC", 0.5))
+            loss_history = [
+                {
+                    "epoch": idx + 1,
+                    "train_loss": float(tr_l),
+                    "val_loss": float(clf.val_loss_history[idx]) if idx < len(clf.val_loss_history) else None,
+                }
+                for idx, tr_l in enumerate(clf.train_loss_history)
+            ]
+            epochs_completed = len(clf.train_loss_history)
+            resolved_extra = {
+                "torch_epochs": hpo_epochs,
+                "torch_lr": float(bp["learning_rate"]),
+                "hidden_dim": int(bp["hidden_dim"]),
+                "seq_len": seq_len if is_seq else None,
+                "patience": hpo_patience,
+            }
+
+        hpo_info = {
+            "enabled": True,
+            "hpo_family": tune_res.get("hpo_family", "tree" if m in TREE_MODELS else "pytorch"),
+            "budget": hpo_budget,
+            "n_trials": len(tune_res["trials"]),
+            "metric": hpo_metric,
+            "best_trial_id": tune_res["best_trial_id"],
+            "best_score": tune_res["best_score"],
+            "best_params": bp,
+            "trials": tune_res["trials"],
+        }
+
+    elif uses_val:
+        X_tr, X_val, X_te, y_tr, y_val, y_te = ml_pipe.train_val_test_split_scale(
+            train_ratio=train_ratio, val_ratio=val_ratio
+        )
+        train_df = ml_pipe.train_df
+        val_df = ml_pipe.val_df
+        test_df = ml_pipe.get_test_dataframe().copy()
+
+        if m in TREE_MODELS:
+            _emit(progress_cb, {"stage": "training", "percent": 35, "message": f"Training {MODEL_LABELS.get(m, m)}..."})
+            clf = _tree_instance(m, params)
+            clf.fit(X_tr, y_tr, X_val=X_val, y_val=y_val)
+            X_te_in, y_te_in = X_te, y_te
+            probs = clf.predict_proba(X_te_in).ravel()
+            preds = clf.predict(X_te_in, threshold=eval_threshold, smooth_window=smooth_window).ravel()
+            eval_dict = clf.evaluate(y_te_in, preds, y_prob=probs)
+            roc_auc = float(eval_dict.get("ROC-AUC", 0.5))
+            loss_history = _format_tree_loss_history(clf)
+            epochs_completed = clf.best_iteration or clf.n_estimators
+            if clf.feature_importances_ is not None:
+                native_importance = [
+                    {"feature": fn, "importance": float(val)}
+                    for fn, val in sorted(zip(ml_pipe.feature_names, clf.feature_importances_), key=lambda item: item[1], reverse=True)
+                ]
+            resolved_extra = {
+                "tree_n_estimators": clf.n_estimators,
+                "tree_max_depth": clf.max_depth,
+                "tree_lr": clf.learning_rate,
+                "tree_subsample": clf.subsample,
+                "tree_colsample": clf.colsample_bytree,
+            }
+
+        elif m in ENSEMBLE_MODELS:
+            members = list(params.get("ensemble_members") or ["xgboost", "lightgbm", "logistic_regression"])
+            weighting = str(params.get("ensemble_weighting", "val_auc")).lower()
+            clf = SoftVotingRegimeEnsemble(member_models=members, weighting=weighting)
+
+            def _ens_cb(idx: int, total: int, label: str) -> None:
+                _check_cancel(cancel_event)
+                pct = 25 + int(45 * (idx / max(total, 1)))
+                _emit(progress_cb, {
+                    "stage": "training",
+                    "percent": pct,
+                    "message": f"Training Ensemble Member {idx}/{total} · {label}...",
+                })
+
+            clf.fit_members(X_tr, y_tr, X_val, y_val, params=params, progress_callback=_ens_cb, cancel_event=cancel_event)
+            seq_len = int(params.get("seq_len", 20))
+            te_ctx = np.vstack([X_tr, X_val])
+            X_te_in, y_te_in = X_te, y_te
+            probs = clf.predict_proba(X_te_in, prev_ctx_2d=te_ctx).ravel()
+            preds = clf.predict(X_te_in, threshold=eval_threshold, smooth_window=smooth_window, prev_ctx_2d=te_ctx).ravel()
+            eval_dict = clf.evaluate(y_te_in, preds, y_prob=probs)
+            roc_auc = float(eval_dict.get("ROC-AUC", 0.5))
+            ensemble_summary = clf.get_member_summary(X_te_in, y_te_in, eval_threshold, smooth_window, prev_ctx_2d=te_ctx)
+            resolved_extra = {"ensemble_members": clf.member_models, "ensemble_weighting": weighting}
+
+        else:  # PyTorch
+            torch_epochs = int(params.get("torch_epochs", 80))
+            torch_lr = float(params.get("torch_lr", 0.001))
+            hidden_dim = int(params.get("hidden_dim", 32))
+            seq_len = int(params.get("seq_len", 20))
+            patience = int(params.get("patience", 15))
+
+            if is_seq:
+                if len(X_tr) < seq_len + 1:
+                    raise ValueError(f"Training split ({len(X_tr)} rows) is too small for sequence length {seq_len}.")
+                X_tr_in, y_tr_in = Pipeline.create_sequences(X_tr, y_tr, seq_len=seq_len)
+                val_ctx = X_tr if len(X_tr) >= seq_len - 1 else None
+                X_val_in, y_val_in = Pipeline.create_sequences(X_val, y_val, seq_len=seq_len, prev_features_2d=val_ctx)
+                test_ctx = np.vstack([X_tr, X_val])
+                X_te_in, y_te_in = Pipeline.create_sequences(X_te, y_te, seq_len=seq_len, prev_features_2d=test_ctx)
+            else:
+                X_tr_in, y_tr_in = X_tr, y_tr
+                X_val_in, y_val_in = X_val, y_val
+                X_te_in, y_te_in = X_te, y_te
+
+            clf = DeepRegimeClassifier(
+                model_name=m,
+                input_dim=X_tr.shape[1],
+                seq_len=seq_len,
+                hidden_dim=hidden_dim,
+                num_layers=int(params.get("num_layers", 1 if m in {"lstm", "gru", "transformer"} else 2)),
+                dropout=float(params.get("dropout", 0.2)),
+                learning_rate=torch_lr,
+                n_epochs=torch_epochs,
+                patience=patience,
+                filters=int(params.get("filters", 32)),
+                nhead=4,
+                class_weight="balanced",
+            )
+
+            def _torch_cb(epoch: int, total: int, tr_loss: float, v_loss: float | None) -> None:
+                _check_cancel(cancel_event)
+                pct = 25 + int(50 * (epoch / max(total, 1)))
+                v_str = f" · val {v_loss:.4f}" if v_loss is not None else ""
+                _emit(progress_cb, {
+                    "stage": "training",
+                    "percent": pct,
+                    "epoch": epoch,
+                    "total_epochs": total,
+                    "train_loss": float(tr_loss),
+                    "val_loss": float(v_loss) if v_loss is not None else None,
+                    "message": f"Training {m.upper()} · Epoch {epoch}/{total} · train {tr_loss:.4f}{v_str}",
+                })
+
+            _emit(progress_cb, {
+                "stage": "training",
+                "percent": 25,
+                "message": f"Training PyTorch {m.upper()} ({len(X_tr_in)} samples)...",
+            })
+            clf.fit(X_tr_in, y_tr_in, X_val=X_val_in, y_val=y_val_in, progress_callback=_torch_cb)
+            probs = clf.predict_proba(X_te_in).ravel()
+            preds = clf.predict(X_te_in, threshold=eval_threshold, smooth_window=smooth_window).ravel()
+            eval_dict = clf.evaluate(y_te_in, preds, y_prob=probs)
+            roc_auc = float(eval_dict.get("ROC-AUC", 0.5))
+            loss_history = [
+                {
+                    "epoch": idx + 1,
+                    "train_loss": float(tr_l),
+                    "val_loss": float(clf.val_loss_history[idx]) if idx < len(clf.val_loss_history) else None,
+                }
+                for idx, tr_l in enumerate(clf.train_loss_history)
+            ]
+            epochs_completed = len(clf.train_loss_history)
+            resolved_extra = {
+                "torch_epochs": torch_epochs,
+                "torch_lr": torch_lr,
+                "hidden_dim": hidden_dim,
+                "seq_len": seq_len if is_seq else None,
+                "patience": patience,
+            }
+
+    else:  # 2-way split: logistic_regression or random_forest (HPO OFF)
+        X_tr, X_te, y_tr, y_te = ml_pipe.train_test_split_scale(train_ratio=train_ratio)
+        train_df = ml_pipe.train_df
+        test_df = ml_pipe.get_test_dataframe().copy()
+        X_te_in, y_te_in = X_te, y_te
+
+        if m == "logistic_regression":
+            lr = float(params.get("learning_rate", 0.05))
+            n_epochs = int(params.get("n_epochs", 3000))
+            clf = LogisticRegression(learning_rate=lr, n_epochs=n_epochs, class_weight="balanced")
+
+            def _lr_cb(epoch: int, total: int, cost: float) -> None:
+                _check_cancel(cancel_event)
+                pct = 25 + int(50 * (epoch / max(total, 1)))
+                _emit(progress_cb, {
+                    "stage": "training",
+                    "percent": pct,
+                    "epoch": epoch,
+                    "total_epochs": total,
+                    "train_loss": float(cost),
+                    "val_loss": None,
+                    "message": f"Training Logistic Regression · Epoch {epoch}/{total} · loss {cost:.4f}",
+                })
+
+            _emit(progress_cb, {"stage": "training", "percent": 25, "message": "Training NumPy Logistic Regression..."})
+            clf.fit(X_tr, y_tr, progress_callback=_lr_cb)
+            probs = clf.predict_proba(X_te_in).ravel()
+            preds = clf.predict(X_te_in, threshold=eval_threshold, smooth_window=smooth_window).ravel()
+            eval_dict = clf.evaluate(y_te_in, preds)
+            roc_auc = _roc_auc_numpy(y_te_in, probs)
+            train_curve = _downsample_series(clf.cost_history, max_points=180)
+            loss_history = [{"epoch": pt["epoch"], "train_loss": pt["loss"], "val_loss": None} for pt in train_curve]
+            weights_flat = clf.w.ravel()[1:] if clf.w is not None else np.zeros(len(ml_pipe.feature_names))
+            feature_weights = [
+                {"feature": fname, "weight": float(w)}
+                for fname, w in sorted(zip(ml_pipe.feature_names, weights_flat), key=lambda item: abs(item[1]), reverse=True)
+            ]
+            resolved_extra = {"learning_rate": lr, "n_epochs": n_epochs}
+        else:  # random_forest
+            _emit(progress_cb, {"stage": "training", "percent": 35, "message": "Training Random Forest Ensemble..."})
+            clf = _tree_instance(m, params)
+            clf.fit(X_tr, y_tr)
+            probs = clf.predict_proba(X_te_in).ravel()
+            preds = clf.predict(X_te_in, threshold=eval_threshold, smooth_window=smooth_window).ravel()
+            eval_dict = clf.evaluate(y_te_in, preds, y_prob=probs)
+            roc_auc = float(eval_dict.get("ROC-AUC", 0.5))
+            if clf.feature_importances_ is not None:
+                native_importance = [
+                    {"feature": fn, "importance": float(val)}
+                    for fn, val in sorted(zip(ml_pipe.feature_names, clf.feature_importances_), key=lambda item: item[1], reverse=True)
+                ]
+            resolved_extra = {
+                "tree_n_estimators": clf.n_estimators,
+                "tree_max_depth": clf.max_depth,
+                "rf_min_samples_leaf": clf.min_samples_leaf,
+            }
+
+    ml_diagnostics = None
+    if compute_diagnostics:
+        cm = eval_dict["Confusion Matrix"]
+        feature_corr = compute_feature_correlation(train_df, ml_pipe.feature_names)
+        quant_m = compute_quant_ml_metrics(
+            y_te_in,
+            preds,
+            probs,
+            test_df["forward_return"].values if "forward_return" in test_df.columns else None,
+        )
+        perm_imp = compute_permutation_importance(clf, X_te_in, y_te_in, ml_pipe.feature_names, n_repeats=5, seed=42)
+        ml_diagnostics = {
+            "model_type": m,
+            "model_label": MODEL_LABELS.get(m, m.upper()),
+            "feature_set": feature_set,
+            "feature_count": len(ml_pipe.feature_names),
+            "device": str(getattr(clf, "device", "cpu (numpy)")),
+            **({"epochs_completed": epochs_completed} if epochs_completed is not None else {}),
+            "split": {
+                "train_days": int(len(train_df)),
+                "train_start": train_df.index.min().strftime("%Y-%m-%d"),
+                "train_end": train_df.index.max().strftime("%Y-%m-%d"),
+                "val_days": int(len(val_df)) if val_df is not None else 0,
+                "val_start": val_df.index.min().strftime("%Y-%m-%d") if val_df is not None else None,
+                "val_end": val_df.index.max().strftime("%Y-%m-%d") if val_df is not None else None,
+                "tune_days": int(len(tune_df)) if tune_df is not None else 0,
+                "tune_start": tune_df.index.min().strftime("%Y-%m-%d") if tune_df is not None else None,
+                "tune_end": tune_df.index.max().strftime("%Y-%m-%d") if tune_df is not None else None,
+                "purge_gap": 5 if tune_df is not None else 0,
+                "test_days": int(len(test_df)),
+                "test_start": test_df.index.min().strftime("%Y-%m-%d"),
+                "test_end": test_df.index.max().strftime("%Y-%m-%d"),
+            },
+            "classification": {
+                "accuracy": float(eval_dict["Accuracy"]),
+                "baseline_accuracy": float(eval_dict["Baseline (Always Bullish)"]),
+                "precision": float(eval_dict["Precision"]),
+                "recall": float(eval_dict["Recall"]),
+                "f1_score": float(eval_dict["F1-Score"]),
+                "roc_auc": float(roc_auc),
+                "bullish_predictions": int(np.sum(preds == 1)),
+                "bearish_predictions": int(np.sum(preds == 0)),
+            },
+            "confusion_matrix": {
+                "tn": int(cm[0, 0]),
+                "fp": int(cm[0, 1]),
+                "fn": int(cm[1, 0]),
+                "tp": int(cm[1, 1]),
+            },
+            "loss_history": loss_history,
+            "feature_weights": feature_weights,
+            "native_importance": native_importance,
+            "ensemble_summary": ensemble_summary,
+            "feature_correlation": feature_corr,
+            "quant_metrics": quant_m,
+            "permutation_importance": perm_imp,
+            "hpo": hpo_info,
+            "cross_validation": None,
+        }
+
+    resolved_ml_params = {
+        "model_type": m,
+        "feature_set": feature_set,
+        "smooth_window": smooth_window,
+        "train_ratio": 0.55 if run_hpo else train_ratio,
+        **({"val_ratio": 0.12 if run_hpo else val_ratio} if (uses_val or run_hpo) else {}),
+        **resolved_extra,
+        "enable_hpo": run_hpo,
+    }
+    if strategy_id == "PureMLStrategy":
+        resolved_ml_params["entry_threshold"] = float(params.get("entry_threshold", 0.45))
+        resolved_ml_params["exit_threshold"] = float(params.get("exit_threshold", 0.35))
+    else:
+        resolved_ml_params["base_strategy"] = str(params.get("base_strategy", "MACrossover"))
+        resolved_ml_params["threshold"] = float(params.get("threshold", 0.22))
+
+    return {
+        "probs": probs,
+        "preds": preds,
+        "test_df": test_df,
+        "ml_diagnostics": ml_diagnostics,
+        "cv_params": cv_params,
+        "resolved_ml_params": resolved_ml_params,
+    }
+
+
 def _run_walk_forward_cv(
     *,
     ml_pipe: Pipeline,
     full_df: pd.DataFrame,
     ticker: str,
-    base_name: str,
+    strategy_id: str,
     model_type: str,
     params: dict[str, Any],
     cv_mode: str,
@@ -878,15 +1797,14 @@ def _run_walk_forward_cv(
     progress_cb: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """Evaluates ML + hybrid trading performance chronologically across walk-forward folds."""
-    is_torch = model_type != "logistic_regression"
-    is_seq = model_type in SEQUENTIAL_MODELS
+    """Evaluates ML (Hybrid or Pure) performance chronologically across walk-forward folds."""
+    uses_val = model_type in VAL_SPLIT_MODELS
     folds = ml_pipe.generate_walk_forward_splits(
         n_folds=cv_folds,
         mode=cv_mode,
         min_train_ratio=0.45,
         purge_gap=cv_purge_gap,
-        val_ratio=0.15 if is_torch else 0.0,
+        val_ratio=0.15 if uses_val else 0.0,
     )
 
     fold_rows: list[dict[str, Any]] = []
@@ -898,75 +1816,38 @@ def _run_walk_forward_cv(
             "message": f"Walk-Forward CV Fold {idx}/{len(folds)} ({cv_mode})...",
         })
 
-        X_tr, y_tr = fold["X_train"], fold["y_train"]
-        X_val, y_val = fold["X_val"], fold["y_val"]
-        X_te, y_te = fold["X_test"], fold["y_test"]
         f_train_df = fold["train_df"]
         f_test_df = fold["test_df"]
+        fold_res = _fit_predict_fold_ml(
+            ml_pipe=ml_pipe,
+            model_type=model_type,
+            params=params,
+            threshold=threshold,
+            smooth_window=smooth_window,
+            X_tr=fold["X_train"],
+            y_tr=fold["y_train"],
+            X_val=fold["X_val"],
+            y_val=fold["y_val"],
+            X_te=fold["X_test"],
+            y_te=fold["y_test"],
+            f_train_df=f_train_df,
+            f_test_df=f_test_df,
+            enable_hpo=False,
+            cancel_event=cancel_event,
+        )
 
-        if not is_torch:
-            clf = LogisticRegression(
-                learning_rate=float(params.get("learning_rate", 0.05)),
-                n_epochs=int(params.get("n_epochs", 3000)),
-                class_weight="balanced",
-            )
-            clf.fit(X_tr, y_tr)
-            probs = clf.predict_proba(X_te).ravel()
-            preds = clf.predict(X_te, threshold=threshold, smooth_window=smooth_window).ravel()
-            eval_d = clf.evaluate(y_te, preds)
-            roc_auc = _roc_auc_numpy(y_te, probs)
-        else:
-            seq_len = int(params.get("seq_len") or 20)
-            if is_seq:
-                if len(X_tr) < seq_len + 1:
-                    raise ValueError(
-                        f"CV Fold {idx} training split ({len(X_tr)} rows) is smaller than seq_len={seq_len}."
-                    )
-                X_tr_in, y_tr_in = Pipeline.create_sequences(X_tr, y_tr, seq_len=seq_len)
-                val_ctx = X_tr if (X_val is not None and len(X_tr) >= seq_len - 1) else None
-                X_val_in, y_val_in = (
-                    Pipeline.create_sequences(X_val, y_val, seq_len=seq_len, prev_features_2d=val_ctx)
-                    if X_val is not None
-                    else (None, None)
-                )
-                te_ctx = _prior_scaled_context(
-                    ml_pipe.clean_df, ml_pipe.feature_names, f_train_df, f_test_df.index[0], seq_len
-                )
-                if te_ctx is None:
-                    te_ctx = np.vstack([X_tr, X_val]) if X_val is not None else X_tr
-                X_te_in, y_te_in = Pipeline.create_sequences(X_te, y_te, seq_len=seq_len, prev_features_2d=te_ctx)
-            else:
-                X_tr_in, y_tr_in = X_tr, y_tr
-                X_val_in, y_val_in = X_val, y_val
-                X_te_in, y_te_in = X_te, y_te
-
-            clf = DeepRegimeClassifier(
-                model_name=model_type,
-                input_dim=X_tr.shape[1],
-                seq_len=seq_len,
-                hidden_dim=int(params.get("hidden_dim", 32)),
-                num_layers=int(params.get("num_layers", 1 if model_type in {"lstm", "gru", "transformer"} else 2)),
-                dropout=float(params.get("dropout", 0.2)),
-                learning_rate=float(params.get("torch_lr", params.get("learning_rate", 0.001))),
-                n_epochs=int(params.get("torch_epochs", 60)),
-                patience=int(params.get("patience", 12)),
-                filters=int(params.get("filters", 32)),
-                nhead=4,
-                class_weight="balanced",
-            )
-            clf.fit(X_tr_in, y_tr_in, X_val=X_val_in, y_val=y_val_in)
-            probs = clf.predict_proba(X_te_in).ravel()
-            preds = clf.predict(X_te_in, threshold=threshold, smooth_window=smooth_window).ravel()
-            eval_d = clf.evaluate(y_te_in, preds, y_prob=probs)
-            roc_auc = float(eval_d.get("ROC-AUC", 0.5))
-
-        base_strat, _ = _build_base_strategy(base_name, f_test_df, full_df, ticker, params)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            hyb = MLHybridStrategy(f_test_df.copy(), base_strat, preds)
+        strat, _ = _build_ml_strategy(
+            strategy_id,
+            f_test_df,
+            full_df,
+            ticker,
+            params,
+            fold_res["oos_probs"],
+            fold_res["oos_preds"],
+        )
         f_bt = Backtest(
             f_test_df.copy(),
-            hyb,
+            strat,
             starting_cash=starting_capital,
             commission=commission_frac,
             slippage=slippage_frac,
@@ -974,6 +1855,7 @@ def _run_walk_forward_cv(
         f_bt.run()
         f_metrics = f_bt.cal_metrics()
         f_trades = f_bt.get_trades_dataframe()
+        eval_d = fold_res["eval_oos"]
 
         fold_rows.append({
             "fold": idx,
@@ -989,7 +1871,7 @@ def _run_walk_forward_cv(
             "accuracy": float(eval_d["Accuracy"]),
             "baseline_accuracy": float(eval_d["Baseline (Always Bullish)"]),
             "f1_score": float(eval_d["F1-Score"]),
-            "roc_auc": float(roc_auc),
+            "roc_auc": float(fold_res["roc_auc"]),
             "total_return": float(f_metrics["Total returns"]),
             "benchmark_return": float(f_metrics["Baseline score (buy-hold)"]),
             "sharpe_ratio": float(f_metrics["Sharpe Ratio"]),
@@ -1065,7 +1947,7 @@ def run_backtest(
         raise ValueError("Starting capital must be greater than $0.")
     if commission_pct < 0 or slippage_bps < 0:
         raise ValueError("Commission and slippage cannot be negative.")
-    if strategy_id not in {"MACrossover", "RSIMeanReversion", "MLHybridStrategy"}:
+    if strategy_id not in {"MACrossover", "RSIMeanReversion", "MLHybridStrategy", "PureMLStrategy"}:
         raise ValueError(f"Unsupported strategy '{strategy_id}'.")
 
     _emit(progress_cb, {"stage": "loading", "percent": 6, "message": f"Resolving {dataset_id} market data..."})
@@ -1101,46 +1983,35 @@ def run_backtest(
     ml_pred_series: pd.Series | None = None
     resolved_params: dict[str, Any] = {}
 
-    if strategy_id == "MACrossover":
-        _validate_technical_params("MACrossover", params)
-        _emit(progress_cb, {"stage": "signals", "percent": 40, "message": "Computing SMA crossover signals..."})
-        strat, resolved_params = _build_base_strategy("MACrossover", window_df, full_df, ticker, params)
-        sim_df = window_df.copy()
-
-    elif strategy_id == "RSIMeanReversion":
-        _validate_technical_params("RSIMeanReversion", params)
-        _emit(progress_cb, {"stage": "signals", "percent": 40, "message": "Computing RSI mean reversion signals..."})
-        strat, resolved_params = _build_base_strategy("RSIMeanReversion", window_df, full_df, ticker, params)
+    if strategy_id in {"MACrossover", "RSIMeanReversion"}:
+        _validate_technical_params(strategy_id, params)
+        _emit(progress_cb, {"stage": "signals", "percent": 40, "message": f"Computing {strategy_id} signals..."})
+        strat, resolved_params = _build_base_strategy(strategy_id, window_df, full_df, ticker, params)
         sim_df = window_df.copy()
 
     else:
-        # MLHybridStrategy
-        base_name = str(params.get("base_strategy", "MACrossover"))
-        if base_name not in {"MACrossover", "RSIMeanReversion"}:
-            raise ValueError(f"Unsupported base_strategy '{base_name}'.")
-        _validate_technical_params(base_name, params)
-
-        model_type = str(params.get("model_type", "logistic_regression")).lower()
+        _validate_ml_strategy_params(strategy_id, params)
+        model_type = str(params.get("model_type", "xgboost" if strategy_id == "PureMLStrategy" else "logistic_regression")).lower()
         default_feat = "basic" if model_type == "logistic_regression" else "extended"
         feature_set = str(params.get("feature_set", default_feat))
-        threshold = float(params.get("threshold", 0.22))
+        eval_threshold = float(params.get("entry_threshold", 0.45)) if strategy_id == "PureMLStrategy" else float(params.get("threshold", 0.22))
         smooth_window = int(params.get("smooth_window", 3))
-        is_torch = model_type != "logistic_regression"
 
+        uses_val = model_type in VAL_SPLIT_MODELS
         enable_cv = bool(params.get("enable_cv", False))
         cv_mode = str(params.get("cv_mode", "expanding")).lower()
         cv_folds = int(params.get("cv_folds", 4))
         cv_purge_gap = int(params.get("cv_purge_gap", 5))
 
-        enable_hpo = bool(params.get("enable_hpo", False)) and is_torch
+        enable_hpo = bool(params.get("enable_hpo", False)) and (model_type in HPO_CAPABLE_MODELS)
         hpo_budget = str(params.get("hpo_budget", "quick")).lower()
         hpo_metric = str(params.get("hpo_metric", "roc_auc")).lower()
 
-        default_train = 0.65 if is_torch else 0.80
+        default_train = 0.65 if uses_val else 0.80
         train_ratio = float(params.get("train_ratio", default_train))
         val_ratio = float(params.get("val_ratio", 0.15))
 
-        if is_torch and not enable_hpo and (train_ratio + val_ratio >= 0.95):
+        if uses_val and not enable_hpo and (train_ratio + val_ratio >= 0.95):
             if "train_ratio" not in params or train_ratio >= 0.80:
                 train_ratio = 0.65
             else:
@@ -1154,377 +2025,50 @@ def run_backtest(
         ml_pipe.generate_target(horizon=5)
         clean_df = ml_pipe.clean_and_prepare()
 
-        min_rows = 120 if enable_hpo else (80 if is_torch else 50)
+        min_rows = 120 if enable_hpo else (80 if uses_val else 50)
         if len(clean_df) < min_rows:
             raise ValueError(
                 f"After 50-day indicator warmup and 5-day horizon trimming, only {len(clean_df)} rows remain "
                 f"(minimum {min_rows} required for this configuration). Widen your date range."
             )
 
-        cv_params = dict(params)
-        hpo_info: dict[str, Any] | None = None
+        split_res = _fit_regime_model_split(
+            ml_pipe=ml_pipe,
+            strategy_id=strategy_id,
+            model_type=model_type,
+            feature_set=feature_set,
+            params=params,
+            eval_threshold=eval_threshold,
+            smooth_window=smooth_window,
+            train_ratio=train_ratio,
+            val_ratio=val_ratio,
+            enable_hpo=enable_hpo,
+            hpo_budget=hpo_budget,
+            hpo_metric=hpo_metric,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+            compute_diagnostics=True,
+        )
 
-        if model_type == "logistic_regression":
-            lr = float(params.get("learning_rate", 0.05))
-            n_epochs = int(params.get("n_epochs", 3000))
-            X_train, X_test, y_train, y_test = ml_pipe.train_test_split_scale(train_ratio=train_ratio)
-            test_df = ml_pipe.get_test_dataframe().copy()
-            train_df = ml_pipe.train_df
+        probs = split_res["probs"]
+        preds = split_res["preds"]
+        test_df = split_res["test_df"]
+        ml_diagnostics = split_res["ml_diagnostics"]
+        resolved_params = dict(split_res["resolved_ml_params"])
+        resolved_params["enable_cv"] = enable_cv
 
-            model = LogisticRegression(learning_rate=lr, n_epochs=n_epochs, class_weight="balanced")
-
-            def _lr_cb(epoch: int, total: int, cost: float) -> None:
-                _check_cancel(cancel_event)
-                pct = 25 + int(50 * (epoch / max(total, 1)))
-                _emit(progress_cb, {
-                    "stage": "training",
-                    "percent": pct,
-                    "epoch": epoch,
-                    "total_epochs": total,
-                    "train_loss": float(cost),
-                    "val_loss": None,
-                    "message": f"Training Logistic Regression · Epoch {epoch}/{total} · loss {cost:.4f}",
-                })
-
-            _emit(progress_cb, {"stage": "training", "percent": 25, "message": "Training NumPy Logistic Regression..."})
-            model.fit(X_train, y_train, progress_callback=_lr_cb)
-
-            probs = model.predict_proba(X_test).ravel()
-            preds = model.predict(X_test, threshold=threshold, smooth_window=smooth_window).ravel()
-            eval_dict = model.evaluate(y_test, preds)
-            cm = eval_dict["Confusion Matrix"]
-            roc_auc = _roc_auc_numpy(y_test, probs)
-
-            train_curve = _downsample_series(model.cost_history, max_points=180)
-            loss_history = [
-                {"epoch": pt["epoch"], "train_loss": pt["loss"], "val_loss": None}
-                for pt in train_curve
-            ]
-
-            weights_flat = model.w.ravel()[1:] if model.w is not None else np.zeros(len(ml_pipe.feature_names))
-            feature_weights = [
-                {"feature": fname, "weight": float(w)}
-                for fname, w in sorted(
-                    zip(ml_pipe.feature_names, weights_flat),
-                    key=lambda item: abs(item[1]),
-                    reverse=True,
-                )
-            ]
-
-            feature_corr = compute_feature_correlation(train_df, ml_pipe.feature_names)
-            quant_m = compute_quant_ml_metrics(
-                y_test,
-                preds,
-                probs,
-                test_df["forward_return"].values if "forward_return" in test_df.columns else None,
-            )
-
-            ml_diagnostics = {
-                "model_type": "logistic_regression",
-                "model_label": "Logistic Regression (NumPy)",
-                "feature_set": feature_set,
-                "feature_count": len(ml_pipe.feature_names),
-                "device": "cpu (numpy)",
-                "split": {
-                    "train_days": int(len(train_df)),
-                    "train_start": train_df.index.min().strftime("%Y-%m-%d"),
-                    "train_end": train_df.index.max().strftime("%Y-%m-%d"),
-                    "val_days": 0,
-                    "val_start": None,
-                    "val_end": None,
-                    "tune_days": 0,
-                    "tune_start": None,
-                    "tune_end": None,
-                    "purge_gap": 0,
-                    "test_days": int(len(test_df)),
-                    "test_start": test_df.index.min().strftime("%Y-%m-%d"),
-                    "test_end": test_df.index.max().strftime("%Y-%m-%d"),
-                },
-                "classification": {
-                    "accuracy": float(eval_dict["Accuracy"]),
-                    "baseline_accuracy": float(eval_dict["Baseline (Always Bullish)"]),
-                    "precision": float(eval_dict["Precision"]),
-                    "recall": float(eval_dict["Recall"]),
-                    "f1_score": float(eval_dict["F1-Score"]),
-                    "roc_auc": float(roc_auc),
-                    "bullish_predictions": int(np.sum(preds == 1)),
-                    "bearish_predictions": int(np.sum(preds == 0)),
-                },
-                "confusion_matrix": {
-                    "tn": int(cm[0, 0]),
-                    "fp": int(cm[0, 1]),
-                    "fn": int(cm[1, 0]),
-                    "tp": int(cm[1, 1]),
-                },
-                "loss_history": loss_history,
-                "feature_weights": feature_weights,
-                "feature_correlation": feature_corr,
-                "quant_metrics": quant_m,
-                "permutation_importance": None,
-                "hpo": None,
-                "cross_validation": None,
-            }
-            resolved_params = {
-                "base_strategy": base_name,
-                "model_type": model_type,
-                "feature_set": feature_set,
-                "threshold": threshold,
-                "smooth_window": smooth_window,
-                "train_ratio": train_ratio,
-                "learning_rate": lr,
-                "n_epochs": n_epochs,
-                "enable_cv": enable_cv,
-            }
-        else:
-            # PyTorch DeepRegimeClassifier (manual vs separated-set HPO)
-            is_seq = model_type in SEQUENTIAL_MODELS
-            model_labels = {
-                "mlp": "MLP (PyTorch)",
-                "lstm": "LSTM (PyTorch)",
-                "gru": "GRU (PyTorch)",
-                "cnn1d": "1D-CNN (PyTorch)",
-                "transformer": "Transformer (PyTorch)",
-            }
-
-            if enable_hpo:
-                n_trials = 12 if hpo_budget == "thorough" else 6
-                hpo_epochs = int(params.get("torch_epochs", 60))
-                hpo_patience = int(params.get("patience", 12))
-                X_tr, X_val, X_tune, X_te, y_tr, y_val, y_tune, y_te = ml_pipe.train_val_tune_test_split_scale(
-                    train_ratio=0.55,
-                    val_ratio=0.12,
-                    tune_ratio=0.13,
-                    purge_gap=5,
-                )
-                train_df = ml_pipe.train_df
-                val_df = ml_pipe.val_df
-                tune_df = ml_pipe.get_tune_dataframe()
-                test_df = ml_pipe.get_test_dataframe().copy()
-
-                _emit(progress_cb, {
-                    "stage": "tuning",
-                    "percent": 20,
-                    "message": f"Running {n_trials}-trial HPO on separated tuning split...",
-                })
-                tune_res = tune_pytorch_model(
-                    model_type,
-                    X_tr,
-                    y_tr,
-                    X_val,
-                    y_val,
-                    X_tune,
-                    y_tune,
-                    threshold=threshold,
-                    smooth_window=smooth_window,
-                    n_trials=n_trials,
-                    metric=hpo_metric,
-                    n_epochs=hpo_epochs,
-                    patience=hpo_patience,
-                    progress_cb=progress_cb,
-                    cancel_event=cancel_event,
-                )
-                clf = tune_res["best_model"]
-                best_p = tune_res["best_params"]
-                seq_len = int(best_p.get("seq_len") or 20)
-                hidden_dim = int(best_p["hidden_dim"])
-                torch_lr = float(best_p["learning_rate"])
-                torch_epochs = hpo_epochs
-                patience = hpo_patience
-
-                cv_params.update({
-                    "hidden_dim": hidden_dim,
-                    "torch_lr": torch_lr,
-                    "dropout": float(best_p["dropout"]),
-                    "num_layers": int(best_p["num_layers"]),
-                    "filters": int(best_p["filters"]),
-                    "seq_len": seq_len,
-                })
-
-                if is_seq:
-                    te_ctx = _prior_scaled_context(
-                        ml_pipe.clean_df, ml_pipe.feature_names, train_df, test_df.index[0], seq_len
-                    )
-                    if te_ctx is None:
-                        te_ctx = np.vstack([X_tr, X_val, X_tune])
-                    X_te_in, y_te_in = Pipeline.create_sequences(
-                        X_te, y_te, seq_len=seq_len, prev_features_2d=te_ctx
-                    )
-                else:
-                    X_te_in, y_te_in = X_te, y_te
-
-                hpo_info = {
-                    "enabled": True,
-                    "budget": hpo_budget,
-                    "n_trials": len(tune_res["trials"]),
-                    "metric": hpo_metric,
-                    "best_trial_id": tune_res["best_trial_id"],
-                    "best_score": tune_res["best_score"],
-                    "best_params": best_p,
-                    "trials": tune_res["trials"],
-                }
-            else:
-                torch_epochs = int(params.get("torch_epochs", 80))
-                torch_lr = float(params.get("torch_lr", 0.001))
-                hidden_dim = int(params.get("hidden_dim", 32))
-                seq_len = int(params.get("seq_len", 20))
-                patience = int(params.get("patience", 15))
-                tune_df = None
-
-                X_tr, X_val, X_te, y_tr, y_val, y_te = ml_pipe.train_val_test_split_scale(
-                    train_ratio=train_ratio,
-                    val_ratio=val_ratio,
-                )
-                train_df = ml_pipe.train_df
-                val_df = ml_pipe.val_df
-                test_df = ml_pipe.get_test_dataframe().copy()
-
-                if is_seq:
-                    if len(X_tr) < seq_len + 1:
-                        raise ValueError(
-                            f"Training split ({len(X_tr)} rows) is too small for sequence length {seq_len}."
-                        )
-                    X_tr_in, y_tr_in = Pipeline.create_sequences(X_tr, y_tr, seq_len=seq_len)
-                    val_ctx = X_tr if len(X_tr) >= seq_len - 1 else None
-                    X_val_in, y_val_in = Pipeline.create_sequences(X_val, y_val, seq_len=seq_len, prev_features_2d=val_ctx)
-                    test_ctx = np.vstack([X_tr, X_val])
-                    X_te_in, y_te_in = Pipeline.create_sequences(X_te, y_te, seq_len=seq_len, prev_features_2d=test_ctx)
-                else:
-                    X_tr_in, y_tr_in = X_tr, y_tr
-                    X_val_in, y_val_in = X_val, y_val
-                    X_te_in, y_te_in = X_te, y_te
-
-                clf = DeepRegimeClassifier(
-                    model_name=model_type,
-                    input_dim=X_tr.shape[1],
-                    seq_len=seq_len,
-                    hidden_dim=hidden_dim,
-                    learning_rate=torch_lr,
-                    n_epochs=torch_epochs,
-                    patience=patience,
-                    class_weight="balanced",
-                )
-
-                def _torch_cb(epoch: int, total: int, tr_loss: float, v_loss: float | None) -> None:
-                    _check_cancel(cancel_event)
-                    pct = 25 + int(50 * (epoch / max(total, 1)))
-                    v_str = f" · val {v_loss:.4f}" if v_loss is not None else ""
-                    _emit(progress_cb, {
-                        "stage": "training",
-                        "percent": pct,
-                        "epoch": epoch,
-                        "total_epochs": total,
-                        "train_loss": float(tr_loss),
-                        "val_loss": float(v_loss) if v_loss is not None else None,
-                        "message": f"Training {model_type.upper()} · Epoch {epoch}/{total} · train {tr_loss:.4f}{v_str}",
-                    })
-
-                _emit(progress_cb, {
-                    "stage": "training",
-                    "percent": 25,
-                    "message": f"Training PyTorch {model_type.upper()} ({len(X_tr_in)} samples)...",
-                })
-                clf.fit(X_tr_in, y_tr_in, X_val=X_val_in, y_val=y_val_in, progress_callback=_torch_cb)
-
-            probs = clf.predict_proba(X_te_in).ravel()
-            preds = clf.predict(X_te_in, threshold=threshold, smooth_window=smooth_window).ravel()
-            eval_dict = clf.evaluate(y_te_in, preds, y_prob=probs)
-            cm = eval_dict["Confusion Matrix"]
-
-            loss_history = [
-                {
-                    "epoch": idx + 1,
-                    "train_loss": float(tr_l),
-                    "val_loss": float(clf.val_loss_history[idx]) if idx < len(clf.val_loss_history) else None,
-                }
-                for idx, tr_l in enumerate(clf.train_loss_history)
-            ]
-
-            feature_corr = compute_feature_correlation(train_df, ml_pipe.feature_names)
-            quant_m = compute_quant_ml_metrics(
-                y_te_in,
-                preds,
-                probs,
-                test_df["forward_return"].values if "forward_return" in test_df.columns else None,
-            )
-            perm_imp = compute_permutation_importance(
-                clf, X_te_in, y_te_in, ml_pipe.feature_names, n_repeats=5, seed=42
-            )
-
-            ml_diagnostics = {
-                "model_type": model_type,
-                "model_label": model_labels.get(model_type, model_type.upper()),
-                "feature_set": feature_set,
-                "feature_count": len(ml_pipe.feature_names),
-                "device": str(clf.device),
-                "epochs_completed": len(clf.train_loss_history),
-                "split": {
-                    "train_days": int(len(train_df)),
-                    "train_start": train_df.index.min().strftime("%Y-%m-%d"),
-                    "train_end": train_df.index.max().strftime("%Y-%m-%d"),
-                    "val_days": int(len(val_df)),
-                    "val_start": val_df.index.min().strftime("%Y-%m-%d"),
-                    "val_end": val_df.index.max().strftime("%Y-%m-%d"),
-                    "tune_days": int(len(tune_df)) if tune_df is not None else 0,
-                    "tune_start": tune_df.index.min().strftime("%Y-%m-%d") if tune_df is not None else None,
-                    "tune_end": tune_df.index.max().strftime("%Y-%m-%d") if tune_df is not None else None,
-                    "purge_gap": 5 if tune_df is not None else 0,
-                    "test_days": int(len(test_df)),
-                    "test_start": test_df.index.min().strftime("%Y-%m-%d"),
-                    "test_end": test_df.index.max().strftime("%Y-%m-%d"),
-                },
-                "classification": {
-                    "accuracy": float(eval_dict["Accuracy"]),
-                    "baseline_accuracy": float(eval_dict["Baseline (Always Bullish)"]),
-                    "precision": float(eval_dict["Precision"]),
-                    "recall": float(eval_dict["Recall"]),
-                    "f1_score": float(eval_dict["F1-Score"]),
-                    "roc_auc": float(eval_dict.get("ROC-AUC", 0.5)),
-                    "bullish_predictions": int(np.sum(preds == 1)),
-                    "bearish_predictions": int(np.sum(preds == 0)),
-                },
-                "confusion_matrix": {
-                    "tn": int(cm[0, 0]),
-                    "fp": int(cm[0, 1]),
-                    "fn": int(cm[1, 0]),
-                    "tp": int(cm[1, 1]),
-                },
-                "loss_history": loss_history,
-                "feature_weights": None,
-                "feature_correlation": feature_corr,
-                "quant_metrics": quant_m,
-                "permutation_importance": perm_imp,
-                "hpo": hpo_info,
-                "cross_validation": None,
-            }
-            resolved_params = {
-                "base_strategy": base_name,
-                "model_type": model_type,
-                "feature_set": feature_set,
-                "threshold": threshold,
-                "smooth_window": smooth_window,
-                "train_ratio": 0.55 if enable_hpo else train_ratio,
-                "val_ratio": 0.12 if enable_hpo else val_ratio,
-                "torch_epochs": torch_epochs,
-                "torch_lr": torch_lr,
-                "hidden_dim": hidden_dim,
-                "seq_len": seq_len if is_seq else None,
-                "patience": patience,
-                "enable_hpo": enable_hpo,
-                "enable_cv": enable_cv,
-            }
-
-        if enable_cv:
+        if enable_cv and ml_diagnostics is not None:
             ml_diagnostics["cross_validation"] = _run_walk_forward_cv(
                 ml_pipe=ml_pipe,
                 full_df=full_df,
                 ticker=ticker,
-                base_name=base_name,
+                strategy_id=strategy_id,
                 model_type=model_type,
-                params=cv_params,
+                params=split_res["cv_params"],
                 cv_mode=cv_mode,
                 cv_folds=cv_folds,
                 cv_purge_gap=cv_purge_gap,
-                threshold=threshold,
+                threshold=eval_threshold,
                 smooth_window=smooth_window,
                 starting_capital=starting_capital,
                 commission_frac=commission_frac,
@@ -1538,14 +2082,11 @@ def run_backtest(
                 "cv_purge_gap": cv_purge_gap,
             })
 
-        base_strat, base_resolved = _build_base_strategy(base_name, test_df, full_df, ticker, params)
-        resolved_params.update(base_resolved)
+        strat, strat_resolved = _build_ml_strategy(strategy_id, test_df, full_df, ticker, params, probs, preds)
+        resolved_params.update(strat_resolved)
 
         ml_prob_series = pd.Series(probs, index=test_df.index)
         ml_pred_series = pd.Series(preds, index=test_df.index)
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            strat = MLHybridStrategy(test_df.copy(), base_strat, preds)
         sim_df = test_df.copy()
 
     _emit(progress_cb, {"stage": "simulating", "percent": 88, "message": "Simulating historical trades & computing metrics..."})
@@ -1572,10 +2113,14 @@ def run_backtest(
     rsi_cols = [c for c in indicator_src.columns if str(c).startswith("RSI_")]
     if rsi_cols:
         equity_df["rsi"] = indicator_src[rsi_cols[0]].reindex(equity_df.index)
-    if ml_prob_series is not None:
-        equity_df["ml_prob"] = ml_prob_series.reindex(equity_df.index)
-    if ml_pred_series is not None:
-        equity_df["ml_pred"] = ml_pred_series.reindex(equity_df.index)
+    if strategy_id == "PureMLStrategy" and "ml_prob_smooth" in strat.data.columns:
+        equity_df["ml_prob"] = strat.data["ml_prob_smooth"].reindex(equity_df.index)
+        equity_df["ml_pred"] = strat.data["signal"].reindex(equity_df.index)
+    else:
+        if ml_prob_series is not None:
+            equity_df["ml_prob"] = ml_prob_series.reindex(equity_df.index)
+        if ml_pred_series is not None:
+            equity_df["ml_pred"] = ml_pred_series.reindex(equity_df.index)
 
     # Benchmark Sharpe & Max Drawdown
     bench_rets = equity_df["benchmark_equity"].pct_change().dropna()

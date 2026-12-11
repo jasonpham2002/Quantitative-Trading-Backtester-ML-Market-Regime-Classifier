@@ -24,6 +24,8 @@ interface PriceSignalChartProps {
   oversold?: number;
   overbought?: number;
   mlThreshold?: number;
+  mlEntryThreshold?: number;
+  mlExitThreshold?: number;
 }
 
 interface OhlcReadout {
@@ -48,6 +50,8 @@ export function PriceSignalChart({
   oversold = 30,
   overbought = 70,
   mlThreshold = 0.22,
+  mlEntryThreshold,
+  mlExitThreshold,
 }: PriceSignalChartProps) {
   const [chartType, setChartType] = useState<"candles" | "line">("candles");
   const [showVolume, setShowVolume] = useState(true);
@@ -288,13 +292,30 @@ export function PriceSignalChart({
       priceLineVisible: false,
       priceFormat: { type: "custom", formatter: (p: number) => `${(p * 100).toFixed(0)}%` },
     });
-    mlSeries.createPriceLine({
-      price: mlThreshold,
-      color: isLight ? "#d97706" : "#f59e0b",
-      lineWidth: 1,
-      lineStyle: LineStyle.Dashed,
-      axisLabelVisible: false,
-    });
+    if (mlEntryThreshold != null && mlExitThreshold != null && Math.abs(mlEntryThreshold - mlExitThreshold) > 1e-6) {
+      mlSeries.createPriceLine({
+        price: mlEntryThreshold,
+        color: isLight ? "#059669" : "#10b981",
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: false,
+      });
+      mlSeries.createPriceLine({
+        price: mlExitThreshold,
+        color: isLight ? "#dc2626" : "#ef4444",
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: false,
+      });
+    } else {
+      mlSeries.createPriceLine({
+        price: mlEntryThreshold ?? mlThreshold,
+        color: isLight ? "#d97706" : "#f59e0b",
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: false,
+      });
+    }
 
     mlChartRef.current = chart;
     mlSeriesRef.current = mlSeries;
@@ -310,7 +331,7 @@ export function PriceSignalChart({
       mlChartRef.current = null;
       mlSeriesRef.current = null;
     };
-  }, [hasMl, mlThreshold]);
+  }, [hasMl, mlThreshold, mlEntryThreshold, mlExitThreshold]);
 
   // Apply theme updates cleanly
   useEffect(() => {
@@ -572,7 +593,11 @@ export function PriceSignalChart({
         <>
           <div className="chart-subbar">
             <span>ML Regime Bullish Probability</span>
-            <span className="mono">Threshold {(mlThreshold * 100).toFixed(0)}%</span>
+            <span className="mono">
+              {mlEntryThreshold != null && mlExitThreshold != null
+                ? `Entry ${(mlEntryThreshold * 100).toFixed(0)}% · Exit ${(mlExitThreshold * 100).toFixed(0)}%`
+                : `Threshold ${(mlThreshold * 100).toFixed(0)}%`}
+            </span>
           </div>
           <div className="chart-container" ref={mlElRef} />
         </>

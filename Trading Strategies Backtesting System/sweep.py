@@ -10,18 +10,19 @@ import pandas as pd
 
 from backtester import Backtest
 from engine import (
+    ALL_ML_MODEL_TYPES,
     ProgressCallback,
+    VAL_SPLIT_MODELS,
     _build_base_strategy,
+    _build_ml_strategy,
     _check_cancel,
     _emit,
+    _fit_regime_model_split,
     _sanitize_value,
+    _validate_ml_strategy_params,
     load_dataset,
 )
-from hpo import SEQUENTIAL_MODELS
-from LogisticRegression import LogisticRegression
 from preprocessing_pipeline import Pipeline
-from strategy import MLHybridStrategy
-from torch_models import DeepRegimeClassifier
 
 
 def get_sweep_schemas() -> list[dict[str, Any]]:
@@ -57,6 +58,16 @@ def get_sweep_schemas() -> list[dict[str, Any]]:
                 {"name": "long_window", "label": "Long SMA window", "type": "integer", "min": 35, "max": 95, "steps": 5, "bound_min": 5, "bound_max": 300},
             ],
         },
+        {
+            "strategy": "PureMLStrategy",
+            "default_x": "entry_threshold",
+            "default_y": "exit_threshold",
+            "axes": [
+                {"name": "entry_threshold", "label": "Long entry P(Bull) >=", "type": "number", "min": 0.25, "max": 0.75, "steps": 6, "bound_min": 0.05, "bound_max": 0.95},
+                {"name": "exit_threshold", "label": "Cash exit P(Bull) <=", "type": "number", "min": 0.15, "max": 0.65, "steps": 6, "bound_min": 0.05, "bound_max": 0.95},
+                {"name": "smooth_window", "label": "Probability smoothing (days)", "type": "integer", "min": 1, "max": 9, "steps": 5, "bound_min": 1, "bound_max": 15},
+            ],
+        },
     ]
 
 
@@ -78,6 +89,10 @@ def _build_axis_values(spec: dict[str, Any], axis_label: str) -> list[int | floa
 
 
 def _is_valid_cell(strategy_id: str, params: dict[str, Any]) -> bool:
+    if strategy_id == "PureMLStrategy":
+        entry_t = float(params.get("entry_threshold", 0.45))
+        exit_t = float(params.get("exit_threshold", 0.35))
+        return 0.0 < exit_t <= entry_t < 1.0 and int(params.get("smooth_window", 3)) >= 1
     base = str(params.get("base_strategy", "MACrossover")) if strategy_id == "MLHybridStrategy" else strategy_id
     if base == "MACrossover":
         return int(params.get("short_window", 20)) < int(params.get("long_window", 50))
@@ -120,7 +135,7 @@ def run_parameter_sweep(
     x_axis = dict(config.get("x_axis") or {})
     y_axis = dict(config.get("y_axis") or {})
 
-    if strategy_id not in {"MACrossover", "RSIMeanReversion", "MLHybridStrategy"}:
+    if strategy_id not in {"MACrossover", "RSIMeanReversion", "MLHybridStrategy", "PureMLStrategy"}:
         raise ValueError(f"Unsupported sweep strategy '{strategy_id}'.")
     if not x_axis.get("name") or not y_axis.get("name"):
         raise ValueError("Both x_axis and y_axis parameter names are required.")
@@ -151,14 +166,25 @@ def run_parameter_sweep(
     ml_probs: np.ndarray | None = None
     sim_df = window_df.copy()
 
-    if strategy_id == "MLHybridStrategy":
-        model_type = str(base_params.get("model_type", "logistic_regression")).lower()
+    if strategy_id in {"MLHybridStrategy", "PureMLStrategy"}:
+        model_type = str(base_params.get("model_type", "xgboost" if strategy_id == "PureMLStrategy" else "logistic_regression")).lower()
+        if model_type not in ALL_ML_MODEL_TYPES:
+            raise ValueError(f"Unsupported sweep model_type '{model_type}'.")
+        # Skip threshold ordering check here when grid itself varies entry/exit thresholds
+        check_params = dict(base_params)
+        if strategy_id == "PureMLStrategy":
+            check_params.setdefault("entry_threshold", 0.45)
+            check_params.setdefault("exit_threshold", 0.35)
+            if check_params["exit_threshold"] > check_params["entry_threshold"]:
+                check_params["entry_threshold"], check_params["exit_threshold"] = 0.45, 0.35
+        _validate_ml_strategy_params(strategy_id, check_params)
+
         default_feat = "basic" if model_type == "logistic_regression" else "extended"
         feature_set = str(base_params.get("feature_set", default_feat))
-        is_torch = model_type != "logistic_regression"
-        train_ratio = float(base_params.get("train_ratio", 0.65 if is_torch else 0.80))
+        uses_val = model_type in VAL_SPLIT_MODELS
+        train_ratio = float(base_params.get("train_ratio", 0.65 if uses_val else 0.80))
         val_ratio = float(base_params.get("val_ratio", 0.15))
-        if is_torch and (train_ratio + val_ratio >= 0.95):
+        if uses_val and (train_ratio + val_ratio >= 0.95):
             train_ratio = 0.65
 
         _emit(progress_cb, {"stage": "training", "percent": 15, "message": f"Training {model_type} once before 2D sweep..."})
@@ -166,47 +192,29 @@ def run_parameter_sweep(
         ml_pipe.generate_features()
         ml_pipe.generate_target(horizon=5)
         clean_df = ml_pipe.clean_and_prepare()
-        if len(clean_df) < (80 if is_torch else 50):
-            raise ValueError("Insufficient rows in date window for MLHybridStrategy sweep.")
+        if len(clean_df) < (80 if uses_val else 50):
+            raise ValueError(f"Insufficient rows in date window for {strategy_id} sweep.")
 
-        if not is_torch:
-            X_tr, X_te, y_tr, _ = ml_pipe.train_test_split_scale(train_ratio=train_ratio)
-            sim_df = ml_pipe.get_test_dataframe().copy()
-            clf = LogisticRegression(
-                learning_rate=float(base_params.get("learning_rate", 0.05)),
-                n_epochs=int(base_params.get("n_epochs", 3000)),
-                class_weight="balanced",
-            )
-            clf.fit(X_tr, y_tr)
-            ml_probs = clf.predict_proba(X_te).ravel()
-        else:
-            X_tr, X_val, X_te, y_tr, y_val, _ = ml_pipe.train_val_test_split_scale(
-                train_ratio=train_ratio, val_ratio=val_ratio
-            )
-            sim_df = ml_pipe.get_test_dataframe().copy()
-            seq_len = int(base_params.get("seq_len", 20))
-            if model_type in SEQUENTIAL_MODELS:
-                X_tr_in, y_tr_in = Pipeline.create_sequences(X_tr, y_tr, seq_len=seq_len)
-                val_ctx = X_tr if len(X_tr) >= seq_len - 1 else None
-                X_val_in, y_val_in = Pipeline.create_sequences(X_val, y_val, seq_len=seq_len, prev_features_2d=val_ctx)
-                X_te_in = Pipeline.create_sequences(X_te, seq_len=seq_len, prev_features_2d=np.vstack([X_tr, X_val]))
-            else:
-                X_tr_in, y_tr_in = X_tr, y_tr
-                X_val_in, y_val_in = X_val, y_val
-                X_te_in = X_te
-
-            clf = DeepRegimeClassifier(
-                model_name=model_type,
-                input_dim=X_tr.shape[1],
-                seq_len=seq_len,
-                hidden_dim=int(base_params.get("hidden_dim", 32)),
-                learning_rate=float(base_params.get("torch_lr", 0.001)),
-                n_epochs=int(base_params.get("torch_epochs", 60)),
-                patience=int(base_params.get("patience", 12)),
-                class_weight="balanced",
-            )
-            clf.fit(X_tr_in, y_tr_in, X_val=X_val_in, y_val=y_val_in)
-            ml_probs = clf.predict_proba(X_te_in).ravel()
+        eval_thr = float(check_params.get("entry_threshold", 0.45)) if strategy_id == "PureMLStrategy" else float(check_params.get("threshold", 0.22))
+        split_res = _fit_regime_model_split(
+            ml_pipe=ml_pipe,
+            strategy_id=strategy_id,
+            model_type=model_type,
+            feature_set=feature_set,
+            params=check_params,
+            eval_threshold=eval_thr,
+            smooth_window=int(base_params.get("smooth_window", 3)),
+            train_ratio=train_ratio,
+            val_ratio=val_ratio,
+            enable_hpo=False,
+            hpo_budget="quick",
+            hpo_metric="roc_auc",
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+            compute_diagnostics=False,
+        )
+        ml_probs = split_res["probs"]
+        sim_df = split_res["test_df"].copy()
 
     cells: list[dict[str, Any]] = []
     valid_cells: list[dict[str, Any]] = []
@@ -236,17 +244,13 @@ def run_parameter_sweep(
                 })
                 continue
 
-            if strategy_id == "MLHybridStrategy":
-                base_name = str(cell_params.get("base_strategy", "MACrossover"))
-                base_strat, _ = _build_base_strategy(base_name, sim_df, full_df, ticker, cell_params)
+            if strategy_id in {"MLHybridStrategy", "PureMLStrategy"}:
                 preds = _apply_smoothing_and_threshold(
                     ml_probs,
                     threshold=float(cell_params.get("threshold", 0.22)),
                     smooth_window=int(cell_params.get("smooth_window", 3)),
                 )
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", UserWarning)
-                    strat = MLHybridStrategy(sim_df.copy(), base_strat, preds)
+                strat, _ = _build_ml_strategy(strategy_id, sim_df, full_df, ticker, cell_params, ml_probs, preds)
             else:
                 strat, _ = _build_base_strategy(strategy_id, sim_df, full_df, ticker, cell_params)
 

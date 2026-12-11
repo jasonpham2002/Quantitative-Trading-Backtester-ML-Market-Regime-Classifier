@@ -28,6 +28,7 @@ import type {
   FrictionStressResultPayload,
   JobSummary,
   MonteCarloResultPayload,
+  ParamValue,
   PortfolioResultPayload,
   ProgressState,
   SavedRunSummary,
@@ -37,8 +38,8 @@ import type {
   WalkForwardResultPayload,
 } from "./types/backtest";
 
-function buildDefaultParams(schema: StrategySchema): Record<string, number | string | boolean> {
-  const out: Record<string, number | string | boolean> = {};
+function buildDefaultParams(schema: StrategySchema): Record<string, ParamValue> {
+  const out: Record<string, ParamValue> = {};
   for (const p of schema.params) {
     out[p.name] = p.default;
   }
@@ -216,7 +217,7 @@ export function App() {
   const handleLaunchFromParams = (
     datasetId: string,
     strategy: BacktestConfig["strategy"],
-    params: Record<string, number | string | boolean>,
+    params: Record<string, ParamValue>,
     startDate: string | null,
     endDate: string | null,
     startingCapital: number,

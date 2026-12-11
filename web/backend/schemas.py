@@ -22,7 +22,7 @@ class BacktestConfigRequest(BaseModel):
     """Simple config dictionary passed from the UI into the Python backtester engine."""
 
     dataset_id: str = Field(default="SPY")
-    strategy: Literal["MACrossover", "RSIMeanReversion", "MLHybridStrategy"] = "MACrossover"
+    strategy: Literal["MACrossover", "RSIMeanReversion", "MLHybridStrategy", "PureMLStrategy"] = "MACrossover"
     start_date: str | None = None
     end_date: str | None = None
     starting_capital: float = Field(default=100_000.0, gt=0)
@@ -49,7 +49,7 @@ class SweepAxisSpec(BaseModel):
 
 class ParameterSweepRequest(BaseModel):
     dataset_id: str = Field(default="SPY")
-    strategy: Literal["MACrossover", "RSIMeanReversion", "MLHybridStrategy"] = "MACrossover"
+    strategy: Literal["MACrossover", "RSIMeanReversion", "MLHybridStrategy", "PureMLStrategy"] = "MACrossover"
     start_date: str | None = None
     end_date: str | None = None
     starting_capital: float = Field(default=100_000.0, gt=0)
@@ -75,7 +75,7 @@ class UpdateRunLabelRequest(BaseModel):
 
 class WalkForwardRequest(BaseModel):
     dataset_id: str = Field(default="SPY")
-    strategy: Literal["MACrossover", "RSIMeanReversion", "MLHybridStrategy"] = "MACrossover"
+    strategy: Literal["MACrossover", "RSIMeanReversion", "MLHybridStrategy", "PureMLStrategy"] = "MACrossover"
     start_date: str | None = None
     end_date: str | None = None
     starting_capital: float = Field(default=100_000.0, gt=0)

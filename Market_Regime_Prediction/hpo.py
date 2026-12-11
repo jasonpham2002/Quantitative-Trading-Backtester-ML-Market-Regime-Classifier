@@ -8,6 +8,7 @@ from typing import Any, Callable
 
 import numpy as np
 
+from ensemble_models import ENSEMBLE_MODELS, TORCH_MODELS, TREE_MODELS, TreeRegimeClassifier
 from preprocessing_pipeline import Pipeline
 from torch_models import DeepRegimeClassifier
 
@@ -200,6 +201,198 @@ def tune_pytorch_model(
     leaderboard.sort(key=lambda r: r["score"], reverse=not minimize)
 
     return {
+        "hpo_family": "pytorch",
+        "best_model": best_model,
+        "best_params": best_params,
+        "best_trial_id": best_trial_id,
+        "best_score": float(best_score),
+        "metric": metric,
+        "trials": leaderboard,
+    }
+
+
+def sample_tree_trials(
+    model_type: str,
+    n_trials: int = 6,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """
+    Deterministically samples `n_trials` tree hyperparameter configs.
+    Trial 1 is always the baseline config so HPO can never underperform the default.
+    """
+    m = str(model_type).lower()
+    if m not in TREE_MODELS:
+        raise ValueError(f"sample_tree_trials only supports tree models, got '{model_type}'.")
+
+    if m == "random_forest":
+        baseline = {
+            "n_estimators": 200,
+            "max_depth": 6,
+            "learning_rate": 0.05,
+            "subsample": 1.0,
+            "colsample_bytree": 0.85,
+            "num_leaves": None,
+            "min_samples_leaf": 5,
+        }
+        all_combos = []
+        for ne, md, col, msl in itertools.product(
+            [100, 200, 350],
+            [4, 6, 10],
+            [0.6, 0.85, 1.0],
+            [2, 5, 12],
+        ):
+            cfg = {
+                "n_estimators": ne,
+                "max_depth": md,
+                "learning_rate": 0.05,
+                "subsample": 1.0,
+                "colsample_bytree": col,
+                "num_leaves": None,
+                "min_samples_leaf": msl,
+            }
+            if cfg != baseline:
+                all_combos.append(cfg)
+    else:
+        baseline = {
+            "n_estimators": 200,
+            "max_depth": 4,
+            "learning_rate": 0.05,
+            "subsample": 0.85,
+            "colsample_bytree": 0.85,
+            "num_leaves": 15 if m == "lightgbm" else None,
+            "min_samples_leaf": 10 if m == "lightgbm" else None,
+        }
+        all_combos = []
+        leaf_opts = [7, 15, 31] if m == "lightgbm" else [None]
+        for md, lr, sub, col, nl in itertools.product(
+            [3, 4, 6],
+            [0.02, 0.05, 0.1],
+            [0.7, 0.85, 1.0],
+            [0.7, 0.85, 1.0],
+            leaf_opts,
+        ):
+            cfg = {
+                "n_estimators": 250,
+                "max_depth": md,
+                "learning_rate": lr,
+                "subsample": sub,
+                "colsample_bytree": col,
+                "num_leaves": nl,
+                "min_samples_leaf": 10 if m == "lightgbm" else None,
+            }
+            if cfg != baseline:
+                all_combos.append(cfg)
+
+    rng = random.Random(seed)
+    rng.shuffle(all_combos)
+    return [baseline] + all_combos[: max(0, n_trials - 1)]
+
+
+def tune_tree_model(
+    model_type: str,
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    X_val: np.ndarray,
+    y_val: np.ndarray,
+    X_tune: np.ndarray,
+    y_tune: np.ndarray,
+    *,
+    threshold: float = 0.5,
+    smooth_window: int = 3,
+    n_trials: int = 6,
+    metric: str = "roc_auc",
+    patience: int = 20,
+    seed: int = 42,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """
+    Runs separated-set HPO for XGBoost, LightGBM, or Random Forest using:
+    - Train split for tree fitting
+    - Val split for GBDT early stopping
+    - Separated Tune split for trial ranking (Test remains untouched)
+    """
+    m = str(model_type).lower()
+    trials_cfg = sample_tree_trials(m, n_trials=n_trials, seed=seed)
+    minimize = metric == "log_loss"
+    best_score = float("inf") if minimize else float("-inf")
+    best_model: TreeRegimeClassifier | None = None
+    best_params: dict[str, Any] = trials_cfg[0]
+    best_trial_id = 1
+    leaderboard: list[dict[str, Any]] = []
+
+    total_trials = len(trials_cfg)
+    for idx, cfg in enumerate(trials_cfg, start=1):
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Job cancelled by user.")
+        t0 = time.perf_counter()
+
+        if progress_cb is not None:
+            pct = 18 + int(56 * ((idx - 1) / max(total_trials, 1)))
+            progress_cb({
+                "stage": "tuning",
+                "percent": min(74, pct),
+                "message": f"Tree HPO Trial {idx}/{total_trials} ({m})...",
+            })
+
+        clf = TreeRegimeClassifier(
+            model_name=m,
+            n_estimators=int(cfg["n_estimators"]),
+            max_depth=int(cfg["max_depth"]),
+            learning_rate=float(cfg["learning_rate"]),
+            subsample=float(cfg["subsample"]),
+            colsample_bytree=float(cfg["colsample_bytree"]),
+            num_leaves=int(cfg["num_leaves"]) if cfg["num_leaves"] is not None else 15,
+            min_samples_leaf=int(cfg["min_samples_leaf"]) if cfg["min_samples_leaf"] is not None else 5,
+            patience=patience,
+            random_state=seed + idx - 1,
+        )
+        clf.fit(X_train, y_train, X_val=X_val, y_val=y_val)
+
+        tune_probs = clf.predict_proba(X_tune).ravel()
+        tune_preds = clf.predict(X_tune, threshold=threshold, smooth_window=smooth_window).ravel()
+        eval_tune = clf.evaluate(y_tune, tune_preds, y_prob=tune_probs)
+
+        score_map = {
+            "roc_auc": float(eval_tune.get("ROC-AUC", 0.5)),
+            "f1_score": float(eval_tune["F1-Score"]),
+            "log_loss": float(eval_tune.get("Log Loss", 1.0)),
+        }
+        score = score_map.get(metric, score_map["roc_auc"])
+        is_better = (score < best_score) if minimize else (score > best_score)
+        if is_better or best_model is None:
+            best_score = score
+            best_model = clf
+            best_params = dict(cfg)
+            best_trial_id = idx
+
+        leaderboard.append({
+            "trial_id": idx,
+            "is_best": False,
+            "hpo_family": "tree",
+            "n_estimators": int(cfg["n_estimators"]),
+            "max_depth": int(cfg["max_depth"]),
+            "learning_rate": float(cfg["learning_rate"]),
+            "subsample": float(cfg["subsample"]),
+            "colsample_bytree": float(cfg["colsample_bytree"]),
+            "num_leaves": int(cfg["num_leaves"]) if cfg["num_leaves"] is not None else None,
+            "min_samples_leaf": int(cfg["min_samples_leaf"]) if cfg["min_samples_leaf"] is not None else None,
+            "best_iteration": clf.best_iteration,
+            "tune_roc_auc": float(eval_tune.get("ROC-AUC", 0.5)),
+            "tune_f1": float(eval_tune["F1-Score"]),
+            "tune_accuracy": float(eval_tune["Accuracy"]),
+            "tune_log_loss": float(eval_tune.get("Log Loss", 0.0)),
+            "score": float(score),
+            "epochs_run": clf.best_iteration or int(cfg["n_estimators"]),
+            "duration_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        })
+
+    for row in leaderboard:
+        row["is_best"] = row["trial_id"] == best_trial_id
+
+    leaderboard.sort(key=lambda r: r["score"], reverse=not minimize)
+    return {
+        "hpo_family": "tree",
         "best_model": best_model,
         "best_params": best_params,
         "best_trial_id": best_trial_id,

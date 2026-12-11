@@ -10,21 +10,19 @@ import pandas as pd
 
 from backtester import Backtest
 from engine import (
-    JobCancelledError,
+    HPO_CAPABLE_MODELS,
     ProgressCallback,
+    VAL_SPLIT_MODELS,
     _build_base_strategy,
+    _build_ml_strategy,
     _check_cancel,
     _emit,
-    _prior_scaled_context,
-    _roc_auc_numpy,
+    _fit_predict_fold_ml,
     _sanitize_value,
+    _validate_ml_strategy_params,
     load_dataset,
 )
-from hpo import SEQUENTIAL_MODELS, tune_pytorch_model
-from LogisticRegression import LogisticRegression
 from preprocessing_pipeline import Pipeline
-from strategy import MLHybridStrategy
-from torch_models import DeepRegimeClassifier
 
 
 def _build_is_candidates(strategy_id: str, base_params: dict[str, Any]) -> list[dict[str, Any]]:
@@ -101,8 +99,10 @@ def run_walk_forward_analysis(
     optimize_metric = str(config.get("optimize_metric", "sharpe_ratio")).lower()
     params = dict(config.get("params") or {})
 
-    if strategy_id not in {"MACrossover", "RSIMeanReversion", "MLHybridStrategy"}:
+    if strategy_id not in {"MACrossover", "RSIMeanReversion", "MLHybridStrategy", "PureMLStrategy"}:
         raise ValueError(f"Unsupported Walk-Forward strategy '{strategy_id}'.")
+    if strategy_id in {"MLHybridStrategy", "PureMLStrategy"}:
+        _validate_ml_strategy_params(strategy_id, params)
     if mode not in {"rolling", "expanding"}:
         raise ValueError(f"Unsupported WFA mode '{mode}'. Use 'rolling' or 'expanding'.")
     if not (3 <= n_folds <= 8):
@@ -230,15 +230,14 @@ def run_walk_forward_analysis(
             })
 
     else:
-        # MLHybridStrategy: per-fold retrain with strict zero-leakage scaling & purge gap
-        base_name = str(params.get("base_strategy", "MACrossover"))
-        model_type = str(params.get("model_type", "logistic_regression")).lower()
+        # MLHybridStrategy or PureMLStrategy: per-fold retrain with strict zero-leakage scaling & purge gap
+        model_type = str(params.get("model_type", "xgboost" if strategy_id == "PureMLStrategy" else "logistic_regression")).lower()
         default_feat = "basic" if model_type == "logistic_regression" else "extended"
         feature_set = str(params.get("feature_set", default_feat))
-        threshold = float(params.get("threshold", 0.22))
+        eval_threshold = float(params.get("entry_threshold", 0.45)) if strategy_id == "PureMLStrategy" else float(params.get("threshold", 0.22))
         smooth_window = int(params.get("smooth_window", 3))
-        is_torch = model_type != "logistic_regression"
-        is_seq = model_type in SEQUENTIAL_MODELS
+        enable_hpo = bool(params.get("enable_hpo", False)) and (model_type in HPO_CAPABLE_MODELS)
+        uses_val = (model_type in VAL_SPLIT_MODELS) or enable_hpo
 
         ml_pipe = Pipeline(window_df.copy(), ticker=ticker, feature_set=feature_set)
         ml_pipe.generate_features()
@@ -252,7 +251,7 @@ def run_walk_forward_analysis(
             mode=mode,
             min_train_ratio=train_ratio,
             purge_gap=purge_gap,
-            val_ratio=0.15 if is_torch else 0.0,
+            val_ratio=0.15 if uses_val else 0.0,
         )
 
         for idx, fold in enumerate(folds, start=1):
@@ -263,125 +262,55 @@ def run_walk_forward_analysis(
                 "message": f"WFA Fold {idx}/{len(folds)} ({mode}): training {model_type}...",
             })
 
-            X_tr, y_tr = fold["X_train"], fold["y_train"]
-            X_val, y_val = fold["X_val"], fold["y_val"]
-            X_te, y_te = fold["X_test"], fold["y_test"]
             f_train_df = fold["train_df"]
             f_test_df = fold["test_df"]
+            fold_res = _fit_predict_fold_ml(
+                ml_pipe=ml_pipe,
+                model_type=model_type,
+                params=params,
+                threshold=eval_threshold,
+                smooth_window=smooth_window,
+                X_tr=fold["X_train"],
+                y_tr=fold["y_train"],
+                X_val=fold["X_val"],
+                y_val=fold["y_val"],
+                X_te=fold["X_test"],
+                y_te=fold["y_test"],
+                f_train_df=f_train_df,
+                f_test_df=f_test_df,
+                enable_hpo=enable_hpo,
+                cancel_event=cancel_event,
+            )
 
-            if not is_torch:
-                clf = LogisticRegression(
-                    learning_rate=float(params.get("learning_rate", 0.05)),
-                    n_epochs=int(params.get("n_epochs", 2000)),
-                    class_weight="balanced",
-                )
-                clf.fit(X_tr, y_tr)
-                is_preds = clf.predict(X_tr, threshold=threshold, smooth_window=smooth_window).ravel()
-                oos_probs = clf.predict_proba(X_te).ravel()
-                oos_preds = clf.predict(X_te, threshold=threshold, smooth_window=smooth_window).ravel()
-                eval_oos = clf.evaluate(y_te, oos_preds)
-                best_fold_params = {
-                    "base_strategy": base_name,
-                    "model_type": model_type,
-                    "threshold": threshold,
+            best_fold_params = dict(fold_res["best_fold_params"])
+            if strategy_id == "PureMLStrategy":
+                best_fold_params.update({
+                    "entry_threshold": float(params.get("entry_threshold", 0.45)),
+                    "exit_threshold": float(params.get("exit_threshold", 0.35)),
                     "smooth_window": smooth_window,
-                }
+                })
             else:
-                seq_len = int(params.get("seq_len", 20))
-                enable_hpo = bool(params.get("enable_hpo", False))
-                if is_seq:
-                    if len(X_tr) < seq_len + 1:
-                        raise ValueError(f"Fold {idx} train split ({len(X_tr)}d) < seq_len ({seq_len}).")
-                    X_tr_in, y_tr_in = Pipeline.create_sequences(X_tr, y_tr, seq_len=seq_len)
-                    val_ctx = X_tr if (X_val is not None and len(X_tr) >= seq_len - 1) else None
-                    X_val_in, y_val_in = (
-                        Pipeline.create_sequences(X_val, y_val, seq_len=seq_len, prev_features_2d=val_ctx)
-                        if X_val is not None else (None, None)
-                    )
-                    te_ctx = _prior_scaled_context(
-                        ml_pipe.clean_df, ml_pipe.feature_names, f_train_df, f_test_df.index[0], seq_len
-                    )
-                    if te_ctx is None:
-                        te_ctx = np.vstack([X_tr, X_val]) if X_val is not None else X_tr
-                    X_te_in, y_te_in = Pipeline.create_sequences(X_te, y_te, seq_len=seq_len, prev_features_2d=te_ctx)
-                else:
-                    X_tr_in, y_tr_in = X_tr, y_tr
-                    X_val_in, y_val_in = X_val, y_val
-                    X_te_in, y_te_in = X_te, y_te
-
-                if enable_hpo and X_val is not None and len(X_tr) >= 35 and len(X_val) >= 12:
-                    # Carve tune set from end of training inside fold so OOS remains strictly untouched
-                    split_t = max(15, int(len(X_tr) * 0.8))
-                    tune_res = tune_pytorch_model(
-                        model_type,
-                        X_tr[:split_t], y_tr[:split_t],
-                        X_tr[split_t:], y_tr[split_t:],
-                        X_val, y_val,
-                        threshold=threshold,
-                        smooth_window=smooth_window,
-                        n_trials=4,
-                        n_epochs=min(40, int(params.get("torch_epochs", 50))),
-                        patience=8,
-                        cancel_event=cancel_event,
-                    )
-                    clf = tune_res["best_model"]
-                    bp = tune_res["best_params"]
-                    best_fold_params = {
-                        "base_strategy": base_name,
-                        "model_type": model_type,
-                        "hidden_dim": int(bp["hidden_dim"]),
-                        "lr": float(bp["learning_rate"]),
-                        "seq_len": bp["seq_len"],
-                    }
-                    sl_win = int(bp.get("seq_len") or 20)
-                    if is_seq:
-                        X_tr_in, _ = Pipeline.create_sequences(X_tr, y_tr, seq_len=sl_win)
-                        te_ctx = _prior_scaled_context(
-                            ml_pipe.clean_df, ml_pipe.feature_names, f_train_df, f_test_df.index[0], sl_win
-                        )
-                        if te_ctx is None:
-                            te_ctx = np.vstack([X_tr, X_val])
-                        X_te_in, y_te_in = Pipeline.create_sequences(X_te, y_te, seq_len=sl_win, prev_features_2d=te_ctx)
-                else:
-                    clf = DeepRegimeClassifier(
-                        model_name=model_type,
-                        input_dim=X_tr.shape[1],
-                        seq_len=seq_len,
-                        hidden_dim=int(params.get("hidden_dim", 32)),
-                        learning_rate=float(params.get("torch_lr", 0.001)),
-                        n_epochs=int(params.get("torch_epochs", 50)),
-                        patience=int(params.get("patience", 10)),
-                        class_weight="balanced",
-                    )
-                    clf.fit(X_tr_in, y_tr_in, X_val=X_val_in, y_val=y_val_in)
-                    best_fold_params = {
-                        "base_strategy": base_name,
-                        "model_type": model_type,
-                        "hidden_dim": int(params.get("hidden_dim", 32)),
-                        "seq_len": seq_len if is_seq else None,
-                    }
-
-                is_preds = clf.predict(X_tr_in, threshold=threshold, smooth_window=smooth_window).ravel()
-                oos_probs = clf.predict_proba(X_te_in).ravel()
-                oos_preds = clf.predict(X_te_in, threshold=threshold, smooth_window=smooth_window).ravel()
-                eval_oos = clf.evaluate(y_te_in, oos_preds, y_prob=oos_probs)
+                best_fold_params.update({
+                    "base_strategy": str(params.get("base_strategy", "MACrossover")),
+                    "threshold": eval_threshold,
+                    "smooth_window": smooth_window,
+                })
+            eval_oos = fold_res["eval_oos"]
 
             # Evaluate IS and OOS trading performance
             warmup_is = full_df.loc[full_df.index <= f_train_df.index.max()].copy()
-            base_is, _ = _build_base_strategy(base_name, f_train_df, warmup_is, ticker, params)
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", UserWarning)
-                hyb_is = MLHybridStrategy(f_train_df.copy(), base_is, is_preds)
-            bt_is = Backtest(f_train_df.copy(), hyb_is, starting_cash=starting_capital, commission=commission_frac, slippage=slippage_frac)
+            strat_is, _ = _build_ml_strategy(
+                strategy_id, f_train_df, warmup_is, ticker, params, fold_res["is_probs"], fold_res["is_preds"]
+            )
+            bt_is = Backtest(f_train_df.copy(), strat_is, starting_cash=starting_capital, commission=commission_frac, slippage=slippage_frac)
             bt_is.run()
             m_is = bt_is.cal_metrics()
 
             warmup_oos = full_df.loc[full_df.index <= f_test_df.index.max()].copy()
-            base_oos, _ = _build_base_strategy(base_name, f_test_df, warmup_oos, ticker, params)
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", UserWarning)
-                hyb_oos = MLHybridStrategy(f_test_df.copy(), base_oos, oos_preds)
-            bt_oos = Backtest(f_test_df.copy(), hyb_oos, starting_cash=starting_capital, commission=commission_frac, slippage=slippage_frac)
+            strat_oos, _ = _build_ml_strategy(
+                strategy_id, f_test_df, warmup_oos, ticker, params, fold_res["oos_probs"], fold_res["oos_preds"]
+            )
+            bt_oos = Backtest(f_test_df.copy(), strat_oos, starting_cash=starting_capital, commission=commission_frac, slippage=slippage_frac)
             bt_oos.run()
             m_oos = bt_oos.cal_metrics()
             eq_oos = bt_oos.get_equity_dataframe()

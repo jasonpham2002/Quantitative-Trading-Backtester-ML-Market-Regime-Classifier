@@ -71,7 +71,10 @@ export function LowerWorkbench({
 
   const oversold = Number(result.metadata.params.oversold ?? 30);
   const overbought = Number(result.metadata.params.overbought ?? 70);
+  const isPureMl = result.metadata.strategy === "PureMLStrategy";
   const mlThreshold = Number(result.metadata.params.threshold ?? 0.22);
+  const mlEntryThreshold = isPureMl ? Number(result.metadata.params.entry_threshold ?? 0.45) : undefined;
+  const mlExitThreshold = isPureMl ? Number(result.metadata.params.exit_threshold ?? 0.35) : undefined;
 
   return (
     <section className="panel" aria-label="Detailed backtest workbench">
@@ -191,6 +194,8 @@ export function LowerWorkbench({
           oversold={oversold}
           overbought={overbought}
           mlThreshold={mlThreshold}
+          mlEntryThreshold={mlEntryThreshold}
+          mlExitThreshold={mlExitThreshold}
         />
       )}
 

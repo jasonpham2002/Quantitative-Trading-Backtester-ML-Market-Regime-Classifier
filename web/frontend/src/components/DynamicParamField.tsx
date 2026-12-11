@@ -1,9 +1,9 @@
-import type { StrategyParamSchema } from "../types/backtest";
+import type { ParamValue, StrategyParamSchema } from "../types/backtest";
 
 interface DynamicParamFieldProps {
   param: StrategyParamSchema;
-  value: number | string | boolean;
-  onChange: (name: string, next: number | string | boolean) => void;
+  value: ParamValue;
+  onChange: (name: string, next: ParamValue) => void;
   disabled?: boolean;
   disabledNote?: string;
 }
@@ -35,6 +35,52 @@ export function DynamicParamField({
         >
           <span className="switch-thumb" />
         </button>
+      </div>
+    );
+  }
+
+  if (param.type === "multiselect" && param.options) {
+    const selected = Array.isArray(value)
+      ? value.map(String)
+      : Array.isArray(param.default)
+      ? param.default.map(String)
+      : [];
+    const toggleOpt = (optVal: string) => {
+      if (disabled) return;
+      const exists = selected.includes(optVal);
+      const next = exists ? selected.filter((v) => v !== optVal) : [...selected, optVal];
+      onChange(param.name, next);
+    };
+    return (
+      <div className={`field ${disabled ? "field--disabled" : ""}`}>
+        <div className="field__label-row">
+          <label className="field__label">{param.label}</label>
+          <span className="field__hint mono">{selected.length} selected</span>
+        </div>
+        <div className="multiselect-grid" role="group" aria-label={param.label}>
+          {param.options.map((opt) => {
+            const checked = selected.includes(opt.value);
+            return (
+              <label
+                key={opt.value}
+                className={`multiselect-chip ${checked ? "multiselect-chip--active" : ""}`}
+              >
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  disabled={disabled}
+                  onChange={() => toggleOpt(opt.value)}
+                />
+                <span>{opt.label}</span>
+              </label>
+            );
+          })}
+        </div>
+        {selected.length < 2 && (
+          <span className="field__hint" style={{ color: "var(--neg)" }}>
+            Select at least 2 member models.
+          </span>
+        )}
       </div>
     );
   }

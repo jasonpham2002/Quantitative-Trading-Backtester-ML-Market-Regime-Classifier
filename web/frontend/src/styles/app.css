@@ -1713,6 +1713,44 @@ select {
   display: inline;
 }
 
+.multiselect-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.multiselect-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  line-height: 1.2;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color var(--m-in) var(--ease), background-color var(--m-in) var(--ease), color var(--m-in) var(--ease);
+}
+
+.multiselect-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+
+.multiselect-chip--active {
+  background: var(--action-soft);
+  border-color: var(--action);
+  color: var(--ink);
+}
+
+.multiselect-chip input {
+  margin: 0;
+  flex-shrink: 0;
+}
+
 @media (max-width: 1180px) {
   .v3-kpi-grid-5 {
     grid-template-columns: repeat(3, minmax(0, 1fr));
