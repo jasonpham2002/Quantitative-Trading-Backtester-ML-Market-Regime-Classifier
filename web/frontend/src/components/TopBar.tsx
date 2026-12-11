@@ -1,4 +1,16 @@
-import { Activity, Grid3x3, History, LineChart, Moon, PanelLeft, Sun } from "lucide-react";
+import {
+  Activity,
+  Briefcase,
+  GitBranch,
+  Grid3x3,
+  History,
+  Layers,
+  LineChart,
+  Loader2,
+  Moon,
+  PanelLeft,
+  Sun,
+} from "lucide-react";
 import type { AppMode, BacktestMetadata, ThemeMode } from "../types/backtest";
 
 interface TopBarProps {
@@ -7,6 +19,9 @@ interface TopBarProps {
   activeMode: AppMode;
   onSelectMode: (mode: AppMode) => void;
   historyCount: number;
+  activeJobsCount: number;
+  totalJobsCount: number;
+  onOpenJobs: () => void;
   metadata: BacktestMetadata | null;
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
@@ -18,6 +33,9 @@ export function TopBar({
   activeMode,
   onSelectMode,
   historyCount,
+  activeJobsCount,
+  totalJobsCount,
+  onOpenJobs,
   metadata,
   sidebarOpen,
   onToggleSidebar,
@@ -62,11 +80,27 @@ export function TopBar({
           </button>
           <button
             type="button"
+            className={`mode-tab ${activeMode === "wfa" ? "mode-tab--active" : ""}`}
+            onClick={() => onSelectMode("wfa")}
+          >
+            <GitBranch size={14} />
+            <span>Walk-forward</span>
+          </button>
+          <button
+            type="button"
+            className={`mode-tab ${activeMode === "portfolio" ? "mode-tab--active" : ""}`}
+            onClick={() => onSelectMode("portfolio")}
+          >
+            <Briefcase size={14} />
+            <span>Portfolio</span>
+          </button>
+          <button
+            type="button"
             className={`mode-tab ${activeMode === "history" ? "mode-tab--active" : ""}`}
             onClick={() => onSelectMode("history")}
           >
             <History size={14} />
-            <span>History &amp; compare</span>
+            <span>History</span>
             <span className="tab-count">{historyCount}</span>
           </button>
         </nav>
@@ -78,12 +112,6 @@ export function TopBar({
               <span className="mono">{metadata.ticker}</span>
             </span>
             <span className="meta-pill meta-pill--hide-md">
-              <span className="meta-pill__label">Window</span>
-              <span className="mono">
-                {metadata.effective_start_date} → {metadata.effective_end_date} ({metadata.simulated_days}d)
-              </span>
-            </span>
-            <span className="meta-pill meta-pill--hide-md">
               <span className="meta-pill__label">Engine</span>
               <span className="mono">{metadata.runtime_ms.toFixed(0)} ms</span>
             </span>
@@ -91,7 +119,18 @@ export function TopBar({
         )}
       </div>
 
-      <div className="topbar__right">
+      <div className="topbar__right" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+        <button
+          type="button"
+          className="icon-btn"
+          onClick={onOpenJobs}
+          aria-label="Open background jobs queue"
+        >
+          {activeJobsCount > 0 ? <Loader2 size={14} className="spin" style={{ color: "var(--action)" }} /> : <Layers size={14} />}
+          <span>Jobs</span>
+          <span className="tab-count">{activeJobsCount > 0 ? activeJobsCount : totalJobsCount}</span>
+        </button>
+
         <button
           type="button"
           className="icon-btn"
@@ -99,7 +138,7 @@ export function TopBar({
           aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} mode`}
         >
           {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
-          <span>{theme === "dark" ? "Light mode" : "Dark mode"}</span>
+          <span className="topbar__theme-text">{theme === "dark" ? "Light mode" : "Dark mode"}</span>
         </button>
       </div>
     </header>

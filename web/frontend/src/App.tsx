@@ -1,28 +1,40 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  cancelJob,
   getDatasets,
   getHistory,
+  getJobDetail,
+  getJobs,
   getStrategies,
   getSweepSchemas,
   runBacktestStream,
+  subscribeJobsStream,
 } from "./api/client";
 import { ConfigSidebar } from "./components/ConfigSidebar";
 import { EquityDrawdownCharts } from "./components/EquityDrawdownCharts";
 import { HistoryCompareView } from "./components/HistoryCompareView";
+import { JobsDrawer } from "./components/JobsDrawer";
 import { KpiStrip } from "./components/KpiStrip";
-import { LowerWorkbench } from "./components/LowerWorkbench";
+import { LowerWorkbench, type WorkbenchTabKey } from "./components/LowerWorkbench";
 import { ParameterSweepView } from "./components/ParameterSweepView";
+import { PortfolioBuilderView } from "./components/PortfolioBuilderView";
 import { TopBar } from "./components/TopBar";
+import { WalkForwardView } from "./components/WalkForwardView";
 import type {
   AppMode,
   BacktestConfig,
   BacktestResultPayload,
   DatasetInfo,
+  FrictionStressResultPayload,
+  JobSummary,
+  MonteCarloResultPayload,
+  PortfolioResultPayload,
   ProgressState,
   SavedRunSummary,
   StrategySchema,
   SweepSchema,
   ThemeMode,
+  WalkForwardResultPayload,
 } from "./types/backtest";
 
 function buildDefaultParams(schema: StrategySchema): Record<string, number | string | boolean> {
@@ -39,6 +51,7 @@ export function App() {
     return saved === "light" ? "light" : "dark";
   });
   const [activeMode, setActiveMode] = useState<AppMode>("backtest");
+  const [workbenchTab, setWorkbenchTab] = useState<WorkbenchTabKey>("trades");
   const [datasets, setDatasets] = useState<DatasetInfo[]>([]);
   const [strategies, setStrategies] = useState<StrategySchema[]>([]);
   const [sweepSchemas, setSweepSchemas] = useState<SweepSchema[]>([]);
@@ -56,10 +69,18 @@ export function App() {
   });
 
   const [result, setResult] = useState<BacktestResultPayload | null>(null);
+  const [mcResult, setMcResult] = useState<MonteCarloResultPayload | null>(null);
+  const [frictionResult, setFrictionResult] = useState<FrictionStressResultPayload | null>(null);
+  const [wfaResult, setWfaResult] = useState<WalkForwardResultPayload | null>(null);
+  const [portfolioResult, setPortfolioResult] = useState<PortfolioResultPayload | null>(null);
+
   const [isRunning, setIsRunning] = useState(false);
   const [progress, setProgress] = useState<ProgressState | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+
+  const [jobs, setJobs] = useState<JobSummary[]>([]);
+  const [jobsOpen, setJobsOpen] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const initializedRef = useRef(false);
@@ -76,6 +97,21 @@ export function App() {
     } catch {
       // non-fatal history load failure
     }
+  }, []);
+
+  useEffect(() => {
+    const unsub = subscribeJobsStream(
+      (snap) => setJobs(snap),
+      (upd) =>
+        setJobs((prev) => {
+          const idx = prev.findIndex((j) => j.job_id === upd.job_id);
+          if (idx === -1) return [upd, ...prev].slice(0, 40);
+          const next = [...prev];
+          next[idx] = upd;
+          return next;
+        })
+    );
+    return unsub;
   }, []);
 
   const executeRun = useCallback(
@@ -97,6 +133,8 @@ export function App() {
           controller.signal
         );
         setResult(payload);
+        setMcResult(null);
+        setFrictionResult(null);
         setSidebarOpen(false);
         getDatasets()
           .then((dsList) => setDatasets(dsList))
@@ -119,13 +157,14 @@ export function App() {
 
   useEffect(() => {
     let active = true;
-    Promise.all([getDatasets(), getStrategies(), getSweepSchemas(), getHistory(100)])
-      .then(([dsList, stratList, sweepList, histList]) => {
+    Promise.all([getDatasets(), getStrategies(), getSweepSchemas(), getHistory(100), getJobs(40)])
+      .then(([dsList, stratList, sweepList, histList, jobList]) => {
         if (!active) return;
         setDatasets(dsList);
         setStrategies(stratList);
         setSweepSchemas(sweepList);
         setHistoryRuns(histList);
+        setJobs(jobList);
 
         const defaultDs = dsList.find((d) => d.id === "SPY") ?? dsList[0];
         const defaultStrat = stratList.find((s) => s.id === "MACrossover") ?? stratList[0];
@@ -143,7 +182,6 @@ export function App() {
 
         if (!initializedRef.current && defaultDs) {
           initializedRef.current = true;
-          // Initial page-load preview stays out of Run History so reloads don't spam SQLite
           void executeRun(initialConfig, false);
         }
       })
@@ -175,7 +213,7 @@ export function App() {
     }));
   };
 
-  const handleLaunchFromSweep = (
+  const handleLaunchFromParams = (
     datasetId: string,
     strategy: BacktestConfig["strategy"],
     params: Record<string, number | string | boolean>,
@@ -211,6 +249,47 @@ export function App() {
     void executeRun(savedCfg, false);
   };
 
+  const handleCancelJob = async (jobId: string) => {
+    try {
+      const updated = await cancelJob(jobId);
+      setJobs((prev) => prev.map((j) => (j.job_id === jobId ? updated : j)));
+    } catch {
+      // non-fatal cancel error
+    }
+  };
+
+  const handleOpenJob = async (job: JobSummary) => {
+    try {
+      const detail = await getJobDetail(job.job_id);
+      if (!detail.result) return;
+      if (detail.kind === "backtest") {
+        setResult(detail.result as BacktestResultPayload);
+        setActiveMode("backtest");
+        setWorkbenchTab("trades");
+      } else if (detail.kind === "wfa") {
+        setWfaResult(detail.result as WalkForwardResultPayload);
+        setActiveMode("wfa");
+      } else if (detail.kind === "portfolio") {
+        setPortfolioResult(detail.result as PortfolioResultPayload);
+        setActiveMode("portfolio");
+      } else if (detail.kind === "monte_carlo") {
+        setMcResult(detail.result as MonteCarloResultPayload);
+        setActiveMode("backtest");
+        setWorkbenchTab("stress");
+      } else if (detail.kind === "friction") {
+        setFrictionResult(detail.result as FrictionStressResultPayload);
+        setActiveMode("backtest");
+        setWorkbenchTab("stress");
+      } else if (detail.kind === "sweep") {
+        setActiveMode("sweep");
+      }
+    } catch {
+      // ignore unavailable job detail
+    }
+  };
+
+  const activeJobsCount = jobs.filter((j) => j.status === "running" || j.status === "queued").length;
+
   return (
     <div className="app-shell">
       <TopBar
@@ -219,6 +298,9 @@ export function App() {
         activeMode={activeMode}
         onSelectMode={setActiveMode}
         historyCount={historyRuns.length}
+        activeJobsCount={activeJobsCount}
+        totalJobsCount={jobs.length}
+        onOpenJobs={() => setJobsOpen(true)}
         metadata={result ? result.metadata : null}
         sidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen((v) => !v)}
@@ -253,7 +335,16 @@ export function App() {
             />
 
             {result ? (
-              <LowerWorkbench result={result} theme={theme} />
+              <LowerWorkbench
+                result={result}
+                theme={theme}
+                activeTab={workbenchTab}
+                onChangeTab={setWorkbenchTab}
+                mcResult={mcResult}
+                frictionResult={frictionResult}
+                onMcResult={setMcResult}
+                onFrictionResult={setFrictionResult}
+              />
             ) : (
               <section className="panel">
                 <div className="empty-state">
@@ -272,7 +363,29 @@ export function App() {
           datasets={datasets}
           sweepSchemas={sweepSchemas}
           baseConfig={config}
-          onLaunchCell={handleLaunchFromSweep}
+          onLaunchCell={handleLaunchFromParams}
+        />
+      )}
+
+      {activeMode === "wfa" && (
+        <WalkForwardView
+          datasets={datasets}
+          baseConfig={config}
+          theme={theme}
+          wfaResult={wfaResult}
+          onWfaResult={setWfaResult}
+          onLaunchFold={handleLaunchFromParams}
+        />
+      )}
+
+      {activeMode === "portfolio" && (
+        <PortfolioBuilderView
+          runs={historyRuns}
+          datasets={datasets}
+          theme={theme}
+          portfolioResult={portfolioResult}
+          onPortfolioResult={setPortfolioResult}
+          onRefreshHistory={refreshHistory}
         />
       )}
 
@@ -284,6 +397,14 @@ export function App() {
           onLoadConfig={handleLoadFromHistory}
         />
       )}
+
+      <JobsDrawer
+        isOpen={jobsOpen}
+        onClose={() => setJobsOpen(false)}
+        jobs={jobs}
+        onCancelJob={handleCancelJob}
+        onOpenJob={handleOpenJob}
+      />
     </div>
   );
 }

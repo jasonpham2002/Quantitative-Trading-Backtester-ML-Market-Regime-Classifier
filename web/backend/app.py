@@ -26,11 +26,15 @@ from jobs import BacktestJobManager
 from schemas import (
     BacktestConfigRequest,
     CompareRunsRequest,
+    FrictionStressRequest,
+    MonteCarloRequest,
     ParameterSweepRequest,
+    PortfolioBuildRequest,
     UpdateRunLabelRequest,
+    WalkForwardRequest,
 )
 
-app = FastAPI(title="Quant Backtester API", version="2.0.0")
+app = FastAPI(title="Quant Backtester API", version="3.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -183,6 +187,94 @@ def api_delete_history_run(run_id: str):
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Saved run '{run_id}' not found.")
     return {"deleted": True, "run_id": run_id}
+
+
+# --- Walk-Forward, Stress & Portfolio Endpoints ---
+
+
+@app.post("/api/wfa")
+def api_create_wfa(request: WalkForwardRequest):
+    run_id = job_manager.submit(request.model_dump(), kind="wfa")
+    return {"run_id": run_id}
+
+
+@app.get("/api/wfa/{job_id}")
+def api_get_wfa(job_id: str):
+    return api_get_run(job_id)
+
+
+@app.get("/api/wfa/{job_id}/events")
+async def api_stream_wfa_events(job_id: str):
+    return await api_stream_run_events(job_id)
+
+
+@app.post("/api/stress/monte-carlo")
+def api_create_monte_carlo(request: MonteCarloRequest):
+    if request.method in {"trade_bootstrap", "trade_permutation"} and len(request.trade_returns) == 0:
+        raise HTTPException(status_code=422, detail="No trade returns provided; use Daily Block Bootstrap instead.")
+    run_id = job_manager.submit(request.model_dump(), kind="monte_carlo")
+    return {"run_id": run_id}
+
+
+@app.post("/api/stress/friction")
+def api_create_friction_stress(request: FrictionStressRequest):
+    run_id = job_manager.submit(request.model_dump(), kind="friction")
+    return {"run_id": run_id}
+
+
+@app.post("/api/portfolio/build")
+def api_create_portfolio(request: PortfolioBuildRequest):
+    if request.weighting == "custom":
+        if not request.custom_weights or len(request.custom_weights) != len(request.run_ids):
+            raise HTTPException(status_code=422, detail="Custom weights length must match selected runs.")
+        if any(w < 0 for w in request.custom_weights) or sum(request.custom_weights) <= 0:
+            raise HTTPException(status_code=422, detail="Custom weights must be non-negative and sum to > 0.")
+    run_id = job_manager.submit(request.model_dump(), kind="portfolio")
+    return {"run_id": run_id}
+
+
+# --- Unified Background Job Queue Endpoints ---
+
+
+@app.get("/api/jobs")
+def api_list_jobs(limit: int = 40):
+    return {"jobs": job_manager.list_jobs(limit=limit)}
+
+
+@app.get("/api/jobs/events")
+async def api_stream_all_jobs():
+    async def event_generator():
+        async for ev_type, payload in job_manager.stream_all_jobs():
+            data_json = json.dumps(payload, allow_nan=False)
+            yield f"event: {ev_type}\ndata: {data_json}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.get("/api/jobs/{job_id}")
+def api_get_job(job_id: str):
+    return api_get_run(job_id)
+
+
+@app.get("/api/jobs/{job_id}/events")
+async def api_stream_job_events(job_id: str):
+    return await api_stream_run_events(job_id)
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+def api_cancel_job(job_id: str):
+    summary = job_manager.cancel(job_id)
+    if summary is None:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+    return summary
 
 
 if FRONTEND_DIST.exists() and (FRONTEND_DIST / "index.html").exists():

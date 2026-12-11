@@ -1,13 +1,13 @@
 # Quant Backtester Web Application (`web/`)
 
-Full-stack FastAPI + React/TypeScript web interface for configuring, streaming, sweeping, and comparing strategy backtests without writing code between runs.
+Full-stack FastAPI + React/TypeScript web interface for configuring, streaming, sweeping, stress-testing, walk-forward optimizing, portfolio-combining, and comparing strategy backtests without writing code between runs.
 
 ---
 
 ## Architecture Overview
 
-- **Clean OOP Engine Boundary:** The React UI sends JSON configurations to FastAPI (`web/backend/app.py`), which dispatches threaded background jobs (`BacktestJobManager`) into `run_backtest(config) -> BacktestResult` ([`engine.py`](../Trading%20Strategies%20Backtesting%20System/engine.py)) and `run_parameter_sweep(config)` ([`sweep.py`](../Trading%20Strategies%20Backtesting%20System/sweep.py)), streaming live epoch, tuning, fold, and grid progress over **Server-Sent Events (SSE)** (`allow_nan=False`).
-- **Persistent SQLite Run Store:** Completed backtests are saved automatically (when `save_to_history=True`) into a WAL-mode SQLite database at [`data/runs.db`](../data/README.md) via `RunHistoryStore` (`web/backend/history.py`).
+- **Clean OOP Engine Boundary:** The React UI sends JSON configurations to FastAPI (`web/backend/app.py`), which dispatches threaded background jobs (`BacktestJobManager`) with cooperative cancellation into `run_backtest(config) -> BacktestResult` ([`engine.py`](../Trading%20Strategies%20Backtesting%20System/engine.py)), `run_parameter_sweep(config)` ([`sweep.py`](../Trading%20Strategies%20Backtesting%20System/sweep.py)), `run_walk_forward_analysis()` ([`walk_forward.py`](../Trading%20Strategies%20Backtesting%20System/walk_forward.py)), `run_monte_carlo()` / `run_friction_stress()` ([`stress.py`](../Trading%20Strategies%20Backtesting%20System/stress.py)), and `run_portfolio_simulation()` ([`portfolio.py`](../Trading%20Strategies%20Backtesting%20System/portfolio.py)), streaming per-job and global progress over **Server-Sent Events (SSE)** (`allow_nan=False`).
+- **Persistent SQLite Run & Job Store:** Completed backtests and background job records are persisted in a WAL-mode SQLite database at [`data/runs.db`](../data/README.md) via `RunHistoryStore` (`web/backend/history.py`).
 
 ---
 
@@ -17,28 +17,33 @@ Full-stack FastAPI + React/TypeScript web interface for configuring, streaming, 
 web/
 ├── backend/
 │   ├── app.py         # FastAPI app, REST/SSE endpoints, CORS & production static SPA serving
-│   ├── jobs.py        # ThreadPoolExecutor job queue, SSE event backlog & subscriber fan-out
-│   ├── history.py     # Thread-safe WAL SQLite persistence (RunHistoryStore) & multi-run diff builder
-│   └── schemas.py     # Pydantic request validation (tickers, sweep axes, history compare/rename)
+│   ├── jobs.py        # ThreadPoolExecutor job queue, SQLite job sync, cooperative cancel & global SSE feed
+│   ├── history.py     # Thread-safe WAL SQLite persistence (runs + jobs tables) & multi-run diff builder
+│   └── schemas.py     # Pydantic validation (backtest, sweep, WFA, Monte Carlo, friction, portfolio, history)
 └── frontend/
     ├── package.json   # React 19, TypeScript 5.7, Vite 6, lightweight-charts v5, lucide-react
     ├── vite.config.ts # Vite dev proxy (/api -> 127.0.0.1:8000)
     └── src/
-        ├── App.tsx                       # Top-level workspace state (Backtest, Sweep, History & Compare)
-        ├── api/client.ts                 # Typed REST + EventSource SSE client helpers
-        ├── types/backtest.ts             # Shared TypeScript interfaces mirroring backend payloads
+        ├── App.tsx                       # Workspace state (Backtest, Sweep, Walk-forward, Portfolio, History, Jobs)
+        ├── api/client.ts                 # Typed REST + EventSource SSE client helpers (per-job & global)
+        ├── types/backtest.ts             # Shared TypeScript interfaces mirroring V1–V3 backend payloads
         ├── styles/                       # Design tokens & Dark/Light theme styling (tokens.css, app.css)
         └── components/
-            ├── TopBar.tsx                # Mode tabs, active run metadata pills & Dark/Light toggle
+            ├── TopBar.tsx                # Mode tabs, active run metadata pills, Jobs drawer trigger & Dark/Light toggle
+            ├── JobsDrawer.tsx            # Global background job slide-over drawer with live SSE & cancel controls
             ├── ConfigSidebar.tsx         # Ticker/watchlist/custom input, dates, friction & dynamic params
             ├── DynamicParamField.tsx     # Schema-driven sliders, numeric inputs, selects & toggles
             ├── KpiStrip.tsx              # 6 headline performance cards + Buy & Hold context
             ├── EquityDrawdownCharts.tsx  # Synced Equity + Benchmark curve stacked above Drawdown (%)
-            ├── LowerWorkbench.tsx        # Tabbed Trade log, Price & trade signals & ML diagnostics
+            ├── LowerWorkbench.tsx        # Tabs: Trade log, Price & signals, Regime breakdown, Stress/MC, ML diagnostics
             ├── TradeLogTable.tsx         # Filterable/sortable round-trip + Open MTM table + CSV export
             ├── PriceSignalChart.tsx      # Candlestick/Line + Volume + BUY/SELL + SMA/RSI/ML Prob overlays
-            ├── MlDiagnosticsPanel.tsx    # 2/3/4-way split bar, Confusion Matrix, Loss curve, HPO & CV tables
+            ├── RegimeBreakdownPanel.tsx  # Regime timeline ribbon, 4-quadrant matrix & Volatility/Trend tables
+            ├── StressMonteCarloPanel.tsx # Monte Carlo equity fan / DD histogram & Friction breakeven / 5x5 matrix
+            ├── MlDiagnosticsPanel.tsx    # Split bar, CM, Loss, HPO, CV, Feature Correlation Heatmap & Quant ML metrics
             ├── ParameterSweepView.tsx    # 2D Sweep heatmap UI, metric switcher & Top-5 plateau click-through
+            ├── WalkForwardView.tsx       # Rolling/expanding WFA config, stitched OOS equity, IS vs OOS Sharpe & folds
+            ├── PortfolioBuilderView.tsx  # 2–6 sleeve portfolio builder, correlation matrix & risk contribution
             └── HistoryCompareView.tsx    # Saved runs sidebar, 2–4 run %/$ equity overlay & parameter diff
 ```
 
@@ -64,6 +69,17 @@ web/
 | `POST /api/history/compare` | `api_compare_history_runs()` | Normalizes `2–4` saved runs (`return_pct`, `drawdown_pct`, `equity`) and computes highlighted `param_diff` rows. |
 | `PATCH /api/history/{run_id}` | `api_update_history_label()` | Renames a saved run label (`1–120` chars). |
 | `DELETE /api/history/{run_id}` | `api_delete_history_run()` | Removes a run from SQLite history. |
+| `POST /api/wfa` | `api_create_wfa()` | Queues a rolling/expanding Walk-Forward Analysis job (`3–8` folds) with purge gap. |
+| `GET /api/wfa/{job_id}` | `api_get_wfa()` | Polls Walk-Forward Analysis job status and OOS payload. |
+| `GET /api/wfa/{job_id}/events` | `api_stream_wfa_events()` | SSE stream for per-fold WFA progress. |
+| `POST /api/stress/monte-carlo` | `api_create_monte_carlo()` | Queues `500–10,000` Monte Carlo paths (`trade_bootstrap`, `trade_permutation`, `daily_block_bootstrap`). |
+| `POST /api/stress/friction` | `api_create_friction_stress()` | Queues cached-signal cost sweep (`0–max_bps`) and 5×5 Commission × Slippage sensitivity grid. |
+| `POST /api/portfolio/build` | `api_create_portfolio()` | Queues multi-strategy portfolio build (`2–6` saved sleeves, Equal / Inverse-Vol / Custom weights). |
+| `GET /api/jobs` | `api_list_jobs()` | Lists active and persisted SQLite background jobs across all job kinds. |
+| `GET /api/jobs/events` | `api_stream_all_jobs()` | Global SSE feed updating the top-bar `Jobs` drawer in real time. |
+| `GET /api/jobs/{job_id}` | `api_get_job()` | Polls any job record by ID (in-memory or SQLite fallback). |
+| `GET /api/jobs/{job_id}/events` | `api_stream_job_events()` | Unified per-job SSE event stream (`progress`, `complete`, `error`, `cancelled`). |
+| `POST /api/jobs/{job_id}/cancel` | `api_cancel_job()` | Requests cooperative cancellation for a queued/running job (`JobCancelledError`). |
 
 ---
 
@@ -98,10 +114,11 @@ cd web/frontend && npm run dev
 
 ## Tests
 
-Backend engine, API validation, SQLite history CRUD, parameter sweeps, Walk-Forward CV, and PyTorch HPO endpoints are tested in:
-- [`tests/test_web_engine_and_api.py`](../tests/test_web_engine_and_api.py) (`13` tests)
-- [`tests/test_v2_features.py`](../tests/test_v2_features.py) (`7` tests)
+Backend engine, API validation, SQLite history & job queue CRUD, parameter sweeps, Walk-Forward Analysis, Monte Carlo/friction stress, portfolio simulation, market regimes, quant ML metrics, and PyTorch HPO endpoints are tested in:
+- [`tests/test_web_engine_and_api.py`](../tests/test_web_engine_and_api.py)
+- [`tests/test_v2_features.py`](../tests/test_v2_features.py)
+- [`tests/test_v3_features.py`](../tests/test_v3_features.py)
 
 ```bash
-.venv/bin/python -m unittest tests/test_web_engine_and_api.py tests/test_v2_features.py -v
+.venv/bin/python -m unittest tests/test_web_engine_and_api.py tests/test_v2_features.py tests/test_v3_features.py -v
 ```

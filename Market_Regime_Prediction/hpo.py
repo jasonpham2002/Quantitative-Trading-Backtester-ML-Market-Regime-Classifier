@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import itertools
 import random
+import threading
 import time
 from typing import Any, Callable
 
@@ -80,6 +81,7 @@ def tune_pytorch_model(
     patience: int = 12,
     seed: int = 42,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """
     Runs budgeted hyperparameter tuning for DeepRegimeClassifier strictly using:
@@ -101,6 +103,8 @@ def tune_pytorch_model(
 
     total_trials = len(trials_cfg)
     for idx, cfg in enumerate(trials_cfg, start=1):
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Job cancelled by user.")
         t0 = time.perf_counter()
         seq_len = int(cfg["seq_len"]) if cfg["seq_len"] is not None else 20
 
@@ -136,6 +140,8 @@ def tune_pytorch_model(
         )
 
         def _epoch_cb(ep: int, tot_ep: int, tr_l: float, v_l: float | None) -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("Job cancelled by user.")
             if progress_cb is not None and (ep == 1 or ep % 5 == 0 or ep == tot_ep):
                 base_pct = 18 + int(56 * ((idx - 1 + ep / max(tot_ep, 1)) / total_trials))
                 progress_cb({

@@ -15,9 +15,35 @@ BACKTEST_DIR = REPO_ROOT / "Trading Strategies Backtesting System"
 if str(BACKTEST_DIR) not in sys.path:
     sys.path.insert(0, str(BACKTEST_DIR))
 
-from engine import run_backtest
+from engine import JobCancelledError, run_backtest
+from portfolio import run_portfolio_simulation
+from stress import run_friction_stress, run_monte_carlo
 from sweep import run_parameter_sweep
+from walk_forward import run_walk_forward_analysis
 from history import RunHistoryStore
+
+
+def _build_job_label(kind: str, config: dict[str, Any]) -> str:
+    if config.get("label"):
+        return str(config["label"])
+    ticker = str(config.get("dataset_id", "SPY")).upper()
+    strat = str(config.get("strategy", ""))
+    if kind == "backtest":
+        return f"{ticker} · {strat or 'Backtest'}"
+    if kind == "sweep":
+        return f"{ticker} · Sweep ({strat})"
+    if kind == "wfa":
+        folds = config.get("n_folds", 5)
+        return f"{ticker} · WFA ({folds} folds)"
+    if kind == "monte_carlo":
+        n_sims = config.get("n_simulations", 2000)
+        return f"Monte Carlo ({n_sims:,}x)"
+    if kind == "friction":
+        return f"Friction Stress (0–{config.get('max_bps', 100)} bps)"
+    if kind == "portfolio":
+        n_s = len(config.get("run_ids") or [])
+        return f"Portfolio ({n_s} sleeves)"
+    return f"{kind}"
 
 
 @dataclass
@@ -25,38 +51,87 @@ class BacktestJob:
     run_id: str
     config: dict[str, Any]
     kind: str = "backtest"
+    label: str = ""
     status: str = "queued"
     created_at: float = field(default_factory=time.time)
+    started_at: float | None = None
+    finished_at: float | None = None
+    progress_pct: int = 2
+    message: str = "Queued..."
     events: list[dict[str, Any]] = field(default_factory=list)
     result: dict[str, Any] | None = None
     error: str | None = None
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    _last_global_emit_ts: float = 0.0
+    _last_global_emit_pct: int = -1
+
+    def to_summary(self) -> dict[str, Any]:
+        return {
+            "job_id": self.run_id,
+            "run_id": self.run_id,
+            "kind": self.kind,
+            "label": self.label,
+            "status": self.status,
+            "created_at": self.created_at,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "progress_pct": self.progress_pct,
+            "message": self.message,
+            "error": self.error,
+        }
 
 
 class BacktestJobManager:
-    """Thread-pooled backtest & sweep runner with real-time progress history for SSE streaming."""
+    """Thread-pooled persistent task queue with cancellation and global/per-job SSE streaming."""
 
-    def __init__(self, max_workers: int = 2, max_retained: int = 25, history_store: RunHistoryStore | None = None):
+    def __init__(self, max_workers: int = 3, max_retained: int = 50, history_store: RunHistoryStore | None = None):
         self._executor = ThreadPoolExecutor(max_workers=max_workers)
         self._lock = threading.Lock()
         self._jobs: dict[str, BacktestJob] = {}
         self._max_retained = max_retained
         self._subscribers: dict[str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue]]] = {}
+        self._global_subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = []
         self.history_store = history_store
 
     def submit(self, config: dict[str, Any], kind: str = "backtest") -> str:
         run_id = uuid.uuid4().hex[:12]
+        label = _build_job_label(kind, config)
         job = BacktestJob(
             run_id=run_id,
             config=config,
             kind=kind,
+            label=label,
             status="queued",
+            progress_pct=2,
+            message=f"Queued {kind} job...",
             events=[{"stage": "queued", "percent": 2, "message": f"Queued {kind} job..."}],
         )
         with self._lock:
             self._jobs[run_id] = job
             self._prune_locked()
+        self._persist_job(job)
+        self._broadcast_global("job_update", job.to_summary())
         self._executor.submit(self._execute, run_id)
         return run_id
+
+    def _persist_job(self, job: BacktestJob, include_result: bool = False) -> None:
+        if self.history_store is None:
+            return
+        # Keep stored job config lean for stress tests with large price arrays if needed
+        self.history_store.upsert_job(
+            job_id=job.run_id,
+            kind=job.kind,
+            label=job.label,
+            status=job.status,
+            created_at=job.created_at,
+            started_at=job.started_at,
+            finished_at=job.finished_at,
+            progress_pct=job.progress_pct,
+            message=job.message,
+            error=job.error,
+            config=job.config,
+            result=job.result if include_result else None,
+        )
 
     def _prune_locked(self) -> None:
         if len(self._jobs) <= self._max_retained:
@@ -64,7 +139,7 @@ class BacktestJobManager:
         finished = [
             (jid, j.created_at)
             for jid, j in self._jobs.items()
-            if j.status in {"completed", "failed"}
+            if j.status in {"completed", "failed", "cancelled"}
         ]
         finished.sort(key=lambda item: item[1])
         while len(self._jobs) > self._max_retained and finished:
@@ -72,39 +147,124 @@ class BacktestJobManager:
             self._jobs.pop(old_id, None)
             self._subscribers.pop(old_id, None)
 
-    def _push_event(self, run_id: str, event_type: str, payload: dict[str, Any]) -> None:
-        item = {"type": event_type, **payload}
+    def _broadcast_global(self, event_type: str, summary: dict[str, Any]) -> None:
         with self._lock:
-            job = self._jobs.get(run_id)
-            if job is not None:
-                job.events.append(item)
-            subs = list(self._subscribers.get(run_id, []))
+            subs = list(self._global_subscribers)
+        item = {"type": event_type, "job": summary}
         for loop, queue in subs:
             try:
                 loop.call_soon_threadsafe(queue.put_nowait, item)
             except Exception:
                 pass
 
+    def _push_event(self, run_id: str, event_type: str, payload: dict[str, Any]) -> None:
+        item = {"type": event_type, **payload}
+        emit_global: dict[str, Any] | None = None
+        now = time.time()
+
+        with self._lock:
+            job = self._jobs.get(run_id)
+            if job is not None:
+                job.events.append(item)
+                pct = int(payload.get("percent", job.progress_pct))
+                msg = str(payload.get("message", job.message))
+                job.progress_pct = pct
+                job.message = msg
+                if event_type in {"complete", "error"} or (
+                    pct - job._last_global_emit_pct >= 8 and now - job._last_global_emit_ts >= 0.2
+                ):
+                    job._last_global_emit_pct = pct
+                    job._last_global_emit_ts = now
+                    emit_global = job.to_summary()
+            subs = list(self._subscribers.get(run_id, []))
+
+        for loop, queue in subs:
+            try:
+                loop.call_soon_threadsafe(queue.put_nowait, item)
+            except Exception:
+                pass
+
+        if emit_global is not None:
+            self._broadcast_global("job_update", emit_global)
+
+    def cancel(self, job_id: str) -> dict[str, Any] | None:
+        summary: dict[str, Any] | None = None
+        push_err = False
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None
+            if job.status in {"completed", "failed", "cancelled"}:
+                return job.to_summary()
+            job.cancel_event.set()
+            if job.status == "queued":
+                job.status = "cancelled"
+                job.error = "Cancelled by user."
+                job.message = "Cancelled by user."
+                job.finished_at = time.time()
+                job.progress_pct = 100
+                push_err = True
+            else:
+                job.message = "Cancelling..."
+            summary = job.to_summary()
+            self._persist_job(job)
+
+        if push_err:
+            self._push_event(
+                job_id,
+                "error",
+                {"stage": "cancelled", "percent": 100, "message": "Cancelled by user.", "error": "Cancelled by user."},
+            )
+        elif summary is not None:
+            self._broadcast_global("job_update", summary)
+        return summary
+
     def _execute(self, run_id: str) -> None:
         with self._lock:
             job = self._jobs.get(run_id)
-            if job is None:
+            if job is None or job.status == "cancelled" or job.cancel_event.is_set():
+                if job is not None and job.status != "cancelled":
+                    job.status = "cancelled"
+                    job.error = "Cancelled by user."
+                    job.finished_at = time.time()
+                    self._persist_job(job)
                 return
             job.status = "running"
+            job.started_at = time.time()
+            job.message = f"Running {job.kind}..."
             config = dict(job.config)
             kind = job.kind
+            cancel_ev = job.cancel_event
+            start_summary = job.to_summary()
+
+        self._broadcast_global("job_update", start_summary)
 
         def on_progress(payload: dict[str, Any]) -> None:
             self._push_event(run_id, "progress", payload)
 
         try:
+            history_id = None
             if kind == "sweep":
-                res_dict = run_parameter_sweep(config, progress_cb=on_progress)
-                history_id = None
+                res_dict = run_parameter_sweep(config, progress_cb=on_progress, cancel_event=cancel_ev)
+            elif kind == "wfa":
+                res_dict = run_walk_forward_analysis(config, progress_cb=on_progress, cancel_event=cancel_ev)
+            elif kind == "monte_carlo":
+                res_dict = run_monte_carlo(config, progress_cb=on_progress, cancel_event=cancel_ev)
+            elif kind == "friction":
+                res_dict = run_friction_stress(config, progress_cb=on_progress, cancel_event=cancel_ev)
+            elif kind == "portfolio":
+                if self.history_store is None:
+                    raise RuntimeError("History store unavailable for portfolio sleeves.")
+                sleeves = []
+                for rid in config.get("run_ids") or []:
+                    item = self.history_store.get_run(rid)
+                    if item is None:
+                        raise ValueError(f"Saved run '{rid}' not found.")
+                    sleeves.append(item)
+                res_dict = run_portfolio_simulation(sleeves, config)
             else:
-                res = run_backtest(config, progress_cb=on_progress)
+                res = run_backtest(config, progress_cb=on_progress, cancel_event=cancel_ev)
                 res_dict = res.to_dict()
-                history_id = None
                 if self.history_store is not None and config.get("save_to_history", True):
                     history_id = self.history_store.save_run(
                         run_id=run_id,
@@ -117,49 +277,83 @@ class BacktestJobManager:
                 job = self._jobs.get(run_id)
                 if job is not None:
                     job.status = "completed"
+                    job.finished_at = time.time()
+                    job.progress_pct = 100
+                    job.message = "Complete"
                     job.result = res_dict
+                    self._persist_job(job, include_result=True)
+
             self._push_event(
                 run_id,
                 "complete",
                 {
                     "stage": "complete",
                     "percent": 100,
-                    "message": "Sweep complete" if kind == "sweep" else "Backtest complete",
+                    "message": "Complete",
                     "history_id": history_id,
                     "result": res_dict,
                 },
             )
         except Exception as exc:
-            err_msg = str(exc)
+            is_cancelled = isinstance(exc, JobCancelledError) or cancel_ev.is_set()
+            err_msg = "Cancelled by user." if is_cancelled else str(exc)
+            new_status = "cancelled" if is_cancelled else "failed"
+
             with self._lock:
                 job = self._jobs.get(run_id)
                 if job is not None:
-                    job.status = "failed"
+                    job.status = new_status
+                    job.finished_at = time.time()
+                    job.progress_pct = 100
+                    job.message = err_msg
                     job.error = err_msg
+                    self._persist_job(job)
+
             self._push_event(
                 run_id,
                 "error",
                 {
-                    "stage": "error",
+                    "stage": new_status,
                     "percent": 100,
                     "message": err_msg,
                     "error": err_msg,
                 },
             )
 
+    def list_jobs(self, limit: int = 40) -> list[dict[str, Any]]:
+        merged: dict[str, dict[str, Any]] = {}
+        if self.history_store is not None:
+            for item in self.history_store.list_jobs(limit=limit):
+                merged[item["job_id"]] = item
+        with self._lock:
+            for j in self._jobs.values():
+                merged[j.run_id] = j.to_summary()
+        items = sorted(merged.values(), key=lambda x: x["created_at"], reverse=True)
+        return items[:limit]
+
     def get_job(self, run_id: str) -> dict[str, Any] | None:
         with self._lock:
             job = self._jobs.get(run_id)
-            if job is None:
-                return None
-            return {
-                "run_id": job.run_id,
-                "kind": job.kind,
-                "status": job.status,
-                "latest_event": job.events[-1] if job.events else None,
-                "result": job.result,
-                "error": job.error,
-            }
+            if job is not None:
+                return {
+                    "run_id": job.run_id,
+                    "job_id": job.run_id,
+                    "kind": job.kind,
+                    "label": job.label,
+                    "status": job.status,
+                    "created_at": job.created_at,
+                    "started_at": job.started_at,
+                    "finished_at": job.finished_at,
+                    "progress_pct": job.progress_pct,
+                    "message": job.message,
+                    "latest_event": job.events[-1] if job.events else None,
+                    "config": job.config,
+                    "result": job.result,
+                    "error": job.error,
+                }
+        if self.history_store is not None:
+            return self.history_store.get_job_record(run_id)
+        return None
 
     async def stream_events(self, run_id: str):
         loop = asyncio.get_running_loop()
@@ -168,6 +362,13 @@ class BacktestJobManager:
         with self._lock:
             job = self._jobs.get(run_id)
             if job is None:
+                if self.history_store is not None:
+                    persisted = self.history_store.get_job_record(run_id)
+                    if persisted is not None:
+                        if persisted["status"] == "completed":
+                            yield "complete", {"stage": "complete", "percent": 100, "result": persisted["result"]}
+                        else:
+                            yield "error", {"stage": persisted["status"], "percent": 100, "error": persisted["error"], "message": persisted["error"]}
                 return
             backlog = list(job.events)
             status = job.status
@@ -185,9 +386,9 @@ class BacktestJobManager:
                 if not any(b.get("type") == "complete" for b in backlog):
                     yield "complete", {"stage": "complete", "percent": 100, "result": result}
                 return
-            if status == "failed":
+            if status in {"failed", "cancelled"}:
                 if not any(b.get("type") == "error" for b in backlog):
-                    yield "error", {"stage": "error", "percent": 100, "error": error, "message": error}
+                    yield "error", {"stage": status, "percent": 100, "error": error, "message": error}
                 return
 
             while True:
@@ -200,3 +401,18 @@ class BacktestJobManager:
             with self._lock:
                 subs = self._subscribers.get(run_id, [])
                 self._subscribers[run_id] = [pair for pair in subs if pair[1] is not queue]
+
+    async def stream_all_jobs(self):
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue()
+        with self._lock:
+            self._global_subscribers.append((loop, queue))
+
+        try:
+            yield "jobs_snapshot", {"jobs": self.list_jobs(limit=40)}
+            while True:
+                item = await queue.get()
+                yield item.get("type", "job_update"), {"job": item.get("job")}
+        finally:
+            with self._lock:
+                self._global_subscribers = [pair for pair in self._global_subscribers if pair[1] is not queue]

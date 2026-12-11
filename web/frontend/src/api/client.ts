@@ -3,12 +3,22 @@ import type {
   BacktestResultPayload,
   CompareRunsResponse,
   DatasetInfo,
+  FrictionStressRequest,
+  FrictionStressResultPayload,
+  JobDetail,
+  JobSummary,
+  MonteCarloRequest,
+  MonteCarloResultPayload,
+  PortfolioBuildRequest,
+  PortfolioResultPayload,
   ProgressState,
   SavedRunSummary,
   StrategySchema,
   SweepRequest,
   SweepResultPayload,
   SweepSchema,
+  WalkForwardRequest,
+  WalkForwardResultPayload,
 } from "../types/backtest";
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -172,4 +182,73 @@ export async function updateHistoryLabel(runId: string, label: string): Promise<
 
 export async function deleteHistoryRun(runId: string): Promise<void> {
   await fetchJson(`/api/history/${runId}`, { method: "DELETE" });
+}
+
+export function runWalkForwardStream(
+  request: WalkForwardRequest,
+  onProgress: (progress: ProgressState) => void,
+  signal?: AbortSignal
+): Promise<WalkForwardResultPayload> {
+  return streamJob<WalkForwardResultPayload>("/api/wfa", "/api/wfa", request, onProgress, signal);
+}
+
+export function runMonteCarloStream(
+  request: MonteCarloRequest,
+  onProgress: (progress: ProgressState) => void,
+  signal?: AbortSignal
+): Promise<MonteCarloResultPayload> {
+  return streamJob<MonteCarloResultPayload>("/api/stress/monte-carlo", "/api/jobs", request, onProgress, signal);
+}
+
+export function runFrictionStressStream(
+  request: FrictionStressRequest,
+  onProgress: (progress: ProgressState) => void,
+  signal?: AbortSignal
+): Promise<FrictionStressResultPayload> {
+  return streamJob<FrictionStressResultPayload>("/api/stress/friction", "/api/jobs", request, onProgress, signal);
+}
+
+export function runPortfolioStream(
+  request: PortfolioBuildRequest,
+  onProgress: (progress: ProgressState) => void,
+  signal?: AbortSignal
+): Promise<PortfolioResultPayload> {
+  return streamJob<PortfolioResultPayload>("/api/portfolio/build", "/api/jobs", request, onProgress, signal);
+}
+
+export async function getJobs(limit = 40): Promise<JobSummary[]> {
+  const data = await fetchJson<{ jobs: JobSummary[] }>(`/api/jobs?limit=${limit}`);
+  return data.jobs;
+}
+
+export async function getJobDetail(jobId: string): Promise<JobDetail> {
+  return fetchJson<JobDetail>(`/api/jobs/${jobId}`);
+}
+
+export async function cancelJob(jobId: string): Promise<JobSummary> {
+  return fetchJson<JobSummary>(`/api/jobs/${jobId}/cancel`, { method: "POST" });
+}
+
+export function subscribeJobsStream(
+  onSnapshot: (jobs: JobSummary[]) => void,
+  onJobUpdate: (job: JobSummary) => void
+): () => void {
+  const es = new EventSource("/api/jobs/events");
+  es.addEventListener("jobs_snapshot", (ev: MessageEvent) => {
+    try {
+      const payload = JSON.parse(ev.data) as { jobs: JobSummary[] };
+      onSnapshot(payload.jobs || []);
+    } catch {
+      // ignore malformed snapshot
+    }
+  });
+  es.addEventListener("job_update", (ev: MessageEvent) => {
+    try {
+      const payload = JSON.parse(ev.data) as { job: JobSummary };
+      if (payload.job) onJobUpdate(payload.job);
+    } catch {
+      // ignore malformed update
+    }
+  });
+  return () => es.close();
 }

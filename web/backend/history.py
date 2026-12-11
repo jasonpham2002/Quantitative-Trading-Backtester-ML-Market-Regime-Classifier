@@ -43,6 +43,34 @@ class RunHistoryStore:
                 )
                 """
             )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS jobs (
+                    job_id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    started_at REAL,
+                    finished_at REAL,
+                    progress_pct INTEGER NOT NULL DEFAULT 0,
+                    message TEXT NOT NULL DEFAULT '',
+                    error TEXT,
+                    config_json TEXT NOT NULL,
+                    result_json TEXT
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'cancelled',
+                    error = COALESCE(error, 'Interrupted by server restart'),
+                    finished_at = COALESCE(finished_at, ?)
+                WHERE status IN ('queued', 'running')
+                """,
+                (time.time(),),
+            )
             self._conn.commit()
 
     def save_run(
@@ -79,6 +107,8 @@ class RunHistoryStore:
                 "equity": pt["equity"],
                 "drawdown": pt["drawdown"],
                 "benchmark_equity": pt["benchmark_equity"],
+                "close": pt.get("close"),
+                "signal": pt.get("signal"),
             }
             for pt in (result_dict.get("equity_curve") or [])
         ]
@@ -224,3 +254,114 @@ class RunHistoryStore:
             cur = self._conn.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
             self._conn.commit()
             return cur.rowcount > 0
+
+    def upsert_job(
+        self,
+        *,
+        job_id: str,
+        kind: str,
+        label: str,
+        status: str,
+        created_at: float,
+        started_at: float | None = None,
+        finished_at: float | None = None,
+        progress_pct: int = 0,
+        message: str = "",
+        error: str | None = None,
+        config: dict[str, Any] | None = None,
+        result: dict[str, Any] | None = None,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO jobs (
+                    job_id, kind, label, status, created_at, started_at, finished_at,
+                    progress_pct, message, error, config_json, result_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(job_id) DO UPDATE SET
+                    status = excluded.status,
+                    started_at = COALESCE(excluded.started_at, jobs.started_at),
+                    finished_at = COALESCE(excluded.finished_at, jobs.finished_at),
+                    progress_pct = excluded.progress_pct,
+                    message = excluded.message,
+                    error = excluded.error,
+                    result_json = COALESCE(excluded.result_json, jobs.result_json)
+                """,
+                (
+                    job_id,
+                    kind,
+                    label,
+                    status,
+                    created_at,
+                    started_at,
+                    finished_at,
+                    int(progress_pct),
+                    str(message or ""),
+                    error,
+                    json.dumps(config or {}, allow_nan=False),
+                    json.dumps(result, allow_nan=False) if result is not None else None,
+                ),
+            )
+            self._conn.execute(
+                """
+                DELETE FROM jobs
+                WHERE job_id IN (
+                    SELECT job_id FROM jobs
+                    WHERE status IN ('completed', 'failed', 'cancelled')
+                    ORDER BY created_at DESC
+                    LIMIT -1 OFFSET 50
+                )
+                """
+            )
+            self._conn.commit()
+
+    def list_jobs(self, limit: int = 40) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT job_id, kind, label, status, created_at, started_at, finished_at,
+                       progress_pct, message, error
+                FROM jobs
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "job_id": r["job_id"],
+                "run_id": r["job_id"],
+                "kind": r["kind"],
+                "label": r["label"],
+                "status": r["status"],
+                "created_at": r["created_at"],
+                "started_at": r["started_at"],
+                "finished_at": r["finished_at"],
+                "progress_pct": r["progress_pct"],
+                "message": r["message"],
+                "error": r["error"],
+            }
+            for r in rows
+        ]
+
+    def get_job_record(self, job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            r = self._conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if r is None:
+            return None
+        return {
+            "run_id": r["job_id"],
+            "job_id": r["job_id"],
+            "kind": r["kind"],
+            "label": r["label"],
+            "status": r["status"],
+            "created_at": r["created_at"],
+            "started_at": r["started_at"],
+            "finished_at": r["finished_at"],
+            "progress_pct": r["progress_pct"],
+            "message": r["message"],
+            "latest_event": {"stage": r["status"], "percent": r["progress_pct"], "message": r["message"]},
+            "config": json.loads(r["config_json"]) if r["config_json"] else {},
+            "result": json.loads(r["result_json"]) if r["result_json"] else None,
+            "error": r["error"],
+        }

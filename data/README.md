@@ -26,9 +26,10 @@ Pass `--format parquet` to export Parquet instead of CSV (uses `pandas` or `duck
 
 ---
 
-## 2. Persistent SQLite Run History (`runs.db`)
+## 2. Persistent SQLite Run & Job Store (`runs.db`)
 
-Completed runs triggered through the web interface are automatically saved (unless disabled) into a local WAL-mode SQLite database (`data/runs.db`, along with `runs.db-wal` / `runs.db-shm`) managed by `RunHistoryStore` ([`web/backend/history.py`](../web/backend/history.py)).
+Completed runs and background job records triggered through the web interface are automatically saved into a local WAL-mode SQLite database (`data/runs.db`, along with `runs.db-wal` / `runs.db-shm`) managed by `RunHistoryStore` ([`web/backend/history.py`](../web/backend/history.py)).
 
-- Supports listing, inline renaming, loading full configurations back into the sidebar, deleting runs, and comparing 2–4 runs side by side.
+- Supports listing, inline renaming, loading full configurations back into the sidebar, deleting runs, and comparing 2–4 runs side by side or combining 2–6 runs in the Portfolio Builder.
+- Persists background `jobs` records (`backtest`, `sweep`, `wfa`, `monte_carlo`, `friction`, `portfolio`) with startup recovery marking interrupted in-flight jobs as failed.
 - `data/runs.db*` files are excluded from version control in [`.gitignore`](../.gitignore).

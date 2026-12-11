@@ -1,5 +1,5 @@
 export type ThemeMode = "dark" | "light";
-export type AppMode = "backtest" | "sweep" | "history";
+export type AppMode = "backtest" | "sweep" | "wfa" | "portfolio" | "history";
 
 export interface DatasetInfo {
   id: string;
@@ -191,6 +191,81 @@ export interface CvDiagnostics {
   summary: Record<string, { mean: number; std: number }>;
 }
 
+export interface FeatureCorrelationData {
+  labels: string[];
+  matrix: number[][];
+  high_collinearity_pairs: Array<{
+    feature_a: string;
+    feature_b: string;
+    corr: number;
+  }>;
+}
+
+export interface QuantMlMetrics {
+  spearman_ic: number;
+  ic_t_stat: number;
+  mcc: number;
+  balanced_accuracy: number;
+  brier_score: number;
+  log_loss: number;
+  pr_auc: number;
+  flip_rate: number;
+  avg_regime_streak: number;
+  q5_minus_q1_spread: number;
+  quintiles: Array<{
+    bucket: string;
+    count: number;
+    prob_min: number;
+    prob_max: number;
+    mean_fwd_return: number;
+    bullish_rate: number;
+  }>;
+  ece: number;
+  calibration_bins: Array<{
+    bin_label: string;
+    mean_pred_prob: number;
+    empirical_bull_rate: number;
+    count: number;
+  }>;
+}
+
+export interface PermutationImportanceRow {
+  feature: string;
+  auc_drop: number;
+  auc_drop_std: number;
+  prob_shift: number;
+}
+
+export interface RegimeRow {
+  regime: string;
+  days: number;
+  pct_of_period: number;
+  exposure_pct: number;
+  cumulative_return: number;
+  annualized_return: number;
+  sharpe_ratio: number;
+  benchmark_return: number;
+  alpha: number;
+  win_day_rate: number;
+  max_drawdown: number;
+}
+
+export interface RegimeBreakdown {
+  vol_threshold_ann: number;
+  adx_threshold: number;
+  used_er_fallback: boolean;
+  total_days: number;
+  volatility: RegimeRow[];
+  trend: RegimeRow[];
+  quadrants: RegimeRow[];
+  timeline: Array<{
+    date: string;
+    vol_regime: string;
+    trend_regime: string;
+    quadrant: string;
+  }>;
+}
+
 export interface MlDiagnostics {
   model_type: string;
   model_label: string;
@@ -238,6 +313,9 @@ export interface MlDiagnostics {
     feature: string;
     weight: number;
   }> | null;
+  feature_correlation?: FeatureCorrelationData | null;
+  quant_metrics?: QuantMlMetrics | null;
+  permutation_importance?: PermutationImportanceRow[] | null;
   hpo?: HpoDiagnostics | null;
   cross_validation?: CvDiagnostics | null;
 }
@@ -248,6 +326,7 @@ export interface BacktestResultPayload {
   trades: TradeRecord[];
   metadata: BacktestMetadata;
   ml_diagnostics: MlDiagnostics | null;
+  regime_breakdown?: RegimeBreakdown | null;
 }
 
 export interface ProgressState {
@@ -387,4 +466,279 @@ export interface CompareRunsResponse {
     values: Array<number | string | boolean | null>;
     differs: boolean;
   }>;
+}
+
+// --- Walk-Forward Analysis Types ---
+
+export interface WalkForwardRequest {
+  dataset_id: string;
+  strategy: "MACrossover" | "RSIMeanReversion" | "MLHybridStrategy";
+  start_date: string | null;
+  end_date: string | null;
+  starting_capital: number;
+  commission_pct: number;
+  slippage_bps: number;
+  mode: "rolling" | "expanding";
+  n_folds: number;
+  train_ratio: number;
+  purge_gap: number;
+  optimize_metric: "sharpe_ratio" | "total_return";
+  params: Record<string, number | string | boolean>;
+}
+
+export interface WalkForwardFold {
+  fold: number;
+  is_start: string;
+  is_end: string;
+  oos_start: string;
+  oos_end: string;
+  is_days: number;
+  oos_days: number;
+  best_params: Record<string, number | string | boolean | null>;
+  is_return: number;
+  is_sharpe: number;
+  oos_return: number;
+  oos_sharpe: number;
+  oos_max_drawdown: number;
+  oos_trades: number;
+  oos_accuracy: number | null;
+}
+
+export interface WalkForwardResultPayload {
+  metadata: {
+    dataset_id: string;
+    ticker: string;
+    strategy: string;
+    mode: string;
+    n_folds: number;
+    train_ratio: number;
+    purge_gap: number;
+    optimize_metric: string;
+    start_date: string;
+    end_date: string;
+    simulated_oos_days: number;
+    starting_capital: number;
+    commission_pct: number;
+    slippage_bps: number;
+    runtime_ms: number;
+  };
+  stitched_metrics: {
+    total_return: number;
+    sharpe_ratio: number;
+    max_drawdown: number;
+    win_rate: number;
+    total_trades: number;
+    benchmark_return: number;
+    benchmark_sharpe: number;
+    alpha: number;
+    is_mean_sharpe: number;
+    oos_mean_sharpe: number;
+    wfe_sharpe: number | null;
+    wfe_return: number | null;
+    final_equity: number;
+  };
+  stitched_curve: Array<{
+    date: string;
+    equity: number;
+    benchmark_equity: number;
+    drawdown: number;
+  }>;
+  fold_boundaries: Array<{
+    fold: number;
+    start_date: string;
+    end_date: string;
+  }>;
+  folds: WalkForwardFold[];
+}
+
+// --- Monte Carlo & Friction Stress Types ---
+
+export type MonteCarloMethod = "trade_bootstrap" | "trade_permutation" | "daily_block_bootstrap";
+
+export interface MonteCarloRequest {
+  method: MonteCarloMethod;
+  n_simulations: number;
+  block_size: number;
+  seed: number;
+  starting_capital: number;
+  trade_returns: number[];
+  daily_returns: number[];
+  actual_equity: number[];
+  label?: string;
+}
+
+export interface MonteCarloResultPayload {
+  metadata: {
+    method: MonteCarloMethod;
+    recommended_method: MonteCarloMethod;
+    low_trade_warning: string | null;
+    n_simulations: number;
+    block_size: number | null;
+    n_trades: number;
+    n_steps: number;
+    starting_capital: number;
+    seed: number;
+    runtime_ms: number;
+  };
+  summary: {
+    median_final_equity: number;
+    p5_final_equity: number;
+    p95_final_equity: number;
+    var_95_return: number;
+    cvar_95_return: number;
+    median_max_drawdown: number;
+    p95_max_drawdown: number;
+    prob_loss: number;
+    prob_dd_20: number;
+    actual_final_equity: number;
+    actual_max_drawdown: number;
+  };
+  fan_curves: Array<{
+    step: number;
+    p5: number;
+    p25: number;
+    p50: number;
+    p75: number;
+    p95: number;
+    actual: number;
+  }>;
+  drawdown_histogram: Array<{
+    bin_start: number;
+    bin_end: number;
+    count: number;
+    pct: number;
+  }>;
+}
+
+export interface FrictionStressRequest {
+  price_series: Array<{ date: string; close: number; signal: number }>;
+  starting_capital: number;
+  max_bps: number;
+  steps: number;
+  label?: string;
+}
+
+export interface BreakevenMarker {
+  bps: number | null;
+  status: "crossed" | "negative_at_zero" | "survives_max" | "unavailable";
+  max_tested_bps?: number;
+}
+
+export interface FrictionStressResultPayload {
+  metadata: {
+    bars: number;
+    starting_capital: number;
+    max_bps: number;
+    steps: number;
+    runtime_ms: number;
+  };
+  breakeven: {
+    zero_return: BreakevenMarker;
+    zero_alpha: BreakevenMarker;
+  };
+  decay_curve: Array<{
+    cost_bps: number;
+    total_return: number;
+    sharpe_ratio: number;
+    max_drawdown: number;
+    total_fees: number;
+    alpha: number;
+  }>;
+  matrix: {
+    commissions_pct: number[];
+    slippages_bps: number[];
+    cells: Array<{
+      comm_idx: number;
+      slip_idx: number;
+      commission_pct: number;
+      slippage_bps: number;
+      total_return: number;
+      sharpe_ratio: number;
+      max_drawdown: number;
+      total_fees: number;
+    }>;
+  };
+}
+
+// --- Multi-Strategy Portfolio Builder Types ---
+
+export interface PortfolioBuildRequest {
+  run_ids: string[];
+  weighting: "equal" | "inverse_vol" | "custom";
+  custom_weights: number[] | null;
+  rebalance: "none" | "monthly" | "quarterly" | "daily";
+  alignment: "intersection" | "union";
+  starting_capital: number;
+  label?: string;
+}
+
+export interface PortfolioResultPayload {
+  metadata: {
+    weighting: string;
+    rebalance: string;
+    alignment: string;
+    starting_capital: number;
+    start_date: string;
+    end_date: string;
+    simulated_days: number;
+    n_sleeves: number;
+    runtime_ms: number;
+  };
+  metrics: {
+    total_return: number;
+    sharpe_ratio: number;
+    max_drawdown: number;
+    annualized_vol: number;
+    diversification_ratio: number;
+    avg_pairwise_corr: number;
+    dd_reduction: number;
+    final_equity: number;
+  };
+  correlation: {
+    labels: string[];
+    matrix: number[][];
+  };
+  sleeves: Array<{
+    run_id: string;
+    label: string;
+    ticker: string;
+    strategy_label: string;
+    weight: number;
+    total_return: number;
+    sharpe_ratio: number;
+    max_drawdown: number;
+    annualized_vol: number;
+    risk_contribution_pct: number;
+  }>;
+  series: Array<{
+    date: string;
+    portfolio_equity: number;
+    portfolio_return_pct: number;
+    portfolio_drawdown: number;
+    sleeves: Record<string, number>;
+  }>;
+}
+
+// --- Unified Background Job Queue Types ---
+
+export type JobKind = "backtest" | "sweep" | "wfa" | "monte_carlo" | "friction" | "portfolio";
+export type JobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
+
+export interface JobSummary {
+  job_id: string;
+  run_id: string;
+  kind: JobKind;
+  label: string;
+  status: JobStatus;
+  created_at: number;
+  started_at: number | null;
+  finished_at: number | null;
+  progress_pct: number;
+  message: string;
+  error: string | null;
+}
+
+export interface JobDetail extends JobSummary {
+  config?: Record<string, unknown>;
+  result?: unknown;
 }

@@ -6,6 +6,7 @@ from typing import Any, Callable
 import math
 import re
 import sys
+import threading
 import time
 import warnings
 
@@ -25,10 +26,25 @@ for _p in (str(THIS_DIR), str(ML_DIR)):
 from pipeline import DataPipeline
 from strategy import MACrossover, RSIMeanReversion, MLHybridStrategy
 from backtester import Backtest
+from regimes import compute_regime_breakdown
+from ml_metrics import (
+    compute_feature_correlation,
+    compute_permutation_importance,
+    compute_quant_ml_metrics,
+)
 from preprocessing_pipeline import Pipeline
 from LogisticRegression import LogisticRegression
 from torch_models import DeepRegimeClassifier
 from hpo import SEQUENTIAL_MODELS, tune_pytorch_model
+
+
+class JobCancelledError(RuntimeError):
+    """Raised when a queued or active job is cancelled cooperatively."""
+
+
+def _check_cancel(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("Job cancelled by user.")
 
 ProgressCallback = Callable[[dict[str, Any]], None]
 
@@ -101,6 +117,7 @@ class BacktestResult:
     trades: pd.DataFrame
     metadata: dict[str, Any]
     ml_diagnostics: dict[str, Any] | None = None
+    regime_breakdown: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serializes the full backtest result into JSON-safe dictionaries and record lists."""
@@ -137,6 +154,7 @@ class BacktestResult:
             "trades": trade_records,
             "metadata": _sanitize_value(self.metadata),
             "ml_diagnostics": _sanitize_value(self.ml_diagnostics),
+            "regime_breakdown": _sanitize_value(self.regime_breakdown),
         }
 
 
@@ -858,6 +876,7 @@ def _run_walk_forward_cv(
     commission_frac: float,
     slippage_frac: float,
     progress_cb: ProgressCallback | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Evaluates ML + hybrid trading performance chronologically across walk-forward folds."""
     is_torch = model_type != "logistic_regression"
@@ -872,6 +891,7 @@ def _run_walk_forward_cv(
 
     fold_rows: list[dict[str, Any]] = []
     for idx, fold in enumerate(folds, start=1):
+        _check_cancel(cancel_event)
         _emit(progress_cb, {
             "stage": "cv",
             "percent": min(86, 76 + int(10 * (idx / len(folds)))),
@@ -1021,11 +1041,16 @@ def _validate_technical_params(strategy_name: str, params: dict[str, Any]) -> No
             )
 
 
-def run_backtest(config: dict[str, Any], progress_cb: ProgressCallback | None = None) -> BacktestResult:
+def run_backtest(
+    config: dict[str, Any],
+    progress_cb: ProgressCallback | None = None,
+    cancel_event: threading.Event | None = None,
+) -> BacktestResult:
     """
     Main decoupled entrypoint from UI/API config dict -> structured BacktestResult.
     """
     t0 = time.perf_counter()
+    _check_cancel(cancel_event)
 
     dataset_id = str(config.get("dataset_id", "SPY"))
     strategy_id = str(config.get("strategy", "MACrossover"))
@@ -1050,6 +1075,7 @@ def run_backtest(config: dict[str, Any], progress_cb: ProgressCallback | None = 
         end_date=end_date,
         progress_cb=progress_cb,
     )
+    _check_cancel(cancel_event)
 
     # Slice date range while keeping full_df for leak-free indicator warmup
     window_df = full_df.copy()
@@ -1148,6 +1174,7 @@ def run_backtest(config: dict[str, Any], progress_cb: ProgressCallback | None = 
             model = LogisticRegression(learning_rate=lr, n_epochs=n_epochs, class_weight="balanced")
 
             def _lr_cb(epoch: int, total: int, cost: float) -> None:
+                _check_cancel(cancel_event)
                 pct = 25 + int(50 * (epoch / max(total, 1)))
                 _emit(progress_cb, {
                     "stage": "training",
@@ -1183,6 +1210,14 @@ def run_backtest(config: dict[str, Any], progress_cb: ProgressCallback | None = 
                     reverse=True,
                 )
             ]
+
+            feature_corr = compute_feature_correlation(train_df, ml_pipe.feature_names)
+            quant_m = compute_quant_ml_metrics(
+                y_test,
+                preds,
+                probs,
+                test_df["forward_return"].values if "forward_return" in test_df.columns else None,
+            )
 
             ml_diagnostics = {
                 "model_type": "logistic_regression",
@@ -1223,6 +1258,9 @@ def run_backtest(config: dict[str, Any], progress_cb: ProgressCallback | None = 
                 },
                 "loss_history": loss_history,
                 "feature_weights": feature_weights,
+                "feature_correlation": feature_corr,
+                "quant_metrics": quant_m,
+                "permutation_importance": None,
                 "hpo": None,
                 "cross_validation": None,
             }
@@ -1283,6 +1321,7 @@ def run_backtest(config: dict[str, Any], progress_cb: ProgressCallback | None = 
                     n_epochs=hpo_epochs,
                     patience=hpo_patience,
                     progress_cb=progress_cb,
+                    cancel_event=cancel_event,
                 )
                 clf = tune_res["best_model"]
                 best_p = tune_res["best_params"]
@@ -1366,6 +1405,7 @@ def run_backtest(config: dict[str, Any], progress_cb: ProgressCallback | None = 
                 )
 
                 def _torch_cb(epoch: int, total: int, tr_loss: float, v_loss: float | None) -> None:
+                    _check_cancel(cancel_event)
                     pct = 25 + int(50 * (epoch / max(total, 1)))
                     v_str = f" · val {v_loss:.4f}" if v_loss is not None else ""
                     _emit(progress_cb, {
@@ -1398,6 +1438,17 @@ def run_backtest(config: dict[str, Any], progress_cb: ProgressCallback | None = 
                 }
                 for idx, tr_l in enumerate(clf.train_loss_history)
             ]
+
+            feature_corr = compute_feature_correlation(train_df, ml_pipe.feature_names)
+            quant_m = compute_quant_ml_metrics(
+                y_te_in,
+                preds,
+                probs,
+                test_df["forward_return"].values if "forward_return" in test_df.columns else None,
+            )
+            perm_imp = compute_permutation_importance(
+                clf, X_te_in, y_te_in, ml_pipe.feature_names, n_repeats=5, seed=42
+            )
 
             ml_diagnostics = {
                 "model_type": model_type,
@@ -1439,6 +1490,9 @@ def run_backtest(config: dict[str, Any], progress_cb: ProgressCallback | None = 
                 },
                 "loss_history": loss_history,
                 "feature_weights": None,
+                "feature_correlation": feature_corr,
+                "quant_metrics": quant_m,
+                "permutation_importance": perm_imp,
                 "hpo": hpo_info,
                 "cross_validation": None,
             }
@@ -1476,6 +1530,7 @@ def run_backtest(config: dict[str, Any], progress_cb: ProgressCallback | None = 
                 commission_frac=commission_frac,
                 slippage_frac=slippage_frac,
                 progress_cb=progress_cb,
+                cancel_event=cancel_event,
             )
             resolved_params.update({
                 "cv_mode": cv_mode,
@@ -1506,6 +1561,7 @@ def run_backtest(config: dict[str, Any], progress_cb: ProgressCallback | None = 
     raw_metrics = bt.cal_metrics()
     trades_df = bt.get_trades_dataframe()
     equity_df = bt.get_equity_dataframe()
+    regime_breakdown = compute_regime_breakdown(full_df, equity_df)
 
     # Attach indicator columns for the Price & Trade Signals chart
     indicator_src = strat.base_strategy.data if hasattr(strat, "base_strategy") else strat.data
@@ -1592,4 +1648,5 @@ def run_backtest(config: dict[str, Any], progress_cb: ProgressCallback | None = 
         trades=trades_df,
         metadata=metadata,
         ml_diagnostics=ml_diagnostics,
+        regime_breakdown=regime_breakdown,
     )

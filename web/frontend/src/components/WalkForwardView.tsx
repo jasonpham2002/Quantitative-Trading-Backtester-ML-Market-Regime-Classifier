@@ -1,0 +1,618 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  ColorType,
+  LineSeries,
+  LineStyle,
+  createChart,
+  createSeriesMarkers,
+  type IChartApi,
+} from "lightweight-charts";
+import { ArrowUpRight, Loader2, Play } from "lucide-react";
+import { runWalkForwardStream } from "../api/client";
+import type {
+  BacktestConfig,
+  DatasetInfo,
+  ProgressState,
+  ThemeMode,
+  WalkForwardFold,
+  WalkForwardRequest,
+  WalkForwardResultPayload,
+} from "../types/backtest";
+
+interface WalkForwardViewProps {
+  datasets: DatasetInfo[];
+  baseConfig: BacktestConfig;
+  theme: ThemeMode;
+  wfaResult: WalkForwardResultPayload | null;
+  onWfaResult: (res: WalkForwardResultPayload) => void;
+  onLaunchFold: (
+    datasetId: string,
+    strategy: BacktestConfig["strategy"],
+    params: Record<string, number | string | boolean>,
+    startDate: string,
+    endDate: string,
+    startingCapital: number,
+    commissionPct: number,
+    slippageBps: number
+  ) => void;
+}
+
+function fmtParamsCompact(p: Record<string, number | string | boolean | null>): string {
+  return Object.entries(p)
+    .filter(([, v]) => v !== null && v !== undefined)
+    .map(([k, v]) => {
+      const shortK = k
+        .replace("short_window", "S")
+        .replace("long_window", "L")
+        .replace("time_window", "W")
+        .replace("oversold", "OS")
+        .replace("overbought", "OB")
+        .replace("base_strategy", "Base")
+        .replace("model_type", "M")
+        .replace("threshold", "Thr")
+        .replace("smooth_window", "Sm")
+        .replace("hidden_dim", "H")
+        .replace("seq_len", "Seq");
+      return `${shortK}:${v}`;
+    })
+    .join(" ");
+}
+
+export function WalkForwardView({
+  datasets,
+  baseConfig,
+  theme,
+  wfaResult,
+  onWfaResult,
+  onLaunchFold,
+}: WalkForwardViewProps) {
+  const [datasetId, setDatasetId] = useState(baseConfig.dataset_id);
+  const [strategy, setStrategy] = useState<WalkForwardRequest["strategy"]>(baseConfig.strategy);
+  const [startDate, setStartDate] = useState(baseConfig.start_date || "");
+  const [endDate, setEndDate] = useState(baseConfig.end_date || "");
+  const [startingCapital, setStartingCapital] = useState(baseConfig.starting_capital);
+  const [commissionPct, setCommissionPct] = useState(baseConfig.commission_pct);
+  const [slippageBps, setSlippageBps] = useState(baseConfig.slippage_bps);
+
+  const [mode, setMode] = useState<"rolling" | "expanding">("rolling");
+  const [nFolds, setNFolds] = useState(5);
+  const [trainRatio, setTrainRatio] = useState(0.55);
+  const [purgeGap, setPurgeGap] = useState(5);
+  const [optimizeMetric, setOptimizeMetric] = useState<"sharpe_ratio" | "total_return">("sharpe_ratio");
+
+  const [mlBase, setMlBase] = useState<"MACrossover" | "RSIMeanReversion">("MACrossover");
+  const [mlModel, setMlModel] = useState<string>("logistic_regression");
+  const [mlThreshold, setMlThreshold] = useState<number>(0.22);
+  const [mlHpo, setMlHpo] = useState(false);
+
+  const [isRunning, setIsRunning] = useState(false);
+  const [progress, setProgress] = useState<ProgressState | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const chartHostRef = useRef<HTMLDivElement | null>(null);
+  const chartRef = useRef<IChartApi | null>(null);
+
+  const handleRun = async () => {
+    setIsRunning(true);
+    setError(null);
+    setProgress({ stage: "queued", percent: 4, message: "Submitting Walk-Forward Analysis..." });
+    try {
+      const params: Record<string, number | string | boolean> =
+        strategy === "MLHybridStrategy"
+          ? {
+              base_strategy: mlBase,
+              model_type: mlModel,
+              feature_set: mlModel === "logistic_regression" ? "basic" : "extended",
+              threshold: mlThreshold,
+              smooth_window: 3,
+              enable_hpo: mlHpo,
+            }
+          : {};
+
+      const payload = await runWalkForwardStream(
+        {
+          dataset_id: datasetId,
+          strategy,
+          start_date: startDate || null,
+          end_date: endDate || null,
+          starting_capital: startingCapital,
+          commission_pct: commissionPct,
+          slippage_bps: slippageBps,
+          mode,
+          n_folds: nFolds,
+          train_ratio: trainRatio,
+          purge_gap: purgeGap,
+          optimize_metric: optimizeMetric,
+          params,
+        },
+        (p) => setProgress(p)
+      );
+      onWfaResult(payload);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Walk-Forward Analysis failed");
+    } finally {
+      setIsRunning(false);
+    }
+  };
+
+  useEffect(() => {
+    const host = chartHostRef.current;
+    if (!host || !wfaResult || wfaResult.stitched_curve.length === 0) return;
+
+    const isDark = theme === "dark";
+    const chart = createChart(host, {
+      width: Math.max(320, host.clientWidth),
+      height: 270,
+      layout: {
+        background: { type: ColorType.Solid, color: "transparent" },
+        textColor: isDark ? "#8a96a6" : "#526071",
+        fontFamily: "JetBrains Mono, monospace",
+        fontSize: 11,
+      },
+      grid: {
+        vertLines: { color: isDark ? "rgba(232,240,250,0.06)" : "rgba(15,23,42,0.06)" },
+        horzLines: { color: isDark ? "rgba(232,240,250,0.06)" : "rgba(15,23,42,0.06)" },
+      },
+      rightPriceScale: {
+        borderColor: isDark ? "rgba(232,240,250,0.12)" : "rgba(15,23,42,0.12)",
+        scaleMargins: { top: 0.14, bottom: 0.12 },
+      },
+      timeScale: {
+        borderColor: isDark ? "rgba(232,240,250,0.12)" : "rgba(15,23,42,0.12)",
+        timeVisible: false,
+        rightOffset: 3,
+      },
+      crosshair: {
+        horzLine: { labelVisible: false },
+      },
+    });
+    chartRef.current = chart;
+
+    const oosSeries = chart.addSeries(LineSeries, {
+      color: isDark ? "#10b981" : "#059669",
+      lineWidth: 2,
+      priceFormat: { type: "custom", formatter: (v: number) => `$${Math.round(v).toLocaleString()}` },
+    });
+    const benchSeries = chart.addSeries(LineSeries, {
+      color: isDark ? "#94a3b8" : "#64748b",
+      lineWidth: 1,
+      lineStyle: LineStyle.Dashed,
+      priceLineVisible: false,
+      lastValueVisible: false,
+    });
+
+    oosSeries.setData(wfaResult.stitched_curve.map((pt) => ({ time: pt.date, value: pt.equity })));
+    benchSeries.setData(wfaResult.stitched_curve.map((pt) => ({ time: pt.date, value: pt.benchmark_equity })));
+
+    const eqByDate = new Map(wfaResult.stitched_curve.map((pt) => [pt.date, pt.equity]));
+    const markers = wfaResult.fold_boundaries
+      .filter((fb) => eqByDate.has(fb.start_date))
+      .map((fb) => ({
+        time: fb.start_date,
+        position: "aboveBar" as const,
+        color: isDark ? "#3b82f6" : "#2563eb",
+        shape: "circle" as const,
+        text: `F${fb.fold}`,
+      }));
+    if (markers.length > 0) {
+      createSeriesMarkers(oosSeries, markers);
+    }
+
+    chart.timeScale().setVisibleLogicalRange({
+      from: -2,
+      to: wfaResult.stitched_curve.length + 12,
+    });
+
+    const obs = new ResizeObserver((entries) => {
+      for (const e of entries) {
+        chart.applyOptions({ width: Math.max(320, Math.floor(e.contentRect.width)) });
+      }
+    });
+    obs.observe(host);
+    return () => {
+      obs.disconnect();
+      chart.remove();
+      chartRef.current = null;
+    };
+  }, [wfaResult, theme]);
+
+  const handleOpenFold = (f: WalkForwardFold) => {
+    if (!wfaResult) return;
+    const strat = wfaResult.metadata.strategy as BacktestConfig["strategy"];
+    const merged: Record<string, number | string | boolean> = {};
+    for (const [k, v] of Object.entries(f.best_params)) {
+      if (v !== null && v !== undefined) merged[k] = v;
+    }
+    onLaunchFold(
+      wfaResult.metadata.dataset_id,
+      strat,
+      merged,
+      wfaResult.metadata.start_date,
+      f.oos_end,
+      wfaResult.metadata.starting_capital,
+      wfaResult.metadata.commission_pct,
+      wfaResult.metadata.slippage_bps
+    );
+  };
+
+  const gridLine = theme === "dark" ? "rgba(232,240,250,0.08)" : "rgba(15,23,42,0.08)";
+  const textCol = theme === "dark" ? "#8a96a6" : "#526071";
+
+  return (
+    <div className="workspace-body">
+      <aside className="sidebar" aria-label="Walk-forward configuration">
+        <div className="sidebar__scroll">
+          <div className="sidebar-section">
+            <div className="sidebar-section__head">
+            <h2 className="sidebar-section__title">Walk-forward config</h2>
+            <span className="field__hint mono">{nFolds} folds</span>
+          </div>
+
+          <div className="field">
+            <label className="field__label" htmlFor="wfa-dataset">
+              Dataset / ticker
+            </label>
+            <select
+              id="wfa-dataset"
+              className="select"
+              value={datasetId}
+              onChange={(e) => setDatasetId(e.target.value)}
+            >
+              {datasets.map((d) => (
+                <option key={d.id} value={d.id}>
+                  {d.name} {d.cached ? `(Cached)` : `(yfinance)`}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="field">
+            <label className="field__label" htmlFor="wfa-strategy">
+              Strategy
+            </label>
+            <select
+              id="wfa-strategy"
+              className="select"
+              value={strategy}
+              onChange={(e) => setStrategy(e.target.value as WalkForwardRequest["strategy"])}
+            >
+              <option value="MACrossover">Dual MA Crossover</option>
+              <option value="RSIMeanReversion">RSI Mean Reversion</option>
+              <option value="MLHybridStrategy">ML Regime Hybrid</option>
+            </select>
+          </div>
+
+          <div className="field-row">
+            <div className="field">
+              <label className="field__label" htmlFor="wfa-start">Start date</label>
+              <input id="wfa-start" className="input" type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} />
+            </div>
+            <div className="field">
+              <label className="field__label" htmlFor="wfa-end">End date</label>
+              <input id="wfa-end" className="input" type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} />
+            </div>
+          </div>
+
+          <div className="field-row">
+            <div className="field">
+              <label className="field__label" htmlFor="wfa-cap">Capital ($)</label>
+              <input id="wfa-cap" className="input" type="number" min={1000} step={1000} value={startingCapital} onChange={(e) => setStartingCapital(Number(e.target.value) || 100000)} />
+            </div>
+            <div className="field">
+              <label className="field__label" htmlFor="wfa-obj">IS Objective</label>
+              <select id="wfa-obj" className="select" value={optimizeMetric} onChange={(e) => setOptimizeMetric(e.target.value as "sharpe_ratio" | "total_return")}>
+                <option value="sharpe_ratio">Sharpe Ratio</option>
+                <option value="total_return">Total Return</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="field-row">
+            <div className="field">
+              <label className="field__label" htmlFor="wfa-comm">Comm. (%)</label>
+              <input id="wfa-comm" className="input" type="number" min={0} step={0.01} value={commissionPct} onChange={(e) => setCommissionPct(Number(e.target.value) || 0)} />
+            </div>
+            <div className="field">
+              <label className="field__label" htmlFor="wfa-slip">Slip (bps)</label>
+              <input id="wfa-slip" className="input" type="number" min={0} step={1} value={slippageBps} onChange={(e) => setSlippageBps(Number(e.target.value) || 0)} />
+            </div>
+          </div>
+        </div>
+
+        <div className="sidebar-section">
+          <h3 className="sidebar-section__title">Window schedule</h3>
+
+          <div className="field-row">
+            <div className="field">
+              <label className="field__label" htmlFor="wfa-mode">Window mode</label>
+              <select id="wfa-mode" className="select" value={mode} onChange={(e) => setMode(e.target.value as "rolling" | "expanding")}>
+                <option value="rolling">Rolling</option>
+                <option value="expanding">Expanding</option>
+              </select>
+            </div>
+            <div className="field">
+              <label className="field__label" htmlFor="wfa-folds">Folds (3–8)</label>
+              <input id="wfa-folds" className="input" type="number" min={3} max={8} value={nFolds} onChange={(e) => setNFolds(Math.max(3, Math.min(8, Number(e.target.value) || 5)))} />
+            </div>
+          </div>
+
+          <div className="field-row">
+            <div className="field">
+              <label className="field__label" htmlFor="wfa-tr">IS ratio</label>
+              <input id="wfa-tr" className="input" type="number" min={0.35} max={0.75} step={0.05} value={trainRatio} onChange={(e) => setTrainRatio(Number(e.target.value) || 0.55)} />
+            </div>
+            <div className="field">
+              <label className="field__label" htmlFor="wfa-purge">Purge (days)</label>
+              <input id="wfa-purge" className="input" type="number" min={0} max={20} value={purgeGap} onChange={(e) => setPurgeGap(Math.max(0, Math.min(20, Number(e.target.value) || 0)))} />
+            </div>
+          </div>
+
+          {strategy === "MLHybridStrategy" && (
+            <div className="field-group" style={{ marginTop: 6 }}>
+              <div className="field">
+                <label className="field__label" htmlFor="wfa-ml-model">Regime model</label>
+                <select id="wfa-ml-model" className="select" value={mlModel} onChange={(e) => setMlModel(e.target.value)}>
+                  <option value="logistic_regression">Logistic Regression (NumPy)</option>
+                  <option value="mlp">MLP (PyTorch)</option>
+                  <option value="lstm">LSTM (PyTorch)</option>
+                  <option value="gru">GRU (PyTorch)</option>
+                  <option value="cnn1d">1D-CNN (PyTorch)</option>
+                </select>
+              </div>
+              <div className="field-row">
+                <div className="field">
+                  <label className="field__label" htmlFor="wfa-ml-base">Base</label>
+                  <select id="wfa-ml-base" className="select" value={mlBase} onChange={(e) => setMlBase(e.target.value as "MACrossover" | "RSIMeanReversion")}>
+                    <option value="MACrossover">Dual MA</option>
+                    <option value="RSIMeanReversion">RSI</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label className="field__label" htmlFor="wfa-ml-thr">Threshold</label>
+                  <input id="wfa-ml-thr" className="input" type="number" min={0.05} max={0.95} step={0.01} value={mlThreshold} onChange={(e) => setMlThreshold(Number(e.target.value) || 0.22)} />
+                </div>
+              </div>
+              {mlModel !== "logistic_regression" && (
+                <label className="toggle-field" style={{ marginTop: 4 }}>
+                  <input type="checkbox" checked={mlHpo} onChange={(e) => setMlHpo(e.target.checked)} />
+                  <span className="field__label">Per-fold PyTorch HPO</span>
+                </label>
+              )}
+            </div>
+          )}
+          </div>
+        </div>
+
+        <div className="sidebar__footer">
+          <button type="button" className="btn-primary" disabled={isRunning} onClick={() => void handleRun()}>
+            {isRunning ? <Loader2 size={15} className="spin" /> : <Play size={15} />}
+            <span>{isRunning ? "Optimizing folds..." : "Run walk-forward"}</span>
+          </button>
+          {progress && (
+            <div style={{ marginTop: 8 }}>
+              <div className="progress-track">
+                <div className="progress-fill" style={{ width: `${progress.percent}%` }} />
+              </div>
+              <div className="progress-text" style={{ textAlign: "left" }}>{progress.message}</div>
+            </div>
+          )}
+          {error && <div className="validation-banner">{error}</div>}
+        </div>
+      </aside>
+
+      <main className="main-canvas">
+        {wfaResult ? (
+          <>
+            <section className="v3-kpi-grid-5" aria-label="Walk-forward summary">
+              <div className="kpi-card">
+                <div className="kpi-card__label">Stitched OOS return</div>
+                <div className={`kpi-card__value ${wfaResult.stitched_metrics.total_return >= 0 ? "kpi-card__value--pos" : "kpi-card__value--neg"}`}>
+                  {(wfaResult.stitched_metrics.total_return * 100).toFixed(2)}%
+                </div>
+                <div className="kpi-card__sub mono">
+                  B&amp;H {(wfaResult.stitched_metrics.benchmark_return * 100).toFixed(1)}%
+                </div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-card__label">Stitched OOS Sharpe</div>
+                <div className="kpi-card__value">
+                  {wfaResult.stitched_metrics.sharpe_ratio.toFixed(2)}
+                </div>
+                <div className="kpi-card__sub mono">
+                  B&amp;H {wfaResult.stitched_metrics.benchmark_sharpe.toFixed(2)}
+                </div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-card__label">Stitched max DD</div>
+                <div className="kpi-card__value kpi-card__value--neg">
+                  {(wfaResult.stitched_metrics.max_drawdown * 100).toFixed(2)}%
+                </div>
+                <div className="kpi-card__sub mono">{wfaResult.stitched_metrics.total_trades} OOS trades</div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-card__label">Walk-forward eff.</div>
+                <div
+                  className={`kpi-card__value ${
+                    (wfaResult.stitched_metrics.wfe_sharpe ?? 0) >= 0.5 ? "kpi-card__value--pos" : ""
+                  }`}
+                >
+                  {wfaResult.stitched_metrics.wfe_sharpe !== null
+                    ? `${(wfaResult.stitched_metrics.wfe_sharpe * 100).toFixed(0)}%`
+                    : "—"}
+                </div>
+                <div className="kpi-card__sub mono">OOS / IS Sharpe</div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-card__label">IS &rarr; OOS avg SR</div>
+                <div className="kpi-card__value" style={{ fontSize: 17 }}>
+                  {wfaResult.stitched_metrics.is_mean_sharpe.toFixed(2)} &rarr;{" "}
+                  {wfaResult.stitched_metrics.oos_mean_sharpe.toFixed(2)}
+                </div>
+                <div className="kpi-card__sub mono">
+                  {wfaResult.metadata.mode} · {wfaResult.metadata.purge_gap}d purge
+                </div>
+              </div>
+            </section>
+
+            <section className="panel" style={{ padding: 14 }}>
+              <div className="panel__header">
+                <div className="panel__title-group">
+                  <h3 className="panel__title">Stitched out-of-sample equity curve</h3>
+                  <span className="badge badge--neutral">
+                    {wfaResult.metadata.ticker} · {wfaResult.metadata.simulated_oos_days} OOS days · {wfaResult.metadata.runtime_ms.toFixed(0)} ms
+                  </span>
+                </div>
+                <div className="legend-row">
+                  <span className="legend-item"><span className="legend-swatch" style={{ background: "var(--pos)" }} /> Stitched OOS</span>
+                  <span className="legend-item"><span className="legend-swatch" style={{ background: "var(--bench)" }} /> Buy &amp; Hold</span>
+                </div>
+              </div>
+              <div ref={chartHostRef} style={{ width: "100%" }} />
+            </section>
+
+            {/* IS vs OOS Fold Sharpe Comparison */}
+            <section className="panel" style={{ padding: 14 }}>
+              <div className="panel__header" style={{ marginBottom: 8 }}>
+                <h3 className="panel__title">In-Sample vs. Out-of-Sample Sharpe per fold</h3>
+                <div className="legend-row">
+                  <span className="legend-item"><span className="legend-swatch" style={{ background: "var(--action)" }} /> In-Sample (IS)</span>
+                  <span className="legend-item"><span className="legend-swatch" style={{ background: "var(--pos)" }} /> Out-of-Sample (OOS)</span>
+                </div>
+              </div>
+              <svg viewBox="0 0 640 165" style={{ width: "100%", height: "auto", display: "block" }}>
+                {(() => {
+                  const folds = wfaResult.folds;
+                  const vals = folds.flatMap((f) => [f.is_sharpe, f.oos_sharpe, 0]);
+                  const minY = Math.min(...vals);
+                  const maxY = Math.max(0.5, ...vals);
+                  const span = Math.max(0.5, maxY - minY);
+                  const padL = 42;
+                  const padR = 14;
+                  const padT = 12;
+                  const padB = 26;
+                  const plotW = 640 - padL - padR;
+                  const plotH = 165 - padT - padB;
+                  const yOf = (v: number) => padT + ((maxY - v) / span) * plotH;
+                  const zeroY = yOf(0);
+                  const grpW = plotW / folds.length;
+                  const barW = Math.min(26, grpW * 0.28);
+                  return (
+                    <g>
+                      <line x1={padL} y1={zeroY} x2={640 - padR} y2={zeroY} stroke={gridLine} strokeWidth={1.2} />
+                      <text x={padL - 6} y={yOf(maxY) + 4} textAnchor="end" fill={textCol} fontSize={10} fontFamily="JetBrains Mono, monospace">
+                        {maxY.toFixed(1)}
+                      </text>
+                      <text x={padL - 6} y={zeroY + 4} textAnchor="end" fill={textCol} fontSize={10} fontFamily="JetBrains Mono, monospace">
+                        0.0
+                      </text>
+                      {folds.map((f, i) => {
+                        const cx = padL + i * grpW + grpW / 2;
+                        const yIs = yOf(Math.max(0, f.is_sharpe));
+                        const hIs = Math.abs(yOf(f.is_sharpe) - zeroY);
+                        const yOos = yOf(Math.max(0, f.oos_sharpe));
+                        const hOos = Math.abs(yOf(f.oos_sharpe) - zeroY);
+                        return (
+                          <g key={f.fold}>
+                            <rect
+                              x={cx - barW - 2}
+                              y={f.is_sharpe >= 0 ? yIs : zeroY}
+                              width={barW}
+                              height={Math.max(2, hIs)}
+                              rx={2}
+                              fill="var(--action)"
+                              opacity={0.78}
+                            >
+                              <title>{`Fold #${f.fold} IS Sharpe: ${f.is_sharpe.toFixed(2)}`}</title>
+                            </rect>
+                            <rect
+                              x={cx + 2}
+                              y={f.oos_sharpe >= 0 ? yOos : zeroY}
+                              width={barW}
+                              height={Math.max(2, hOos)}
+                              rx={2}
+                              fill={f.oos_sharpe >= 0 ? "var(--pos)" : "var(--neg)"}
+                              opacity={0.88}
+                            >
+                              <title>{`Fold #${f.fold} OOS Sharpe: ${f.oos_sharpe.toFixed(2)}`}</title>
+                            </rect>
+                            <text x={cx} y={165 - 6} textAnchor="middle" fill={textCol} fontSize={10.5} fontFamily="JetBrains Mono, monospace">
+                              Fold #{f.fold}
+                            </text>
+                          </g>
+                        );
+                      })}
+                    </g>
+                  );
+                })()}
+              </svg>
+            </section>
+
+            {/* Per-Fold Breakdown Table */}
+            <section className="panel" style={{ padding: 14 }}>
+              <div className="panel__header" style={{ marginBottom: 8 }}>
+                <h3 className="panel__title">Fold-by-fold winning parameters &amp; OOS results</h3>
+                <span className="field__hint">Click a fold row to inspect winning rules in Backtest</span>
+              </div>
+              <div className="table-wrap">
+                <table className="trade-table trade-table--compact">
+                  <thead>
+                    <tr>
+                      <th className="num">#</th>
+                      <th>IS Window</th>
+                      <th>OOS Window</th>
+                      <th>Best Params</th>
+                      <th className="num">IS SR</th>
+                      <th className="num">OOS Ret</th>
+                      <th className="num">OOS SR</th>
+                      <th className="num">Max DD</th>
+                      <th className="num">Trd</th>
+                      <th />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {wfaResult.folds.map((f) => (
+                      <tr key={f.fold} className="sweep-row-click" onClick={() => handleOpenFold(f)}>
+                        <td className="num">#{f.fold}</td>
+                        <td className="mono" title={`${f.is_start} → ${f.is_end} (${f.is_days}d)`}>
+                          {f.is_start.slice(2, 7)}..{f.is_end.slice(2, 7)}
+                        </td>
+                        <td className="mono" title={`${f.oos_start} → ${f.oos_end} (${f.oos_days}d)`}>
+                          {f.oos_start.slice(2, 7)}..{f.oos_end.slice(2, 7)}
+                        </td>
+                        <td className="mono" style={{ fontSize: 11.5 }}>
+                          {fmtParamsCompact(f.best_params)}
+                        </td>
+                        <td className="num">{f.is_sharpe.toFixed(2)}</td>
+                        <td className="num">
+                          <span className={`badge ${f.oos_return >= 0 ? "badge--pos" : "badge--neg"}`}>
+                            {f.oos_return >= 0 ? "+" : ""}
+                            {(f.oos_return * 100).toFixed(1)}%
+                          </span>
+                        </td>
+                        <td className="num">{f.oos_sharpe.toFixed(2)}</td>
+                        <td className="num" style={{ color: "var(--neg)" }}>
+                          {(f.oos_max_drawdown * 100).toFixed(1)}%
+                        </td>
+                        <td className="num">{f.oos_trades}</td>
+                        <td className="num">
+                          <ArrowUpRight size={13} />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </>
+        ) : (
+          <section className="panel">
+            <div className="empty-state">
+              Configure a rolling or expanding window schedule on the left and click{" "}
+              <strong>Run walk-forward</strong> to optimize parameters In-Sample and stitch true Out-of-Sample equity.
+            </div>
+          </section>
+        )}
+      </main>
+    </div>
+  );
+}

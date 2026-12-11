@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/Lightweight_Charts-v5-131722?style=flat-square" alt="Lightweight Charts v5">
 </p>
 
-An end-to-end quantitative research and strategy evaluation platform that pairs a modular Python OOP backtesting engine with a stationary feature pipeline, a from-scratch pure-NumPy `LogisticRegression` classifier, five PyTorch deep learning architectures (`MLP`, `LSTM`, `GRU`, `1D-CNN`, `Transformer`), and a FastAPI + React/TypeScript web application (`v2`) with live training streams, candlestick trade markers, parameter sweep heatmaps, walk-forward cross-validation, separated-set hyperparameter tuning, and persistent SQLite run comparison.
+An end-to-end quantitative research and strategy evaluation platform that pairs a modular Python OOP backtesting engine with a stationary feature pipeline, a from-scratch pure-NumPy `LogisticRegression` classifier, five PyTorch deep learning architectures (`MLP`, `LSTM`, `GRU`, `1D-CNN`, `Transformer`), and a FastAPI + React/TypeScript web application (`v3`) featuring live SSE streams, persistent SQLite job queues with cooperative cancellation, candlestick trade markers, parameter sweep heatmaps, walk-forward analysis, Monte Carlo & friction stress-testing, market regime attribution, multi-strategy portfolio construction, and quant ML diagnostics.
 
 ---
 
@@ -25,7 +25,7 @@ An end-to-end quantitative research and strategy evaluation platform that pairs 
 - **Full-Stack Quantitative Workbench (`web/`):**
   - **Clean Boundary:** The FastAPI backend passes a single JSON config dictionary into `run_backtest(config) -> BacktestResult` ([`engine.py`](Trading%20Strategies%20Backtesting%20System/engine.py)) and `run_parameter_sweep(config)` ([`sweep.py`](Trading%20Strategies%20Backtesting%20System/sweep.py)), keeping the OOP Python simulation engine completely decoupled from the UI.
   - **On-Demand Market Data Caching:** Reads local `.csv`/`.parquet` datasets under [`data/`](data/README.md) and [`SPY_5_years`](Trading%20Strategies%20Backtesting%20System/SPY_5_years), or fetches any valid Yahoo Finance symbol (and out-of-range dates) on demand via `DataPipeline`, caching clean CSVs locally for instant repeat runs.
-  - **Strict Validation Hygiene:** Supports **Walk-Forward Cross-Validation** (expanding/rolling windows with configurable purge gap and zero-leakage per-fold scaling) and **Toggleable PyTorch HPO** on a separated 4-way split (`55% Train / 12% Val / 13% Tune / 5d Purge / 20% Test`).
+  - **Strict Validation & Quantitative Risk Analytics (`v3`):** Supports **Walk-Forward Analysis (WFA)** (rolling/expanding optimization folds with purge gap and Walk-Forward Efficiency), **Monte Carlo Tail-Risk Simulation** (`500–10,000` trade/block-bootstrap paths with `VaR 95%`, `CVaR 95%`, and DD distributions), **Friction Stress-Testing** (breakeven cost decay + Commission × Slippage matrix), **Market Regime Breakdown** (Wilder ADX(14) + realized volatility attribution), **Multi-Strategy Portfolio Builder** (Equal, Inverse-Vol, and Custom weighting with correlation & risk contribution), **Quant ML Diagnostics** (train-only Pearson correlation heatmap, Spearman Rank `IC`, `Q1→Q5` spread, Calibration `ECE`, `MCC`, and permutation importance), **Toggleable PyTorch HPO** (`55/12/13/5d/20`), and a persistent SQLite **Jobs Queue** with cooperative cancellation.
 
 ---
 
@@ -74,6 +74,62 @@ An end-to-end quantitative research and strategy evaluation platform that pairs 
       <img src="docs/images/pytorch-hpo-leaderboard.png" alt="PyTorch HPO Leaderboard">
     </td>
   </tr>
+  <tr>
+    <td width="50%">
+      <strong>Walk-Forward Analysis (`Walk-forward`)</strong><br>
+      <sub>Rolling/expanding IS optimization or per-fold ML retraining with purge gap, stitched OOS equity curve, WFE KPI, and IS vs. OOS Sharpe bars.</sub>
+      <br><br>
+      <img src="docs/images/walk-forward-analysis.png" alt="Walk-Forward Analysis">
+    </td>
+    <td width="50%">
+      <strong>Multi-Strategy Portfolio Builder (`Portfolio`)</strong><br>
+      <sub>Combines 2–6 saved runs with Equal, Inverse-Vol, or Custom weighting, rebalancing schedules, pairwise correlation matrix, and risk contribution.</sub>
+      <br><br>
+      <img src="docs/images/portfolio-builder.png" alt="Multi-Strategy Portfolio Builder">
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>Monte Carlo Tail-Risk Simulator</strong><br>
+      <sub>Trade bootstrap, trade permutation, and daily block-bootstrap percentile equity fans (<code>P5–P95</code>), max drawdown histogram, and <code>VaR</code>/<code>CVaR 95%</code>.</sub>
+      <br><br>
+      <img src="docs/images/monte-carlo-simulation.png" alt="Monte Carlo Simulation">
+    </td>
+    <td width="50%">
+      <strong>Friction Stress-Testing &amp; Breakeven Heatmap</strong><br>
+      <sub>Cached-signal decay curve with <code>0% Return</code> / <code>0 Alpha</code> breakeven bps alongside a 5×5 Commission (%) × Slippage (bps) grid.</sub>
+      <br><br>
+      <img src="docs/images/friction-stress-testing.png" alt="Friction Stress Testing">
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>Market Regime Breakdown (`ADX` &amp; Volatility)</strong><br>
+      <sub>Synchronized regime timeline ribbon, 4-quadrant <code>Bull/Bear × Quiet/Volatile</code> matrix, and trend/volatility attribution tables.</sub>
+      <br><br>
+      <img src="docs/images/regime-breakdown.png" alt="Market Regime Breakdown">
+    </td>
+    <td width="50%">
+      <strong>Quant ML Diagnostics &amp; Feature Collinearity</strong><br>
+      <sub>Spearman Rank <code>IC</code>, <code>Q1→Q5</code> spread, Calibration <code>ECE</code>, <code>MCC</code>, PyTorch permutation importance, and train-only Pearson correlation heatmap.</sub>
+      <br><br>
+      <img src="docs/images/ml-quant-diagnostics.png" alt="Quant ML Diagnostics">
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>Train-Only Pearson Feature Correlation Heatmap</strong><br>
+      <sub>Flags high-collinearity feature pairs (<code>|r| &gt;= 0.75</code>) strictly on the training split with interactive cell inspection.</sub>
+      <br><br>
+      <img src="docs/images/ml-feature-correlation.png" alt="ML Feature Correlation Heatmap">
+    </td>
+    <td width="50%">
+      <strong>Persistent Background Jobs Drawer</strong><br>
+      <sub>SQLite-backed queue with live global SSE updates, cancel controls, and one-click jump-to-result across backtests, sweeps, WFA, and stress runs.</sub>
+      <br><br>
+      <img src="docs/images/background-jobs-drawer.png" alt="Background Jobs Drawer">
+    </td>
+  </tr>
 </table>
 
 <details>
@@ -104,8 +160,10 @@ flowchart LR
     HYB --> BT
 
     BT --> ENG["Application Boundary<br/>engine.py &amp; sweep.py"]
-    ENG --> API["FastAPI + SSE + SQLite WAL<br/>web/backend/app.py &amp; runs.db"]
-    API --> UI["React + TypeScript + Lightweight Charts v5<br/>Backtest · Sweep · History &amp; Compare"]
+    ENG --> V3["V3 Analytics &amp; Risk<br/>walk_forward.py · stress.py · regimes.py<br/>portfolio.py · ml_metrics.py"]
+    ENG --> API["FastAPI + Global SSE + SQLite WAL<br/>web/backend/app.py &amp; runs.db"]
+    V3 --> API
+    API --> UI["React + TypeScript + Lightweight Charts v5<br/>Backtest · Sweep · Walk-forward · Portfolio · History · Jobs"]
 ```
 
 ---
@@ -114,10 +172,10 @@ flowchart LR
 
 | Component | Documentation | Responsibility |
 | :--- | :--- | :--- |
-| **Backtesting & Sweep Engine** | [`Trading Strategies Backtesting System/`](Trading%20Strategies%20Backtesting%20System/README.md) | `DataPipeline` (`yfinance`/CSV), OOP `Strategy` hierarchy (`MACrossover`, `RSIMeanReversion`, `MLHybridStrategy`), `Backtest` simulator (commission bps/pct, slippage bps, trade/OHLCV DataFrames, metrics), `engine.py` (`run_backtest`, schemas, caching), and `sweep.py` (2D grid search). |
-| **ML & PyTorch Regime Suite** | [`Market_Regime_Prediction/`](Market_Regime_Prediction/README.md) | `Pipeline` (stationary 4F/14F features, forward `Close[t+5] > SMA_50[t]` label, chronological splitters, zero-leakage Z-score scaling, `create_sequences`), pure-NumPy `LogisticRegression`, PyTorch `DeepRegimeClassifier` (`MLP`, `LSTM`, `GRU`, `1D-CNN`, `Transformer`), `hpo.py`, and Matplotlib diagnostics (`visualizations.py`). |
-| **Full-Stack Web UI & API** | [`web/`](web/README.md) | FastAPI REST + Server-Sent Events (SSE) progress streaming, thread-safe SQLite run persistence (`RunHistoryStore`), schema-driven React 19 UI with Dark/Light modes, Candlestick/Overlay charts, 2D Sweep Heatmap, and Multi-Run Diff Comparison. |
-| **Market Data & Run Store** | [`data/`](data/README.md) | Auto-discovered local OHLCV `.csv`/`.parquet` cache, offline prefetch CLI ([`scripts/fetch_data.py`](scripts/fetch_data.py)), and local WAL SQLite history store (`data/runs.db`, gitignored). |
+| **Backtesting, Stress & Portfolio Engine** | [`Trading Strategies Backtesting System/`](Trading%20Strategies%20Backtesting%20System/README.md) | `DataPipeline` (`yfinance`/CSV), OOP `Strategy` hierarchy, `Backtest` simulator (commission/slippage, OHLCV & trade DataFrames), `engine.py` (`run_backtest`, schemas, caching, `JobCancelledError`), `sweep.py` (2D grid search), `walk_forward.py` (rolling/expanding WFA), `stress.py` (Monte Carlo & friction sweeps), `regimes.py` (`ADX`/volatility regimes), `portfolio.py` (multi-strategy combination), and `ml_metrics.py` (quant ML diagnostics). |
+| **ML & PyTorch Regime Suite** | [`Market_Regime_Prediction/`](Market_Regime_Prediction/README.md) | `Pipeline` (stationary 4F/14F features, forward `Close[t+5] > SMA_50[t]` label, chronological splitters, zero-leakage Z-score scaling, `create_sequences`), pure-NumPy `LogisticRegression`, PyTorch `DeepRegimeClassifier` (`MLP`, `LSTM`, `GRU`, `1D-CNN`, `Transformer`), `hpo.py` (cancellable separated-set HPO), and Matplotlib diagnostics (`visualizations.py`). |
+| **Full-Stack Web UI & API** | [`web/`](web/README.md) | FastAPI REST + global/per-job Server-Sent Events (SSE), WAL SQLite run & job persistence (`RunHistoryStore`), cooperative job cancellation (`BacktestJobManager`), schema-driven React 19 UI (`Backtest`, `Parameter sweep`, `Walk-forward`, `Portfolio`, `History`, and `Jobs` drawer) with Dark/Light modes. |
+| **Market Data, Run & Job Store** | [`data/`](data/README.md) | Auto-discovered local OHLCV `.csv`/`.parquet` cache, offline prefetch CLI ([`scripts/fetch_data.py`](scripts/fetch_data.py)), and local WAL SQLite history + background jobs database (`data/runs.db`, gitignored). |
 | **Deep Technical Reference** | [`PROJECT_OVERVIEW.md`](PROJECT_OVERVIEW.md) | Mathematical derivations, array-shape traces, technical Q&A, and full Python/PyTorch primer. |
 
 ---
@@ -220,7 +278,7 @@ All Python simulation, ML, sweep, HPO, history persistence, and FastAPI endpoint
 | Suite | Command | Verified Result |
 | :--- | :--- | :--- |
 | **E2E Multi-Tier Suite (Tiers 1–4)** | `.venv/bin/python tests/e2e/run_tests.py` | **89 / 89 passed** (`0` skipped, `0` failed, `0` errors) |
-| **Full Unit, Stress, Adversarial & API Suite** | `.venv/bin/python -m unittest discover -s tests -p "test_*.py"` | **211 / 211 passed** (includes [`test_web_engine_and_api.py`](tests/test_web_engine_and_api.py) and [`test_v2_features.py`](tests/test_v2_features.py)) |
+| **Full Unit, Stress, Adversarial & API Suite** | `.venv/bin/python -m unittest discover -s tests -p "test_*.py"` | **220 / 220 passed** (includes `89` E2E tests plus [`test_web_engine_and_api.py`](tests/test_web_engine_and_api.py), [`test_v2_features.py`](tests/test_v2_features.py), and [`test_v3_features.py`](tests/test_v3_features.py)) |
 | **Frontend Typecheck & Production Build** | `cd web/frontend && npm run build` | **Exit 0** (`tsc && vite build`) |
 
 ---
@@ -229,12 +287,17 @@ All Python simulation, ML, sweep, HPO, history persistence, and FastAPI endpoint
 
 ```text
 Quantitative-Trading-Backtester-ML-Market-Regime-Classifier/
-├── Trading Strategies Backtesting System/   # OOP engine, strategy classes, decoupled UI facade & grid sweep
+├── Trading Strategies Backtesting System/   # OOP engine, strategies, decoupled UI facade & V3 quant modules
 │   ├── pipeline.py                          # DataPipeline: yfinance / CSV ingestion & MultiIndex flattening
 │   ├── strategy.py                          # Strategy base class, MACrossover, RSIMeanReversion, MLHybridStrategy
 │   ├── backtester.py                        # Backtest simulator (commission/slippage, OHLCV & trade DataFrames)
-│   ├── engine.py                            # BacktestResult, on-demand ticker cache, WF-CV & HPO integration
+│   ├── engine.py                            # BacktestResult, on-demand ticker cache, WF-CV, HPO & cancellation
 │   ├── sweep.py                             # 2D parameter grid sweep engine & neighbor Sharpe robustness
+│   ├── walk_forward.py                      # Rolling/expanding Walk-Forward Analysis (WFA) with purge gap
+│   ├── stress.py                            # Monte Carlo simulator & cached-signal friction stress testing
+│   ├── regimes.py                           # Wilder ADX(14) + volatility market regime attribution
+│   ├── portfolio.py                         # Multi-strategy portfolio builder, correlation & risk contribution
+│   ├── ml_metrics.py                        # Feature correlation, Spearman IC, calibration ECE & permutation importance
 │   ├── TradingNotebook.ipynb                # Executed 6-chapter Jupyter research notebook
 │   ├── SPY_5_years                          # Cached 5-year daily SPY CSV (1,254 trading days)
 │   └── README.md
@@ -246,13 +309,13 @@ Quantitative-Trading-Backtester-ML-Market-Regime-Classifier/
 │   ├── visualizations.py                    # Matplotlib/NumPy EDA, diagnostics & portfolio plots
 │   └── README.md
 ├── web/                                     # FastAPI + React/TypeScript web application
-│   ├── backend/                             # app.py, jobs.py, schemas.py, history.py (SQLite WAL)
+│   ├── backend/                             # app.py, jobs.py, schemas.py, history.py (SQLite WAL runs & jobs)
 │   ├── frontend/                            # React 19, TypeScript, Vite 6, Lightweight Charts v5
 │   └── README.md
 ├── data/                                    # Local CSV/Parquet OHLCV cache & gitignored SQLite runs.db
 ├── scripts/fetch_data.py                    # Offline CLI dataset downloader/cleaner
 ├── docs/images/                             # Verified UI screenshots for documentation
-├── tests/                                   # 89 E2E tests + 211 unittest suite tests
+├── tests/                                   # 220 automated unit, E2E, stress, API, v2 & v3 tests
 ├── requirements.txt                         # Core Python, ML, and PyTorch dependencies
 ├── requirements-web.txt                     # FastAPI, Uvicorn, Pydantic dependencies
 ├── PROJECT_OVERVIEW.md                      # In-depth technical reference & mathematical walkthrough

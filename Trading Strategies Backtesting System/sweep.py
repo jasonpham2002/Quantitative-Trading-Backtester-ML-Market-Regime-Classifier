@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import time
 import warnings
 from typing import Any
@@ -11,6 +12,7 @@ from backtester import Backtest
 from engine import (
     ProgressCallback,
     _build_base_strategy,
+    _check_cancel,
     _emit,
     _sanitize_value,
     load_dataset,
@@ -96,7 +98,11 @@ def _apply_smoothing_and_threshold(probs: np.ndarray, threshold: float, smooth_w
     return (p >= threshold).astype(int)
 
 
-def run_parameter_sweep(config: dict[str, Any], progress_cb: ProgressCallback | None = None) -> dict[str, Any]:
+def run_parameter_sweep(
+    config: dict[str, Any],
+    progress_cb: ProgressCallback | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
     """
     Executes a 2D grid search across two strategy parameters and returns a matrix + top combinations.
     For MLHybridStrategy, trains the ML model once and sweeps fast post-model / base parameters.
@@ -129,6 +135,7 @@ def run_parameter_sweep(config: dict[str, Any], progress_cb: ProgressCallback | 
 
     _emit(progress_cb, {"stage": "loading", "percent": 6, "message": f"Resolving {dataset_id} market data..."})
     ticker, full_df = load_dataset(dataset_id, start_date=start_date, end_date=end_date, progress_cb=progress_cb)
+    _check_cancel(cancel_event)
 
     window_df = full_df.copy()
     if start_date:
@@ -207,6 +214,7 @@ def run_parameter_sweep(config: dict[str, Any], progress_cb: ProgressCallback | 
 
     for yi, y_val_cur in enumerate(y_vals):
         for xi, x_val_cur in enumerate(x_vals):
+            _check_cancel(cancel_event)
             done += 1
             cell_params = dict(base_params)
             cell_params[x_axis["name"]] = x_val_cur
