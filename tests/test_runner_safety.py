@@ -111,8 +111,60 @@ def _make_valid_runner_and_evidence() -> tuple[dict, dict]:
                         p3_matrix.append({"symbol": sym, "fund_id": fid, "period": per, "n_bars": nb, "status": "error", "error_type": "TradingViewError", "error_msg": f"fundamental study '{fid}' not found in registry"})
                     else:
                         p3_matrix.append({"symbol": sym, "fund_id": fid, "period": per, "n_bars": nb, "status": "ok", "point_count": 8})
+
+    depth_matrix = []
+    for srv in ("prodata", "data"):
+        for sym in ("AMEX:SPY", "COINBASE:BTCUSD"):
+            for iv in ("1m", "5m", "15m", "1h", "4h", "1D", "1W"):
+                depth_matrix.append({
+                    "server": srv, "symbol": sym, "interval": iv, "status": "ok",
+                    "bars": 100, "first_utc": "2024-01-01T00:00:00+00:00", "last_utc": "2026-12-20T00:00:00+00:00",
+                    "monotonic": True, "duplicate_ts": 0, "pages_fetched": 1,
+                    "pagination_stop": "reached_from", "is_complete": True, "dropped_rows": 0,
+                })
+
+    roundtrips = []
+    for q, canon, ccy, tp in (
+        ("SPY", "AMEX:SPY", "USD", "fund"),
+        ("AAPL", "NASDAQ:AAPL", "USD", "stock"),
+        ("BTCUSD", "COINBASE:BTCUSD", "USD", "spot"),
+        ("BTCUSDT", "BINANCE:BTCUSDT", "USDT", "spot"),
+        ("EURUSD", "FX_IDC:EURUSD", "USD", "forex"),
+    ):
+        roundtrips.append({
+            "query": q, "expected_canonical": canon,
+            "selection": {"status": "ok", "selected": {"canonical_id": canon, "currency_code": ccy, "type": tp}},
+            "derived_request": {"derived_canonical_id": canon},
+            "historical_verification": {"status": "ok", "returned_symbol_info_id": canon, "bars_count": 5},
+        })
+
+    def _ws_block(is_a: bool) -> dict:
+        fails = [phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE] if is_a else []
+        return {
+            "status": "executed", "cleaned_up": True, "missing_datasets": [], "dataset_hash_mismatches": [],
+            "existing_unit_and_api": {
+                "status": "failed" if is_a else "passed",
+                "summary": {"discovered": 136, "passed": 135 if is_a else 136, "failed": 1 if is_a else 0, "errors": 0, "failures": fails},
+            },
+            "e2e_4tier": {"status": "passed"},
+            "standalone_harnesses": {
+                "tests/challenge_m1_harness.py": {"status": "passed"},
+                "tests/challenge_m2_harness.py": {"status": "failed", "stderr_tail": "SyntaxError: invalid syntax"},
+                "tests/challenge_m3_harness.py": {"status": "failed", "stdout_tail": "GRU ROC-AUC 0.848274 < 0.85"},
+                "tests/challenge_m4_harness.py": {"status": "passed"},
+                "tests/stress_test_challenger2.py": {"status": "passed"},
+            },
+        }
+
     ev = {
-        "evidence_metadata": {"schema_version": 3, "tradingview_rs_version": "0.4.7", "pinned_upstream_commit": phase0_readiness.EXPECTED_TV_RS_COMMIT},
+        "evidence_metadata": {
+            "schema_version": 3,
+            "tradingview_rs_version": "0.4.7",
+            "pinned_upstream_commit": phase0_readiness.EXPECTED_TV_RS_COMMIT,
+            "frozen_v3_commit": phase0_readiness.EXPECTED_FROZEN_V3_COMMIT,
+            "checkpoint_0fd45694": phase0_readiness.EXPECTED_CHECKPOINT_0FD45694,
+            "checkpoint_edf7f6f": phase0_readiness.EXPECTED_CHECKPOINT_EDF7F6F,
+        },
         "protected_files_all_identical": True,
         "protected_files_post_completion": {f"f{i}": {} for i in range(11)},
         "probe_1_environment_and_build": {
@@ -130,7 +182,18 @@ def _make_valid_runner_and_evidence() -> tuple[dict, dict]:
             "single_1y_2025_comparison": {"event_count": 695},
             "shifted_boundary_stability_check": {"exact_match": True},
         },
-        "probe_5a_ws_historical": {"provenance_stage": "reused_validated_from_edf7f6f", "depth_matrix_bounded_2pages": [{"status": "ok"} for _ in range(28)]},
+        "probe_5a_ws_historical": {
+            "provenance_stage": "reused_validated_from_edf7f6f",
+            "depth_matrix_bounded_2pages": depth_matrix,
+            "adjustment_price_verification": [{"symbol": "AMEX:SPY", "overlap_bars": 500, "bars_diff_div_vs_splits": 499}],
+            "session_hour_verification_spy_15m": [
+                {"session": s, "status": "ok", "bars": 120}
+                for s in ("regular", "extended", "premarket", "postmarket")
+            ],
+            "early_close_verification_spy_1h": {"status": "ok", "thanksgiving_2025_11_27_bars": 0, "black_friday_2025_11_28_bars": 4},
+            "drop_incomplete_last_bar_verification": [{"symbol": "COINBASE:BTCUSD", "keep_len": 5, "drop_len": 4}],
+            "extended_hours_polling_probe": {"status": "ok", "bars": 10, "latency_sec": 0.274},
+        },
         "probe_5a_btcusd_and_cross_asset_coverage": {
             "provenance_stage": "newly_obtained_final_pass",
             "status": "passed",
@@ -138,27 +201,45 @@ def _make_valid_runner_and_evidence() -> tuple[dict, dict]:
                 "prodata": {"status": "ok", "coverage_full_observed": {"missing_dates_count": 34}},
                 "data": {"status": "ok", "coverage_full_observed": {"missing_dates_count": 34}},
             },
-            "cross_asset_coverage": {"AMEX_SPY_1D_XNYS": {"missing_dates_count": 0}},
+            "cross_asset_coverage": {
+                "AMEX_SPY_1D_XNYS": {"missing_dates_count": 0},
+                "AMEX_SPY_1h_thanksgiving_window": {"status": "ok"},
+                "FX_IDC_EURUSD_1D_2024_2025": {"status": "ok"},
+            },
         },
         "probe_5a_candidate_roundtrip": {
             "provenance_stage": "newly_obtained_final_pass",
             "status": "passed",
-            "candidate_to_historical_roundtrips": [
-                {"selection": {"status": "ok"}, "historical_verification": {"status": "ok"}} for _ in range(5)
-            ],
+            "candidate_to_historical_roundtrips": roundtrips,
+            "fxcm_prefix_vs_source_id_probe": {
+                "found_candidate": True,
+                "get_historical_attempts": {"prefix_FX": {"status": "ok"}, "source_id_FXCM": {"status": "error"}},
+            },
         },
         "probe_5b_live_subscriptions": {
             "provenance_stage": "newly_obtained_final_pass",
             "status": "passed",
             "quote_callback_count": 20, "quote_iterator_count": 20,
             "bar_callback_count": 100, "bar_iterator_count": 100,
-            "teardown_and_cleanup": {"leaked_python_tasks": 0},
-            "callback_exception_probe": {"cb_invocations": 5, "first_exc_fired": True, "cb_subsequent_invocations_after_exc": 4},
+            "teardown_and_cleanup": {
+                "resources_acquired": ["quote_sub", "bar_sub"],
+                "stop_attempted": ["quote_sub", "bar_sub"],
+                "stop_completed": ["quote_sub", "bar_sub"],
+                "stop_errors": {}, "iter_errors": {},
+                "setup_error": None, "runtime_error": None,
+                "quote_callbacks_after_stop": 0, "bar_callbacks_after_stop": 0,
+                "leaked_python_tasks": 0,
+            },
+            "callback_exception_probe": {
+                "cb_invocations": 5, "cb_exceptions_raised": 1, "first_exc_fired": True,
+                "cb_subsequent_invocations_after_exc": 4, "stop_ok": True, "iter_error": None,
+                "leaked_python_tasks": 0,
+            },
         },
         "live_integration_smoke_final_pass": {
             "provenance_stage": "newly_obtained_final_pass",
             "status": "passed",
-            "summary": {"discovered": 5, "passed": 5, "skipped": 0},
+            "summary": {"discovered": 5, "passed": 5, "failed": 0, "errors": 0, "skipped": 0},
         },
         "baseline_a_verification": {
             "provenance_stage": "newly_obtained_final_pass",
@@ -168,14 +249,17 @@ def _make_valid_runner_and_evidence() -> tuple[dict, dict]:
         "frozen_v3_regression": {
             "provenance_stage": "newly_obtained_final_pass",
             "resolved_commit_sha": phase0_readiness.EXPECTED_FROZEN_V3_COMMIT,
-            "isolated_workspaces": {"workspace_B": {"existing_unit_and_api": {"status": "passed", "summary": {"discovered": 136, "passed": 136, "failed": 0, "errors": 0}}}},
+            "isolated_workspaces": {"workspace_A": _ws_block(True), "workspace_B": _ws_block(False)},
         },
         "candidate_regression": {
             "provenance_stage": "newly_obtained_final_pass",
             "source_mode": "candidate",
-            "resolved_commit_sha": "edf7f6f0ad1e0802d278bfa073eca8444f3120d1",
+            "resolved_commit_sha": "ed33788a2bd38ca9dd885ffb09e13d4a6b0b3fdc",
+            "git_tree_sha": "1" * 40,
+            "candidate_snapshot_fingerprint": "2" * 64,
             "has_pending_modifications": True,
-            "isolated_workspaces": {"workspace_B": {"existing_unit_and_api": {"status": "passed", "summary": {"discovered": 136, "passed": 136, "failed": 0, "errors": 0}}}},
+            "pending_file_hashes": {"scripts/run_all_tests.py": "3" * 64},
+            "isolated_workspaces": {"workspace_A": _ws_block(True), "workspace_B": _ws_block(False)},
         },
     }
     return runner_res, ev
@@ -274,7 +358,9 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
                 self.assertFalse((ws_dir / ".env").exists())
                 self.assertFalse((ws_dir / "data" / "runs.db").exists())
                 self.assertTrue(meta["has_pending_modifications"])
-                self.assertIn(".env", meta["excluded_pending_files"])
+                self.assertIn(".env", [x["path"] for x in meta["excluded_pending_files"]])
+                self.assertTrue(len(meta["candidate_snapshot_fingerprint"]) == 64)
+                self.assertTrue(len(meta["git_tree_sha"]) == 40)
             finally:
                 import shutil
                 shutil.rmtree(ws_dir, ignore_errors=True)
@@ -430,6 +516,164 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
             r_chk = phase0_readiness.evaluate_full_readiness(runner_results=runner_res, evidence_path=ep, require_live_smoke=True)
             self.assertEqual(r_chk["passed"], r_chk["checks_failed"] == 0)
             self.assertEqual(r_chk["verdict"], "PASS" if r_chk["passed"] else "FAIL")
+
+    def test_readiness_rejects_non_dict_roots_schemas_duplicates_and_bad_provenance(self) -> None:
+        """Phase 1A (A-01..A-06): Exhaustive negative tests for readiness evaluator false positives."""
+        runner_res, ev = _make_valid_runner_and_evidence()
+        with tempfile.TemporaryDirectory() as td:
+            ep = Path(td) / "ev.json"
+
+            # Non-object & empty JSON roots MUST fail safely (never skip empirical validation!)
+            for raw in ("null", "[]", "[1, 2]", '"hello"', "123", "true", "false", "{}"):
+                ep.write_text(raw)
+                res = phase0_readiness.evaluate_full_readiness(runner_results=runner_res, evidence_path=ep, require_live_smoke=True)
+                self.assertFalse(res["passed"], f"Expected FAIL for root={raw}")
+                self.assertEqual(res["verdict"], "FAIL")
+
+            # Unsupported schema versions & unknown provenance stages
+            for bad_sv in (1, 2, 99, True, "", "3"):
+                bad_ev = copy.deepcopy(ev)
+                bad_ev["evidence_metadata"]["schema_version"] = bad_sv
+                ep.write_text(json.dumps(bad_ev))
+                self.assertFalse(phase0_readiness.evaluate_full_readiness(runner_results=runner_res, evidence_path=ep)["passed"])
+
+            bad_prov = copy.deepcopy(ev)
+            bad_prov["probe_1_environment_and_build"]["provenance_stage"] = "invented_stage"
+            ep.write_text(json.dumps(bad_prov))
+            self.assertFalse(phase0_readiness.evaluate_full_readiness(runner_results=runner_res, evidence_path=ep)["passed"])
+
+            # Reused live smoke MUST be labeled historical_evidence_revalidated (never freshly passed)
+            ep.write_text(json.dumps(ev))
+            r_hist = phase0_readiness.evaluate_full_readiness(runner_results=runner_res, evidence_path=ep, require_live_smoke=False)
+            self.assertTrue(r_hist["passed"], r_hist["blocking_failures"])
+            self.assertEqual(r_hist["categories"]["live_integration_smoke"], "historical_evidence_revalidated")
+
+            # Duplicate fundamental row totaling 56 MUST fail
+            dup_f = copy.deepcopy(ev)
+            dup_f["probe_3_fundamentals"]["matrix"][-1] = copy.deepcopy(dup_f["probe_3_fundamentals"]["matrix"][0])
+            ep.write_text(json.dumps(dup_f))
+            self.assertFalse(phase0_readiness.evaluate_full_readiness(runner_results=runner_res, evidence_path=ep)["passed"])
+
+            # Previously unsupported TTM suddenly returning points flags contract change requiring review
+            chg_f = copy.deepcopy(ev)
+            for row in chg_f["probe_3_fundamentals"]["matrix"]:
+                if row["period"] == "TTM" and row["fund_id"] == "return_on_equity":
+                    row.clear()
+                    row.update({"symbol": "NASDAQ:AAPL", "fund_id": "return_on_equity", "period": "TTM", "n_bars": 2000, "status": "ok", "point_count": 8})
+                    break
+            ep.write_text(json.dumps(chg_f))
+            r_chg = phase0_readiness.evaluate_full_readiness(runner_results=runner_res, evidence_path=ep)
+            self.assertFalse(r_chg["passed"])
+            self.assertTrue(any("contract_change" in b for b in r_chg["blocking_failures"]))
+
+            # Duplicate / substituted / anonymous historical depth rows totaling 28 MUST fail
+            dup_d = copy.deepcopy(ev)
+            dup_d["probe_5a_ws_historical"]["depth_matrix_bounded_2pages"][-1] = copy.deepcopy(dup_d["probe_5a_ws_historical"]["depth_matrix_bounded_2pages"][0])
+            ep.write_text(json.dumps(dup_d))
+            self.assertFalse(phase0_readiness.evaluate_full_readiness(runner_results=runner_res, evidence_path=ep)["passed"])
+
+            anon_d = copy.deepcopy(ev)
+            anon_d["probe_5a_ws_historical"]["depth_matrix_bounded_2pages"] = [{"status": "ok"} for _ in range(28)]
+            ep.write_text(json.dumps(anon_d))
+            self.assertFalse(phase0_readiness.evaluate_full_readiness(runner_results=runner_res, evidence_path=ep)["passed"])
+
+            # Wrong canonical identity or empty bar count in round trips MUST fail
+            bad_rt = copy.deepcopy(ev)
+            bad_rt["probe_5a_candidate_roundtrip"]["candidate_to_historical_roundtrips"][0]["historical_verification"]["returned_symbol_info_id"] = "NASDAQ:QQQ"
+            ep.write_text(json.dumps(bad_rt))
+            self.assertFalse(phase0_readiness.evaluate_full_readiness(runner_results=runner_res, evidence_path=ep)["passed"])
+
+            zero_rt = copy.deepcopy(ev)
+            zero_rt["probe_5a_candidate_roundtrip"]["candidate_to_historical_roundtrips"][0]["historical_verification"]["bars_count"] = 0
+            ep.write_text(json.dumps(zero_rt))
+            self.assertFalse(phase0_readiness.evaluate_full_readiness(runner_results=runner_res, evidence_path=ep)["passed"])
+
+            # Streaming: zero subsequent cb invocations, missing stop_completed, non-empty iter_errors
+            for mut_fn in (
+                lambda x: x["probe_5b_live_subscriptions"]["callback_exception_probe"].update({"cb_subsequent_invocations_after_exc": 0}),
+                lambda x: x["probe_5b_live_subscriptions"]["teardown_and_cleanup"].update({"stop_completed": ["quote_sub"]}),
+                lambda x: x["probe_5b_live_subscriptions"]["teardown_and_cleanup"].update({"iter_errors": {"bar_iter": "RuntimeError"}}),
+            ):
+                bad_s = copy.deepcopy(ev)
+                mut_fn(bad_s)
+                ep.write_text(json.dumps(bad_s))
+                self.assertFalse(phase0_readiness.evaluate_full_readiness(runner_results=runner_res, evidence_path=ep)["passed"])
+
+            # Candidate source missing fingerprint or failing E2E/changed m2 signature MUST fail
+            no_fp = copy.deepcopy(ev)
+            no_fp["candidate_regression"].pop("candidate_snapshot_fingerprint")
+            ep.write_text(json.dumps(no_fp))
+            self.assertFalse(phase0_readiness.evaluate_full_readiness(runner_results=runner_res, evidence_path=ep)["passed"])
+
+            bad_e2e = copy.deepcopy(ev)
+            bad_e2e["candidate_regression"]["isolated_workspaces"]["workspace_B"]["e2e_4tier"]["status"] = "failed"
+            ep.write_text(json.dumps(bad_e2e))
+            self.assertFalse(phase0_readiness.evaluate_full_readiness(runner_results=runner_res, evidence_path=ep)["passed"])
+
+            bad_m2 = copy.deepcopy(ev)
+            bad_m2["candidate_regression"]["isolated_workspaces"]["workspace_B"]["standalone_harnesses"]["tests/challenge_m2_harness.py"]["stderr_tail"] = "ImportError: boom"
+            ep.write_text(json.dumps(bad_m2))
+            self.assertFalse(phase0_readiness.evaluate_full_readiness(runner_results=runner_res, evidence_path=ep)["passed"])
+
+    def test_phase1a_coverage_fx_and_sec_vintage_helpers(self) -> None:
+        """Phase 1A (A-07..A-11): Empty coverage, consecutive sessions, DST FX, vintage-independent SEC."""
+        import datetime as _dt
+
+        # A-07: Empty response with explicit bounds reports ALL expected sessions missing
+        emp_eq = phase0_probes.analyze_daily_coverage([], "XNYS", start_date="2025-11-24", end_date="2025-11-28")
+        self.assertEqual(emp_eq["expected_slots"], 4)  # Mon, Tue, Wed, Fri (Thu Thanksgiving closed)
+        self.assertEqual(emp_eq["missing_dates_count"], 4)
+        self.assertEqual(emp_eq["longest_consecutive_gap"], 4)
+        self.assertFalse(emp_eq["closure_only_window"])
+        self.assertFalse(emp_eq["expected_session_coverage_complete"])
+
+        # Closure-only holiday weekend
+        emp_hol = phase0_probes.analyze_daily_coverage([], "XNYS", start_date="2025-11-27", end_date="2025-11-27")
+        self.assertEqual(emp_hol["expected_slots"], 0)
+        self.assertTrue(emp_hol["closure_only_window"])
+
+        # Unknown bounds empty response
+        emp_unk = phase0_probes.analyze_daily_coverage([], "CRYPTO_24_7")
+        self.assertFalse(emp_unk["bounds_known"])
+        self.assertIsNone(emp_unk["expected_slots"])
+        self.assertFalse(emp_unk["pagination_independently_proves_gap_free"])
+
+        # A-08: Consecutive expected sessions across weekend & Thanksgiving holiday
+        def _utc_ts(y: int, m: int, d: int, hh: int = 14, mm: int = 30) -> int:
+            return int(_dt.datetime(y, m, d, hh, mm, tzinfo=_dt.timezone.utc).timestamp())
+
+        # Fri 2025-11-21 + Mon 2025-11-24 missing -> 2 consecutive equity sessions, 1 each on crypto
+        wknd_bars = [_utc_ts(2025, 11, 20), _utc_ts(2025, 11, 25)]
+        eq_wknd = phase0_probes.analyze_daily_coverage(wknd_bars, "XNYS", start_date="2025-11-20", end_date="2025-11-25")
+        self.assertEqual(eq_wknd["longest_consecutive_gap"], 2)
+        cr_bars = [_utc_ts(2025, 11, 20, 0, 0), _utc_ts(2025, 11, 22, 0, 0), _utc_ts(2025, 11, 23, 0, 0), _utc_ts(2025, 11, 25, 0, 0)]
+        cr_wknd = phase0_probes.analyze_daily_coverage(cr_bars, "CRYPTO_24_7", start_date="2025-11-20", end_date="2025-11-25")
+        self.assertEqual(cr_wknd["missing_dates"], ["2025-11-21", "2025-11-24"])
+        self.assertEqual(cr_wknd["longest_consecutive_gap"], 1)
+
+        # Wed 2025-11-26 + Fri 2025-11-28 missing across Thanksgiving (Thu closed) -> 2 consecutive equity sessions!
+        tg_bars = [_utc_ts(2025, 11, 25), _utc_ts(2025, 12, 1)]
+        eq_tg = phase0_probes.analyze_daily_coverage(tg_bars, "XNYS", start_date="2025-11-25", end_date="2025-12-01")
+        self.assertEqual(eq_tg["missing_dates"], ["2025-11-26", "2025-11-28"])
+        self.assertEqual(eq_tg["longest_consecutive_gap"], 2)
+
+        # A-09: FX DST-aware 17:00 ET boundary (winter EST 22:00Z, summer EDT 21:00Z & 22:00Z)
+        self.assertEqual(phase0_probes.interpret_fx_daily_session_date(_utc_ts(2025, 1, 5, 22, 0)), "2025-01-06")   # Sun EST -> Mon
+        self.assertEqual(phase0_probes.interpret_fx_daily_session_date(_utc_ts(2025, 7, 6, 21, 0)), "2025-07-07")   # Sun EDT 17:00 ET -> Mon
+        self.assertEqual(phase0_probes.interpret_fx_daily_session_date(_utc_ts(2025, 7, 6, 22, 0)), "2025-07-07")   # Sun EDT 18:00 ET -> Mon
+        self.assertEqual(phase0_probes.interpret_fx_daily_session_date(_utc_ts(2025, 3, 9, 21, 0)), "2025-03-10")   # Spring-forward Sun -> Mon
+        self.assertEqual(phase0_probes.interpret_fx_daily_session_date(_utc_ts(2025, 11, 2, 22, 0)), "2025-11-03")  # Fall-back Sun -> Mon
+
+        # A-11: SEC vintage selection ignores numeric proximity (picks original 10-Q even if 10-Q/A matches value!)
+        sec_rows = [
+            {"tag": "Revenues", "end": "2024-12-28", "val": 100.0, "fp": "Q1", "fy": 2025, "form": "10-Q", "filed": "2025-01-31", "accn": "0001"},
+            {"tag": "Revenues", "end": "2024-12-28", "val": 105.0, "fp": "Q1", "fy": 2025, "form": "10-Q/A", "filed": "2025-06-15", "accn": "0002"},
+        ]
+        picked = phase0_probes.select_sec_filing_vintage(sec_rows, _dt.date(2024, 12, 31))
+        self.assertEqual(picked["original_filing"]["form"], "10-Q")
+        self.assertEqual(picked["original_filing"]["val"], 100.0)
+        self.assertEqual(picked["latest_reported_filing"]["form"], "10-Q/A")
+        self.assertEqual(picked["latest_reported_filing"]["val"], 105.0)
 
 
 if __name__ == "__main__":

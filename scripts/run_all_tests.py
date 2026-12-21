@@ -225,22 +225,155 @@ def _decode_partial(raw: str | bytes | None) -> str:
     return raw
 
 
-def _is_safe_overlay_path(rel_posix: str) -> bool:
+def _is_safe_overlay_path(rel_posix: str) -> tuple[bool, str | None]:
     p = Path(rel_posix)
     if p.is_absolute() or ".." in p.parts:
-        return False
+        return False, "unsafe_path"
     if any(part in _EXCLUDED_OVERLAY_PARTS for part in p.parts):
-        return False
+        return False, "excluded_dir"
     name = p.name
-    if name.startswith(".env") or name.startswith("runs.db"):
-        return False
+    if name.startswith(".env"):
+        return False, "secret_env"
+    if name.startswith("runs.db"):
+        return False, "database"
     if rel_posix.startswith("data/") and not rel_posix.endswith(".md"):
-        return False
+        return False, "market_data"
     if name.endswith(_EXCLUDED_OVERLAY_SUFFIXES):
-        return False
+        return False, "binary_or_data_artifact"
     if rel_posix.endswith("SPY_5_years"):
-        return False
-    return True
+        return False, "market_data"
+    return True, None
+
+
+def collect_source_provenance(
+    source_repo: Path,
+    git_ref: str,
+    resolved_sha: str,
+    source_mode: str,
+    *,
+    modified_files: dict[str, str] | None = None,
+    added_files: dict[str, str] | None = None,
+    deleted_files: list[str] | None = None,
+    renamed_files: list[dict[str, str]] | None = None,
+    excluded_pending: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Builds a reproducible candidate source fingerprint without circular commit self-hashing."""
+    br_proc = subprocess.run(
+        ["git", "-C", str(source_repo), "rev-parse", "--abbrev-ref", "HEAD"],
+        capture_output=True, text=True, check=False,
+    )
+    active_branch = br_proc.stdout.strip() if br_proc.returncode == 0 else None
+    tree_proc = subprocess.run(
+        ["git", "-C", str(source_repo), "rev-parse", f"{resolved_sha}^{{tree}}"],
+        capture_output=True, text=True, check=False,
+    )
+    git_tree_sha = tree_proc.stdout.strip() if tree_proc.returncode == 0 else None
+
+    mod_map = dict(sorted((modified_files or {}).items()))
+    add_map = dict(sorted((added_files or {}).items()))
+    del_list = sorted(deleted_files or [])
+    ren_list = sorted(renamed_files or [], key=lambda r: (r.get("from", ""), r.get("to", "")))
+    pending_combined: dict[str, str] = {}
+    pending_combined.update(mod_map)
+    pending_combined.update(add_map)
+    for d in del_list:
+        pending_combined[d] = "DELETED"
+    for r in ren_list:
+        pending_combined[r["to"]] = r.get("sha256", "RENAMED")
+    has_pending = bool(mod_map or add_map or del_list or ren_list)
+
+    fp_payload = {
+        "git_tree_sha": git_tree_sha,
+        "modified_files": mod_map,
+        "added_files": add_map,
+        "deleted_files": del_list,
+        "renamed_files": ren_list,
+    }
+    snapshot_fp = hashlib.sha256(
+        json.dumps(fp_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+    return {
+        "source_mode": source_mode,
+        "active_branch": active_branch,
+        "requested_source_ref": git_ref,
+        "resolved_commit_sha": resolved_sha,
+        "git_tree_sha": git_tree_sha,
+        "has_pending_modifications": has_pending,
+        "modified_files": mod_map,
+        "added_files": add_map,
+        "deleted_files": del_list,
+        "renamed_files": ren_list,
+        "pending_file_hashes": pending_combined,
+        "excluded_pending_files": list(excluded_pending or []),
+        "candidate_snapshot_fingerprint": snapshot_fp,
+    }
+
+
+def classify_regression_delta(ws_results: dict[str, Any]) -> dict[str, Any]:
+    """Separates raw regression outcomes from known pre-existing v3 failure signatures (A-06)."""
+    known_hits: list[str] = []
+    new_regressions: list[str] = []
+    changed_signatures: list[str] = []
+    reduced_discovery: list[str] = []
+
+    for ws_key, ws_entry in sorted(ws_results.items()):
+        if not isinstance(ws_entry, dict) or ws_entry.get("status") != "executed":
+            new_regressions.append(f"{ws_key}: did not execute (status={ws_entry.get('status')!r})")
+            continue
+        unit = ws_entry.get("existing_unit_and_api") or {}
+        sm = unit.get("summary") or {}
+        disc = sm.get("discovered", 0)
+        if disc < 136:
+            reduced_discovery.append(f"{ws_key}.existing_unit_and_api: discovered {disc} < 136")
+        if sm.get("errors", 0) > 0:
+            new_regressions.append(f"{ws_key}.existing_unit_and_api: {sm.get('errors')} error(s)")
+        fails = sm.get("failures") or []
+        if ws_key == "workspace_A":
+            for f in fails:
+                if f == phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE:
+                    known_hits.append(f"workspace_A:{f}")
+                else:
+                    new_regressions.append(f"workspace_A unexpected failure: {f}")
+        else:
+            for f in fails:
+                new_regressions.append(f"{ws_key} unexpected failure: {f}")
+
+        e2e = ws_entry.get("e2e_4tier") or {}
+        if e2e.get("status") != "passed":
+            new_regressions.append(f"{ws_key}.e2e_4tier: status={e2e.get('status')!r}")
+
+        harnesses = ws_entry.get("standalone_harnesses") or {}
+        for h_name in STANDALONE_HARNESSES:
+            h_res = harnesses.get(h_name)
+            if not isinstance(h_res, dict):
+                new_regressions.append(f"{ws_key}.{h_name}: missing")
+                continue
+            hst = h_res.get("status")
+            if hst == "passed":
+                continue
+            if h_name in phase0_readiness.KNOWN_PREEXISTING_FAILED_HARNESSES and hst == "failed":
+                txt = f"{h_res.get('stderr_tail', '')}\n{h_res.get('stdout_tail', '')}"
+                if h_name == "tests/challenge_m2_harness.py":
+                    if "SyntaxError" in txt:
+                        known_hits.append(f"{ws_key}:{h_name}:SyntaxError")
+                    else:
+                        changed_signatures.append(f"{ws_key}:{h_name}: missing expected SyntaxError")
+                elif h_name == "tests/challenge_m3_harness.py":
+                    if "0.85" in txt or "ROC-AUC" in txt:
+                        known_hits.append(f"{ws_key}:{h_name}:GRU_ROC_AUC_LT_0.85")
+                    else:
+                        changed_signatures.append(f"{ws_key}:{h_name}: missing expected GRU ROC-AUC < 0.85")
+            else:
+                new_regressions.append(f"{ws_key}.{h_name}: status={hst!r}")
+
+    return {
+        "known_preexisting_failures": known_hits,
+        "new_regressions": new_regressions,
+        "changed_signatures": changed_signatures,
+        "reduced_discovery": reduced_discovery,
+        "has_new_regression": bool(new_regressions or changed_signatures or reduced_discovery),
+    }
 
 
 def _run_preflight(cwd: Path, tv_rs_root: Path) -> dict[str, Any]:
@@ -497,9 +630,11 @@ def _provision_isolated_workspace(
 
     # For candidate mode at HEAD, safely overlay uncommitted tracked/code modifications while
     # strictly excluding DBs, credentials, CSVs, venvs, node_modules, wheels, and model artifacts.
-    has_pending = False
-    pending_hashes: dict[str, str] = {}
-    excluded_pending: list[str] = []
+    modified_files: dict[str, str] = {}
+    added_files: dict[str, str] = {}
+    deleted_files: list[str] = []
+    renamed_files: list[dict[str, str]] = []
+    excluded_pending: list[dict[str, str]] = []
     if source_mode == "candidate" and git_ref == "HEAD":
         st = subprocess.run(
             ["git", "-C", str(source_repo), "status", "--porcelain=v1", "-z"],
@@ -516,24 +651,44 @@ def _provision_isolated_workspace(
                     continue
                 xy = entry[:2]
                 rel = entry[3:]
+                orig_rel: str | None = None
                 if xy[0] in ("R", "C") and i < len(tokens):
+                    orig_rel = tokens[i]
                     i += 1
-                if not _is_safe_overlay_path(rel):
-                    excluded_pending.append(rel)
+                ok, reason = _is_safe_overlay_path(rel)
+                if not ok:
+                    excluded_pending.append({"path": rel, "reason": reason or "excluded"})
                     continue
                 src_fp = source_repo / rel
                 dst_fp = ws_dir / rel
+                if orig_rel and _is_safe_overlay_path(orig_rel)[0]:
+                    old_dst = ws_dir / orig_rel
+                    if xy[0] == "R" and old_dst.is_file():
+                        old_dst.unlink()
                 if not src_fp.exists() and ("D" in xy):
                     if dst_fp.is_file():
                         dst_fp.unlink()
-                    has_pending = True
-                    pending_hashes[rel] = "DELETED"
+                    deleted_files.append(rel)
                     continue
                 if src_fp.is_file() and not src_fp.is_symlink():
                     dst_fp.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(src_fp, dst_fp)
-                    has_pending = True
-                    pending_hashes[rel] = _sha256_file(dst_fp)
+                    digest = _sha256_file(dst_fp)
+                    if xy == "??" or "A" in xy:
+                        added_files[rel] = digest
+                    elif orig_rel:
+                        renamed_files.append({"from": orig_rel, "to": rel, "sha256": digest})
+                    else:
+                        modified_files[rel] = digest
+
+    src_prov = collect_source_provenance(
+        source_repo, git_ref, resolved_sha, source_mode,
+        modified_files=modified_files,
+        added_files=added_files,
+        deleted_files=deleted_files,
+        renamed_files=renamed_files,
+        excluded_pending=excluded_pending,
+    )
 
     rel_list = list(UNTRACKED_COMMON_DATASETS)
     if mode == "A":
@@ -577,9 +732,17 @@ def _provision_isolated_workspace(
         "source_mode": source_mode,
         "requested_source_ref": git_ref,
         "resolved_commit_sha": resolved_sha,
-        "has_pending_modifications": has_pending,
-        "pending_file_hashes": pending_hashes,
-        "excluded_pending_files": excluded_pending,
+        "active_branch": src_prov["active_branch"],
+        "git_tree_sha": src_prov["git_tree_sha"],
+        "candidate_snapshot_fingerprint": src_prov["candidate_snapshot_fingerprint"],
+        "has_pending_modifications": src_prov["has_pending_modifications"],
+        "modified_files": src_prov["modified_files"],
+        "added_files": src_prov["added_files"],
+        "deleted_files": src_prov["deleted_files"],
+        "renamed_files": src_prov["renamed_files"],
+        "pending_file_hashes": src_prov["pending_file_hashes"],
+        "excluded_pending_files": src_prov["excluded_pending_files"],
+        "source_provenance": src_prov,
         "isolation_mode": "disposable_git_archive_plus_safe_copy",
         "workspace_created_at_temp": str(ws_dir),
         "copied_datasets": copied,
@@ -833,6 +996,12 @@ def main() -> int:
                     shutil.rmtree(ws_dir, ignore_errors=True)
                     ws_meta["cleaned_up"] = not ws_dir.exists()
             results["isolated_workspaces"] = ws_results
+            first_meta = next(iter(ws_results.values()), {}).get("meta") or {}
+            results["source_provenance"] = first_meta.get("source_provenance")
+            results["candidate_snapshot_fingerprint"] = first_meta.get("candidate_snapshot_fingerprint")
+            results["git_tree_sha"] = first_meta.get("git_tree_sha")
+            results["has_pending_modifications"] = first_meta.get("has_pending_modifications")
+            results["regression_delta"] = classify_regression_delta(ws_results)
             if len(modes) == 1:
                 only = ws_results[f"workspace_{modes[0]}"]
                 if only.get("status") == "executed":

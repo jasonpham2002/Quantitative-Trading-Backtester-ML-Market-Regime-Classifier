@@ -320,20 +320,67 @@ def verify_historical_response_identity(
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def _contiguous_date_ranges(sorted_iso_dates: list[str]) -> list[dict[str, Any]]:
-    if not sorted_iso_dates:
-        return []
-    parsed = [dt.date.fromisoformat(d) for d in sorted_iso_dates]
-    ranges: list[dict[str, Any]] = []
-    start = prev = parsed[0]
-    for cur in parsed[1:]:
-        if (cur - prev).days == 1:
-            prev = cur
-        else:
-            ranges.append({"start": start.isoformat(), "end": prev.isoformat(), "days": (prev - start).days + 1})
-            start = prev = cur
-    ranges.append({"start": start.isoformat(), "end": prev.isoformat(), "days": (prev - start).days + 1})
-    return ranges
+def _contiguous_expected_session_runs(
+    expected_dates: list[str],
+    missing_set: set[str],
+) -> list[dict[str, Any]]:
+    """Computes consecutive missing-session runs against the ORDERED expected-session index (A-08).
+
+    On equity calendars: Fri + Mon = 2 consecutive missing sessions; Wed + Fri across Thanksgiving = 2.
+    On CRYPTO_24_7: Fri + Mon (with Sat/Sun present) = two separate 1-session runs.
+    """
+    runs: list[dict[str, Any]] = []
+    cur_start: str | None = None
+    cur_end: str | None = None
+    cur_count = 0
+    for d in expected_dates:
+        if d in missing_set:
+            if cur_start is None:
+                cur_start = d
+                cur_count = 1
+            else:
+                cur_count += 1
+            cur_end = d
+        elif cur_start is not None:
+            runs.append({"start": cur_start, "end": cur_end, "sessions": cur_count, "days": cur_count})
+            cur_start = None
+            cur_end = None
+            cur_count = 0
+    if cur_start is not None:
+        runs.append({"start": cur_start, "end": cur_end, "sessions": cur_count, "days": cur_count})
+    return runs
+
+
+def interpret_fx_daily_session_date(ts_utc: int, *, provider_hint: str = "fx_idc") -> str:
+    """Maps a provider FX daily timestamp to its logical Mon-Fri FX_24_5 session date (A-09).
+
+    Uses timezone-aware America/New_York 17:00 ET session open/close boundary (DST-safe) —
+    never a fixed +2h or fixed 22:00 UTC offset. Raw provider timestamps remain preserved separately.
+    """
+    local_et = dt.datetime.fromtimestamp(int(ts_utc), tz=UTC).astimezone(ET)
+    if provider_hint.lower() in ("fx_idc", "fx", "fxcm", "oanda"):
+        if local_et.time() >= dt.time(17, 0):
+            return (local_et.date() + dt.timedelta(days=1)).isoformat()
+        return local_et.date().isoformat()
+    return local_et.date().isoformat()
+
+
+def _expected_daily_dates(calendar_kind: str, first_d: str, last_d: str) -> tuple[list[str], int]:
+    if calendar_kind == "CRYPTO_24_7":
+        return [d.strftime("%Y-%m-%d") for d in pd.date_range(first_d, last_d, freq="D", tz="UTC")], 0
+    if calendar_kind in ("XNYS", "XNAS"):
+        if xcals is None:
+            raise RuntimeError("exchange_calendars required for equity calendar coverage check")
+        cal = xcals.get_calendar(calendar_kind, start=min(first_d, "1990-01-01"), end=max(last_d, "2030-12-31"))
+        all_cal_days = pd.date_range(first_d, last_d, freq="D")
+        sess = cal.sessions_in_range(first_d, last_d)
+        expected = [s.strftime("%Y-%m-%d") for s in sess]
+        return expected, len(all_cal_days) - len(expected)
+    if calendar_kind == "FX_24_5":
+        all_cal_days = pd.date_range(first_d, last_d, freq="D", tz="UTC")
+        expected = [d.strftime("%Y-%m-%d") for d in all_cal_days if d.weekday() < 5]
+        return expected, len(all_cal_days) - len(expected)
+    raise ValueError(f"Unsupported calendar_kind: {calendar_kind}")
 
 
 def analyze_daily_coverage(
@@ -344,28 +391,77 @@ def analyze_daily_coverage(
     end_date: str | None = None,
     is_complete_flag: bool | None = None,
     pagination_stop: str | None = None,
+    fx_provider_hint: str = "fx_idc",
 ) -> dict[str, Any]:
-    """Compares returned UTC daily bar dates against expected calendar slots (verification-only)."""
+    """Compares returned UTC daily bar dates against expected calendar sessions (A-07, A-08, A-09).
+
+    On empty responses with explicit [start_date, end_date], expected sessions are STILL computed
+    independently of returned bars so missing market data is never reported as zero missing slots.
+    """
     if not bar_timestamps_utc:
+        if start_date and end_date:
+            expected_dates, authorized_closures = _expected_daily_dates(calendar_kind, start_date, end_date)
+            closure_only = len(expected_dates) == 0
+            gap_runs = _contiguous_expected_session_runs(expected_dates, set(expected_dates))
+            return {
+                "calendar_kind": calendar_kind,
+                "window_first_date": start_date,
+                "window_last_date": end_date,
+                "bounds_known": True,
+                "empty_response": True,
+                "closure_only_window": closure_only,
+                "returned_bars": 0,
+                "unique_dates": 0,
+                "expected_slots": len(expected_dates),
+                "exchange_authorized_closures": authorized_closures,
+                "duplicate_timestamps": 0,
+                "missing_dates_count": len(expected_dates),
+                "unexpected_dates_count": 0,
+                "missing_dates": expected_dates,
+                "unexpected_dates": [],
+                "contiguous_gap_ranges": gap_runs,
+                "longest_consecutive_gap": len(expected_dates),
+                "missing_by_year": {d[:4]: sum(1 for x in expected_dates if x[:4] == d[:4]) for d in sorted({x[:4] for x in expected_dates})},
+                "upstream_pagination_complete": is_complete_flag,
+                "is_complete_flag": is_complete_flag,
+                "pagination_stop": pagination_stop,
+                "expected_session_coverage_complete": False,
+                "coverage_status": "closure_only_empty_window" if closure_only else "empty_result_missing_expected_sessions",
+                "pagination_independently_proves_gap_free": False,
+            }
         return {
             "calendar_kind": calendar_kind,
+            "bounds_known": False,
+            "empty_response": True,
+            "closure_only_window": None,
             "returned_bars": 0,
-            "expected_slots": 0,
-            "missing_dates_count": 0,
+            "unique_dates": 0,
+            "expected_slots": None,
+            "exchange_authorized_closures": None,
+            "missing_dates_count": None,
             "unexpected_dates_count": 0,
             "duplicate_timestamps": 0,
             "missing_dates": [],
             "unexpected_dates": [],
             "contiguous_gap_ranges": [],
-            "longest_consecutive_gap": 0,
+            "longest_consecutive_gap": None,
             "missing_by_year": {},
-            "pagination_complete_proves_gap_free": False,
+            "upstream_pagination_complete": is_complete_flag,
+            "is_complete_flag": is_complete_flag,
+            "pagination_stop": pagination_stop,
+            "expected_session_coverage_complete": None,
+            "coverage_status": "unknown_bounds_empty_response",
+            "pagination_independently_proves_gap_free": False,
         }
 
     dup_ts = len(bar_timestamps_utc) - len(set(bar_timestamps_utc))
-    if calendar_kind == "XNYS":
+    if calendar_kind in ("XNYS", "XNAS"):
         actual_dates = sorted(
             {dt.datetime.fromtimestamp(int(t), tz=UTC).astimezone(ET).strftime("%Y-%m-%d") for t in bar_timestamps_utc}
+        )
+    elif calendar_kind == "FX_24_5" and fx_provider_hint:
+        actual_dates = sorted(
+            {interpret_fx_daily_session_date(int(t), provider_hint=fx_provider_hint) for t in bar_timestamps_utc}
         )
     else:
         actual_dates = sorted(
@@ -374,43 +470,25 @@ def analyze_daily_coverage(
     first_d = start_date or actual_dates[0]
     last_d = end_date or actual_dates[-1]
     actual_set = set(actual_dates)
-    authorized_closures = 0
 
-    if calendar_kind == "CRYPTO_24_7":
-        expected_dates = [d.strftime("%Y-%m-%d") for d in pd.date_range(first_d, last_d, freq="D", tz="UTC")]
-    elif calendar_kind == "XNYS":
-        if xcals is None:
-            raise RuntimeError("exchange_calendars required for XNYS coverage check")
-        cal = xcals.get_calendar("XNYS")
-        all_cal_days = pd.date_range(first_d, last_d, freq="D")
-        sess = cal.sessions_in_range(first_d, last_d)
-        expected_dates = [s.strftime("%Y-%m-%d") for s in sess]
-        authorized_closures = len(all_cal_days) - len(expected_dates)
-    elif calendar_kind == "FX_24_5":
-        all_cal_days = pd.date_range(first_d, last_d, freq="D", tz="UTC")
-        expected_dates = [d.strftime("%Y-%m-%d") for d in all_cal_days if d.weekday() < 5]
-        authorized_closures = len(all_cal_days) - len(expected_dates)
-    else:
-        raise ValueError(f"Unsupported calendar_kind: {calendar_kind}")
-
+    expected_dates, authorized_closures = _expected_daily_dates(calendar_kind, first_d, last_d)
     expected_set = set(expected_dates)
     missing = sorted(expected_set - actual_set)
     unexpected = sorted(actual_set - expected_set)
-    gap_ranges = _contiguous_date_ranges(missing)
-    longest = max((g["days"] for g in gap_ranges), default=0)
+    gap_ranges = _contiguous_expected_session_runs(expected_dates, set(missing))
+    longest = max((g["sessions"] for g in gap_ranges), default=0)
     by_year: dict[str, int] = {}
     for d in missing:
         yr = d[:4]
         by_year[yr] = by_year.get(yr, 0) + 1
 
-    # Explicitly document: pagination completion never proves gap-free market history when gaps exist.
-    proves_gap_free = False if missing else (
-        None if is_complete_flag is None else bool(is_complete_flag and not missing and not unexpected)
-    )
     return {
         "calendar_kind": calendar_kind,
         "window_first_date": first_d,
         "window_last_date": last_d,
+        "bounds_known": True,
+        "empty_response": False,
+        "closure_only_window": False,
         "returned_bars": len(bar_timestamps_utc),
         "unique_dates": len(actual_dates),
         "expected_slots": len(expected_dates),
@@ -423,9 +501,12 @@ def analyze_daily_coverage(
         "contiguous_gap_ranges": gap_ranges,
         "longest_consecutive_gap": longest,
         "missing_by_year": by_year,
+        "upstream_pagination_complete": is_complete_flag,
         "is_complete_flag": is_complete_flag,
         "pagination_stop": pagination_stop,
-        "pagination_complete_proves_gap_free": proves_gap_free,
+        "expected_session_coverage_complete": (len(missing) == 0 and len(unexpected) == 0),
+        "coverage_status": "complete" if (not missing and not unexpected) else "gaps_or_unexpected_dates",
+        "pagination_independently_proves_gap_free": False,
     }
 
 
@@ -903,10 +984,10 @@ async def run_probe_5a_btcusd_and_cross_asset_coverage() -> dict[str, Any]:
             ),
             timeout=30.0,
         )
-        # 2d. FX_IDC:EURUSD 1D (2024-01-01..2025-12-31) — inspect BOTH naive UTC and FX session-open (+2h -> ET next-day) date
+        # 2d. FX_IDC:EURUSD 1D (2024-01-01..2025-12-31) — DST-aware 17:00 ET FX_24_5 boundary (A-09)
         fx_ts_win = [
             int(b.timestamp) for b in hs_fx.bars
-            if "2024-01-01" <= _iso(int(b.timestamp) + 2 * 3600)[:10] <= "2025-12-31"
+            if "2024-01-01" <= interpret_fx_daily_session_date(int(b.timestamp), provider_hint="fx_idc") <= "2025-12-31"
         ]
         weekdays = {}
         for t in fx_ts_win:
@@ -916,18 +997,23 @@ async def run_probe_5a_btcusd_and_cross_asset_coverage() -> dict[str, Any]:
             "status": "ok",
             "weekday_distribution_utc": weekdays,
             "sample_bar_utc_hhmm": sorted({dt.datetime.fromtimestamp(t, tz=UTC).strftime("%H:%M") for t in fx_ts_win})[:10],
-            "note": "TradingView stamps FX_IDC 1D bars at session open (22:00 UTC Sun-Thu = Mon-Fri FX session date).",
+            "note": (
+                "Observed FX_IDC 1D bars stamped at 22:00 UTC Sun-Thu; logical Mon-Fri FX_24_5 session date "
+                "uses DST-aware America/New_York 17:00 ET boundary (never a fixed +2h hack)."
+            ),
             "coverage_naive_utc": analyze_daily_coverage(
                 fx_ts_win, "FX_24_5",
                 start_date="2024-01-01", end_date="2025-12-31",
                 is_complete_flag=hs_fx.is_complete,
                 pagination_stop=hs_fx.pagination_stop,
+                fx_provider_hint="",
             ),
-            "coverage_fx_session_date_utc_plus_2h": analyze_daily_coverage(
-                [t + 2 * 3600 for t in fx_ts_win], "FX_24_5",
+            "coverage_fx_24_5_1700_et": analyze_daily_coverage(
+                fx_ts_win, "FX_24_5",
                 start_date="2024-01-01", end_date="2025-12-31",
                 is_complete_flag=hs_fx.is_complete,
                 pagination_stop=hs_fx.pagination_stop,
+                fx_provider_hint="fx_idc",
             ),
         }
     except Exception as exc:
@@ -1365,8 +1451,48 @@ def _extract_sec_quarterly_facts(
     return out
 
 
+def select_sec_filing_vintage(
+    sec_rows: list[dict[str, Any]],
+    tv_date: dt.date,
+    *,
+    max_period_end_offset_days: int = 15,
+) -> dict[str, Any]:
+    """Selects fiscal period-end and original vs latest filing vintage INDEPENDENTLY of numeric value (A-11).
+
+    Prevents selecting a later restatement merely because its number matches the provider more closely.
+    """
+    in_window = [
+        sr for sr in sec_rows
+        if sr.get("end") and abs((dt.date.fromisoformat(sr["end"]) - tv_date).days) <= max_period_end_offset_days
+    ]
+    if not in_window:
+        return {"period_end": None, "original_filing": None, "latest_reported_filing": None, "candidate_count": 0}
+
+    # Step 1: Pick the fiscal period-end closest to tv_date (zero value comparison!).
+    distinct_ends = sorted(
+        {sr["end"] for sr in in_window},
+        key=lambda e: (abs((dt.date.fromisoformat(e) - tv_date).days), e),
+    )
+    chosen_end = distinct_ends[0]
+    same_period = [sr for sr in in_window if sr["end"] == chosen_end]
+
+    # Step 2: Order strictly by filing date, original form (10-Q/10-K before /A), and accession number.
+    def _orig_key(row: dict[str, Any]) -> tuple[str, int, str]:
+        filed = str(row.get("filed") or "9999-99-99")
+        is_amended = 1 if str(row.get("form") or "").endswith("/A") else 0
+        return (filed, is_amended, str(row.get("accn") or ""))
+
+    ordered = sorted(same_period, key=_orig_key)
+    return {
+        "period_end": chosen_end,
+        "original_filing": ordered[0],
+        "latest_reported_filing": ordered[-1],
+        "candidate_count": len(same_period),
+    }
+
+
 async def run_probe_3_primary_source_corroboration() -> dict[str, Any]:
-    """C-08: Corroborates representative AAPL & JPM TradingView FQ points against SEC EDGAR XBRL facts."""
+    """C-08 / A-10 / A-11: Vintage-independent SEC EDGAR XBRL corroboration for AAPL & JPM FQ points."""
     require_live_opt_in()
     mod = _require_tv_runtime()
     client = mod.TradingViewClient(server=mod.DataServer.ProData)
@@ -1389,8 +1515,9 @@ async def run_probe_3_primary_source_corroboration() -> dict[str, Any]:
         },
     }
 
-    report: dict[str, Any] = {"observed_at_utc": now_dt_iso(), "instruments": {}}
-    any_corroborated = 0
+    report: dict[str, Any] = {"observed_at_utc": now_dt_iso(), "selection_policy": "fiscal_period_and_earliest_filing_independent_of_value", "instruments": {}}
+    orig_corroborated = 0
+    latest_corroborated = 0
 
     with httpx.Client(timeout=25.0, headers=SEC_HEADERS, follow_redirects=True) as hc:
         for canon, cfg in spec.items():
@@ -1433,49 +1560,62 @@ async def run_probe_3_primary_source_corroboration() -> dict[str, Any]:
                 matches: list[dict[str, Any]] = []
                 for ts, val, idx in pts:
                     tv_date = dt.datetime.fromtimestamp(ts, tz=UTC).date()
-                    # Match SEC period-end within +/- 15 calendar days (captures AAPL 52/53-week quarter-end!)
-                    cands = [
-                        sr for sr in sec_rows
-                        if abs((dt.date.fromisoformat(sr["end"]) - tv_date).days) <= 15
-                    ]
-                    # Prefer earliest filing (original 10-Q/10-K) for each period end
-                    cands.sort(key=lambda x: (abs(x["val"] - val), x["filed"] or "9999"))
-                    best = cands[0] if cands else None
-                    if best is not None:
-                        diff = val - best["val"]
-                        rel = abs(diff) / max(abs(best["val"]), 1e-9)
-                        exact_val = rel < 0.005
-                        if exact_val:
-                            any_corroborated += 1
-                        end_dt = dt.date.fromisoformat(best["end"])
-                        filed_dt = dt.date.fromisoformat(best["filed"]) if best["filed"] else None
+                    picked = select_sec_filing_vintage(sec_rows, tv_date)
+                    orig = picked["original_filing"]
+                    latest = picked["latest_reported_filing"]
+                    if orig is not None:
+                        diff_orig = val - orig["val"]
+                        rel_orig = abs(diff_orig) / max(abs(orig["val"]), 1e-9)
+                        agrees_orig = rel_orig < 0.005
+                        if agrees_orig:
+                            orig_corroborated += 1
+                        diff_lat = val - latest["val"]
+                        rel_lat = abs(diff_lat) / max(abs(latest["val"]), 1e-9)
+                        agrees_lat = rel_lat < 0.005
+                        if agrees_lat:
+                            latest_corroborated += 1
+                        end_dt = dt.date.fromisoformat(orig["end"])
+                        filed_dt = dt.date.fromisoformat(orig["filed"]) if orig.get("filed") else None
+                        restated = (latest["val"] != orig["val"]) or (latest.get("accn") != orig.get("accn"))
+                        unresolved_note: str | None = None
+                        if canon == "NYSE:JPM" and fid == "total_revenue" and not agrees_orig:
+                            unresolved_note = (
+                                "unresolved_revenue_definition: JPM TradingView total_revenue does not match "
+                                "SEC Revenues tag (Q4 2024 supplement interest+noninterest=$66.984B vs TV=$67.453B; $469M unexplained gap)."
+                            )
+                        elif end_dt != tv_date:
+                            unresolved_note = "TradingView labels period with calendar quarter-end timestamp rather than actual SEC fiscal period-end."
+                        elif not agrees_orig:
+                            unresolved_note = "Provider value differs from original filing; check restatement or metric definition."
                         matches.append(
                             {
                                 "provider_timestamp_utc": _iso(ts),
                                 "provider_index": idx,
                                 "provider_value": val,
-                                "sec_tag": best["tag"],
-                                "sec_fiscal_period": f"{best['fp']} FY{best['fy']}",
-                                "sec_form": best["form"],
-                                "sec_accn": best["accn"],
-                                "actual_fiscal_period_end_date": best["end"],
+                                "sec_tag": orig["tag"],
+                                "sec_fiscal_period": f"{orig['fp']} FY{orig['fy']}",
+                                "sec_form": orig["form"],
+                                "sec_accn": orig["accn"],
+                                "actual_fiscal_period_end_date": orig["end"],
                                 "period_end_offset_days_vs_tv_ts": (end_dt - tv_date).days,
-                                "sec_filing_date": best["filed"],
-                                "filing_minus_tv_ts_days": (filed_dt - tv_date).days if filed_dt else None,
+                                "sec_original_filing_date": orig["filed"],
+                                "sec_original_reported_value": orig["val"],
+                                "original_rel_diff": round(rel_orig, 6),
+                                "agrees_with_original_within_0_5pct": agrees_orig,
+                                "sec_latest_filing_date": latest["filed"],
+                                "sec_latest_form": latest["form"],
+                                "sec_latest_accn": latest["accn"],
+                                "sec_latest_reported_value": latest["val"],
+                                "latest_rel_diff": round(rel_lat, 6),
+                                "agrees_with_latest_within_0_5pct": agrees_lat,
+                                "subsequent_restatement_observed": restated,
                                 "filing_minus_period_end_days": (filed_dt - end_dt).days if filed_dt else None,
-                                "sec_reported_value": best["val"],
-                                "abs_diff": diff,
-                                "rel_diff": round(rel, 6),
-                                "value_agrees_within_0_5pct": exact_val,
                                 "currency_and_units": unit_key,
                                 "period_identification_confidence": (
-                                    "corroborated_primary_filing" if exact_val else "value_definition_differs_check_notes"
+                                    "corroborated_original_filing" if agrees_orig
+                                    else ("corroborated_latest_restatement_only" if agrees_lat else "unresolved_definition_mismatch")
                                 ),
-                                "unresolved_ambiguity": (
-                                    "TradingView labels period with calendar quarter-end timestamp rather than actual SEC fiscal period-end."
-                                    if end_dt != tv_date
-                                    else ("Potential gross-vs-net or restatement definition mismatch" if not exact_val else None)
-                                ),
+                                "unresolved_ambiguity": unresolved_note,
                             }
                         )
                     else:
@@ -1486,10 +1626,19 @@ async def run_probe_3_primary_source_corroboration() -> dict[str, Any]:
                                 "provider_value": val,
                                 "sec_fiscal_period": None,
                                 "actual_fiscal_period_end_date": None,
-                                "sec_filing_date": None,
+                                "sec_original_filing_date": None,
                                 "currency_and_units": f"inferred_{unit_key} (absent on Python model)",
-                                "period_identification_confidence": "uncorroborated_missing_in_sec_flow_query",
-                                "unresolved_ambiguity": "No matching standalone 10-Q/10-K quarter fact (e.g., Q4 standalone often derived from 10-K minus 9M).",
+                                "period_identification_confidence": (
+                                    "unresolved_revenue_definition"
+                                    if (canon == "NYSE:JPM" and fid == "total_revenue")
+                                    else "uncorroborated_missing_in_sec_flow_query"
+                                ),
+                                "unresolved_ambiguity": (
+                                    "unresolved_revenue_definition: no matching standalone SEC quarterly revenue fact "
+                                    "(Q4 2024 JPM supplement interest+noninterest=$66.984B vs TV=$67.453B; $469M unexplained gap)."
+                                    if (canon == "NYSE:JPM" and fid == "total_revenue")
+                                    else "No matching standalone 10-Q/10-K quarter fact (e.g., Q4 standalone often derived from 10-K minus 9M)."
+                                ),
                             }
                         )
                 inst_out["metrics"][fid] = {
@@ -1500,12 +1649,14 @@ async def run_probe_3_primary_source_corroboration() -> dict[str, Any]:
                 }
             report["instruments"][canon] = inst_out
 
-    report["status"] = "passed" if any_corroborated > 0 else "failed"
-    report["verification_method"] = "primary_source_sec_corroboration"
-    report["total_points_corroborated_within_0_5pct"] = any_corroborated
+    report["status"] = "passed" if orig_corroborated > 0 else "failed"
+    report["verification_method"] = "primary_source_sec_corroboration_vintage_independent"
+    report["total_points_corroborated_original_within_0_5pct"] = orig_corroborated
+    report["total_points_corroborated_latest_within_0_5pct"] = latest_corroborated
+    report["total_points_corroborated_within_0_5pct"] = orig_corroborated
     report["fixed_45d_lag_note"] = (
         "Fixed 45-calendar-day lag is a configurable research heuristic only; actual SEC filing dates "
-        "may be earlier or later (e.g. 10-K up to ~60d), and TradingView exposes restated values without vintage history."
+        "may be earlier or later (e.g. 10-K up to ~60d), and retrospective SEC agreement does NOT guarantee point-in-time historical data."
     )
     return report
 
@@ -1594,6 +1745,81 @@ async def run_probe_5b_streaming() -> dict[str, Any]:
     }
 
 
+async def run_probe_3_fundamentals_56() -> dict[str, Any]:
+    """Full 56-call fundamental matrix: 2 symbols x 7 lowercase fund_ids x (FQ, TTM) x (2000, 5000)."""
+    require_live_opt_in()
+    mod = _require_tv_runtime()
+    client = mod.TradingViewClient(server=mod.DataServer.ProData)
+    matrix: list[dict[str, Any]] = []
+    ok_count = 0
+    err_count = 0
+    for sym, exch in (("AAPL", "NASDAQ"), ("JPM", "NYSE")):
+        for fid in FUND_IDS:
+            for p_name, p_enum in (("FQ", mod.FinancialPeriod.FiscalQuarter), ("TTM", mod.FinancialPeriod.TrailingTwelveMonths)):
+                for n_bars in (2000, 5000):
+                    entry: dict[str, Any] = {"symbol": f"{exch}:{sym}", "fund_id": fid, "period": p_name, "n_bars": n_bars}
+                    try:
+                        fs = await asyncio.wait_for(
+                            client.get_fundamental(sym, exch, fid, period=p_enum, n_bars=n_bars, as_dataframe=False),
+                            timeout=30.0,
+                        )
+                        pts = [(int(pt.timestamp), float(pt.value), int(pt.index)) for pt in fs.points]
+                        ts_list = [t for t, _, _ in pts]
+                        entry.update({
+                            "status": "ok", "point_count": len(pts),
+                            "first_utc": _iso(ts_list[0]) if ts_list else None,
+                            "last_utc": _iso(ts_list[-1]) if ts_list else None,
+                            "distinct_ts": len(set(ts_list)),
+                        })
+                        ok_count += 1
+                    except Exception as exc:
+                        err_count += 1
+                        entry.update({"status": "error", "error_type": type(exc).__name__, "error_msg": str(exc)[:240]})
+                    matrix.append(entry)
+                    await asyncio.sleep(0.35)
+    return {"status": "passed" if len(matrix) == 56 else "failed", "total_combinations": len(matrix), "succeeded": ok_count, "failed": err_count, "matrix": matrix}
+
+
+async def run_probe_5a_ws_historical_28() -> dict[str, Any]:
+    """Full 28-row depth matrix: (prodata, data) x (AMEX:SPY, COINBASE:BTCUSD) x 7 intervals."""
+    require_live_opt_in()
+    mod = _require_tv_runtime()
+    intervals = [
+        ("1m", mod.Interval.OneMinute), ("5m", mod.Interval.FiveMinutes), ("15m", mod.Interval.FifteenMinutes),
+        ("1h", mod.Interval.OneHour), ("4h", mod.Interval.FourHours), ("1D", mod.Interval.OneDay), ("1W", mod.Interval.OneWeek),
+    ]
+    rows: list[dict[str, Any]] = []
+    for srv_name, srv_enum in (("prodata", mod.DataServer.ProData), ("data", mod.DataServer.Data)):
+        client = mod.TradingViewClient(server=srv_enum)
+        for sym, exch in (("SPY", "AMEX"), ("BTCUSD", "COINBASE")):
+            for iv_name, iv_enum in intervals:
+                try:
+                    hs = await asyncio.wait_for(
+                        client.get_historical(
+                            sym, exch, interval=iv_enum, max_pages=2, page_size=5000, page_delay=0.35,
+                            adjustment=mod.MarketAdjustment.Unadjusted if sym == "BTCUSD" else mod.MarketAdjustment.Dividends,
+                            session_type=mod.SessionType.Regular, drop_incomplete_last_bar=True, as_dataframe=False,
+                        ),
+                        timeout=45.0,
+                    )
+                    ts_list = [int(b.timestamp) for b in hs.bars]
+                    rows.append({
+                        "server": srv_name, "symbol": f"{exch}:{sym}", "interval": iv_name, "status": "ok",
+                        "bars": len(hs.bars), "first_utc": _iso(ts_list[0]) if ts_list else None,
+                        "last_utc": _iso(ts_list[-1]) if ts_list else None,
+                        "monotonic": all(a <= b for a, b in zip(ts_list, ts_list[1:])),
+                        "duplicate_ts": len(ts_list) - len(set(ts_list)),
+                        "pages_fetched": hs.pages_fetched, "pagination_stop": hs.pagination_stop,
+                        "is_complete": hs.is_complete, "dropped_rows": hs.dropped_rows,
+                        "last_bar_complete": hs.last_bar_complete,
+                    })
+                except Exception as exc:
+                    rows.append({"server": srv_name, "symbol": f"{exch}:{sym}", "interval": iv_name, "status": "error", "error_type": type(exc).__name__, "error_msg": str(exc)[:240]})
+                await asyncio.sleep(0.35)
+    ok = len(rows) == 28 and all(r.get("status") == "ok" and r.get("bars", 0) > 0 for r in rows)
+    return {"status": "passed" if ok else "failed", "depth_matrix_bounded_2pages": rows}
+
+
 async def run_all(out_path: Path | None, selected: list[str]) -> tuple[dict[str, Any], int]:
     require_live_opt_in()
     payload: dict[str, Any] = {
@@ -1602,6 +1828,8 @@ async def run_all(out_path: Path | None, selected: list[str]) -> tuple[dict[str,
         "probes_requested": selected,
     }
     runners: dict[str, tuple[str, Callable[[], Awaitable[dict[str, Any]]]]] = {
+        "fundamentals56": ("probe_3_fundamentals", run_probe_3_fundamentals_56),
+        "depth28": ("probe_5a_ws_historical", run_probe_5a_ws_historical_28),
         "coverage": ("probe_5a_btcusd_and_cross_asset_coverage", run_probe_5a_btcusd_and_cross_asset_coverage),
         "roundtrip": ("probe_5a_candidate_roundtrip", run_probe_5a_candidate_roundtrip),
         "calendar2025": ("probe_4_calendar_2025_reconstruction", run_probe_4_calendar_2025_reconstruction),
@@ -1636,7 +1864,12 @@ def main() -> int:
         "--probes",
         type=str,
         default="targeted_corrections",
-        help="Comma-separated probe names or 'targeted_corrections'/'all' (coverage,roundtrip,calendar2025,sec,streaming)",
+        help=(
+            "Probe preset or comma-separated list: "
+            "'targeted_corrections' (coverage,roundtrip,calendar2025,sec,streaming), "
+            "'full_matrix'/'all' (fundamentals56,depth28,coverage,roundtrip,calendar2025,sec,streaming), "
+            "or subset names."
+        ),
     )
     parser.add_argument("--json-out", type=Path, default=None, help="Output JSON evidence file")
     args = parser.parse_args()
@@ -1647,10 +1880,12 @@ def main() -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
-    if args.probes in ("targeted_corrections", "all"):
+    if args.probes == "targeted_corrections":
         selected = ["coverage", "roundtrip", "calendar2025", "sec", "streaming"]
+    elif args.probes in ("full_matrix", "all"):
+        selected = ["fundamentals56", "depth28", "coverage", "roundtrip", "calendar2025", "sec", "streaming"]
     else:
-        allowed = {"coverage", "roundtrip", "calendar2025", "sec", "streaming"}
+        allowed = {"fundamentals56", "depth28", "coverage", "roundtrip", "calendar2025", "sec", "streaming"}
         selected = [p.strip() for p in args.probes.split(",") if p.strip()]
         bad = [p for p in selected if p not in allowed]
         if not selected or bad:
