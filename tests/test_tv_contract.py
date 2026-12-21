@@ -13,28 +13,38 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import base64
+import csv
+import hashlib
 import importlib.metadata
 import inspect
+import io
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 import numpy as np
 import pandas as pd
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+APPROVED_WHEELS_PATH = REPO_ROOT / "docs" / "tradingview-rs" / "approved_wheels.json"
 TV_RS_ROOT = Path(os.environ.get("TV_RS_ROOT", "/Users/jasonpham/tradingview-rs/tradingview-rs"))
 EXPECTED_TV_RS_COMMIT = "5794fe4a6f0cfc94383d588f59a389b2ab193389"
 EXPECTED_TV_RS_VERSION = "0.4.7"
 
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+if str(REPO_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
+import phase0_probes  # noqa: E402
 from tests.fixtures.synthetic_ohlcv import make_equal_quarter_fundamentals  # noqa: E402
 
 # Distinguish genuinely absent package from a broken native wheel/ABI error.
@@ -194,6 +204,124 @@ _BINDING_CALL_SPECS: dict[str, dict[str, Any]] = {
         "enum_args": {"interval": "Interval", "server": "DataServer"},
     },
 }
+
+
+def _pep376_sha256_b64(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(hashlib.sha256(raw).digest()).rstrip(b"=").decode("ascii")
+
+
+def verify_installed_distribution_provenance(
+    *,
+    dist_version: str,
+    mod_path: Path,
+    ext_path: Path,
+    expected_prefix: Path,
+    direct_url_raw: str | None,
+    record_text: str | None,
+    site_packages_root: Path,
+    approved_manifest: dict[str, Any],
+    expected_version: str = EXPECTED_TV_RS_VERSION,
+    expected_commit: str = EXPECTED_TV_RS_COMMIT,
+) -> dict[str, Any]:
+    """Strictly verifies installed tradingview-rs provenance against an independent manifest (C-10)."""
+    if dist_version != expected_version:
+        raise AssertionError(f"Distribution version {dist_version!r} != expected {expected_version!r}")
+
+    pref_res = expected_prefix.resolve()
+    mod_res = mod_path.resolve()
+    ext_res = ext_path.resolve()
+    if not mod_res.is_relative_to(pref_res):
+        raise AssertionError(f"Module path {mod_res} escapes expected prefix {pref_res}")
+    if not ext_res.is_relative_to(pref_res):
+        raise AssertionError(f"Native extension {ext_res} escapes expected prefix {pref_res}")
+
+    if not direct_url_raw:
+        raise AssertionError("Missing direct_url.json provenance metadata")
+    try:
+        du = json.loads(direct_url_raw)
+    except json.JSONDecodeError as exc:
+        raise AssertionError(f"Malformed direct_url.json: {exc}") from exc
+    if not isinstance(du, dict) or not du:
+        raise AssertionError("direct_url.json must be a non-empty JSON object")
+
+    matched_build: dict[str, Any] | None = None
+    route: str
+    if "vcs_info" in du:
+        vcs = du.get("vcs_info")
+        if not isinstance(vcs, dict) or vcs.get("vcs") != "git":
+            raise AssertionError(f"Unsupported vcs_info in direct_url.json: {vcs!r}")
+        if vcs.get("commit_id") != expected_commit:
+            raise AssertionError(f"VCS commit_id {vcs.get('commit_id')!r} != expected {expected_commit!r}")
+        route = "vcs_git"
+    elif "archive_info" in du:
+        ai = du.get("archive_info")
+        if not isinstance(ai, dict):
+            raise AssertionError(f"Malformed archive_info in direct_url.json: {ai!r}")
+        hashes = ai.get("hashes") or {}
+        wheel_sha = hashes.get("sha256")
+        if not wheel_sha and isinstance(ai.get("hash"), str) and ai["hash"].startswith("sha256="):
+            wheel_sha = ai["hash"].split("=", 1)[1]
+        if not wheel_sha or not isinstance(wheel_sha, str) or len(wheel_sha) != 64:
+            raise AssertionError(f"Missing or malformed wheel sha256 in direct_url.json: {du!r}")
+        approved = [
+            b for b in approved_manifest.get("approved_builds", [])
+            if b.get("wheel_sha256") == wheel_sha and b.get("source_commit") == expected_commit
+        ]
+        if not approved:
+            raise AssertionError(
+                f"Installed wheel sha256={wheel_sha!r} is NOT approved for commit {expected_commit} "
+                f"in approved_wheels.json"
+            )
+        matched_build = approved[0]
+        url = str(du.get("url") or "")
+        if url.startswith("file://"):
+            wheel_file = Path(unquote(urlparse(url).path))
+            if wheel_file.is_file():
+                actual_file_sha = hashlib.sha256(wheel_file.read_bytes()).hexdigest()
+                if actual_file_sha != wheel_sha:
+                    raise AssertionError(
+                        f"Local wheel file {wheel_file} sha256 {actual_file_sha} != direct_url {wheel_sha}"
+                    )
+        route = "approved_local_wheel"
+    else:
+        raise AssertionError(f"Unsupported direct_url.json provenance (neither vcs_info nor archive_info): {du!r}")
+
+    # Verify installed native extension against PEP 376 RECORD digest + size
+    if not record_text:
+        raise AssertionError("Missing PEP 376 RECORD metadata")
+    sp_res = site_packages_root.resolve()
+    ext_rel = ext_res.relative_to(sp_res).as_posix()
+    rec_entry = None
+    for row in csv.reader(io.StringIO(record_text)):
+        if row and row[0] == ext_rel:
+            rec_entry = row
+            break
+    if rec_entry is None or len(rec_entry) < 3 or not rec_entry[1].startswith("sha256="):
+        raise AssertionError(f"Native extension {ext_rel!r} missing valid sha256 entry in RECORD")
+    ext_bytes = ext_res.read_bytes()
+    actual_b64 = _pep376_sha256_b64(ext_bytes)
+    expected_b64 = rec_entry[1].split("=", 1)[1]
+    if actual_b64 != expected_b64 or str(len(ext_bytes)) != str(rec_entry[2]):
+        raise AssertionError(
+            f"Native extension RECORD integrity mismatch for {ext_rel}: "
+            f"actual=({actual_b64}, {len(ext_bytes)}) != RECORD=({expected_b64}, {rec_entry[2]})"
+        )
+
+    actual_ext_hex = hashlib.sha256(ext_bytes).hexdigest()
+    if matched_build is not None and matched_build.get("native_ext_sha256"):
+        if actual_ext_hex != matched_build["native_ext_sha256"]:
+            raise AssertionError(
+                f"Native extension sha256 {actual_ext_hex} != approved manifest "
+                f"{matched_build['native_ext_sha256']}"
+            )
+
+    return {
+        "route": route,
+        "version": dist_version,
+        "commit": expected_commit,
+        "native_ext_sha256": actual_ext_hex,
+        "build_id": matched_build["build_id"] if matched_build else None,
+    }
 
 
 def assert_valid_pagination_stop(value: str | None) -> None:
@@ -416,20 +544,23 @@ class TestTradingViewRuntimeContracts(unittest.TestCase):
 
     def test_distribution_version_provenance_and_module_origin(self) -> None:
         dist = importlib.metadata.distribution("tradingview-rs")
-        self.assertEqual(dist.version, EXPECTED_TV_RS_VERSION)
+        manifest = json.loads(APPROVED_WHEELS_PATH.read_text())
         mod_path = Path(tv.__file__).resolve()
         ext_path = Path(tv._tradingview.__file__).resolve()
-        self.assertTrue(str(mod_path).startswith(str(Path(sys.prefix).resolve())))
-        self.assertTrue(str(ext_path).startswith(str(Path(sys.prefix).resolve())))
-        du_raw = dist.read_text("direct_url.json")
-        self.assertIsNotNone(du_raw, "Installed wheel/package must carry direct_url.json provenance")
-        du = json.loads(du_raw or "{}")
-        # Either local wheel archive with sha256 or pinned git URL matching exact commit
-        if "vcs_info" in du:
-            self.assertEqual(du["vcs_info"].get("commit_id"), EXPECTED_TV_RS_COMMIT)
-        else:
-            hashes = (du.get("archive_info") or {}).get("hashes") or {}
-            self.assertIn("sha256", hashes, f"Wheel provenance missing sha256: {du}")
+        site_packages_root = mod_path.parent.parent
+        res = verify_installed_distribution_provenance(
+            dist_version=dist.version,
+            mod_path=mod_path,
+            ext_path=ext_path,
+            expected_prefix=Path(sys.prefix),
+            direct_url_raw=dist.read_text("direct_url.json"),
+            record_text=dist.read_text("RECORD"),
+            site_packages_root=site_packages_root,
+            approved_manifest=manifest,
+        )
+        self.assertEqual(res["version"], EXPECTED_TV_RS_VERSION)
+        self.assertEqual(res["commit"], EXPECTED_TV_RS_COMMIT)
+        self.assertIn(res["route"], ("approved_local_wheel", "vcs_git"))
 
     def test_all_6_enums_empirically_unhashable_and_not_dict_keys(self) -> None:
         """Records exact empirical runtime behavior: ALL 6 PyO3 enums raise TypeError."""
@@ -618,6 +749,198 @@ class TestTradingViewRuntimeContracts(unittest.TestCase):
         for exc_name in EXPECTED_EXCEPTIONS:
             cls = getattr(tv, exc_name)
             self.assertTrue(issubclass(cls, tv.TradingViewError), f"{exc_name} must inherit TradingViewError")
+
+
+class TestWheelProvenanceEnforcement(unittest.TestCase):
+    """C-10: Negative & positive tests proving unapproved/tampered wheels are rejected."""
+
+    def _make_fake_env(self, root: Path, *, wheel_bytes: bytes = b"PK_FAKE_WHEEL", ext_bytes: bytes = b"ELF_FAKE_SO") -> dict[str, Any]:
+        pref = root / "venv"
+        sp = pref / "lib" / "python3.14" / "site-packages"
+        pkg = sp / "tradingview"
+        pkg.mkdir(parents=True)
+        mod = pkg / "__init__.py"
+        ext = pkg / "_tradingview.abi3.so"
+        mod.write_text("")
+        ext.write_bytes(ext_bytes)
+        whl = root / "tradingview_rs-0.4.7-cp310-abi3-macosx_11_0_arm64.whl"
+        whl.write_bytes(wheel_bytes)
+        whl_sha = hashlib.sha256(wheel_bytes).hexdigest()
+        ext_sha = hashlib.sha256(ext_bytes).hexdigest()
+        record = f"tradingview/_tradingview.abi3.so,sha256={_pep376_sha256_b64(ext_bytes)},{len(ext_bytes)}\n"
+        du = json.dumps({"archive_info": {"hashes": {"sha256": whl_sha}}, "url": f"file://{whl}"})
+        manifest = {
+            "approved_builds": [
+                {
+                    "build_id": "test-approved",
+                    "wheel_sha256": whl_sha,
+                    "native_ext_sha256": ext_sha,
+                    "source_commit": EXPECTED_TV_RS_COMMIT,
+                }
+            ]
+        }
+        return {
+            "dist_version": EXPECTED_TV_RS_VERSION,
+            "mod_path": mod,
+            "ext_path": ext,
+            "expected_prefix": pref,
+            "direct_url_raw": du,
+            "record_text": record,
+            "site_packages_root": sp,
+            "approved_manifest": manifest,
+        }
+
+    def test_01_valid_approved_local_build_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            kw = self._make_fake_env(Path(td))
+            res = verify_installed_distribution_provenance(**kw)
+            self.assertEqual(res["route"], "approved_local_wheel")
+            self.assertEqual(res["build_id"], "test-approved")
+
+    def test_02_unrelated_wheel_checksum_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            kw = self._make_fake_env(Path(td))
+            kw["direct_url_raw"] = json.dumps({"archive_info": {"hashes": {"sha256": "a" * 64}}, "url": "file:///tmp/other.whl"})
+            with self.assertRaises(AssertionError) as ctx:
+                verify_installed_distribution_provenance(**kw)
+            self.assertIn("NOT approved", str(ctx.exception))
+
+    def test_03_missing_checksum_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            kw = self._make_fake_env(Path(td))
+            kw["direct_url_raw"] = json.dumps({"archive_info": {}, "url": "file:///tmp/other.whl"})
+            with self.assertRaises(AssertionError) as ctx:
+                verify_installed_distribution_provenance(**kw)
+            self.assertIn("Missing or malformed wheel sha256", str(ctx.exception))
+
+    def test_04_wrong_vcs_commit_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            kw = self._make_fake_env(Path(td))
+            kw["direct_url_raw"] = json.dumps({"vcs_info": {"vcs": "git", "commit_id": "0" * 40}, "url": "https://example.com/r.git"})
+            with self.assertRaises(AssertionError) as ctx:
+                verify_installed_distribution_provenance(**kw)
+            self.assertIn("commit_id", str(ctx.exception))
+
+    def test_05_module_origin_prefix_trap_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kw = self._make_fake_env(root)
+            evil = root / "venv-evil" / "lib" / "tradingview" / "__init__.py"
+            evil.parent.mkdir(parents=True)
+            evil.write_text("")
+            kw["mod_path"] = evil
+            with self.assertRaises(AssertionError) as ctx:
+                verify_installed_distribution_provenance(**kw)
+            self.assertIn("escapes expected prefix", str(ctx.exception))
+
+    def test_06_malformed_direct_url_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            kw = self._make_fake_env(Path(td))
+            kw["direct_url_raw"] = "{not-json"
+            with self.assertRaises(AssertionError):
+                verify_installed_distribution_provenance(**kw)
+            kw["direct_url_raw"] = "{}"
+            with self.assertRaises(AssertionError):
+                verify_installed_distribution_provenance(**kw)
+
+    def test_07_tampered_native_extension_record_and_manifest_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            kw = self._make_fake_env(Path(td))
+            kw["ext_path"].write_bytes(b"TAMPERED_BINARY")
+            with self.assertRaises(AssertionError) as ctx:
+                verify_installed_distribution_provenance(**kw)
+            self.assertIn("RECORD integrity mismatch", str(ctx.exception))
+            # Even if RECORD is re-signed, approved manifest native_ext_sha256 must catch it
+            kw["record_text"] = f"tradingview/_tradingview.abi3.so,sha256={_pep376_sha256_b64(b'TAMPERED_BINARY')},15\n"
+            with self.assertRaises(AssertionError) as ctx2:
+                verify_installed_distribution_provenance(**kw)
+            self.assertIn("approved manifest", str(ctx2.exception))
+
+
+class TestSymbolSearchIdentityVerification(unittest.TestCase):
+    """C-11: Deterministic negative & positive tests for candidate-to-historical identity."""
+
+    def test_01_wrong_exchange_pair_rejected(self) -> None:
+        cands = [{"symbol": "SPY", "exchange": "Pyth", "source_id": "PYTH", "prefix": "PYTH"}]
+        sel = phase0_probes.select_exact_candidate(cands, expected_symbol="SPY", expected_exchange_id="AMEX")
+        self.assertEqual(sel["status"], "wrong_exchange_pair")
+        self.assertIsNone(sel["selected"])
+
+    def test_02_exchange_on_unrelated_symbol_rejected(self) -> None:
+        cands = [
+            {"symbol": "QQQ", "exchange": "AMEX", "source_id": "AMEX", "prefix": None},
+            {"symbol": "SPY", "exchange": "Pyth", "source_id": "PYTH", "prefix": "PYTH"},
+        ]
+        sel = phase0_probes.select_exact_candidate(cands, expected_symbol="SPY", expected_exchange_id="AMEX")
+        self.assertEqual(sel["status"], "wrong_exchange_pair")
+
+    def test_03_multiple_exchanges_bare_ticker_ambiguous(self) -> None:
+        cands = [
+            {"symbol": "BTCUSD", "exchange": "Bitstamp", "source_id": "BITSTAMP", "prefix": "BITSTAMP"},
+            {"symbol": "BTCUSD", "exchange": "Coinbase", "source_id": "COINBASE", "prefix": "COINBASE"},
+        ]
+        sel = phase0_probes.select_exact_candidate(cands, expected_symbol="BTCUSD", expected_exchange_id=None)
+        self.assertEqual(sel["status"], "ambiguous_candidates")
+
+    def test_04_coinbase_btcusd_vs_binance_btcusdt_separated(self) -> None:
+        cands = [{"symbol": "BTCUSDT", "exchange": "Binance", "source_id": "BINANCE", "prefix": "BINANCE"}]
+        sel = phase0_probes.select_exact_candidate(cands, expected_symbol="BTCUSD", expected_exchange_id="COINBASE")
+        self.assertEqual(sel["status"], "missing_candidate")
+
+    def test_05_misleading_rank0_btcusd_selects_exact_coinbase(self) -> None:
+        cands = [
+            {"symbol": "BTCUSD", "exchange": "Bitstamp", "source_id": "BITSTAMP", "prefix": "BITSTAMP"},
+            {"symbol": "BTCUSD", "exchange": "CRYPTO", "source_id": "CRYPTO", "prefix": None},
+            {"symbol": "BTCUSD", "exchange": "Coinbase", "source_id": "COINBASE", "prefix": "COINBASE"},
+        ]
+        sel = phase0_probes.select_exact_candidate(cands, expected_symbol="BTCUSD", expected_exchange_id="COINBASE")
+        self.assertEqual(sel["status"], "ok")
+        self.assertEqual(sel["matched_rank"], 2)
+        self.assertTrue(sel["rank0_was_different_exchange"])
+        self.assertEqual(sel["selected"]["canonical_id"], "COINBASE:BTCUSD")
+
+    def test_06_fxcm_prefix_source_conflict_flagged(self) -> None:
+        cands = [{"symbol": "EURUSD", "exchange": "FXCM", "source_id": "FXCM", "prefix": "FX"}]
+        sel = phase0_probes.select_exact_candidate(cands, expected_symbol="EURUSD", expected_exchange_id="FXCM")
+        self.assertEqual(sel["status"], "prefix_source_conflict")
+        self.assertTrue(sel["selected"]["prefix_differs_from_source_id"])
+
+    def test_07_display_exchange_vs_canonical_identity_separated(self) -> None:
+        cands = [{"symbol": "EURUSD", "exchange": "ICE", "source_id": "FX_IDC", "prefix": "FX_IDC"}]
+        sel = phase0_probes.select_exact_candidate(cands, expected_symbol="EURUSD", expected_exchange_id="FX_IDC")
+        self.assertEqual(sel["status"], "ok")
+        self.assertTrue(sel["selected"]["display_exchange_differs_from_canonical"])
+        ver = phase0_probes.verify_historical_response_identity(
+            {"canonical_id": "AMEX:SPY", "request_exchange": "AMEX"},
+            {"id": "AMEX:SPY", "exchange": "Cboe One", "delay": 0},
+            5,
+        )
+        self.assertEqual(ver["status"], "ok")
+        self.assertTrue(ver["feed_display_differs_from_canonical_exchange"])
+
+    def test_08_highlighted_or_malformed_symbol_rejected(self) -> None:
+        for bad_sym in ("<em>SPY</em>", "SPY/USD", "SPY USD", "../SPY"):
+            with self.assertRaises(ValueError):
+                phase0_probes.extract_candidate_identity({"symbol": bad_sym, "source_id": "AMEX"})
+
+    def test_09_returned_symbol_info_mismatch_rejected(self) -> None:
+        ver = phase0_probes.verify_historical_response_identity(
+            {"canonical_id": "NASDAQ:AAPL", "request_exchange": "NASDAQ"},
+            {"id": "TSX:AAPL", "exchange": "TSX", "delay": 0},
+            5,
+        )
+        self.assertEqual(ver["status"], "returned_identity_mismatch")
+
+    def test_10_same_exchange_spot_vs_futures_requires_type_disambiguation(self) -> None:
+        cands = [
+            {"symbol": "BTCUSD", "exchange": "Coinbase", "source_id": "COINBASE", "prefix": "COINBASE", "type": "spot"},
+            {"symbol": "BTCUSD", "exchange": "Coinbase", "source_id": "COINBASE", "prefix": None, "type": "futures"},
+        ]
+        sel_amb = phase0_probes.select_exact_candidate(cands, expected_symbol="BTCUSD", expected_exchange_id="COINBASE")
+        self.assertEqual(sel_amb["status"], "ambiguous_candidates")
+        sel_spot = phase0_probes.select_exact_candidate(cands, expected_symbol="BTCUSD", expected_exchange_id="COINBASE", expected_type="spot")
+        self.assertEqual(sel_spot["status"], "ok")
+        self.assertEqual(sel_spot["selected"]["canonical_id"], "COINBASE:BTCUSD")
 
 
 if __name__ == "__main__":

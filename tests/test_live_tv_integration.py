@@ -10,8 +10,16 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import os
+from pathlib import Path
+import sys
 import unittest
 from zoneinfo import ZoneInfo
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+import phase0_probes  # noqa: E402
 
 try:
     import httpx
@@ -59,34 +67,64 @@ class TestLiveSymbolSearchV3(unittest.TestCase):
 
     @unittest.skipUnless(httpx is not None, "httpx required")
     def test_symbol_search_v3_hl0_clean_vs_hl1_markup(self) -> None:
+        if TV_IMPORT_STATUS == "broken_native_binding":
+            self.fail(f"Broken native tradingview binding: {TV_IMPORT_ERROR}")
+        if TV_IMPORT_STATUS != "installed_ok":
+            self.skipTest(f"BLOCKED: tradingview-rs 0.4.7 not installed ({TV_IMPORT_ERROR})")
+
         url = "https://symbol-search.tradingview.com/symbol_search/v3/"
         headers = {"Origin": "https://www.tradingview.com", "User-Agent": "Mozilla/5.0"}
         queries = [
-            ("SPY", "AMEX"),
-            ("AAPL", "NASDAQ"),
-            ("BTCUSD", "COINBASE"),
-            ("BTCUSDT", "BINANCE"),
-            ("EURUSD", "FX_IDC"),
+            ("SPY", "AMEX", "fund"),
+            ("AAPL", "NASDAQ", "stock"),
+            ("BTCUSD", "COINBASE", "spot"),
+            ("BTCUSDT", "BINANCE", "spot"),
+            ("EURUSD", "FX_IDC", "forex"),
         ]
-        with httpx.Client(timeout=15.0, headers=headers) as client:
-            for text, expected_source_id in queries:
-                r0 = client.get(url, params={"text": text, "hl": 0, "exchange": "", "lang": "en"})
-                self.assertEqual(r0.status_code, 200, f"hl=0 HTTP {r0.status_code} for {text}")
-                hits0 = r0.json().get("symbols", [])
-                self.assertGreater(len(hits0), 0, f"No hl=0 hits for {text}")
-                for h in hits0[:5]:
-                    self.assertNotIn("<em>", str(h.get("symbol", "")), f"Unexpected HTML tag with hl=0 for {text}")
-                    self.assertNotIn("<em>", str(h.get("description", "")), f"Unexpected HTML tag in desc with hl=0 for {text}")
-                source_ids = {str(h.get("source_id", "")).upper() for h in hits0}
-                self.assertIn(expected_source_id, source_ids, f"{expected_source_id} missing in {source_ids} for {text}")
 
-                r1 = client.get(url, params={"text": text, "hl": 1, "exchange": "", "lang": "en"})
-                self.assertEqual(r1.status_code, 200, f"hl=1 HTTP {r1.status_code} for {text}")
-                hits1 = r1.json().get("symbols", [])
-                self.assertTrue(
-                    any("<em>" in str(h.get("symbol", "")) for h in hits1[:5]),
-                    f"Expected hl=1 to include <em> highlighting for {text}",
-                )
+        async def _run_roundtrips() -> None:
+            tv_client = tv.TradingViewClient(server=tv.DataServer.ProData)
+            with httpx.Client(timeout=15.0, headers=headers) as client:
+                for text, expected_source_id, expected_type in queries:
+                    r0 = client.get(url, params={"text": text, "hl": 0, "exchange": "", "lang": "en"})
+                    self.assertEqual(r0.status_code, 200, f"hl=0 HTTP {r0.status_code} for {text}")
+                    hits0 = r0.json().get("symbols", [])
+                    self.assertGreater(len(hits0), 0, f"No hl=0 hits for {text}")
+                    for h in hits0[:5]:
+                        self.assertNotIn("<em>", str(h.get("symbol", "")), f"Unexpected HTML tag with hl=0 for {text}")
+                        self.assertNotIn("<em>", str(h.get("description", "")), f"Unexpected HTML tag in desc with hl=0 for {text}")
+
+                    # C-11: Select exact candidate object & derive historical request strictly from it.
+                    sel = phase0_probes.select_exact_candidate(
+                        hits0, expected_symbol=text, expected_exchange_id=expected_source_id, expected_type=expected_type
+                    )
+                    self.assertEqual(sel["status"], "ok", f"Candidate selection failed for {text}: {sel}")
+                    ident = sel["selected"]
+                    hs = await asyncio.wait_for(
+                        tv_client.get_historical(
+                            ident["request_symbol"],
+                            ident["request_exchange"],
+                            interval=tv.Interval.OneDay,
+                            n_bars=5,
+                            as_dataframe=False,
+                        ),
+                        timeout=25.0,
+                    )
+                    ver = phase0_probes.verify_historical_response_identity(
+                        ident, hs.symbol_info.to_dict() if hs.symbol_info else None, len(hs.bars)
+                    )
+                    self.assertEqual(ver["status"], "ok", f"Round-trip identity mismatch for {text}: {ver}")
+
+                    r1 = client.get(url, params={"text": text, "hl": 1, "exchange": "", "lang": "en"})
+                    self.assertEqual(r1.status_code, 200, f"hl=1 HTTP {r1.status_code} for {text}")
+                    hits1 = r1.json().get("symbols", [])
+                    self.assertTrue(
+                        any("<em>" in str(h.get("symbol", "")) for h in hits1[:5]),
+                        f"Expected hl=1 to include <em> highlighting for {text}",
+                    )
+                    await asyncio.sleep(0.25)
+
+        asyncio.run(_run_roundtrips())
 
 
 @unittest.skipUnless(LIVE_ENABLED, "Set LIVE_TV_TESTS=1 to run live TradingView integration tests.")
@@ -171,54 +209,22 @@ class TestLiveTradingViewBindings(unittest.TestCase):
     def test_probe_5b_subscribe_quotes_and_bars_with_companion_iterators(self) -> None:
         async def _run() -> None:
             client = tv.TradingViewClient(server=tv.DataServer.ProData)
-            quotes_cb: list[object] = []
-            bars_cb: list[object] = []
-            quotes_it: list[object] = []
-            bars_it: list[object] = []
-            tasks_before = len(asyncio.all_tasks())
-            qsub = None
-            bsub = None
-            qt: asyncio.Task[None] | None = None
-            bt: asyncio.Task[None] | None = None
-
-            async def _drain(sub: object, out: list[object]) -> None:
-                async for item in sub:  # type: ignore[attr-defined]
-                    out.append(item)
-
-            try:
-                qsub = await asyncio.wait_for(
-                    client.subscribe_quotes(["BINANCE:BTCUSDT"], callback=quotes_cb.append),
-                    timeout=20.0,
-                )
-                bsub = await asyncio.wait_for(
-                    client.subscribe_bars(["BINANCE:BTCUSDT"], interval=tv.Interval.OneMinute, callback=bars_cb.append),
-                    timeout=20.0,
-                )
-                qt = asyncio.create_task(_drain(qsub, quotes_it))
-                bt = asyncio.create_task(_drain(bsub, bars_it))
-                await asyncio.sleep(10.0)
-            finally:
-                if qsub is not None:
-                    await asyncio.wait_for(qsub.stop(), timeout=10.0)
-                if bsub is not None:
-                    await asyncio.wait_for(bsub.stop(), timeout=10.0)
-                for task in (qt, bt):
-                    if task is not None:
-                        try:
-                            await asyncio.wait_for(task, timeout=3.0)
-                        except asyncio.TimeoutError:
-                            task.cancel()
-                            try:
-                                await task
-                            except asyncio.CancelledError:
-                                pass
-
+            sess = await phase0_probes.run_streaming_probe_session(
+                subscribe_quotes_fn=client.subscribe_quotes,
+                subscribe_bars_fn=client.subscribe_bars,
+                symbol="BINANCE:BTCUSDT",
+                interval=tv.Interval.OneMinute,
+                duration_sec=10.0,
+            )
+            rep = sess["report"]
+            self.assertIsNone(rep["setup_error"], f"Streaming setup error: {rep}")
+            self.assertEqual(rep["stop_errors"], {}, f"Streaming stop errors: {rep}")
             # Zero quotes MUST fail quote-stream verification
-            self.assertGreater(len(quotes_cb), 0, "Expected non-zero quote callback events on BINANCE:BTCUSDT")
-            self.assertGreater(len(quotes_it), 0, "Expected non-zero quote iterator events on BINANCE:BTCUSDT")
-            self.assertGreater(len(bars_cb), 0, "Expected non-zero bar callback events on BINANCE:BTCUSDT")
-            self.assertGreater(len(bars_it), 0, "Expected non-zero bar iterator events on BINANCE:BTCUSDT")
-            self.assertEqual(len(asyncio.all_tasks()), tasks_before, "Leaked Python task after teardown")
+            self.assertGreater(len(sess["q_cb"]), 0, "Expected non-zero quote callback events on BINANCE:BTCUSDT")
+            self.assertGreater(len(sess["q_iter"]), 0, "Expected non-zero quote iterator events on BINANCE:BTCUSDT")
+            self.assertGreater(len(sess["b_cb"]), 0, "Expected non-zero bar callback events on BINANCE:BTCUSDT")
+            self.assertGreater(len(sess["b_iter"]), 0, "Expected non-zero bar iterator events on BINANCE:BTCUSDT")
+            self.assertEqual(rep["leaked_python_tasks"], 0, f"Leaked Python tasks after teardown: {rep}")
 
         asyncio.run(_run())
 

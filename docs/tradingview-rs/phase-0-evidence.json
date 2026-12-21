@@ -1,6 +1,6 @@
 {
   "phase": "Phase 0 \u2014 Completion Pass",
-  "generated_at_utc": "2026-12-21T05:48:38.973619+00:00",
+  "generated_at_utc": "2026-12-21T06:56:39.359131+00:00",
   "historical_checkpoint_0fd45694": {
     "checkpoint_commit": "0fd45694b2a2d06c6813d9d698de15e6e9fc03d5",
     "base_commit": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
@@ -82,47 +82,58 @@
   "protected_files_post_completion": {
     "Trading Strategies Backtesting System/SPY_5_years": {
       "bytes": 115777,
-      "sha256": "b064ed66db2296ff6d4d8f1751c28d531bf955f110a57da26ea8821352d04237"
+      "sha256": "b064ed66db2296ff6d4d8f1751c28d531bf955f110a57da26ea8821352d04237",
+      "mtime_ns": 1788310244837435839
     },
     "data/SPY.csv": {
       "bytes": 122043,
-      "sha256": "2adb569c1a52751aa43799cd85ca427f2943af88ceb543102e9cf92e849ea248"
+      "sha256": "2adb569c1a52751aa43799cd85ca427f2943af88ceb543102e9cf92e849ea248",
+      "mtime_ns": 1797184969996963613
     },
     "data/AAPL.csv": {
       "bytes": 118423,
-      "sha256": "10944d1fe692f4b1dac6891ec9ef0b18966ccc35ed56060d0bc9c0119cc0e07e"
-    },
-    "data/NVDA.csv": {
-      "bytes": 119382,
-      "sha256": "4038960e12e1f3a89727f7830a9129f9c3573c10235eedbd1bbc8efe0a12e890"
+      "sha256": "10944d1fe692f4b1dac6891ec9ef0b18966ccc35ed56060d0bc9c0119cc0e07e",
+      "mtime_ns": 1796878658459644944
     },
     "data/AMZN.csv": {
       "bytes": 114283,
-      "sha256": "dd0587e17eea41a3f8cc08400348cca1c1a65e7e9c0a1c9a26bc9803d776891e"
+      "sha256": "dd0587e17eea41a3f8cc08400348cca1c1a65e7e9c0a1c9a26bc9803d776891e",
+      "mtime_ns": 1796878981473549677
+    },
+    "data/NVDA.csv": {
+      "bytes": 119382,
+      "sha256": "4038960e12e1f3a89727f7830a9129f9c3573c10235eedbd1bbc8efe0a12e890",
+      "mtime_ns": 1796879010879793096
     },
     "data/GOOGL.csv": {
       "bytes": 521624,
-      "sha256": "f9db90a66d1a976af33d17996a427e334adf07809f8de0927a0213b10a9fe516"
+      "sha256": "f9db90a66d1a976af33d17996a427e334adf07809f8de0927a0213b10a9fe516",
+      "mtime_ns": 1796879562344552055
     },
     "data/TSLA.csv": {
       "bytes": 112524,
-      "sha256": "1f92ea3c65381ba8846de4eefbcc49040c50381cf03e4804f501c134fdd0daeb"
+      "sha256": "1f92ea3c65381ba8846de4eefbcc49040c50381cf03e4804f501c134fdd0daeb",
+      "mtime_ns": 1796878667161720308
     },
     "data/runs.db": {
       "bytes": 18366464,
-      "sha256": "7f79f4cb495f7ceb30d5b4d1c8342e84e66ff320568014054524317d63f0f380"
+      "sha256": "7f79f4cb495f7ceb30d5b4d1c8342e84e66ff320568014054524317d63f0f380",
+      "mtime_ns": 1797185403740809218
     },
     "data/runs.db-wal": {
       "bytes": 4206552,
-      "sha256": "dc11718bd8d5e49af25fc957257ddb23aab29677f52c8c37200d601ab42367b9"
+      "sha256": "dc11718bd8d5e49af25fc957257ddb23aab29677f52c8c37200d601ab42367b9",
+      "mtime_ns": 1797185578394152877
     },
     "data/runs.db-shm": {
       "bytes": 32768,
-      "sha256": "1d1022a6f83ad9f64258dd3102587009b9e2fce4753983dc6e12d55028e6e0f8"
+      "sha256": "1d1022a6f83ad9f64258dd3102587009b9e2fce4753983dc6e12d55028e6e0f8",
+      "mtime_ns": 1797180049349085022
     },
     ".venv/pyvenv.cfg": {
       "bytes": 517,
-      "sha256": "408a219bbb15862f688619159bdb67d0a9ab3ed15791e3d99955d16dbd319168"
+      "sha256": "408a219bbb15862f688619159bdb67d0a9ab3ed15791e3d99955d16dbd319168",
+      "mtime_ns": 1788104101213518481
     }
   },
   "protected_files_all_identical": true,
@@ -280,7 +291,8 @@
       "linux-aarch64 manylinux_2_28",
       "macos-x86_64",
       "windows-x86_64 (NASM)"
-    ]
+    ],
+    "provenance_stage": "reused_validated_from_edf7f6f"
   },
   "probe_2_offline_contracts_and_strict_runner": {
     "enum_hashability_all_6": {
@@ -368,88 +380,18 @@
     }
   },
   "baseline_a_verification": {
-    "legacy_baselines_schema_version": 2,
-    "orig_venv": {
+    "provenance_stage": "newly_obtained_final_pass",
+    "original_venv": {
       "passed": true,
       "checks": 313,
       "mismatch_count": 0,
-      "dependencies": {
-        "numpy": "2.5.1",
-        "pandas": "3.0.3",
-        "matplotlib": "3.11.0",
-        "scikit-learn": "1.9.0",
-        "xgboost": "3.4.1",
-        "lightgbm": "4.7.0",
-        "torch": "2.15.0",
-        "yfinance": "1.7.0",
-        "fastapi": "0.166.0",
-        "uvicorn": "0.56.0",
-        "pydantic": "2.14.4"
-      }
+      "python": "3.14.7 (v3.14.7:823f0323ee6, Aug  5 2026, 07:07:01) [Clang 21.0.0 (clang-2100.1.1.101)]"
     },
     "migration_venv": {
       "passed": true,
       "checks": 313,
       "mismatch_count": 0,
-      "dependencies": {
-        "numpy": "2.5.5",
-        "pandas": "3.0.3",
-        "matplotlib": "3.11.2",
-        "scikit-learn": "1.10.0",
-        "xgboost": "3.4.1",
-        "lightgbm": "4.7.0",
-        "torch": "2.15.0",
-        "yfinance": "1.9.0",
-        "fastapi": "0.168.3",
-        "uvicorn": "0.58.0",
-        "pydantic": "2.14.4"
-      }
-    },
-    "baseline_a_correction_summary": {
-      "4F_LR": {
-        "confusion_matrix": {
-          "tn": 16,
-          "fp": 30,
-          "fn": 9,
-          "tp": 185
-        },
-        "accuracy": 0.8375,
-        "precision": 0.8604651162790697,
-        "recall": 0.9536082474226805,
-        "f1_score": 0.9046454767726162,
-        "always_bullish_baseline": 0.8083333333333333,
-        "roc_auc_raw_proba": 0.8564545047064097,
-        "roc_auc_raw_proba_repo_np": 0.8564545047064097,
-        "roc_auc_smoothed_proba": 0.8443523083818916,
-        "roc_auc_smoothed_proba_repo_np": 0.8443523083818915,
-        "roc_auc_correction_history": {
-          "checkpoint_0fd45694_recorded": 0.0,
-          "root_cause": "LogisticRegression.evaluate(y_true, y_pred) does not accept y_prob or return 'ROC-AUC'; checkpoint 0fd45694 used ev.get('ROC-AUC', 0.0), silently recording 0.0 instead of real AUC or null.",
-          "corrected_by": "scripts/capture_legacy_baseline.py (verified via _roc_auc_np and sklearn.metrics.roc_auc_score)"
-        }
-      },
-      "14F_LR": {
-        "confusion_matrix": {
-          "tn": 20,
-          "fp": 26,
-          "fn": 9,
-          "tp": 185
-        },
-        "accuracy": 0.8541666666666666,
-        "precision": 0.8767772511848341,
-        "recall": 0.9536082474226805,
-        "f1_score": 0.9135802469135802,
-        "always_bullish_baseline": 0.8083333333333333,
-        "roc_auc_raw_proba": 0.8759524876736889,
-        "roc_auc_raw_proba_repo_np": 0.8759524876736888,
-        "roc_auc_smoothed_proba": 0.8676602420439266,
-        "roc_auc_smoothed_proba_repo_np": 0.8676602420439264,
-        "roc_auc_correction_history": {
-          "checkpoint_0fd45694_recorded": 0.0,
-          "root_cause": "LogisticRegression.evaluate(y_true, y_pred) does not accept y_prob or return 'ROC-AUC'; checkpoint 0fd45694 used ev.get('ROC-AUC', 0.0), silently recording 0.0 instead of real AUC or null.",
-          "corrected_by": "scripts/capture_legacy_baseline.py (verified via _roc_auc_np and sklearn.metrics.roc_auc_score)"
-        }
-      }
+      "python": "3.14.7 (v3.14.7:823f0323ee6, Aug  5 2026, 07:07:01) [Clang 21.0.0 (clang-2100.1.1.101)]"
     }
   },
   "probe_6_isolated_baseline_completion_pass": {
@@ -3069,7 +3011,8 @@
         "shared_ts": 8,
         "value_mismatches": 0
       }
-    ]
+    ],
+    "provenance_stage": "reused_validated_from_edf7f6f"
   },
   "probe_4_economic_calendar": {
     "classification": "VERIFIED \u2014 LIVE",
@@ -4764,69 +4707,3448 @@
       "last_bar_complete": true,
       "delay_sec": 0
     },
-    "note": "Depth counts reflect bounded max_pages=2 x page_size=5000 requests (NOT claimed absolute server maxima unless pagination_stop is bar_limit/end_of_history)."
+    "note": "Depth counts reflect bounded max_pages=2 x page_size=5000 requests (NOT claimed absolute server maxima unless pagination_stop is bar_limit/end_of_history).",
+    "provenance_stage": "reused_validated_from_edf7f6f"
   },
   "probe_5b_live_subscriptions": {
-    "classification": "VERIFIED \u2014 LIVE",
+    "provenance_stage": "newly_obtained_final_pass",
+    "status": "passed",
+    "verification_method": "live_empirical",
+    "observed_at_utc": "2026-12-21T06:52:44.196868+00:00",
     "symbol": "BINANCE:BTCUSDT",
     "quote_callback_count": 48,
     "quote_iterator_count": 48,
     "quote_duplicate_tuple_count": 24,
-    "quote_zero_or_negative_price_count": 6,
+    "quote_zero_or_negative_price_count": 14,
     "quote_bid_present_count": 10,
     "quote_ask_present_count": 10,
     "quote_timestamps_monotonic": false,
-    "quote_recv_minus_ts_sec_sample": [
-      0.14,
-      0.14,
-      1.14,
-      1.14,
-      0.202
-    ],
     "quote_recv_minus_ts_min_max": [
-      0.018,
-      1.309
-    ],
-    "quote_dict_keys": [
-      "ask",
-      "bid",
-      "change",
-      "change_percent",
-      "price",
-      "symbol",
-      "timestamp",
-      "volume"
+      0.148,
+      2.828
     ],
     "quote_has_lp_time_provenance_flag": false,
-    "lp_time_limitation": "VERIFIED \u2014 SOURCE + LIVE: QuoteTick exposes only integer `timestamp`; upstream streaming.rs:L41-L45 substitutes Utc::now().timestamp() when `lp_time` is absent, making genuine market timestamps indistinguishable from locally synthesized timestamps in Python.",
-    "bar_callback_count": 109,
-    "bar_iterator_count": 109,
-    "bar_distinct_timestamps": 101,
-    "bar_first_utc": "2026-12-21T04:11:00+00:00",
-    "bar_last_utc": "2026-12-21T05:51:00+00:00",
-    "bar_dict_keys": [
-      "close",
-      "high",
-      "interval",
-      "low",
-      "open",
-      "symbol",
-      "timestamp",
-      "volume"
-    ],
-    "stop_elapsed": {
-      "quote_stop_sec": 0.003,
-      "bar_stop_sec": 0.0
+    "bar_callback_count": 111,
+    "bar_iterator_count": 111,
+    "bar_distinct_timestamps": 100,
+    "teardown_and_cleanup": {
+      "resources_acquired": [
+        "quote_sub",
+        "bar_sub"
+      ],
+      "setup_error": null,
+      "runtime_error": null,
+      "cancelled_during_run": false,
+      "stop_attempted": [
+        "quote_sub",
+        "bar_sub"
+      ],
+      "stop_completed": [
+        "quote_sub",
+        "bar_sub"
+      ],
+      "stop_errors": {},
+      "stop_elapsed": {
+        "quote_sub": 0.002,
+        "bar_sub": 0.0
+      },
+      "iter_tasks_created": [
+        "quote_iter",
+        "bar_iter"
+      ],
+      "iter_tasks_finished_cleanly": [
+        "quote_iter",
+        "bar_iter"
+      ],
+      "iter_tasks_cancelled": [],
+      "iter_errors": {},
+      "quote_callbacks_after_stop": 0,
+      "bar_callbacks_after_stop": 0,
+      "tasks_before": 1,
+      "tasks_after": 1,
+      "leaked_python_tasks": 0
     },
-    "quote_iterator_ended_on_stop": true,
-    "bar_iterator_ended_on_stop": true,
-    "quote_callbacks_after_stop_1s": 0,
-    "bar_callbacks_after_stop_1s": 0,
-    "partial_cleanup_ok": true,
-    "callback_exception_behavior": "subscription remained alive after callback raised RuntimeError (non-fatal)",
-    "tasks_before": 1,
-    "tasks_after": 1,
-    "leaked_python_tasks": 0,
-    "smoke_scope_disclaimer": "12s smoke test verifies initial payloads, iterator co-consumption, duplicate dispatch, and clean stop(). Does NOT prove >1,024 uninterrupted events, long-term memory safety, or production reconnect correctness (Phase 5 gates)."
+    "callback_exception_probe": {
+      "cb_invocations": 18,
+      "cb_exceptions_raised": 1,
+      "first_exc_fired": true,
+      "cb_subsequent_invocations_after_exc": 17,
+      "iter_items_total": 18,
+      "iter_items_after_exc": 18,
+      "subsequent_delivery_observed": true,
+      "setup_error": null,
+      "stop_ok": true,
+      "stop_error": null,
+      "iter_error": null,
+      "tasks_before": 1,
+      "tasks_after": 1,
+      "leaked_python_tasks": 0,
+      "trampoline_bug_note": "On Python 3.14, tradingview/_trampoline.py:L20 checks sys.UnraisableHookArgs (None in 3.14) and calls sys.unraisablehook(exc) directly, raising TypeError."
+    },
+    "smoke_scope_disclaimer": "12s live smoke verifies initial payloads, co-consumption, duplicate dispatch, callback-exception counters, and failure-safe teardown. Does NOT prove >1,024 uninterrupted events or long-term reconnect stability (Phase 5 gates)."
+  },
+  "historical_checkpoint_edf7f6f": {
+    "commit_sha": "edf7f6f0ad1e0802d278bfa073eca8444f3120d1",
+    "parent_commit_sha": "0fd45694b2a2d06c6813d9d698de15e6e9fc03d5",
+    "generated_at_utc": "2026-12-21T05:48:38.973619+00:00",
+    "prior_offline_strict_count": "25/25",
+    "prior_live_smoke_count": "5/5",
+    "note": "Prior edf7f6f pass validated Probe 1 build, Probe 3 56-call matrix, Probe 5A 28-row depth/adj/session/drop/ext-poll matrix. Final targeted pass adds C-01..C-14 corrections without repeating unchanged satisfactory probes."
+  },
+  "evidence_metadata": {
+    "schema_version": 3,
+    "tradingview_rs_version": "0.4.7",
+    "pinned_upstream_commit": "5794fe4a6f0cfc94383d588f59a389b2ab193389",
+    "frozen_v3_commit": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
+    "checkpoint_0fd45694": "0fd45694b2a2d06c6813d9d698de15e6e9fc03d5",
+    "checkpoint_edf7f6f": "edf7f6f0ad1e0802d278bfa073eca8444f3120d1",
+    "approved_wheels_manifest": "docs/tradingview-rs/approved_wheels.json"
+  },
+  "probe_3_primary_source_corroboration": {
+    "provenance_stage": "newly_obtained_final_pass",
+    "observed_at_utc": "2026-12-21T06:52:18.284211+00:00",
+    "instruments": {
+      "NASDAQ:AAPL": {
+        "sec_source_url": "https://data.sec.gov/api/xbrl/companyfacts/CIK0000320193.json",
+        "sec_fetch_status": "ok",
+        "sec_error": null,
+        "metrics": {
+          "total_revenue": {
+            "status": "ok",
+            "tv_point_count": 8,
+            "sec_candidate_rows_found": 192,
+            "comparisons": [
+              {
+                "provider_timestamp_utc": "2024-12-31T14:30:00+00:00",
+                "provider_index": 1506,
+                "provider_value": 124300000000.0,
+                "sec_tag": "RevenueFromContractWithCustomerExcludingAssessedTax",
+                "sec_fiscal_period": "Q1 FY2025",
+                "sec_form": "10-Q",
+                "sec_accn": "0000320193-25-000008",
+                "actual_fiscal_period_end_date": "2024-12-28",
+                "period_end_offset_days_vs_tv_ts": -3,
+                "sec_filing_date": "2025-01-31",
+                "filing_minus_tv_ts_days": 31,
+                "filing_minus_period_end_days": 34,
+                "sec_reported_value": 124300000000.0,
+                "abs_diff": 0.0,
+                "rel_diff": 0.0,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": "TradingView labels period with calendar quarter-end timestamp rather than actual SEC fiscal period-end."
+              },
+              {
+                "provider_timestamp_utc": "2025-03-31T13:30:00+00:00",
+                "provider_index": 1566,
+                "provider_value": 95359000000.0,
+                "sec_tag": "RevenueFromContractWithCustomerExcludingAssessedTax",
+                "sec_fiscal_period": "Q2 FY2025",
+                "sec_form": "10-Q",
+                "sec_accn": "0000320193-25-000057",
+                "actual_fiscal_period_end_date": "2025-03-29",
+                "period_end_offset_days_vs_tv_ts": -2,
+                "sec_filing_date": "2025-05-02",
+                "filing_minus_tv_ts_days": 32,
+                "filing_minus_period_end_days": 34,
+                "sec_reported_value": 95359000000.0,
+                "abs_diff": 0.0,
+                "rel_diff": 0.0,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": "TradingView labels period with calendar quarter-end timestamp rather than actual SEC fiscal period-end."
+              },
+              {
+                "provider_timestamp_utc": "2025-06-30T13:30:00+00:00",
+                "provider_index": 1628,
+                "provider_value": 94036000000.0,
+                "sec_tag": "RevenueFromContractWithCustomerExcludingAssessedTax",
+                "sec_fiscal_period": "Q3 FY2025",
+                "sec_form": "10-Q",
+                "sec_accn": "0000320193-25-000073",
+                "actual_fiscal_period_end_date": "2025-06-28",
+                "period_end_offset_days_vs_tv_ts": -2,
+                "sec_filing_date": "2025-08-01",
+                "filing_minus_tv_ts_days": 32,
+                "filing_minus_period_end_days": 34,
+                "sec_reported_value": 94036000000.0,
+                "abs_diff": 0.0,
+                "rel_diff": 0.0,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": "TradingView labels period with calendar quarter-end timestamp rather than actual SEC fiscal period-end."
+              },
+              {
+                "provider_timestamp_utc": "2025-09-30T13:30:00+00:00",
+                "provider_index": 1692,
+                "provider_value": 102466000000.0,
+                "sec_fiscal_period": null,
+                "actual_fiscal_period_end_date": null,
+                "sec_filing_date": null,
+                "currency_and_units": "inferred_USD (absent on Python model)",
+                "period_identification_confidence": "uncorroborated_missing_in_sec_flow_query",
+                "unresolved_ambiguity": "No matching standalone 10-Q/10-K quarter fact (e.g., Q4 standalone often derived from 10-K minus 9M)."
+              },
+              {
+                "provider_timestamp_utc": "2025-12-31T14:30:00+00:00",
+                "provider_index": 1756,
+                "provider_value": 143756000000.0,
+                "sec_tag": "RevenueFromContractWithCustomerExcludingAssessedTax",
+                "sec_fiscal_period": "Q1 FY2026",
+                "sec_form": "10-Q",
+                "sec_accn": "0000320193-26-000006",
+                "actual_fiscal_period_end_date": "2025-12-27",
+                "period_end_offset_days_vs_tv_ts": -4,
+                "sec_filing_date": "2026-01-30",
+                "filing_minus_tv_ts_days": 30,
+                "filing_minus_period_end_days": 34,
+                "sec_reported_value": 143756000000.0,
+                "abs_diff": 0.0,
+                "rel_diff": 0.0,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": "TradingView labels period with calendar quarter-end timestamp rather than actual SEC fiscal period-end."
+              },
+              {
+                "provider_timestamp_utc": "2026-03-31T13:30:00+00:00",
+                "provider_index": 1817,
+                "provider_value": 111184000000.0,
+                "sec_tag": "RevenueFromContractWithCustomerExcludingAssessedTax",
+                "sec_fiscal_period": "Q2 FY2026",
+                "sec_form": "10-Q",
+                "sec_accn": "0000320193-26-000013",
+                "actual_fiscal_period_end_date": "2026-03-28",
+                "period_end_offset_days_vs_tv_ts": -3,
+                "sec_filing_date": "2026-05-01",
+                "filing_minus_tv_ts_days": 31,
+                "filing_minus_period_end_days": 34,
+                "sec_reported_value": 111184000000.0,
+                "abs_diff": 0.0,
+                "rel_diff": 0.0,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": "TradingView labels period with calendar quarter-end timestamp rather than actual SEC fiscal period-end."
+              },
+              {
+                "provider_timestamp_utc": "2026-06-30T13:30:00+00:00",
+                "provider_index": 1879,
+                "provider_value": 109417000000.0,
+                "sec_tag": "RevenueFromContractWithCustomerExcludingAssessedTax",
+                "sec_fiscal_period": "Q3 FY2026",
+                "sec_form": "10-Q",
+                "sec_accn": "0000320193-26-000020",
+                "actual_fiscal_period_end_date": "2026-06-27",
+                "period_end_offset_days_vs_tv_ts": -3,
+                "sec_filing_date": "2026-07-31",
+                "filing_minus_tv_ts_days": 31,
+                "filing_minus_period_end_days": 34,
+                "sec_reported_value": 109417000000.0,
+                "abs_diff": 0.0,
+                "rel_diff": 0.0,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": "TradingView labels period with calendar quarter-end timestamp rather than actual SEC fiscal period-end."
+              },
+              {
+                "provider_timestamp_utc": "2026-09-30T13:30:00+00:00",
+                "provider_index": 1943,
+                "provider_value": 114477000000.0,
+                "sec_fiscal_period": null,
+                "actual_fiscal_period_end_date": null,
+                "sec_filing_date": null,
+                "currency_and_units": "inferred_USD (absent on Python model)",
+                "period_identification_confidence": "uncorroborated_missing_in_sec_flow_query",
+                "unresolved_ambiguity": "No matching standalone 10-Q/10-K quarter fact (e.g., Q4 standalone often derived from 10-K minus 9M)."
+              }
+            ]
+          },
+          "earnings_per_share_diluted": {
+            "status": "ok",
+            "tv_point_count": 8,
+            "sec_candidate_rows_found": 192,
+            "comparisons": [
+              {
+                "provider_timestamp_utc": "2024-12-31T14:30:00+00:00",
+                "provider_index": 1506,
+                "provider_value": 2.3979,
+                "sec_tag": "EarningsPerShareDiluted",
+                "sec_fiscal_period": "Q1 FY2025",
+                "sec_form": "10-Q",
+                "sec_accn": "0000320193-25-000008",
+                "actual_fiscal_period_end_date": "2024-12-28",
+                "period_end_offset_days_vs_tv_ts": -3,
+                "sec_filing_date": "2025-01-31",
+                "filing_minus_tv_ts_days": 31,
+                "filing_minus_period_end_days": 34,
+                "sec_reported_value": 2.4,
+                "abs_diff": -0.0020999999999999908,
+                "rel_diff": 0.000875,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD/shares",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": "TradingView labels period with calendar quarter-end timestamp rather than actual SEC fiscal period-end."
+              },
+              {
+                "provider_timestamp_utc": "2025-03-31T13:30:00+00:00",
+                "provider_index": 1566,
+                "provider_value": 1.6458,
+                "sec_tag": "EarningsPerShareDiluted",
+                "sec_fiscal_period": "Q2 FY2025",
+                "sec_form": "10-Q",
+                "sec_accn": "0000320193-25-000057",
+                "actual_fiscal_period_end_date": "2025-03-29",
+                "period_end_offset_days_vs_tv_ts": -2,
+                "sec_filing_date": "2025-05-02",
+                "filing_minus_tv_ts_days": 32,
+                "filing_minus_period_end_days": 34,
+                "sec_reported_value": 1.65,
+                "abs_diff": -0.0041999999999999815,
+                "rel_diff": 0.002545,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD/shares",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": "TradingView labels period with calendar quarter-end timestamp rather than actual SEC fiscal period-end."
+              },
+              {
+                "provider_timestamp_utc": "2025-06-30T13:30:00+00:00",
+                "provider_index": 1628,
+                "provider_value": 1.5677,
+                "sec_tag": "EarningsPerShareDiluted",
+                "sec_fiscal_period": "Q3 FY2025",
+                "sec_form": "10-Q",
+                "sec_accn": "0000320193-25-000073",
+                "actual_fiscal_period_end_date": "2025-06-28",
+                "period_end_offset_days_vs_tv_ts": -2,
+                "sec_filing_date": "2025-08-01",
+                "filing_minus_tv_ts_days": 32,
+                "filing_minus_period_end_days": 34,
+                "sec_reported_value": 1.57,
+                "abs_diff": -0.0022999999999999687,
+                "rel_diff": 0.001465,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD/shares",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": "TradingView labels period with calendar quarter-end timestamp rather than actual SEC fiscal period-end."
+              },
+              {
+                "provider_timestamp_utc": "2025-09-30T13:30:00+00:00",
+                "provider_index": 1692,
+                "provider_value": 1.8479,
+                "sec_fiscal_period": null,
+                "actual_fiscal_period_end_date": null,
+                "sec_filing_date": null,
+                "currency_and_units": "inferred_USD/shares (absent on Python model)",
+                "period_identification_confidence": "uncorroborated_missing_in_sec_flow_query",
+                "unresolved_ambiguity": "No matching standalone 10-Q/10-K quarter fact (e.g., Q4 standalone often derived from 10-K minus 9M)."
+              },
+              {
+                "provider_timestamp_utc": "2025-12-31T14:30:00+00:00",
+                "provider_index": 1756,
+                "provider_value": 2.8424,
+                "sec_tag": "EarningsPerShareDiluted",
+                "sec_fiscal_period": "Q1 FY2026",
+                "sec_form": "10-Q",
+                "sec_accn": "0000320193-26-000006",
+                "actual_fiscal_period_end_date": "2025-12-27",
+                "period_end_offset_days_vs_tv_ts": -4,
+                "sec_filing_date": "2026-01-30",
+                "filing_minus_tv_ts_days": 30,
+                "filing_minus_period_end_days": 34,
+                "sec_reported_value": 2.84,
+                "abs_diff": 0.0024000000000001798,
+                "rel_diff": 0.000845,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD/shares",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": "TradingView labels period with calendar quarter-end timestamp rather than actual SEC fiscal period-end."
+              },
+              {
+                "provider_timestamp_utc": "2026-03-31T13:30:00+00:00",
+                "provider_index": 1817,
+                "provider_value": 2.0086,
+                "sec_tag": "EarningsPerShareDiluted",
+                "sec_fiscal_period": "Q2 FY2026",
+                "sec_form": "10-Q",
+                "sec_accn": "0000320193-26-000013",
+                "actual_fiscal_period_end_date": "2026-03-28",
+                "period_end_offset_days_vs_tv_ts": -3,
+                "sec_filing_date": "2026-05-01",
+                "filing_minus_tv_ts_days": 31,
+                "filing_minus_period_end_days": 34,
+                "sec_reported_value": 2.01,
+                "abs_diff": -0.0013999999999998458,
+                "rel_diff": 0.000697,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD/shares",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": "TradingView labels period with calendar quarter-end timestamp rather than actual SEC fiscal period-end."
+              },
+              {
+                "provider_timestamp_utc": "2026-06-30T13:30:00+00:00",
+                "provider_index": 1879,
+                "provider_value": 2.0244,
+                "sec_tag": "EarningsPerShareDiluted",
+                "sec_fiscal_period": "Q3 FY2026",
+                "sec_form": "10-Q",
+                "sec_accn": "0000320193-26-000020",
+                "actual_fiscal_period_end_date": "2026-06-27",
+                "period_end_offset_days_vs_tv_ts": -3,
+                "sec_filing_date": "2026-07-31",
+                "filing_minus_tv_ts_days": 31,
+                "filing_minus_period_end_days": 34,
+                "sec_reported_value": 2.02,
+                "abs_diff": 0.0043999999999999595,
+                "rel_diff": 0.002178,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD/shares",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": "TradingView labels period with calendar quarter-end timestamp rather than actual SEC fiscal period-end."
+              },
+              {
+                "provider_timestamp_utc": "2026-09-30T13:30:00+00:00",
+                "provider_index": 1943,
+                "provider_value": 2.0991,
+                "sec_fiscal_period": null,
+                "actual_fiscal_period_end_date": null,
+                "sec_filing_date": null,
+                "currency_and_units": "inferred_USD/shares (absent on Python model)",
+                "period_identification_confidence": "uncorroborated_missing_in_sec_flow_query",
+                "unresolved_ambiguity": "No matching standalone 10-Q/10-K quarter fact (e.g., Q4 standalone often derived from 10-K minus 9M)."
+              }
+            ]
+          },
+          "total_equity": {
+            "status": "ok",
+            "tv_point_count": 8,
+            "sec_candidate_rows_found": 260,
+            "comparisons": [
+              {
+                "provider_timestamp_utc": "2024-12-31T14:30:00+00:00",
+                "provider_index": 1506,
+                "provider_value": 66758000000.0,
+                "sec_tag": "StockholdersEquity",
+                "sec_fiscal_period": "Q1 FY2025",
+                "sec_form": "10-Q",
+                "sec_accn": "0000320193-25-000008",
+                "actual_fiscal_period_end_date": "2024-12-28",
+                "period_end_offset_days_vs_tv_ts": -3,
+                "sec_filing_date": "2025-01-31",
+                "filing_minus_tv_ts_days": 31,
+                "filing_minus_period_end_days": 34,
+                "sec_reported_value": 66758000000.0,
+                "abs_diff": 0.0,
+                "rel_diff": 0.0,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": "TradingView labels period with calendar quarter-end timestamp rather than actual SEC fiscal period-end."
+              },
+              {
+                "provider_timestamp_utc": "2025-03-31T13:30:00+00:00",
+                "provider_index": 1566,
+                "provider_value": 66796000000.0,
+                "sec_tag": "StockholdersEquity",
+                "sec_fiscal_period": "Q2 FY2025",
+                "sec_form": "10-Q",
+                "sec_accn": "0000320193-25-000057",
+                "actual_fiscal_period_end_date": "2025-03-29",
+                "period_end_offset_days_vs_tv_ts": -2,
+                "sec_filing_date": "2025-05-02",
+                "filing_minus_tv_ts_days": 32,
+                "filing_minus_period_end_days": 34,
+                "sec_reported_value": 66796000000.0,
+                "abs_diff": 0.0,
+                "rel_diff": 0.0,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": "TradingView labels period with calendar quarter-end timestamp rather than actual SEC fiscal period-end."
+              },
+              {
+                "provider_timestamp_utc": "2025-06-30T13:30:00+00:00",
+                "provider_index": 1628,
+                "provider_value": 65830000000.0,
+                "sec_tag": "StockholdersEquity",
+                "sec_fiscal_period": "Q3 FY2025",
+                "sec_form": "10-Q",
+                "sec_accn": "0000320193-25-000073",
+                "actual_fiscal_period_end_date": "2025-06-28",
+                "period_end_offset_days_vs_tv_ts": -2,
+                "sec_filing_date": "2025-08-01",
+                "filing_minus_tv_ts_days": 32,
+                "filing_minus_period_end_days": 34,
+                "sec_reported_value": 65830000000.0,
+                "abs_diff": 0.0,
+                "rel_diff": 0.0,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": "TradingView labels period with calendar quarter-end timestamp rather than actual SEC fiscal period-end."
+              },
+              {
+                "provider_timestamp_utc": "2025-09-30T13:30:00+00:00",
+                "provider_index": 1692,
+                "provider_value": 73733000000.0,
+                "sec_tag": "StockholdersEquity",
+                "sec_fiscal_period": "FY FY2025",
+                "sec_form": "10-K",
+                "sec_accn": "0000320193-25-000079",
+                "actual_fiscal_period_end_date": "2025-09-27",
+                "period_end_offset_days_vs_tv_ts": -3,
+                "sec_filing_date": "2025-10-31",
+                "filing_minus_tv_ts_days": 31,
+                "filing_minus_period_end_days": 34,
+                "sec_reported_value": 73733000000.0,
+                "abs_diff": 0.0,
+                "rel_diff": 0.0,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": "TradingView labels period with calendar quarter-end timestamp rather than actual SEC fiscal period-end."
+              },
+              {
+                "provider_timestamp_utc": "2025-12-31T14:30:00+00:00",
+                "provider_index": 1756,
+                "provider_value": 88190000000.0,
+                "sec_tag": "StockholdersEquity",
+                "sec_fiscal_period": "Q1 FY2026",
+                "sec_form": "10-Q",
+                "sec_accn": "0000320193-26-000006",
+                "actual_fiscal_period_end_date": "2025-12-27",
+                "period_end_offset_days_vs_tv_ts": -4,
+                "sec_filing_date": "2026-01-30",
+                "filing_minus_tv_ts_days": 30,
+                "filing_minus_period_end_days": 34,
+                "sec_reported_value": 88190000000.0,
+                "abs_diff": 0.0,
+                "rel_diff": 0.0,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": "TradingView labels period with calendar quarter-end timestamp rather than actual SEC fiscal period-end."
+              },
+              {
+                "provider_timestamp_utc": "2026-03-31T13:30:00+00:00",
+                "provider_index": 1817,
+                "provider_value": 106491000000.0,
+                "sec_tag": "StockholdersEquity",
+                "sec_fiscal_period": "Q2 FY2026",
+                "sec_form": "10-Q",
+                "sec_accn": "0000320193-26-000013",
+                "actual_fiscal_period_end_date": "2026-03-28",
+                "period_end_offset_days_vs_tv_ts": -3,
+                "sec_filing_date": "2026-05-01",
+                "filing_minus_tv_ts_days": 31,
+                "filing_minus_period_end_days": 34,
+                "sec_reported_value": 106491000000.0,
+                "abs_diff": 0.0,
+                "rel_diff": 0.0,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": "TradingView labels period with calendar quarter-end timestamp rather than actual SEC fiscal period-end."
+              },
+              {
+                "provider_timestamp_utc": "2026-06-30T13:30:00+00:00",
+                "provider_index": 1879,
+                "provider_value": 107520000000.0,
+                "sec_tag": "StockholdersEquity",
+                "sec_fiscal_period": "Q3 FY2026",
+                "sec_form": "10-Q",
+                "sec_accn": "0000320193-26-000020",
+                "actual_fiscal_period_end_date": "2026-06-27",
+                "period_end_offset_days_vs_tv_ts": -3,
+                "sec_filing_date": "2026-07-31",
+                "filing_minus_tv_ts_days": 31,
+                "filing_minus_period_end_days": 34,
+                "sec_reported_value": 107520000000.0,
+                "abs_diff": 0.0,
+                "rel_diff": 0.0,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": "TradingView labels period with calendar quarter-end timestamp rather than actual SEC fiscal period-end."
+              },
+              {
+                "provider_timestamp_utc": "2026-09-30T13:30:00+00:00",
+                "provider_index": 1943,
+                "provider_value": 112093000000.0,
+                "sec_tag": "StockholdersEquity",
+                "sec_fiscal_period": "FY FY2026",
+                "sec_form": "10-K",
+                "sec_accn": "0000320193-26-000026",
+                "actual_fiscal_period_end_date": "2026-09-26",
+                "period_end_offset_days_vs_tv_ts": -4,
+                "sec_filing_date": "2026-11-03",
+                "filing_minus_tv_ts_days": 34,
+                "filing_minus_period_end_days": 38,
+                "sec_reported_value": 112093000000.0,
+                "abs_diff": 0.0,
+                "rel_diff": 0.0,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": "TradingView labels period with calendar quarter-end timestamp rather than actual SEC fiscal period-end."
+              }
+            ]
+          }
+        }
+      },
+      "NYSE:JPM": {
+        "sec_source_url": "https://data.sec.gov/api/xbrl/companyfacts/CIK0000019617.json",
+        "sec_fetch_status": "ok",
+        "sec_error": null,
+        "metrics": {
+          "total_revenue": {
+            "status": "ok",
+            "tv_point_count": 8,
+            "sec_candidate_rows_found": 36,
+            "comparisons": [
+              {
+                "provider_timestamp_utc": "2024-12-31T14:30:00+00:00",
+                "provider_index": 1506,
+                "provider_value": 67453000000.0,
+                "sec_fiscal_period": null,
+                "actual_fiscal_period_end_date": null,
+                "sec_filing_date": null,
+                "currency_and_units": "inferred_USD (absent on Python model)",
+                "period_identification_confidence": "uncorroborated_missing_in_sec_flow_query",
+                "unresolved_ambiguity": "No matching standalone 10-Q/10-K quarter fact (e.g., Q4 standalone often derived from 10-K minus 9M)."
+              },
+              {
+                "provider_timestamp_utc": "2025-03-31T13:30:00+00:00",
+                "provider_index": 1566,
+                "provider_value": 68721000000.0,
+                "sec_fiscal_period": null,
+                "actual_fiscal_period_end_date": null,
+                "sec_filing_date": null,
+                "currency_and_units": "inferred_USD (absent on Python model)",
+                "period_identification_confidence": "uncorroborated_missing_in_sec_flow_query",
+                "unresolved_ambiguity": "No matching standalone 10-Q/10-K quarter fact (e.g., Q4 standalone often derived from 10-K minus 9M)."
+              },
+              {
+                "provider_timestamp_utc": "2025-06-30T13:30:00+00:00",
+                "provider_index": 1628,
+                "provider_value": 69830000000.0,
+                "sec_fiscal_period": null,
+                "actual_fiscal_period_end_date": null,
+                "sec_filing_date": null,
+                "currency_and_units": "inferred_USD (absent on Python model)",
+                "period_identification_confidence": "uncorroborated_missing_in_sec_flow_query",
+                "unresolved_ambiguity": "No matching standalone 10-Q/10-K quarter fact (e.g., Q4 standalone often derived from 10-K minus 9M)."
+              },
+              {
+                "provider_timestamp_utc": "2025-09-30T13:30:00+00:00",
+                "provider_index": 1692,
+                "provider_value": 71716000000.0,
+                "sec_fiscal_period": null,
+                "actual_fiscal_period_end_date": null,
+                "sec_filing_date": null,
+                "currency_and_units": "inferred_USD (absent on Python model)",
+                "period_identification_confidence": "uncorroborated_missing_in_sec_flow_query",
+                "unresolved_ambiguity": "No matching standalone 10-Q/10-K quarter fact (e.g., Q4 standalone often derived from 10-K minus 9M)."
+              },
+              {
+                "provider_timestamp_utc": "2025-12-31T14:30:00+00:00",
+                "provider_index": 1756,
+                "provider_value": 69576000000.0,
+                "sec_fiscal_period": null,
+                "actual_fiscal_period_end_date": null,
+                "sec_filing_date": null,
+                "currency_and_units": "inferred_USD (absent on Python model)",
+                "period_identification_confidence": "uncorroborated_missing_in_sec_flow_query",
+                "unresolved_ambiguity": "No matching standalone 10-Q/10-K quarter fact (e.g., Q4 standalone often derived from 10-K minus 9M)."
+              },
+              {
+                "provider_timestamp_utc": "2026-03-31T13:30:00+00:00",
+                "provider_index": 1817,
+                "provider_value": 73669000000.0,
+                "sec_fiscal_period": null,
+                "actual_fiscal_period_end_date": null,
+                "sec_filing_date": null,
+                "currency_and_units": "inferred_USD (absent on Python model)",
+                "period_identification_confidence": "uncorroborated_missing_in_sec_flow_query",
+                "unresolved_ambiguity": "No matching standalone 10-Q/10-K quarter fact (e.g., Q4 standalone often derived from 10-K minus 9M)."
+              },
+              {
+                "provider_timestamp_utc": "2026-06-30T13:30:00+00:00",
+                "provider_index": 1879,
+                "provider_value": 82547000000.0,
+                "sec_fiscal_period": null,
+                "actual_fiscal_period_end_date": null,
+                "sec_filing_date": null,
+                "currency_and_units": "inferred_USD (absent on Python model)",
+                "period_identification_confidence": "uncorroborated_missing_in_sec_flow_query",
+                "unresolved_ambiguity": "No matching standalone 10-Q/10-K quarter fact (e.g., Q4 standalone often derived from 10-K minus 9M)."
+              },
+              {
+                "provider_timestamp_utc": "2026-09-30T13:30:00+00:00",
+                "provider_index": 1943,
+                "provider_value": 76761000000.0,
+                "sec_fiscal_period": null,
+                "actual_fiscal_period_end_date": null,
+                "sec_filing_date": null,
+                "currency_and_units": "inferred_USD (absent on Python model)",
+                "period_identification_confidence": "uncorroborated_missing_in_sec_flow_query",
+                "unresolved_ambiguity": "No matching standalone 10-Q/10-K quarter fact (e.g., Q4 standalone often derived from 10-K minus 9M)."
+              }
+            ]
+          },
+          "earnings_per_share_diluted": {
+            "status": "ok",
+            "tv_point_count": 8,
+            "sec_candidate_rows_found": 108,
+            "comparisons": [
+              {
+                "provider_timestamp_utc": "2024-12-31T14:30:00+00:00",
+                "provider_index": 1506,
+                "provider_value": 4.809,
+                "sec_fiscal_period": null,
+                "actual_fiscal_period_end_date": null,
+                "sec_filing_date": null,
+                "currency_and_units": "inferred_USD/shares (absent on Python model)",
+                "period_identification_confidence": "uncorroborated_missing_in_sec_flow_query",
+                "unresolved_ambiguity": "No matching standalone 10-Q/10-K quarter fact (e.g., Q4 standalone often derived from 10-K minus 9M)."
+              },
+              {
+                "provider_timestamp_utc": "2025-03-31T13:30:00+00:00",
+                "provider_index": 1566,
+                "provider_value": 5.0692,
+                "sec_tag": "EarningsPerShareDiluted",
+                "sec_fiscal_period": "Q1 FY2025",
+                "sec_form": "10-Q",
+                "sec_accn": "0000019617-25-000421",
+                "actual_fiscal_period_end_date": "2025-03-31",
+                "period_end_offset_days_vs_tv_ts": 0,
+                "sec_filing_date": "2025-05-01",
+                "filing_minus_tv_ts_days": 31,
+                "filing_minus_period_end_days": 31,
+                "sec_reported_value": 5.07,
+                "abs_diff": -0.0007999999999999119,
+                "rel_diff": 0.000158,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD/shares",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": null
+              },
+              {
+                "provider_timestamp_utc": "2025-06-30T13:30:00+00:00",
+                "provider_index": 1628,
+                "provider_value": 5.2368,
+                "sec_tag": "EarningsPerShareDiluted",
+                "sec_fiscal_period": "Q2 FY2025",
+                "sec_form": "10-Q",
+                "sec_accn": "0000019617-25-000615",
+                "actual_fiscal_period_end_date": "2025-06-30",
+                "period_end_offset_days_vs_tv_ts": 0,
+                "sec_filing_date": "2025-08-05",
+                "filing_minus_tv_ts_days": 36,
+                "filing_minus_period_end_days": 36,
+                "sec_reported_value": 5.24,
+                "abs_diff": -0.0032000000000005357,
+                "rel_diff": 0.000611,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD/shares",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": null
+              },
+              {
+                "provider_timestamp_utc": "2025-09-30T13:30:00+00:00",
+                "provider_index": 1692,
+                "provider_value": 5.0741,
+                "sec_tag": "EarningsPerShareDiluted",
+                "sec_fiscal_period": "Q3 FY2025",
+                "sec_form": "10-Q",
+                "sec_accn": "0001628280-25-048859",
+                "actual_fiscal_period_end_date": "2025-09-30",
+                "period_end_offset_days_vs_tv_ts": 0,
+                "sec_filing_date": "2025-11-04",
+                "filing_minus_tv_ts_days": 35,
+                "filing_minus_period_end_days": 35,
+                "sec_reported_value": 5.07,
+                "abs_diff": 0.004099999999999326,
+                "rel_diff": 0.000809,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD/shares",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": null
+              },
+              {
+                "provider_timestamp_utc": "2025-12-31T14:30:00+00:00",
+                "provider_index": 1756,
+                "provider_value": 4.6302,
+                "sec_fiscal_period": null,
+                "actual_fiscal_period_end_date": null,
+                "sec_filing_date": null,
+                "currency_and_units": "inferred_USD/shares (absent on Python model)",
+                "period_identification_confidence": "uncorroborated_missing_in_sec_flow_query",
+                "unresolved_ambiguity": "No matching standalone 10-Q/10-K quarter fact (e.g., Q4 standalone often derived from 10-K minus 9M)."
+              },
+              {
+                "provider_timestamp_utc": "2026-03-31T13:30:00+00:00",
+                "provider_index": 1817,
+                "provider_value": 5.9363,
+                "sec_tag": "EarningsPerShareDiluted",
+                "sec_fiscal_period": "Q1 FY2026",
+                "sec_form": "10-Q",
+                "sec_accn": "0001628280-26-029344",
+                "actual_fiscal_period_end_date": "2026-03-31",
+                "period_end_offset_days_vs_tv_ts": 0,
+                "sec_filing_date": "2026-05-01",
+                "filing_minus_tv_ts_days": 31,
+                "filing_minus_period_end_days": 31,
+                "sec_reported_value": 5.94,
+                "abs_diff": -0.0037000000000002586,
+                "rel_diff": 0.000623,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD/shares",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": null
+              },
+              {
+                "provider_timestamp_utc": "2026-06-30T13:30:00+00:00",
+                "provider_index": 1879,
+                "provider_value": 7.7025,
+                "sec_tag": "EarningsPerShareDiluted",
+                "sec_fiscal_period": "Q2 FY2026",
+                "sec_form": "10-Q",
+                "sec_accn": "0001628280-26-054343",
+                "actual_fiscal_period_end_date": "2026-06-30",
+                "period_end_offset_days_vs_tv_ts": 0,
+                "sec_filing_date": "2026-08-06",
+                "filing_minus_tv_ts_days": 37,
+                "filing_minus_period_end_days": 37,
+                "sec_reported_value": 7.7,
+                "abs_diff": 0.0024999999999995026,
+                "rel_diff": 0.000325,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD/shares",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": null
+              },
+              {
+                "provider_timestamp_utc": "2026-09-30T13:30:00+00:00",
+                "provider_index": 1943,
+                "provider_value": 5.5669,
+                "sec_tag": "EarningsPerShareDiluted",
+                "sec_fiscal_period": "Q3 FY2026",
+                "sec_form": "10-Q",
+                "sec_accn": "0001628280-26-069523",
+                "actual_fiscal_period_end_date": "2026-09-30",
+                "period_end_offset_days_vs_tv_ts": 0,
+                "sec_filing_date": "2026-11-03",
+                "filing_minus_tv_ts_days": 34,
+                "filing_minus_period_end_days": 34,
+                "sec_reported_value": 5.57,
+                "abs_diff": -0.0030999999999998806,
+                "rel_diff": 0.000557,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD/shares",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": null
+              }
+            ]
+          },
+          "total_equity": {
+            "status": "ok",
+            "tv_point_count": 8,
+            "sec_candidate_rows_found": 187,
+            "comparisons": [
+              {
+                "provider_timestamp_utc": "2024-12-31T14:30:00+00:00",
+                "provider_index": 1506,
+                "provider_value": 344758000000.0,
+                "sec_tag": "StockholdersEquity",
+                "sec_fiscal_period": "FY FY2024",
+                "sec_form": "10-K",
+                "sec_accn": "0000019617-25-000270",
+                "actual_fiscal_period_end_date": "2024-12-31",
+                "period_end_offset_days_vs_tv_ts": 0,
+                "sec_filing_date": "2025-02-14",
+                "filing_minus_tv_ts_days": 45,
+                "filing_minus_period_end_days": 45,
+                "sec_reported_value": 344758000000.0,
+                "abs_diff": 0.0,
+                "rel_diff": 0.0,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": null
+              },
+              {
+                "provider_timestamp_utc": "2025-03-31T13:30:00+00:00",
+                "provider_index": 1566,
+                "provider_value": 351420000000.0,
+                "sec_tag": "StockholdersEquity",
+                "sec_fiscal_period": "Q1 FY2025",
+                "sec_form": "10-Q",
+                "sec_accn": "0000019617-25-000421",
+                "actual_fiscal_period_end_date": "2025-03-31",
+                "period_end_offset_days_vs_tv_ts": 0,
+                "sec_filing_date": "2025-05-01",
+                "filing_minus_tv_ts_days": 31,
+                "filing_minus_period_end_days": 31,
+                "sec_reported_value": 351420000000.0,
+                "abs_diff": 0.0,
+                "rel_diff": 0.0,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": null
+              },
+              {
+                "provider_timestamp_utc": "2025-06-30T13:30:00+00:00",
+                "provider_index": 1628,
+                "provider_value": 356924000000.0,
+                "sec_tag": "StockholdersEquity",
+                "sec_fiscal_period": "Q2 FY2025",
+                "sec_form": "10-Q",
+                "sec_accn": "0000019617-25-000615",
+                "actual_fiscal_period_end_date": "2025-06-30",
+                "period_end_offset_days_vs_tv_ts": 0,
+                "sec_filing_date": "2025-08-05",
+                "filing_minus_tv_ts_days": 36,
+                "filing_minus_period_end_days": 36,
+                "sec_reported_value": 356924000000.0,
+                "abs_diff": 0.0,
+                "rel_diff": 0.0,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": null
+              },
+              {
+                "provider_timestamp_utc": "2025-09-30T13:30:00+00:00",
+                "provider_index": 1692,
+                "provider_value": 360212000000.0,
+                "sec_tag": "StockholdersEquity",
+                "sec_fiscal_period": "Q3 FY2025",
+                "sec_form": "10-Q",
+                "sec_accn": "0001628280-25-048859",
+                "actual_fiscal_period_end_date": "2025-09-30",
+                "period_end_offset_days_vs_tv_ts": 0,
+                "sec_filing_date": "2025-11-04",
+                "filing_minus_tv_ts_days": 35,
+                "filing_minus_period_end_days": 35,
+                "sec_reported_value": 360212000000.0,
+                "abs_diff": 0.0,
+                "rel_diff": 0.0,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": null
+              },
+              {
+                "provider_timestamp_utc": "2025-12-31T14:30:00+00:00",
+                "provider_index": 1756,
+                "provider_value": 362438000000.0,
+                "sec_tag": "StockholdersEquity",
+                "sec_fiscal_period": "FY FY2025",
+                "sec_form": "10-K",
+                "sec_accn": "0001628280-26-008131",
+                "actual_fiscal_period_end_date": "2025-12-31",
+                "period_end_offset_days_vs_tv_ts": 0,
+                "sec_filing_date": "2026-02-13",
+                "filing_minus_tv_ts_days": 44,
+                "filing_minus_period_end_days": 44,
+                "sec_reported_value": 362438000000.0,
+                "abs_diff": 0.0,
+                "rel_diff": 0.0,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": null
+              },
+              {
+                "provider_timestamp_utc": "2026-03-31T13:30:00+00:00",
+                "provider_index": 1817,
+                "provider_value": 364038000000.0,
+                "sec_tag": "StockholdersEquity",
+                "sec_fiscal_period": "Q1 FY2026",
+                "sec_form": "10-Q",
+                "sec_accn": "0001628280-26-029344",
+                "actual_fiscal_period_end_date": "2026-03-31",
+                "period_end_offset_days_vs_tv_ts": 0,
+                "sec_filing_date": "2026-05-01",
+                "filing_minus_tv_ts_days": 31,
+                "filing_minus_period_end_days": 31,
+                "sec_reported_value": 364038000000.0,
+                "abs_diff": 0.0,
+                "rel_diff": 0.0,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": null
+              },
+              {
+                "provider_timestamp_utc": "2026-06-30T13:30:00+00:00",
+                "provider_index": 1879,
+                "provider_value": 374598000000.0,
+                "sec_tag": "StockholdersEquity",
+                "sec_fiscal_period": "Q2 FY2026",
+                "sec_form": "10-Q",
+                "sec_accn": "0001628280-26-054343",
+                "actual_fiscal_period_end_date": "2026-06-30",
+                "period_end_offset_days_vs_tv_ts": 0,
+                "sec_filing_date": "2026-08-06",
+                "filing_minus_tv_ts_days": 37,
+                "filing_minus_period_end_days": 37,
+                "sec_reported_value": 374598000000.0,
+                "abs_diff": 0.0,
+                "rel_diff": 0.0,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": null
+              },
+              {
+                "provider_timestamp_utc": "2026-09-30T13:30:00+00:00",
+                "provider_index": 1943,
+                "provider_value": 372368000000.0,
+                "sec_tag": "StockholdersEquity",
+                "sec_fiscal_period": "Q3 FY2026",
+                "sec_form": "10-Q",
+                "sec_accn": "0001628280-26-069523",
+                "actual_fiscal_period_end_date": "2026-09-30",
+                "period_end_offset_days_vs_tv_ts": 0,
+                "sec_filing_date": "2026-11-03",
+                "filing_minus_tv_ts_days": 34,
+                "filing_minus_period_end_days": 34,
+                "sec_reported_value": 372368000000.0,
+                "abs_diff": 0.0,
+                "rel_diff": 0.0,
+                "value_agrees_within_0_5pct": true,
+                "currency_and_units": "USD",
+                "period_identification_confidence": "corroborated_primary_filing",
+                "unresolved_ambiguity": null
+              }
+            ]
+          }
+        }
+      }
+    },
+    "status": "passed",
+    "verification_method": "primary_source_sec_corroboration",
+    "total_points_corroborated_within_0_5pct": 34,
+    "fixed_45d_lag_note": "Fixed 45-calendar-day lag is a configurable research heuristic only; actual SEC filing dates may be earlier or later (e.g. 10-K up to ~60d), and TradingView exposes restated values without vintage history."
+  },
+  "probe_4_calendar_2025_reconstruction": {
+    "provenance_stage": "newly_obtained_final_pass",
+    "status": "passed",
+    "verification_method": "live_empirical",
+    "observed_at_utc": "2026-12-21T06:54:22.750577+00:00",
+    "single_1y_2025_comparison": {
+      "event_count": 695,
+      "unique_ids": 695,
+      "last_event_utc": "2025-04-17T12:30:00+00:00",
+      "missing_vs_monthly_reconstructed": 1582
+    },
+    "monthly_windows": [
+      {
+        "label": "2025-01",
+        "status": "ok",
+        "req_from_utc": "2025-01-01T00:00:00+00:00",
+        "req_to_utc": "2025-02-01T23:59:59+00:00",
+        "event_count": 204,
+        "unique_ids": 204,
+        "first_event_utc": "2025-01-02T11:00:00+00:00",
+        "last_event_utc": "2025-01-31T14:45:00+00:00",
+        "saturated_flag": false
+      },
+      {
+        "label": "2025-02",
+        "status": "ok",
+        "req_from_utc": "2025-02-01T00:00:00+00:00",
+        "req_to_utc": "2025-03-01T23:59:59+00:00",
+        "event_count": 187,
+        "unique_ids": 187,
+        "first_event_utc": "2025-02-03T15:00:00+00:00",
+        "last_event_utc": "2025-02-28T14:45:00+00:00",
+        "saturated_flag": false
+      },
+      {
+        "label": "2025-03",
+        "status": "ok",
+        "req_from_utc": "2025-03-01T00:00:00+00:00",
+        "req_to_utc": "2025-04-01T23:59:59+00:00",
+        "event_count": 202,
+        "unique_ids": 202,
+        "first_event_utc": "2025-03-03T15:00:00+00:00",
+        "last_event_utc": "2025-04-01T20:30:00+00:00",
+        "saturated_flag": false
+      },
+      {
+        "label": "2025-04",
+        "status": "ok",
+        "req_from_utc": "2025-04-01T00:00:00+00:00",
+        "req_to_utc": "2025-05-01T23:59:59+00:00",
+        "event_count": 208,
+        "unique_ids": 208,
+        "first_event_utc": "2025-04-01T14:00:00+00:00",
+        "last_event_utc": "2025-05-01T15:30:00+00:00",
+        "saturated_flag": false
+      },
+      {
+        "label": "2025-05",
+        "status": "ok",
+        "req_from_utc": "2025-05-01T00:00:00+00:00",
+        "req_to_utc": "2025-06-01T23:59:59+00:00",
+        "event_count": 194,
+        "unique_ids": 194,
+        "first_event_utc": "2025-05-01T12:30:00+00:00",
+        "last_event_utc": "2025-05-30T14:00:00+00:00",
+        "saturated_flag": false
+      },
+      {
+        "label": "2025-06",
+        "status": "ok",
+        "req_from_utc": "2025-06-01T00:00:00+00:00",
+        "req_to_utc": "2025-07-01T23:59:59+00:00",
+        "event_count": 201,
+        "unique_ids": 201,
+        "first_event_utc": "2025-06-02T14:00:00+00:00",
+        "last_event_utc": "2025-07-01T20:30:00+00:00",
+        "saturated_flag": false
+      },
+      {
+        "label": "2025-07",
+        "status": "ok",
+        "req_from_utc": "2025-07-01T00:00:00+00:00",
+        "req_to_utc": "2025-08-01T23:59:59+00:00",
+        "event_count": 215,
+        "unique_ids": 215,
+        "first_event_utc": "2025-07-01T14:00:00+00:00",
+        "last_event_utc": "2025-08-01T14:00:00+00:00",
+        "saturated_flag": false
+      },
+      {
+        "label": "2025-08",
+        "status": "ok",
+        "req_from_utc": "2025-08-01T00:00:00+00:00",
+        "req_to_utc": "2025-09-01T23:59:59+00:00",
+        "event_count": 187,
+        "unique_ids": 187,
+        "first_event_utc": "2025-08-01T12:30:00+00:00",
+        "last_event_utc": "2025-08-29T14:00:00+00:00",
+        "saturated_flag": false
+      },
+      {
+        "label": "2025-09",
+        "status": "ok",
+        "req_from_utc": "2025-09-01T00:00:00+00:00",
+        "req_to_utc": "2025-10-01T23:59:59+00:00",
+        "event_count": 210,
+        "unique_ids": 210,
+        "first_event_utc": "2025-09-02T14:00:00+00:00",
+        "last_event_utc": "2025-10-01T14:30:00+00:00",
+        "saturated_flag": false
+      },
+      {
+        "label": "2025-10",
+        "status": "ok",
+        "req_from_utc": "2025-10-01T00:00:00+00:00",
+        "req_to_utc": "2025-11-01T23:59:59+00:00",
+        "event_count": 140,
+        "unique_ids": 140,
+        "first_event_utc": "2025-10-01T11:00:00+00:00",
+        "last_event_utc": "2025-10-31T13:45:00+00:00",
+        "saturated_flag": false
+      },
+      {
+        "label": "2025-11",
+        "status": "ok",
+        "req_from_utc": "2025-11-01T00:00:00+00:00",
+        "req_to_utc": "2025-12-01T23:59:59+00:00",
+        "event_count": 171,
+        "unique_ids": 171,
+        "first_event_utc": "2025-11-03T15:00:00+00:00",
+        "last_event_utc": "2025-12-01T19:00:00+00:00",
+        "saturated_flag": false
+      },
+      {
+        "label": "2025-12",
+        "status": "ok",
+        "req_from_utc": "2025-12-01T00:00:00+00:00",
+        "req_to_utc": "2025-12-31T23:59:59+00:00",
+        "event_count": 211,
+        "unique_ids": 211,
+        "first_event_utc": "2025-12-01T13:30:00+00:00",
+        "last_event_utc": "2025-12-31T15:30:00+00:00",
+        "saturated_flag": false
+      }
+    ],
+    "raw_events_fetched": 2330,
+    "empty_event_id_count": 0,
+    "duplicate_id_hits_from_overlap": 53,
+    "conflicting_duplicate_ids_count": 0,
+    "conflicting_duplicate_samples": [],
+    "reconstructed_2025_unique_events": 2277,
+    "counts_by_month": {
+      "2025-01": 204,
+      "2025-02": 187,
+      "2025-03": 196,
+      "2025-04": 198,
+      "2025-05": 194,
+      "2025-06": 195,
+      "2025-07": 205,
+      "2025-08": 187,
+      "2025-09": 201,
+      "2025-10": 140,
+      "2025-11": 159,
+      "2025-12": 211
+    },
+    "all_12_months_represented": true,
+    "endpoint_inclusivity_test": {
+      "exact_T_to_T": {
+        "req_from_utc": "2025-01-15T13:30:00+00:00",
+        "req_to_utc": "2025-01-15T13:30:00+00:00",
+        "count": 10,
+        "contains_sample_ts": true
+      },
+      "T_minus_1_to_T_minus_1": {
+        "req_from_utc": "2025-01-15T13:29:59+00:00",
+        "req_to_utc": "2025-01-15T13:29:59+00:00",
+        "count": 0,
+        "contains_sample_ts": false
+      },
+      "T_plus_1_to_T_plus_1": {
+        "req_from_utc": "2025-01-15T13:30:01+00:00",
+        "req_to_utc": "2025-01-15T13:30:01+00:00",
+        "count": 0,
+        "contains_sample_ts": false
+      },
+      "T_to_T_plus_1": {
+        "req_from_utc": "2025-01-15T13:30:00+00:00",
+        "req_to_utc": "2025-01-15T13:30:01+00:00",
+        "count": 10,
+        "contains_sample_ts": true
+      },
+      "T_minus_1_to_T": {
+        "req_from_utc": "2025-01-15T13:29:59+00:00",
+        "req_to_utc": "2025-01-15T13:30:00+00:00",
+        "count": 10,
+        "contains_sample_ts": true
+      }
+    },
+    "shifted_boundary_stability_check": {
+      "window_utc": [
+        "2025-05-15T00:00:00+00:00",
+        "2025-07-15T23:59:59+00:00"
+      ],
+      "shifted_count": 391,
+      "monthly_slice_count": 391,
+      "only_in_shifted": 0,
+      "only_in_monthly": 0,
+      "exact_match": true
+    },
+    "key_2025_series_counts": {
+      "CPI_CoreMoM_or_YoY": 32,
+      "Non_Farm_Payrolls": 12,
+      "Fed_Interest_Rate_Decision": 8
+    },
+    "key_2025_samples": {
+      "CPI_first_last": [
+        {
+          "id": "1001613915801",
+          "title": "Core Inflation Rate MoM",
+          "date_utc": "2025-01-15T13:30:00+00:00",
+          "date_et": "2025-01-15T08:30:00-05:00",
+          "importance": "High",
+          "actual": 0.2,
+          "forecast": 0.2,
+          "previous": 0.3
+        },
+        {
+          "id": "1001658799205",
+          "title": "Inflation Rate YoY",
+          "date_utc": "2025-12-18T13:30:00+00:00",
+          "date_et": "2025-12-18T08:30:00-05:00",
+          "importance": "High",
+          "actual": 2.7,
+          "forecast": 3.1,
+          "previous": null
+        }
+      ],
+      "NFP_all": [
+        {
+          "id": "1001613915206",
+          "title": "Non Farm Payrolls",
+          "date_utc": "2025-01-10T13:30:00+00:00",
+          "date_et": "2025-01-10T08:30:00-05:00",
+          "importance": "High",
+          "actual": 237.0,
+          "forecast": 160.0,
+          "previous": 134.0
+        },
+        {
+          "id": "1001589630006",
+          "title": "Non Farm Payrolls",
+          "date_utc": "2025-02-07T13:30:00+00:00",
+          "date_et": "2025-02-07T08:30:00-05:00",
+          "importance": "High",
+          "actual": -48.0,
+          "forecast": 170.0,
+          "previous": 237.0
+        },
+        {
+          "id": "1001626182106",
+          "title": "Non Farm Payrolls",
+          "date_utc": "2025-03-07T13:30:00+00:00",
+          "date_et": "2025-03-07T08:30:00-05:00",
+          "importance": "High",
+          "actual": 42.0,
+          "forecast": 160.0,
+          "previous": -48.0
+        },
+        {
+          "id": "1001589630206",
+          "title": "Non Farm Payrolls",
+          "date_utc": "2025-04-04T12:30:00+00:00",
+          "date_et": "2025-04-04T08:30:00-04:00",
+          "importance": "High",
+          "actual": 67.0,
+          "forecast": 135.0,
+          "previous": 42.0
+        },
+        {
+          "id": "1001589630306",
+          "title": "Non Farm Payrolls",
+          "date_utc": "2025-05-02T12:30:00+00:00",
+          "date_et": "2025-05-02T08:30:00-04:00",
+          "importance": "High",
+          "actual": 108.0,
+          "forecast": 130.0,
+          "previous": 67.0
+        },
+        {
+          "id": "1001589630406",
+          "title": "Non Farm Payrolls",
+          "date_utc": "2025-06-06T12:30:00+00:00",
+          "date_et": "2025-06-06T08:30:00-04:00",
+          "importance": "High",
+          "actual": 13.0,
+          "forecast": 130.0,
+          "previous": 108.0
+        },
+        {
+          "id": "1001613915306",
+          "title": "Non Farm Payrolls",
+          "date_utc": "2025-07-03T12:30:00+00:00",
+          "date_et": "2025-07-03T08:30:00-04:00",
+          "importance": "High",
+          "actual": -20.0,
+          "forecast": 110.0,
+          "previous": 13.0
+        },
+        {
+          "id": "1001589630606",
+          "title": "Non Farm Payrolls",
+          "date_utc": "2025-08-01T12:30:00+00:00",
+          "date_et": "2025-08-01T08:30:00-04:00",
+          "importance": "High",
+          "actual": 64.0,
+          "forecast": 110.0,
+          "previous": -20.0
+        },
+        {
+          "id": "1001589630706",
+          "title": "Non Farm Payrolls",
+          "date_utc": "2025-09-05T12:30:00+00:00",
+          "date_et": "2025-09-05T08:30:00-04:00",
+          "importance": "High",
+          "actual": -70.0,
+          "forecast": 75.0,
+          "previous": 64.0
+        },
+        {
+          "id": "1001658127806",
+          "title": "Non Farm Payrolls",
+          "date_utc": "2025-11-20T13:30:00+00:00",
+          "date_et": "2025-11-20T08:30:00-05:00",
+          "importance": "High",
+          "actual": 76.0,
+          "forecast": 50.0,
+          "previous": -70.0
+        },
+        {
+          "id": "1001660562505",
+          "title": "Non Farm Payrolls",
+          "date_utc": "2025-12-16T12:30:00+00:00",
+          "date_et": "2025-12-16T07:30:00-05:00",
+          "importance": "High",
+          "actual": -140.0,
+          "forecast": -15.0,
+          "previous": 76.0
+        },
+        {
+          "id": "1001658531506",
+          "title": "Non Farm Payrolls",
+          "date_utc": "2025-12-16T13:30:00+00:00",
+          "date_et": "2025-12-16T08:30:00-05:00",
+          "importance": "High",
+          "actual": 41.0,
+          "forecast": 50.0,
+          "previous": 76.0
+        }
+      ],
+      "FOMC_all": [
+        {
+          "id": "1001601187501",
+          "title": "Interest Rate",
+          "date_utc": "2025-01-29T19:00:00+00:00",
+          "date_et": "2025-01-29T14:00:00-05:00",
+          "importance": "High",
+          "actual": 4.5,
+          "forecast": null,
+          "previous": 4.5
+        },
+        {
+          "id": "1001609054001",
+          "title": "Interest Rate",
+          "date_utc": "2025-03-19T18:00:00+00:00",
+          "date_et": "2025-03-19T14:00:00-04:00",
+          "importance": "High",
+          "actual": 4.5,
+          "forecast": null,
+          "previous": 4.5
+        },
+        {
+          "id": "1001609068101",
+          "title": "Interest Rate",
+          "date_utc": "2025-05-07T18:00:00+00:00",
+          "date_et": "2025-05-07T14:00:00-04:00",
+          "importance": "High",
+          "actual": 4.5,
+          "forecast": null,
+          "previous": 4.5
+        },
+        {
+          "id": "1001609055801",
+          "title": "Interest Rate",
+          "date_utc": "2025-06-18T18:00:00+00:00",
+          "date_et": "2025-06-18T14:00:00-04:00",
+          "importance": "High",
+          "actual": 4.5,
+          "forecast": null,
+          "previous": 4.5
+        },
+        {
+          "id": "1001609054101",
+          "title": "Interest Rate",
+          "date_utc": "2025-07-30T18:00:00+00:00",
+          "date_et": "2025-07-30T14:00:00-04:00",
+          "importance": "High",
+          "actual": 4.5,
+          "forecast": null,
+          "previous": 4.5
+        },
+        {
+          "id": "1001609054201",
+          "title": "Interest Rate",
+          "date_utc": "2025-09-17T18:00:00+00:00",
+          "date_et": "2025-09-17T14:00:00-04:00",
+          "importance": "High",
+          "actual": 4.25,
+          "forecast": null,
+          "previous": 4.5
+        },
+        {
+          "id": "1001609054301",
+          "title": "Interest Rate",
+          "date_utc": "2025-10-29T18:00:00+00:00",
+          "date_et": "2025-10-29T14:00:00-04:00",
+          "importance": "High",
+          "actual": 4.0,
+          "forecast": null,
+          "previous": 4.25
+        },
+        {
+          "id": "1001609054401",
+          "title": "Interest Rate",
+          "date_utc": "2025-12-10T19:00:00+00:00",
+          "date_et": "2025-12-10T14:00:00-05:00",
+          "importance": "High",
+          "actual": 3.75,
+          "forecast": null,
+          "previous": 4.0
+        }
+      ]
+    },
+    "pit_scope_disclaimer": "Monthly overlapping reconstruction eliminates silent ~681-702 event truncation and restores all 12 calendar months of 2025, but does NOT prove absolute completeness vs every government release ever published, nor does it provide unrevised first-release vintages."
+  },
+  "probe_5a_btcusd_and_cross_asset_coverage": {
+    "provenance_stage": "newly_obtained_final_pass",
+    "observed_at_utc": "2026-12-21T06:54:00.643907+00:00",
+    "status": "passed",
+    "verification_method": "live_empirical",
+    "btcusd_1d_servers": {
+      "prodata": {
+        "status": "ok",
+        "bars": 4369,
+        "first_utc": "2014-12-01T00:00:00+00:00",
+        "last_utc": "2026-12-20T00:00:00+00:00",
+        "dropped_rows": 0,
+        "last_bar_complete": true,
+        "coverage_full_observed": {
+          "calendar_kind": "CRYPTO_24_7",
+          "window_first_date": "2014-12-01",
+          "window_last_date": "2026-12-20",
+          "returned_bars": 4369,
+          "unique_dates": 4369,
+          "expected_slots": 4403,
+          "exchange_authorized_closures": 0,
+          "duplicate_timestamps": 0,
+          "missing_dates_count": 34,
+          "unexpected_dates_count": 0,
+          "missing_dates": [
+            "2014-12-05",
+            "2014-12-07",
+            "2014-12-09",
+            "2014-12-11",
+            "2014-12-13",
+            "2014-12-14",
+            "2014-12-15",
+            "2014-12-16",
+            "2014-12-17",
+            "2014-12-19",
+            "2014-12-20",
+            "2014-12-21",
+            "2014-12-22",
+            "2014-12-23",
+            "2014-12-24",
+            "2014-12-25",
+            "2014-12-26",
+            "2014-12-27",
+            "2014-12-28",
+            "2014-12-29",
+            "2014-12-30",
+            "2014-12-31",
+            "2015-01-01",
+            "2015-01-02",
+            "2015-01-03",
+            "2015-01-04",
+            "2015-01-05",
+            "2015-01-06",
+            "2015-01-07",
+            "2015-01-09",
+            "2015-01-10",
+            "2015-01-11",
+            "2015-01-12",
+            "2015-01-18"
+          ],
+          "unexpected_dates": [],
+          "contiguous_gap_ranges": [
+            {
+              "start": "2014-12-05",
+              "end": "2014-12-05",
+              "days": 1
+            },
+            {
+              "start": "2014-12-07",
+              "end": "2014-12-07",
+              "days": 1
+            },
+            {
+              "start": "2014-12-09",
+              "end": "2014-12-09",
+              "days": 1
+            },
+            {
+              "start": "2014-12-11",
+              "end": "2014-12-11",
+              "days": 1
+            },
+            {
+              "start": "2014-12-13",
+              "end": "2014-12-17",
+              "days": 5
+            },
+            {
+              "start": "2014-12-19",
+              "end": "2015-01-07",
+              "days": 20
+            },
+            {
+              "start": "2015-01-09",
+              "end": "2015-01-12",
+              "days": 4
+            },
+            {
+              "start": "2015-01-18",
+              "end": "2015-01-18",
+              "days": 1
+            }
+          ],
+          "longest_consecutive_gap": 20,
+          "missing_by_year": {
+            "2014": 22,
+            "2015": 12
+          },
+          "is_complete_flag": true,
+          "pagination_stop": "end_of_history",
+          "pagination_complete_proves_gap_free": false
+        },
+        "coverage_edf7f6f_window_2014_12_01_to_2026_12_20": {
+          "bars": 4369,
+          "expected_slots": 4403,
+          "missing_dates_count": 34,
+          "longest_consecutive_gap": 20
+        }
+      },
+      "data": {
+        "status": "ok",
+        "bars": 4369,
+        "first_utc": "2014-12-01T00:00:00+00:00",
+        "last_utc": "2026-12-20T00:00:00+00:00",
+        "dropped_rows": 0,
+        "last_bar_complete": true,
+        "coverage_full_observed": {
+          "calendar_kind": "CRYPTO_24_7",
+          "window_first_date": "2014-12-01",
+          "window_last_date": "2026-12-20",
+          "returned_bars": 4369,
+          "unique_dates": 4369,
+          "expected_slots": 4403,
+          "exchange_authorized_closures": 0,
+          "duplicate_timestamps": 0,
+          "missing_dates_count": 34,
+          "unexpected_dates_count": 0,
+          "missing_dates": [
+            "2014-12-05",
+            "2014-12-07",
+            "2014-12-09",
+            "2014-12-11",
+            "2014-12-13",
+            "2014-12-14",
+            "2014-12-15",
+            "2014-12-16",
+            "2014-12-17",
+            "2014-12-19",
+            "2014-12-20",
+            "2014-12-21",
+            "2014-12-22",
+            "2014-12-23",
+            "2014-12-24",
+            "2014-12-25",
+            "2014-12-26",
+            "2014-12-27",
+            "2014-12-28",
+            "2014-12-29",
+            "2014-12-30",
+            "2014-12-31",
+            "2015-01-01",
+            "2015-01-02",
+            "2015-01-03",
+            "2015-01-04",
+            "2015-01-05",
+            "2015-01-06",
+            "2015-01-07",
+            "2015-01-09",
+            "2015-01-10",
+            "2015-01-11",
+            "2015-01-12",
+            "2015-01-18"
+          ],
+          "unexpected_dates": [],
+          "contiguous_gap_ranges": [
+            {
+              "start": "2014-12-05",
+              "end": "2014-12-05",
+              "days": 1
+            },
+            {
+              "start": "2014-12-07",
+              "end": "2014-12-07",
+              "days": 1
+            },
+            {
+              "start": "2014-12-09",
+              "end": "2014-12-09",
+              "days": 1
+            },
+            {
+              "start": "2014-12-11",
+              "end": "2014-12-11",
+              "days": 1
+            },
+            {
+              "start": "2014-12-13",
+              "end": "2014-12-17",
+              "days": 5
+            },
+            {
+              "start": "2014-12-19",
+              "end": "2015-01-07",
+              "days": 20
+            },
+            {
+              "start": "2015-01-09",
+              "end": "2015-01-12",
+              "days": 4
+            },
+            {
+              "start": "2015-01-18",
+              "end": "2015-01-18",
+              "days": 1
+            }
+          ],
+          "longest_consecutive_gap": 20,
+          "missing_by_year": {
+            "2014": 22,
+            "2015": 12
+          },
+          "is_complete_flag": true,
+          "pagination_stop": "end_of_history",
+          "pagination_complete_proves_gap_free": false
+        },
+        "coverage_edf7f6f_window_2014_12_01_to_2026_12_20": {
+          "bars": 4369,
+          "expected_slots": 4403,
+          "missing_dates_count": 34,
+          "longest_consecutive_gap": 20
+        }
+      }
+    },
+    "btcusd_1d_server_missing_comparison": {
+      "prodata_missing_count": 34,
+      "data_missing_count": 34,
+      "shared_missing_count": 34,
+      "only_prodata_missing": [],
+      "only_data_missing": [],
+      "missing_sets_identical": true
+    },
+    "btcusd_1d_narrow_recovery_probes": [
+      {
+        "label": "longest_gap",
+        "gap_start": "2014-12-19",
+        "gap_end": "2015-01-07",
+        "gap_days": 20,
+        "probe_from_utc": "2014-12-14T00:00:00+00:00",
+        "probe_window_end_note": "backwards from present (no to_timestamp); checked dates <= 2015-01-12",
+        "bars_returned_total": 4362,
+        "gap_dates_recovered": [],
+        "still_missing_count": 20
+      },
+      {
+        "label": "most_recent_gap",
+        "gap_start": "2015-01-18",
+        "gap_end": "2015-01-18",
+        "gap_days": 1,
+        "probe_from_utc": "2015-01-13T00:00:00+00:00",
+        "probe_window_end_note": "backwards from present (no to_timestamp); checked dates <= 2015-01-23",
+        "bars_returned_total": 4360,
+        "gap_dates_recovered": [],
+        "still_missing_count": 1
+      }
+    ],
+    "cross_asset_coverage": {
+      "AMEX_SPY_1D_XNYS": {
+        "calendar_kind": "XNYS",
+        "window_first_date": "2021-01-04",
+        "window_last_date": "2026-12-18",
+        "returned_bars": 1498,
+        "unique_dates": 1498,
+        "expected_slots": 1498,
+        "exchange_authorized_closures": 677,
+        "duplicate_timestamps": 0,
+        "missing_dates_count": 0,
+        "unexpected_dates_count": 0,
+        "missing_dates": [],
+        "unexpected_dates": [],
+        "contiguous_gap_ranges": [],
+        "longest_consecutive_gap": 0,
+        "missing_by_year": {},
+        "is_complete_flag": true,
+        "pagination_stop": "reached_from",
+        "pagination_complete_proves_gap_free": true
+      },
+      "AMEX_SPY_1h_thanksgiving_window": {
+        "status": "ok",
+        "bars_per_et_date": {
+          "2025-11-24": 7,
+          "2025-11-25": 7,
+          "2025-11-26": 7,
+          "2025-11-28": 4,
+          "2025-12-01": 7,
+          "2025-12-02": 7,
+          "2025-12-03": 7,
+          "2025-12-04": 7,
+          "2025-12-05": 7
+        },
+        "thanksgiving_2025_11_27_bars": 0,
+        "black_friday_2025_11_28_bars": 4,
+        "normal_day_bars_observed": [
+          7
+        ]
+      },
+      "COINBASE_BTCUSD_1h_recent_168h": {
+        "status": "ok",
+        "bars_checked": 168,
+        "expected_hours": 169,
+        "missing_hours_count": 1,
+        "missing_hours_utc": [
+          "2026-12-19T17:00:00+00:00"
+        ],
+        "first_utc": "2026-12-14T05:00:00+00:00",
+        "last_utc": "2026-12-21T05:00:00+00:00"
+      },
+      "FX_IDC_EURUSD_1D_2024_2025": {
+        "status": "ok",
+        "weekday_distribution_utc": {
+          "Mon": 105,
+          "Tue": 105,
+          "Wed": 104,
+          "Thu": 104,
+          "Sun": 104
+        },
+        "sample_bar_utc_hhmm": [
+          "22:00"
+        ],
+        "note": "TradingView stamps FX_IDC 1D bars at session open (22:00 UTC Sun-Thu = Mon-Fri FX session date).",
+        "coverage_naive_utc": {
+          "calendar_kind": "FX_24_5",
+          "window_first_date": "2024-01-01",
+          "window_last_date": "2025-12-31",
+          "returned_bars": 522,
+          "unique_dates": 522,
+          "expected_slots": 523,
+          "exchange_authorized_closures": 208,
+          "duplicate_timestamps": 0,
+          "missing_dates_count": 105,
+          "unexpected_dates_count": 104,
+          "missing_dates": [
+            "2024-01-05",
+            "2024-01-12",
+            "2024-01-19",
+            "2024-01-26",
+            "2024-02-02",
+            "2024-02-09",
+            "2024-02-16",
+            "2024-02-23",
+            "2024-03-01",
+            "2024-03-08",
+            "2024-03-15",
+            "2024-03-22",
+            "2024-03-29",
+            "2024-04-05",
+            "2024-04-12",
+            "2024-04-19",
+            "2024-04-26",
+            "2024-05-03",
+            "2024-05-10",
+            "2024-05-17",
+            "2024-05-24",
+            "2024-05-31",
+            "2024-06-07",
+            "2024-06-14",
+            "2024-06-21",
+            "2024-06-28",
+            "2024-07-05",
+            "2024-07-12",
+            "2024-07-19",
+            "2024-07-26",
+            "2024-08-02",
+            "2024-08-09",
+            "2024-08-16",
+            "2024-08-23",
+            "2024-08-30",
+            "2024-09-06",
+            "2024-09-13",
+            "2024-09-20",
+            "2024-09-27",
+            "2024-10-04",
+            "2024-10-11",
+            "2024-10-18",
+            "2024-10-25",
+            "2024-11-01",
+            "2024-11-08",
+            "2024-11-15",
+            "2024-11-22",
+            "2024-11-29",
+            "2024-12-06",
+            "2024-12-13",
+            "2024-12-20",
+            "2024-12-27",
+            "2025-01-03",
+            "2025-01-10",
+            "2025-01-17",
+            "2025-01-24",
+            "2025-01-31",
+            "2025-02-07",
+            "2025-02-14",
+            "2025-02-21",
+            "2025-02-28",
+            "2025-03-07",
+            "2025-03-14",
+            "2025-03-21",
+            "2025-03-28",
+            "2025-04-04",
+            "2025-04-11",
+            "2025-04-18",
+            "2025-04-25",
+            "2025-05-02",
+            "2025-05-09",
+            "2025-05-16",
+            "2025-05-23",
+            "2025-05-30",
+            "2025-06-06",
+            "2025-06-13",
+            "2025-06-20",
+            "2025-06-27",
+            "2025-07-04",
+            "2025-07-11",
+            "2025-07-18",
+            "2025-07-25",
+            "2025-08-01",
+            "2025-08-08",
+            "2025-08-15",
+            "2025-08-22",
+            "2025-08-29",
+            "2025-09-05",
+            "2025-09-12",
+            "2025-09-19",
+            "2025-09-26",
+            "2025-10-03",
+            "2025-10-10",
+            "2025-10-17",
+            "2025-10-24",
+            "2025-10-31",
+            "2025-11-07",
+            "2025-11-14",
+            "2025-11-21",
+            "2025-11-28",
+            "2025-12-05",
+            "2025-12-12",
+            "2025-12-19",
+            "2025-12-26",
+            "2025-12-31"
+          ],
+          "unexpected_dates": [
+            "2024-01-07",
+            "2024-01-14",
+            "2024-01-21",
+            "2024-01-28",
+            "2024-02-04",
+            "2024-02-11",
+            "2024-02-18",
+            "2024-02-25",
+            "2024-03-03",
+            "2024-03-10",
+            "2024-03-17",
+            "2024-03-24",
+            "2024-03-31",
+            "2024-04-07",
+            "2024-04-14",
+            "2024-04-21",
+            "2024-04-28",
+            "2024-05-05",
+            "2024-05-12",
+            "2024-05-19",
+            "2024-05-26",
+            "2024-06-02",
+            "2024-06-09",
+            "2024-06-16",
+            "2024-06-23",
+            "2024-06-30",
+            "2024-07-07",
+            "2024-07-14",
+            "2024-07-21",
+            "2024-07-28",
+            "2024-08-04",
+            "2024-08-11",
+            "2024-08-18",
+            "2024-08-25",
+            "2024-09-01",
+            "2024-09-08",
+            "2024-09-15",
+            "2024-09-22",
+            "2024-09-29",
+            "2024-10-06",
+            "2024-10-13",
+            "2024-10-20",
+            "2024-10-27",
+            "2024-11-03",
+            "2024-11-10",
+            "2024-11-17",
+            "2024-11-24",
+            "2024-12-01",
+            "2024-12-08",
+            "2024-12-15"
+          ],
+          "contiguous_gap_ranges": [
+            {
+              "start": "2024-01-05",
+              "end": "2024-01-05",
+              "days": 1
+            },
+            {
+              "start": "2024-01-12",
+              "end": "2024-01-12",
+              "days": 1
+            },
+            {
+              "start": "2024-01-19",
+              "end": "2024-01-19",
+              "days": 1
+            },
+            {
+              "start": "2024-01-26",
+              "end": "2024-01-26",
+              "days": 1
+            },
+            {
+              "start": "2024-02-02",
+              "end": "2024-02-02",
+              "days": 1
+            },
+            {
+              "start": "2024-02-09",
+              "end": "2024-02-09",
+              "days": 1
+            },
+            {
+              "start": "2024-02-16",
+              "end": "2024-02-16",
+              "days": 1
+            },
+            {
+              "start": "2024-02-23",
+              "end": "2024-02-23",
+              "days": 1
+            },
+            {
+              "start": "2024-03-01",
+              "end": "2024-03-01",
+              "days": 1
+            },
+            {
+              "start": "2024-03-08",
+              "end": "2024-03-08",
+              "days": 1
+            },
+            {
+              "start": "2024-03-15",
+              "end": "2024-03-15",
+              "days": 1
+            },
+            {
+              "start": "2024-03-22",
+              "end": "2024-03-22",
+              "days": 1
+            },
+            {
+              "start": "2024-03-29",
+              "end": "2024-03-29",
+              "days": 1
+            },
+            {
+              "start": "2024-04-05",
+              "end": "2024-04-05",
+              "days": 1
+            },
+            {
+              "start": "2024-04-12",
+              "end": "2024-04-12",
+              "days": 1
+            },
+            {
+              "start": "2024-04-19",
+              "end": "2024-04-19",
+              "days": 1
+            },
+            {
+              "start": "2024-04-26",
+              "end": "2024-04-26",
+              "days": 1
+            },
+            {
+              "start": "2024-05-03",
+              "end": "2024-05-03",
+              "days": 1
+            },
+            {
+              "start": "2024-05-10",
+              "end": "2024-05-10",
+              "days": 1
+            },
+            {
+              "start": "2024-05-17",
+              "end": "2024-05-17",
+              "days": 1
+            },
+            {
+              "start": "2024-05-24",
+              "end": "2024-05-24",
+              "days": 1
+            },
+            {
+              "start": "2024-05-31",
+              "end": "2024-05-31",
+              "days": 1
+            },
+            {
+              "start": "2024-06-07",
+              "end": "2024-06-07",
+              "days": 1
+            },
+            {
+              "start": "2024-06-14",
+              "end": "2024-06-14",
+              "days": 1
+            },
+            {
+              "start": "2024-06-21",
+              "end": "2024-06-21",
+              "days": 1
+            },
+            {
+              "start": "2024-06-28",
+              "end": "2024-06-28",
+              "days": 1
+            },
+            {
+              "start": "2024-07-05",
+              "end": "2024-07-05",
+              "days": 1
+            },
+            {
+              "start": "2024-07-12",
+              "end": "2024-07-12",
+              "days": 1
+            },
+            {
+              "start": "2024-07-19",
+              "end": "2024-07-19",
+              "days": 1
+            },
+            {
+              "start": "2024-07-26",
+              "end": "2024-07-26",
+              "days": 1
+            },
+            {
+              "start": "2024-08-02",
+              "end": "2024-08-02",
+              "days": 1
+            },
+            {
+              "start": "2024-08-09",
+              "end": "2024-08-09",
+              "days": 1
+            },
+            {
+              "start": "2024-08-16",
+              "end": "2024-08-16",
+              "days": 1
+            },
+            {
+              "start": "2024-08-23",
+              "end": "2024-08-23",
+              "days": 1
+            },
+            {
+              "start": "2024-08-30",
+              "end": "2024-08-30",
+              "days": 1
+            },
+            {
+              "start": "2024-09-06",
+              "end": "2024-09-06",
+              "days": 1
+            },
+            {
+              "start": "2024-09-13",
+              "end": "2024-09-13",
+              "days": 1
+            },
+            {
+              "start": "2024-09-20",
+              "end": "2024-09-20",
+              "days": 1
+            },
+            {
+              "start": "2024-09-27",
+              "end": "2024-09-27",
+              "days": 1
+            },
+            {
+              "start": "2024-10-04",
+              "end": "2024-10-04",
+              "days": 1
+            },
+            {
+              "start": "2024-10-11",
+              "end": "2024-10-11",
+              "days": 1
+            },
+            {
+              "start": "2024-10-18",
+              "end": "2024-10-18",
+              "days": 1
+            },
+            {
+              "start": "2024-10-25",
+              "end": "2024-10-25",
+              "days": 1
+            },
+            {
+              "start": "2024-11-01",
+              "end": "2024-11-01",
+              "days": 1
+            },
+            {
+              "start": "2024-11-08",
+              "end": "2024-11-08",
+              "days": 1
+            },
+            {
+              "start": "2024-11-15",
+              "end": "2024-11-15",
+              "days": 1
+            },
+            {
+              "start": "2024-11-22",
+              "end": "2024-11-22",
+              "days": 1
+            },
+            {
+              "start": "2024-11-29",
+              "end": "2024-11-29",
+              "days": 1
+            },
+            {
+              "start": "2024-12-06",
+              "end": "2024-12-06",
+              "days": 1
+            },
+            {
+              "start": "2024-12-13",
+              "end": "2024-12-13",
+              "days": 1
+            },
+            {
+              "start": "2024-12-20",
+              "end": "2024-12-20",
+              "days": 1
+            },
+            {
+              "start": "2024-12-27",
+              "end": "2024-12-27",
+              "days": 1
+            },
+            {
+              "start": "2025-01-03",
+              "end": "2025-01-03",
+              "days": 1
+            },
+            {
+              "start": "2025-01-10",
+              "end": "2025-01-10",
+              "days": 1
+            },
+            {
+              "start": "2025-01-17",
+              "end": "2025-01-17",
+              "days": 1
+            },
+            {
+              "start": "2025-01-24",
+              "end": "2025-01-24",
+              "days": 1
+            },
+            {
+              "start": "2025-01-31",
+              "end": "2025-01-31",
+              "days": 1
+            },
+            {
+              "start": "2025-02-07",
+              "end": "2025-02-07",
+              "days": 1
+            },
+            {
+              "start": "2025-02-14",
+              "end": "2025-02-14",
+              "days": 1
+            },
+            {
+              "start": "2025-02-21",
+              "end": "2025-02-21",
+              "days": 1
+            },
+            {
+              "start": "2025-02-28",
+              "end": "2025-02-28",
+              "days": 1
+            },
+            {
+              "start": "2025-03-07",
+              "end": "2025-03-07",
+              "days": 1
+            },
+            {
+              "start": "2025-03-14",
+              "end": "2025-03-14",
+              "days": 1
+            },
+            {
+              "start": "2025-03-21",
+              "end": "2025-03-21",
+              "days": 1
+            },
+            {
+              "start": "2025-03-28",
+              "end": "2025-03-28",
+              "days": 1
+            },
+            {
+              "start": "2025-04-04",
+              "end": "2025-04-04",
+              "days": 1
+            },
+            {
+              "start": "2025-04-11",
+              "end": "2025-04-11",
+              "days": 1
+            },
+            {
+              "start": "2025-04-18",
+              "end": "2025-04-18",
+              "days": 1
+            },
+            {
+              "start": "2025-04-25",
+              "end": "2025-04-25",
+              "days": 1
+            },
+            {
+              "start": "2025-05-02",
+              "end": "2025-05-02",
+              "days": 1
+            },
+            {
+              "start": "2025-05-09",
+              "end": "2025-05-09",
+              "days": 1
+            },
+            {
+              "start": "2025-05-16",
+              "end": "2025-05-16",
+              "days": 1
+            },
+            {
+              "start": "2025-05-23",
+              "end": "2025-05-23",
+              "days": 1
+            },
+            {
+              "start": "2025-05-30",
+              "end": "2025-05-30",
+              "days": 1
+            },
+            {
+              "start": "2025-06-06",
+              "end": "2025-06-06",
+              "days": 1
+            },
+            {
+              "start": "2025-06-13",
+              "end": "2025-06-13",
+              "days": 1
+            },
+            {
+              "start": "2025-06-20",
+              "end": "2025-06-20",
+              "days": 1
+            },
+            {
+              "start": "2025-06-27",
+              "end": "2025-06-27",
+              "days": 1
+            },
+            {
+              "start": "2025-07-04",
+              "end": "2025-07-04",
+              "days": 1
+            },
+            {
+              "start": "2025-07-11",
+              "end": "2025-07-11",
+              "days": 1
+            },
+            {
+              "start": "2025-07-18",
+              "end": "2025-07-18",
+              "days": 1
+            },
+            {
+              "start": "2025-07-25",
+              "end": "2025-07-25",
+              "days": 1
+            },
+            {
+              "start": "2025-08-01",
+              "end": "2025-08-01",
+              "days": 1
+            },
+            {
+              "start": "2025-08-08",
+              "end": "2025-08-08",
+              "days": 1
+            },
+            {
+              "start": "2025-08-15",
+              "end": "2025-08-15",
+              "days": 1
+            },
+            {
+              "start": "2025-08-22",
+              "end": "2025-08-22",
+              "days": 1
+            },
+            {
+              "start": "2025-08-29",
+              "end": "2025-08-29",
+              "days": 1
+            },
+            {
+              "start": "2025-09-05",
+              "end": "2025-09-05",
+              "days": 1
+            },
+            {
+              "start": "2025-09-12",
+              "end": "2025-09-12",
+              "days": 1
+            },
+            {
+              "start": "2025-09-19",
+              "end": "2025-09-19",
+              "days": 1
+            },
+            {
+              "start": "2025-09-26",
+              "end": "2025-09-26",
+              "days": 1
+            },
+            {
+              "start": "2025-10-03",
+              "end": "2025-10-03",
+              "days": 1
+            },
+            {
+              "start": "2025-10-10",
+              "end": "2025-10-10",
+              "days": 1
+            },
+            {
+              "start": "2025-10-17",
+              "end": "2025-10-17",
+              "days": 1
+            },
+            {
+              "start": "2025-10-24",
+              "end": "2025-10-24",
+              "days": 1
+            },
+            {
+              "start": "2025-10-31",
+              "end": "2025-10-31",
+              "days": 1
+            },
+            {
+              "start": "2025-11-07",
+              "end": "2025-11-07",
+              "days": 1
+            },
+            {
+              "start": "2025-11-14",
+              "end": "2025-11-14",
+              "days": 1
+            },
+            {
+              "start": "2025-11-21",
+              "end": "2025-11-21",
+              "days": 1
+            },
+            {
+              "start": "2025-11-28",
+              "end": "2025-11-28",
+              "days": 1
+            },
+            {
+              "start": "2025-12-05",
+              "end": "2025-12-05",
+              "days": 1
+            },
+            {
+              "start": "2025-12-12",
+              "end": "2025-12-12",
+              "days": 1
+            },
+            {
+              "start": "2025-12-19",
+              "end": "2025-12-19",
+              "days": 1
+            },
+            {
+              "start": "2025-12-26",
+              "end": "2025-12-26",
+              "days": 1
+            },
+            {
+              "start": "2025-12-31",
+              "end": "2025-12-31",
+              "days": 1
+            }
+          ],
+          "longest_consecutive_gap": 1,
+          "missing_by_year": {
+            "2024": 52,
+            "2025": 53
+          },
+          "is_complete_flag": true,
+          "pagination_stop": "reached_from",
+          "pagination_complete_proves_gap_free": false
+        },
+        "coverage_fx_session_date_utc_plus_2h": {
+          "calendar_kind": "FX_24_5",
+          "window_first_date": "2024-01-01",
+          "window_last_date": "2025-12-31",
+          "returned_bars": 522,
+          "unique_dates": 522,
+          "expected_slots": 523,
+          "exchange_authorized_closures": 208,
+          "duplicate_timestamps": 0,
+          "missing_dates_count": 1,
+          "unexpected_dates_count": 0,
+          "missing_dates": [
+            "2024-01-01"
+          ],
+          "unexpected_dates": [],
+          "contiguous_gap_ranges": [
+            {
+              "start": "2024-01-01",
+              "end": "2024-01-01",
+              "days": 1
+            }
+          ],
+          "longest_consecutive_gap": 1,
+          "missing_by_year": {
+            "2024": 1
+          },
+          "is_complete_flag": true,
+          "pagination_stop": "reached_from",
+          "pagination_complete_proves_gap_free": false
+        }
+      }
+    },
+    "coverage_implication": "is_complete=True and pagination_stop='end_of_history' do NOT independently prove gap-free market history. Expected-session coverage checks in market_calendar/CoverageReport are mandatory."
+  },
+  "probe_5a_candidate_roundtrip": {
+    "provenance_stage": "newly_obtained_final_pass",
+    "status": "passed",
+    "verification_method": "live_empirical",
+    "observed_at_utc": "2026-12-21T06:54:14.648116+00:00",
+    "hl0_vs_hl1_checks": {
+      "SPY": {
+        "hl0_status": 200,
+        "hl0_hits": 50,
+        "hl0_em_in_symbol": false,
+        "hl0_em_in_desc": false,
+        "hl1_status": 200,
+        "hl1_hits": 50,
+        "hl1_em_in_symbol": true,
+        "hl1_em_in_desc": true
+      },
+      "AAPL": {
+        "hl0_status": 200,
+        "hl0_hits": 50,
+        "hl0_em_in_symbol": false,
+        "hl0_em_in_desc": false,
+        "hl1_status": 200,
+        "hl1_hits": 50,
+        "hl1_em_in_symbol": true,
+        "hl1_em_in_desc": true
+      },
+      "BTCUSD": {
+        "hl0_status": 200,
+        "hl0_hits": 50,
+        "hl0_em_in_symbol": false,
+        "hl0_em_in_desc": false,
+        "hl1_status": 200,
+        "hl1_hits": 50,
+        "hl1_em_in_symbol": true,
+        "hl1_em_in_desc": true
+      },
+      "BTCUSDT": {
+        "hl0_status": 200,
+        "hl0_hits": 50,
+        "hl0_em_in_symbol": false,
+        "hl0_em_in_desc": false,
+        "hl1_status": 200,
+        "hl1_hits": 50,
+        "hl1_em_in_symbol": true,
+        "hl1_em_in_desc": true
+      },
+      "EURUSD": {
+        "hl0_status": 200,
+        "hl0_hits": 50,
+        "hl0_em_in_symbol": false,
+        "hl0_em_in_desc": false,
+        "hl1_status": 200,
+        "hl1_hits": 50,
+        "hl1_em_in_symbol": true,
+        "hl1_em_in_desc": false
+      }
+    },
+    "candidate_to_historical_roundtrips": [
+      {
+        "query": "SPY",
+        "expected_canonical": "AMEX:SPY",
+        "selection": {
+          "status": "ok",
+          "expected_symbol": "SPY",
+          "expected_exchange_id": "AMEX",
+          "matched_rank": 0,
+          "rank0_canonical_id": "AMEX:SPY",
+          "rank0_was_different_exchange": false,
+          "malformed_candidates": [],
+          "selected": {
+            "raw_symbol": "SPY",
+            "display_exchange": "AMEX",
+            "source_id": "AMEX",
+            "prefix": null,
+            "provider_id": "ice",
+            "type": "fund",
+            "typespecs": [
+              "etf"
+            ],
+            "currency_code": "USD",
+            "description": "SPDR S&P 500 ETF TRUST",
+            "prefix_differs_from_source_id": false,
+            "display_exchange_differs_from_canonical": false,
+            "request_symbol": "SPY",
+            "request_exchange": "AMEX",
+            "canonical_id": "AMEX:SPY"
+          },
+          "selected_raw_sanitized": {
+            "symbol": "SPY",
+            "exchange": "AMEX",
+            "source_id": "AMEX",
+            "prefix": null,
+            "provider_id": "ice",
+            "currency_code": "USD",
+            "type": "fund",
+            "typespecs": [
+              "etf"
+            ],
+            "description": "SPDR S&P 500 ETF TRUST"
+          }
+        },
+        "derived_request": {
+          "symbol": "SPY",
+          "exchange": "AMEX",
+          "derived_canonical_id": "AMEX:SPY"
+        },
+        "historical_verification": {
+          "status": "ok",
+          "expected_canonical_id": "AMEX:SPY",
+          "returned_symbol_info_id": "AMEX:SPY",
+          "feed_display_exchange": "Cboe One",
+          "feed_display_differs_from_canonical_exchange": true,
+          "delay_sec": 0,
+          "currency_code": "USD",
+          "timezone": "America/New_York",
+          "session": "0930-1600",
+          "bars_count": 5
+        }
+      },
+      {
+        "query": "AAPL",
+        "expected_canonical": "NASDAQ:AAPL",
+        "selection": {
+          "status": "ok",
+          "expected_symbol": "AAPL",
+          "expected_exchange_id": "NASDAQ",
+          "matched_rank": 0,
+          "rank0_canonical_id": "NASDAQ:AAPL",
+          "rank0_was_different_exchange": false,
+          "malformed_candidates": [],
+          "selected": {
+            "raw_symbol": "AAPL",
+            "display_exchange": "NASDAQ",
+            "source_id": "NASDAQ",
+            "prefix": null,
+            "provider_id": "ice",
+            "type": "stock",
+            "typespecs": [
+              "common"
+            ],
+            "currency_code": "USD",
+            "description": "Apple Inc.",
+            "prefix_differs_from_source_id": false,
+            "display_exchange_differs_from_canonical": false,
+            "request_symbol": "AAPL",
+            "request_exchange": "NASDAQ",
+            "canonical_id": "NASDAQ:AAPL"
+          },
+          "selected_raw_sanitized": {
+            "symbol": "AAPL",
+            "exchange": "NASDAQ",
+            "source_id": "NASDAQ",
+            "prefix": null,
+            "provider_id": "ice",
+            "currency_code": "USD",
+            "type": "stock",
+            "typespecs": [
+              "common"
+            ],
+            "description": "Apple Inc."
+          }
+        },
+        "derived_request": {
+          "symbol": "AAPL",
+          "exchange": "NASDAQ",
+          "derived_canonical_id": "NASDAQ:AAPL"
+        },
+        "historical_verification": {
+          "status": "ok",
+          "expected_canonical_id": "NASDAQ:AAPL",
+          "returned_symbol_info_id": "NASDAQ:AAPL",
+          "feed_display_exchange": "Cboe One",
+          "feed_display_differs_from_canonical_exchange": true,
+          "delay_sec": 0,
+          "currency_code": "USD",
+          "timezone": "America/New_York",
+          "session": "0930-1600",
+          "bars_count": 5
+        }
+      },
+      {
+        "query": "BTCUSD",
+        "expected_canonical": "COINBASE:BTCUSD",
+        "selection": {
+          "status": "ok",
+          "expected_symbol": "BTCUSD",
+          "expected_exchange_id": "COINBASE",
+          "matched_rank": 2,
+          "rank0_canonical_id": "BITSTAMP:BTCUSD",
+          "rank0_was_different_exchange": true,
+          "malformed_candidates": [],
+          "selected": {
+            "raw_symbol": "BTCUSD",
+            "display_exchange": "Coinbase",
+            "source_id": "COINBASE",
+            "prefix": "COINBASE",
+            "provider_id": "coinbase",
+            "type": "spot",
+            "typespecs": [
+              "crypto"
+            ],
+            "currency_code": "USD",
+            "description": "Bitcoin / US Dollar",
+            "prefix_differs_from_source_id": false,
+            "display_exchange_differs_from_canonical": false,
+            "request_symbol": "BTCUSD",
+            "request_exchange": "COINBASE",
+            "canonical_id": "COINBASE:BTCUSD"
+          },
+          "selected_raw_sanitized": {
+            "symbol": "BTCUSD",
+            "exchange": "Coinbase",
+            "source_id": "COINBASE",
+            "prefix": "COINBASE",
+            "provider_id": "coinbase",
+            "currency_code": "USD",
+            "type": "spot",
+            "typespecs": [
+              "crypto"
+            ],
+            "description": "Bitcoin / US Dollar"
+          }
+        },
+        "derived_request": {
+          "symbol": "BTCUSD",
+          "exchange": "COINBASE",
+          "derived_canonical_id": "COINBASE:BTCUSD"
+        },
+        "historical_verification": {
+          "status": "ok",
+          "expected_canonical_id": "COINBASE:BTCUSD",
+          "returned_symbol_info_id": "COINBASE:BTCUSD",
+          "feed_display_exchange": "Coinbase",
+          "feed_display_differs_from_canonical_exchange": false,
+          "delay_sec": 0,
+          "currency_code": "USD",
+          "timezone": "Etc/UTC",
+          "session": "24x7",
+          "bars_count": 5
+        }
+      },
+      {
+        "query": "BTCUSDT",
+        "expected_canonical": "BINANCE:BTCUSDT",
+        "selection": {
+          "status": "ok",
+          "expected_symbol": "BTCUSDT",
+          "expected_exchange_id": "BINANCE",
+          "matched_rank": 0,
+          "rank0_canonical_id": "BINANCE:BTCUSDT",
+          "rank0_was_different_exchange": false,
+          "malformed_candidates": [],
+          "selected": {
+            "raw_symbol": "BTCUSDT",
+            "display_exchange": "Binance",
+            "source_id": "BINANCE",
+            "prefix": "BINANCE",
+            "provider_id": "binance",
+            "type": "spot",
+            "typespecs": [
+              "crypto"
+            ],
+            "currency_code": "USDT",
+            "description": "Bitcoin / TetherUS",
+            "prefix_differs_from_source_id": false,
+            "display_exchange_differs_from_canonical": false,
+            "request_symbol": "BTCUSDT",
+            "request_exchange": "BINANCE",
+            "canonical_id": "BINANCE:BTCUSDT"
+          },
+          "selected_raw_sanitized": {
+            "symbol": "BTCUSDT",
+            "exchange": "Binance",
+            "source_id": "BINANCE",
+            "prefix": "BINANCE",
+            "provider_id": "binance",
+            "currency_code": "USDT",
+            "type": "spot",
+            "typespecs": [
+              "crypto"
+            ],
+            "description": "Bitcoin / TetherUS"
+          }
+        },
+        "derived_request": {
+          "symbol": "BTCUSDT",
+          "exchange": "BINANCE",
+          "derived_canonical_id": "BINANCE:BTCUSDT"
+        },
+        "historical_verification": {
+          "status": "ok",
+          "expected_canonical_id": "BINANCE:BTCUSDT",
+          "returned_symbol_info_id": "BINANCE:BTCUSDT",
+          "feed_display_exchange": "Binance",
+          "feed_display_differs_from_canonical_exchange": false,
+          "delay_sec": 0,
+          "currency_code": "USDT",
+          "timezone": "Etc/UTC",
+          "session": "24x7",
+          "bars_count": 5
+        }
+      },
+      {
+        "query": "EURUSD",
+        "expected_canonical": "FX_IDC:EURUSD",
+        "selection": {
+          "status": "ok",
+          "expected_symbol": "EURUSD",
+          "expected_exchange_id": "FX_IDC",
+          "matched_rank": 0,
+          "rank0_canonical_id": "FX_IDC:EURUSD",
+          "rank0_was_different_exchange": false,
+          "malformed_candidates": [],
+          "selected": {
+            "raw_symbol": "EURUSD",
+            "display_exchange": "ICE",
+            "source_id": "FX_IDC",
+            "prefix": "FX_IDC",
+            "provider_id": "ice",
+            "type": "forex",
+            "typespecs": null,
+            "currency_code": "USD",
+            "description": "EURO / U.S. DOLLAR",
+            "prefix_differs_from_source_id": false,
+            "display_exchange_differs_from_canonical": true,
+            "request_symbol": "EURUSD",
+            "request_exchange": "FX_IDC",
+            "canonical_id": "FX_IDC:EURUSD"
+          },
+          "selected_raw_sanitized": {
+            "symbol": "EURUSD",
+            "exchange": "ICE",
+            "source_id": "FX_IDC",
+            "prefix": "FX_IDC",
+            "provider_id": "ice",
+            "currency_code": "USD",
+            "type": "forex",
+            "typespecs": null,
+            "description": "EURO / U.S. DOLLAR"
+          }
+        },
+        "derived_request": {
+          "symbol": "EURUSD",
+          "exchange": "FX_IDC",
+          "derived_canonical_id": "FX_IDC:EURUSD"
+        },
+        "historical_verification": {
+          "status": "ok",
+          "expected_canonical_id": "FX_IDC:EURUSD",
+          "returned_symbol_info_id": "FX_IDC:EURUSD",
+          "feed_display_exchange": "ICE",
+          "feed_display_differs_from_canonical_exchange": true,
+          "delay_sec": 0,
+          "currency_code": "USD",
+          "timezone": "Etc/UTC",
+          "session": "2200-2200",
+          "bars_count": 5
+        }
+      }
+    ],
+    "fxcm_prefix_vs_source_id_probe": {
+      "found_candidate": true,
+      "candidate_identity": {
+        "raw_symbol": "EURUSD",
+        "display_exchange": "FXCM",
+        "source_id": "FXCM",
+        "prefix": "FX",
+        "provider_id": "fxcm",
+        "type": "forex",
+        "typespecs": null,
+        "currency_code": "USD",
+        "description": "Euro vs. US Dollar",
+        "prefix_differs_from_source_id": true,
+        "display_exchange_differs_from_canonical": true,
+        "request_symbol": "EURUSD",
+        "request_exchange": "FX",
+        "canonical_id": "FX:EURUSD"
+      },
+      "get_historical_attempts": {
+        "prefix_FX": {
+          "status": "ok",
+          "bars": 3,
+          "returned_symbol_info_id": "FX:EURUSD",
+          "returned_symbol_info_exchange": "FXCM"
+        },
+        "source_id_FXCM": {
+          "status": "error",
+          "error_type": "SymbolNotFoundError",
+          "error_msg": "Symbol resolution failed"
+        }
+      }
+    }
+  },
+  "live_integration_smoke_final_pass": {
+    "provenance_stage": "newly_obtained_final_pass",
+    "executed_at_utc": "2026-12-21T06:56:39.359253+00:00",
+    "strict_phase0_verdict": {
+      "verdict_scope": "offline_and_live_smoke_only",
+      "passed": true,
+      "verdict": "PASS",
+      "reasons": [],
+      "note": "Does NOT evaluate full empirical probe matrix unless --evaluate-readiness --evidence <path> is passed."
+    },
+    "label": "live_tv_integration",
+    "status": "passed",
+    "exit_code": 0,
+    "elapsed_sec": 35.253,
+    "summary": {
+      "per_file_discovered": {
+        "test_live_tv_integration.py": 5
+      },
+      "missing_files": [],
+      "zero_test_files": [],
+      "discovered": 5,
+      "executed": 5,
+      "passed": 5,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0,
+      "elapsed_sec": 34.935,
+      "failures": [],
+      "failures_detail": [],
+      "errors_list": [],
+      "errors_detail": [],
+      "skipped_list": []
+    },
+    "stderr_tail": "test_symbol_search_v3_hl0_clean_vs_hl1_markup (tests.test_live_tv_integration.TestLiveSymbolSearchV3.test_symbol_search_v3_hl0_clean_vs_hl1_markup) ... ok\ntest_probe_3_fundamentals_all_7_ids_aapl_and_jpm (tests.test_live_tv_integration.TestLiveTradingViewBindings.test_probe_3_fundamentals_all_7_ids_aapl_and_jpm) ... ok\ntest_probe_4_economic_calendar_us_non_empty_1y (tests.test_live_tv_integration.TestLiveTradingViewBindings.test_probe_4_economic_calendar_us_non_empty_1y) ... ok\ntest_probe_5a_historical_tiers_adjustments_sessions_and_polling (tests.test_live_tv_integration.TestLiveTradingViewBindings.test_probe_5a_historical_tiers_adjustments_sessions_and_polling) ... ok\ntest_probe_5b_subscribe_quotes_and_bars_with_companion_iterators (tests.test_live_tv_integration.TestLiveTradingViewBindings.test_probe_5b_subscribe_quotes_and_bars_with_companion_iterators) ... ok\n\n----------------------------------------------------------------------\nRan 5 tests in 34.935s\n\nOK\n"
+  },
+  "offline_contracts_final_pass": {
+    "provenance_stage": "newly_obtained_final_pass",
+    "verification_method": "offline_runtime_and_deterministic_mock_failure_injection",
+    "strict_phase0_verdict": {
+      "verdict_scope": "offline_and_live_smoke_only",
+      "passed": true,
+      "verdict": "PASS",
+      "reasons": [],
+      "note": "Does NOT evaluate full empirical probe matrix unless --evaluate-readiness --evidence <path> is passed."
+    },
+    "summary": {
+      "per_file_discovered": {
+        "test_tv_contract.py": 31,
+        "test_legacy_regression_baselines.py": 6,
+        "test_runner_safety.py": 12,
+        "test_streaming_failure_paths.py": 11
+      },
+      "missing_files": [],
+      "zero_test_files": [],
+      "discovered": 60,
+      "executed": 60,
+      "passed": 60,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0,
+      "elapsed_sec": 10.63,
+      "failures": [],
+      "failures_detail": [],
+      "errors_list": [],
+      "errors_detail": [],
+      "skipped_list": []
+    }
+  },
+  "frozen_v3_regression": {
+    "provenance_stage": "newly_obtained_final_pass",
+    "source_mode": "frozen-v3",
+    "requested_source_ref": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
+    "resolved_commit_sha": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
+    "has_pending_modifications": false,
+    "isolated_workspaces": {
+      "workspace_A": {
+        "status": "executed",
+        "disposable_runs_db_created": true,
+        "cleaned_up": true,
+        "dataset_hash_mismatches": [],
+        "missing_datasets": [],
+        "existing_unit_and_api": {
+          "status": "failed",
+          "summary": {
+            "discovered": 136,
+            "executed": 136,
+            "passed": 135,
+            "failed": 1,
+            "errors": 0,
+            "skipped": 0,
+            "missing_files": [],
+            "zero_test_files": [],
+            "failures": [
+              "test_run_backtest_macrossover_spy_baseline (tests.test_web_engine_and_api.TestEngineFacade.test_run_backtest_macrossover_spy_baseline)"
+            ]
+          }
+        },
+        "e2e_4tier": {
+          "status": "passed",
+          "exit_code": 0
+        },
+        "standalone_harnesses": {
+          "tests/challenge_m1_harness.py": {
+            "status": "passed",
+            "exit_code": 0
+          },
+          "tests/challenge_m2_harness.py": {
+            "status": "failed",
+            "exit_code": 1
+          },
+          "tests/challenge_m3_harness.py": {
+            "status": "failed",
+            "exit_code": 1
+          },
+          "tests/challenge_m4_harness.py": {
+            "status": "passed",
+            "exit_code": 0
+          },
+          "tests/stress_test_challenger2.py": {
+            "status": "passed",
+            "exit_code": 0
+          }
+        }
+      },
+      "workspace_B": {
+        "status": "executed",
+        "disposable_runs_db_created": true,
+        "cleaned_up": true,
+        "dataset_hash_mismatches": [],
+        "missing_datasets": [],
+        "existing_unit_and_api": {
+          "status": "passed",
+          "summary": {
+            "discovered": 136,
+            "executed": 136,
+            "passed": 136,
+            "failed": 0,
+            "errors": 0,
+            "skipped": 0,
+            "missing_files": [],
+            "zero_test_files": [],
+            "failures": []
+          }
+        },
+        "e2e_4tier": {
+          "status": "passed",
+          "exit_code": 0
+        },
+        "standalone_harnesses": {
+          "tests/challenge_m1_harness.py": {
+            "status": "passed",
+            "exit_code": 0
+          },
+          "tests/challenge_m2_harness.py": {
+            "status": "failed",
+            "exit_code": 1
+          },
+          "tests/challenge_m3_harness.py": {
+            "status": "failed",
+            "exit_code": 1
+          },
+          "tests/challenge_m4_harness.py": {
+            "status": "passed",
+            "exit_code": 0
+          },
+          "tests/stress_test_challenger2.py": {
+            "status": "passed",
+            "exit_code": 0
+          }
+        }
+      }
+    }
+  },
+  "candidate_regression": {
+    "provenance_stage": "newly_obtained_final_pass",
+    "source_mode": "candidate",
+    "requested_source_ref": "HEAD",
+    "resolved_commit_sha": "edf7f6f0ad1e0802d278bfa073eca8444f3120d1",
+    "has_pending_modifications": true,
+    "isolated_workspaces": {
+      "workspace_A": {
+        "status": "executed",
+        "disposable_runs_db_created": true,
+        "cleaned_up": true,
+        "dataset_hash_mismatches": [],
+        "missing_datasets": [],
+        "existing_unit_and_api": {
+          "status": "failed",
+          "summary": {
+            "discovered": 136,
+            "executed": 136,
+            "passed": 135,
+            "failed": 1,
+            "errors": 0,
+            "skipped": 0,
+            "missing_files": [],
+            "zero_test_files": [],
+            "failures": [
+              "test_run_backtest_macrossover_spy_baseline (tests.test_web_engine_and_api.TestEngineFacade.test_run_backtest_macrossover_spy_baseline)"
+            ]
+          }
+        },
+        "e2e_4tier": {
+          "status": "passed",
+          "exit_code": 0
+        },
+        "standalone_harnesses": {
+          "tests/challenge_m1_harness.py": {
+            "status": "passed",
+            "exit_code": 0
+          },
+          "tests/challenge_m2_harness.py": {
+            "status": "failed",
+            "exit_code": 1
+          },
+          "tests/challenge_m3_harness.py": {
+            "status": "failed",
+            "exit_code": 1
+          },
+          "tests/challenge_m4_harness.py": {
+            "status": "passed",
+            "exit_code": 0
+          },
+          "tests/stress_test_challenger2.py": {
+            "status": "passed",
+            "exit_code": 0
+          }
+        }
+      },
+      "workspace_B": {
+        "status": "executed",
+        "disposable_runs_db_created": true,
+        "cleaned_up": true,
+        "dataset_hash_mismatches": [],
+        "missing_datasets": [],
+        "existing_unit_and_api": {
+          "status": "passed",
+          "summary": {
+            "discovered": 136,
+            "executed": 136,
+            "passed": 136,
+            "failed": 0,
+            "errors": 0,
+            "skipped": 0,
+            "missing_files": [],
+            "zero_test_files": [],
+            "failures": []
+          }
+        },
+        "e2e_4tier": {
+          "status": "passed",
+          "exit_code": 0
+        },
+        "standalone_harnesses": {
+          "tests/challenge_m1_harness.py": {
+            "status": "passed",
+            "exit_code": 0
+          },
+          "tests/challenge_m2_harness.py": {
+            "status": "failed",
+            "exit_code": 1
+          },
+          "tests/challenge_m3_harness.py": {
+            "status": "failed",
+            "exit_code": 1
+          },
+          "tests/challenge_m4_harness.py": {
+            "status": "passed",
+            "exit_code": 0
+          },
+          "tests/stress_test_challenger2.py": {
+            "status": "passed",
+            "exit_code": 0
+          }
+        }
+      }
+    }
+  },
+  "verified_upstream_limitations": [
+    "Observed anonymous get_fundamental depth returned 8 quarters (2024-12-31..2026-09-30) on both n_bars=2000 and 5000 (not proved universal authenticated cap).",
+    "return_on_equity, total_debt, and total_equity fail with TradingViewError (not found in registry) on TTM; use FQ.",
+    "Statement currency is absent from Python FundamentalSeries model.",
+    "SEC EDGAR corroboration confirmed AAPL calendar quarter-end timestamps vs 52/53-week fiscal Saturday ends (-2..-4d) and JPM gross bank revenue vs net revenue.",
+    "get_economic_calendar silently truncates single 1Y/5Y calls at ~681-702 events (~3.5 months); solved via adaptive overlapping monthly UTC chunking.",
+    "COINBASE:BTCUSD 1D has 34 identical missing launch-era dates (2014-12-05..2015-01-18) on both ProData and Data; unrecoverable via narrow fetches; 0 missing since 2015-01-19.",
+    "FX_IDC:EURUSD 1D bars stamp 22:00 UTC Sun-Thu session open (+2h aligns to Mon-Fri FX session date).",
+    "QuoteStreamHandler dispatches 50% duplicate tuples, emits <=0 prices, non-monotonic timestamps, and substitutes Utc::now() when lp_time is absent.",
+    "tradingview/_trampoline.py:L20 raises TypeError on Python 3.14 when callback raises (sys.UnraisableHookArgs is None).",
+    "subscribe_bars omits session_type/adjustment and maps Interval.ThreeHours -> TwoHours (blacklisted).",
+    "All 6 PyO3 enums are empirically unhashable (TypeError).",
+    "FXCM symbol_search candidate uses prefix='FX' vs source_id='FXCM'; historical endpoint honors prefix='FX' and rejects source_id='FXCM'.",
+    "COINBASE:BTCUSD and BINANCE:BTCUSDT return both spot and futures candidates under the same source_id; type disambiguation required."
+  ],
+  "market_session_conditions": [
+    "Live runs occurred Sunday night UTC (US equities closed); active RTH US-equity WebSocket quotes, partial-bar transitions, and active extended-hours polling remain to be observed in Phases 5-7."
+  ],
+  "unresolved_assumptions": [
+    "Linux manylinux_2_28, macos-x86_64, and Windows (NASM) wheel builds are NOT TESTED locally.",
+    "Authenticated ProData/Data fundamental depth beyond 8 quarters is NOT TESTED (no credentials used in Phase 0).",
+    "Single-uninterrupted >1,024-event drain, 5,000-event sustained load, 10 crash-recovery fault injections, and Baseline B snapshots belong to Phases 2, 4, 5, 6, and 7."
+  ],
+  "full_phase0_readiness": {
+    "verdict_scope": "full_phase0_readiness",
+    "passed": true,
+    "verdict": "PASS",
+    "categories": {
+      "frozen_v3_regression": "passed",
+      "candidate_regression": "passed",
+      "phase0_offline_contracts": "passed",
+      "live_integration_smoke": "passed",
+      "empirical_probe_matrix": "passed"
+    },
+    "checks_total": 19,
+    "checks_passed": 19,
+    "checks_failed": 0,
+    "blocking_failures": [],
+    "verified_upstream_limitations_count": 25,
+    "verified_upstream_limitations": [
+      "NASDAQ:AAPL:return_on_equity:TTM:2000 -> TradingViewError (not found in registry)",
+      "NASDAQ:AAPL:return_on_equity:TTM:5000 -> TradingViewError (not found in registry)",
+      "NASDAQ:AAPL:total_debt:TTM:2000 -> TradingViewError (not found in registry)",
+      "NASDAQ:AAPL:total_debt:TTM:5000 -> TradingViewError (not found in registry)",
+      "NASDAQ:AAPL:total_equity:TTM:2000 -> TradingViewError (not found in registry)",
+      "NASDAQ:AAPL:total_equity:TTM:5000 -> TradingViewError (not found in registry)",
+      "NYSE:JPM:return_on_equity:TTM:2000 -> TradingViewError (not found in registry)",
+      "NYSE:JPM:return_on_equity:TTM:5000 -> TradingViewError (not found in registry)",
+      "NYSE:JPM:total_debt:TTM:2000 -> TradingViewError (not found in registry)",
+      "NYSE:JPM:total_debt:TTM:5000 -> TradingViewError (not found in registry)",
+      "NYSE:JPM:total_equity:TTM:2000 -> TradingViewError (not found in registry)",
+      "NYSE:JPM:total_equity:TTM:5000 -> TradingViewError (not found in registry)",
+      "Observed anonymous get_fundamental depth returned 8 quarters (2024-12-31..2026-09-30) on both n_bars=2000 and 5000 (not proved universal authenticated cap).",
+      "return_on_equity, total_debt, and total_equity fail with TradingViewError (not found in registry) on TTM; use FQ.",
+      "Statement currency is absent from Python FundamentalSeries model.",
+      "SEC EDGAR corroboration confirmed AAPL calendar quarter-end timestamps vs 52/53-week fiscal Saturday ends (-2..-4d) and JPM gross bank revenue vs net revenue.",
+      "get_economic_calendar silently truncates single 1Y/5Y calls at ~681-702 events (~3.5 months); solved via adaptive overlapping monthly UTC chunking.",
+      "COINBASE:BTCUSD 1D has 34 identical missing launch-era dates (2014-12-05..2015-01-18) on both ProData and Data; unrecoverable via narrow fetches; 0 missing since 2015-01-19.",
+      "FX_IDC:EURUSD 1D bars stamp 22:00 UTC Sun-Thu session open (+2h aligns to Mon-Fri FX session date).",
+      "QuoteStreamHandler dispatches 50% duplicate tuples, emits <=0 prices, non-monotonic timestamps, and substitutes Utc::now() when lp_time is absent.",
+      "tradingview/_trampoline.py:L20 raises TypeError on Python 3.14 when callback raises (sys.UnraisableHookArgs is None).",
+      "subscribe_bars omits session_type/adjustment and maps Interval.ThreeHours -> TwoHours (blacklisted).",
+      "All 6 PyO3 enums are empirically unhashable (TypeError).",
+      "FXCM symbol_search candidate uses prefix='FX' vs source_id='FXCM'; historical endpoint honors prefix='FX' and rejects source_id='FXCM'.",
+      "COINBASE:BTCUSD and BINANCE:BTCUSDT return both spot and futures candidates under the same source_id; type disambiguation required."
+    ],
+    "market_session_conditions": [
+      "Live runs occurred Sunday night UTC (US equities closed); active RTH US-equity WebSocket quotes, partial-bar transitions, and active extended-hours polling remain to be observed in Phases 5-7."
+    ],
+    "unresolved_assumptions": [
+      "Linux manylinux_2_28, macos-x86_64, and Windows (NASM) wheel builds are NOT TESTED locally.",
+      "Authenticated ProData/Data fundamental depth beyond 8 quarters is NOT TESTED (no credentials used in Phase 0).",
+      "Single-uninterrupted >1,024-event drain, 5,000-event sustained load, 10 crash-recovery fault injections, and Baseline B snapshots belong to Phases 2, 4, 5, 6, and 7."
+    ],
+    "checks": [
+      {
+        "requirement_id": "preflight_tradingview_binding",
+        "category": "phase0_offline_contracts",
+        "status": "passed",
+        "passed": true,
+        "detail": "status='installed_ok' version='0.4.7' err=None",
+        "provenance_stage": null
+      },
+      {
+        "requirement_id": "preflight_no_polars",
+        "category": "phase0_offline_contracts",
+        "status": "passed",
+        "passed": true,
+        "detail": "polars_installed=False",
+        "provenance_stage": null
+      },
+      {
+        "requirement_id": "preflight_upstream_pin",
+        "category": "phase0_offline_contracts",
+        "status": "passed",
+        "passed": true,
+        "detail": "exists=True head=5794fe4a6f0cfc94383d588f59a389b2ab193389 pin=5794fe4a6f0cfc94383d588f59a389b2ab193389",
+        "provenance_stage": null
+      },
+      {
+        "requirement_id": "offline_contract_suite",
+        "category": "phase0_offline_contracts",
+        "status": "passed",
+        "passed": true,
+        "detail": "status='passed' disc=60 pass=60 fail=0 err=0 skip=0 missing=[] zero_test_files=[]",
+        "provenance_stage": "newly_obtained_final_pass"
+      },
+      {
+        "requirement_id": "live_integration_smoke",
+        "category": "live_integration_smoke",
+        "status": "passed",
+        "passed": true,
+        "detail": "Not required in this offline readiness evaluation invocation (suite status='skipped'); evaluated separately via evidence manifest.",
+        "provenance_stage": null
+      },
+      {
+        "requirement_id": "evidence_schema_and_pin_match",
+        "category": "empirical_probe_matrix",
+        "status": "passed",
+        "passed": true,
+        "detail": "schema=3 tv_version='0.4.7' commit='5794fe4a6f0cfc94383d588f59a389b2ab193389'",
+        "provenance_stage": null
+      },
+      {
+        "requirement_id": "protected_files_unchanged",
+        "category": "empirical_probe_matrix",
+        "status": "passed",
+        "passed": true,
+        "detail": "all_identical=True count=11",
+        "provenance_stage": "newly_obtained_final_pass"
+      },
+      {
+        "requirement_id": "probe_1_local_and_remote_build",
+        "category": "empirical_probe_matrix",
+        "status": "passed",
+        "passed": true,
+        "detail": "local_sha=c37a21875c9a remote_sha=a6737c5d6ab5 commit=5794fe4a6f0cfc94383d588f59a389b2ab193389",
+        "provenance_stage": "reused_validated_from_edf7f6f"
+      },
+      {
+        "requirement_id": "probe_3_fundamentals_56",
+        "category": "empirical_probe_matrix",
+        "status": "completed_with_verified_upstream_limitation",
+        "passed": true,
+        "detail": "44/56 ok + 12/12 verified unsupported TTM registry combinations (zero unexpected errors)",
+        "provenance_stage": "reused_validated_from_edf7f6f"
+      },
+      {
+        "requirement_id": "probe_3_sec_corroboration",
+        "category": "empirical_probe_matrix",
+        "status": "passed",
+        "passed": true,
+        "detail": "status='passed' corroborated_points=34",
+        "provenance_stage": "newly_obtained_final_pass"
+      },
+      {
+        "requirement_id": "probe_4_calendar_2025_reconstruction",
+        "category": "empirical_probe_matrix",
+        "status": "passed",
+        "passed": true,
+        "detail": "status='passed' unique_2025=2277 all_12=True stability=True",
+        "provenance_stage": "newly_obtained_final_pass"
+      },
+      {
+        "requirement_id": "probe_5a_depth_matrix_28",
+        "category": "empirical_probe_matrix",
+        "status": "passed",
+        "passed": true,
+        "detail": "rows=28 ok=28",
+        "provenance_stage": "reused_validated_from_edf7f6f"
+      },
+      {
+        "requirement_id": "probe_5a_coverage_and_btcusd_gap",
+        "category": "empirical_probe_matrix",
+        "status": "passed",
+        "passed": true,
+        "detail": "status='passed' pro_missing=34 dat_missing=34",
+        "provenance_stage": "newly_obtained_final_pass"
+      },
+      {
+        "requirement_id": "probe_5a_candidate_roundtrips_5",
+        "category": "empirical_probe_matrix",
+        "status": "passed",
+        "passed": true,
+        "detail": "status='passed' ok=5/5",
+        "provenance_stage": "newly_obtained_final_pass"
+      },
+      {
+        "requirement_id": "probe_5b_live_streaming",
+        "category": "empirical_probe_matrix",
+        "status": "passed",
+        "passed": true,
+        "detail": "status='passed' q=48 b=111 cb_exc_fired=True cb_after_exc=17 leaked=0",
+        "provenance_stage": "newly_obtained_final_pass"
+      },
+      {
+        "requirement_id": "evidence_live_smoke_suite",
+        "category": "live_integration_smoke",
+        "status": "passed",
+        "passed": true,
+        "detail": "status='passed' disc=5 pass=5 skip=0",
+        "provenance_stage": "newly_obtained_final_pass"
+      },
+      {
+        "requirement_id": "baseline_a_dual_venv",
+        "category": "empirical_probe_matrix",
+        "status": "passed",
+        "passed": true,
+        "detail": "orig=True(313) mig=True(313)",
+        "provenance_stage": "newly_obtained_final_pass"
+      },
+      {
+        "requirement_id": "frozen_v3_regression_ws_b",
+        "category": "frozen_v3_regression",
+        "status": "passed",
+        "passed": true,
+        "detail": "commit=5bd22a699ab1e949c88b849160f8eb82bbf6f612 ws_b=136/136 (pre-existing WS-A/m2/m3 disclosed separately)",
+        "provenance_stage": "newly_obtained_final_pass"
+      },
+      {
+        "requirement_id": "candidate_regression_ws_b",
+        "category": "candidate_regression",
+        "status": "passed",
+        "passed": true,
+        "detail": "mode='candidate' commit=edf7f6f0ad1e0802d278bfa073eca8444f3120d1 pending=True ws_b=136/136",
+        "provenance_stage": "newly_obtained_final_pass"
+      }
+    ]
   }
 }

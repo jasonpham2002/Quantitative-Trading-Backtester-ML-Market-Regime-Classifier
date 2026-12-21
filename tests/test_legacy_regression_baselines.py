@@ -5,10 +5,13 @@ NEVER regenerates or overwrites `tests/fixtures/legacy_baselines.json`.
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 import numpy as np
@@ -62,6 +65,72 @@ class TestLegacyBaselineAEnforcement(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 2)
         self.assertIn("Refusing to overwrite", proc.stderr)
+
+    def test_source_provenance_matches_frozen_v3_on_current_repo(self) -> None:
+        prov = cap.inspect_source_provenance(REPO_ROOT)
+        self.assertTrue(prov["frozen_v3_commit_present"])
+        self.assertTrue(prov["production_source_identical_to_v3"], f"Unexpected diffs: {prov}")
+        self.assertEqual(prov["source_snapshot_kind"], "frozen_v3_equivalent")
+        self.assertEqual(prov["frozen_v3_reference_commit"], cap.EXPECTED_FROZEN_V3_COMMIT)
+        self.assertEqual(len(prov["source_file_sha256"]), len(cap.BASELINE_PRODUCTION_FILES))
+
+    def test_capture_refuses_modified_production_source_without_explicit_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_repo = Path(td)
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(fake_repo), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(fake_repo), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=str(fake_repo), check=True, capture_output=True)
+            for rel in cap.BASELINE_PRODUCTION_FILES:
+                dst = fake_repo / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(REPO_ROOT / rel, dst)
+            # Mutate one production file and commit so it is NOT identical to frozen v3.
+            pipe_fp = fake_repo / "Trading Strategies Backtesting System" / "pipeline.py"
+            pipe_fp.write_text(pipe_fp.read_text() + "\n# synthetic modification\n")
+            subprocess.run(["git", "add", "."], cwd=str(fake_repo), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "modified"], cwd=str(fake_repo), check=True, capture_output=True)
+
+            out_fp = fake_repo / "out.json"
+            prov = cap.inspect_source_provenance(fake_repo)
+            self.assertFalse(prov["matches_frozen_v3_production_source"])
+            self.assertEqual(prov["source_snapshot_kind"], "modified_candidate")
+
+            proc_refuse = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "capture_legacy_baseline.py"), "--repo-root", str(fake_repo), "--out", str(out_fp), "--write"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc_refuse.returncode, 2)
+            self.assertIn("does not match frozen v3", proc_refuse.stderr)
+            self.assertFalse(out_fp.exists())
+
+            # With --allow-modified-source, copy required SPY datasets and verify it never stamps 5bd22a69.
+            for rel in ("Trading Strategies Backtesting System/SPY_5_years", "data/SPY.csv"):
+                dst = fake_repo / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(REPO_ROOT / rel, dst)
+            proc_allow = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "capture_legacy_baseline.py"),
+                    "--repo-root", str(fake_repo),
+                    "--out", str(out_fp),
+                    "--write",
+                    "--allow-modified-source",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(proc_allow.returncode, 0, proc_allow.stderr)
+            snap = json.loads(out_fp.read_text())
+            self.assertNotEqual(snap["captured_from_commit"], cap.EXPECTED_FROZEN_V3_COMMIT)
+            self.assertEqual(snap["captured_from_commit"], prov["actual_git_head"])
+            self.assertFalse(snap["source_provenance"]["production_source_identical_to_v3"])
+            self.assertEqual(snap["source_provenance"]["source_snapshot_kind"], "modified_candidate")
 
 
 if __name__ == "__main__":

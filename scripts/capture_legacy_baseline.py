@@ -24,6 +24,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 from typing import Any
@@ -37,6 +38,16 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 BACKTEST_DIR = REPO_ROOT / "Trading Strategies Backtesting System"
 ML_DIR = REPO_ROOT / "Market_Regime_Prediction"
 DEFAULT_OUTPUT_PATH = REPO_ROOT / "tests" / "fixtures" / "legacy_baselines.json"
+EXPECTED_FROZEN_V3_COMMIT = "5bd22a699ab1e949c88b849160f8eb82bbf6f612"
+BASELINE_PRODUCTION_FILES: tuple[str, ...] = (
+    "Trading Strategies Backtesting System/pipeline.py",
+    "Trading Strategies Backtesting System/backtester.py",
+    "Trading Strategies Backtesting System/strategy.py",
+    "Trading Strategies Backtesting System/engine.py",
+    "Market_Regime_Prediction/preprocessing_pipeline.py",
+    "Market_Regime_Prediction/LogisticRegression.py",
+    "Market_Regime_Prediction/ensemble_models.py",
+)
 
 for _p in (str(REPO_ROOT), str(BACKTEST_DIR), str(ML_DIR)):
     if _p not in sys.path:
@@ -61,6 +72,65 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: fh.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def inspect_source_provenance(
+    repo_root: Path = REPO_ROOT,
+    expected_v3_commit: str = EXPECTED_FROZEN_V3_COMMIT,
+) -> dict[str, Any]:
+    """Verifies actual Git revision and byte-level production-file identity against frozen v3."""
+    def _git(*args: str) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            ["git", "-C", str(repo_root), *args],
+            capture_output=True,
+            check=False,
+        )
+
+    head_proc = _git("rev-parse", "HEAD")
+    branch_proc = _git("rev-parse", "--abbrev-ref", "HEAD")
+    actual_head = head_proc.stdout.decode("utf-8", errors="replace").strip() if head_proc.returncode == 0 else None
+    actual_branch = branch_proc.stdout.decode("utf-8", errors="replace").strip() if branch_proc.returncode == 0 else None
+
+    status_proc = _git("status", "--porcelain", "--", *BASELINE_PRODUCTION_FILES)
+    dirty_status = (
+        [ln for ln in status_proc.stdout.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+        if status_proc.returncode == 0
+        else []
+    )
+
+    has_expected_ref = _git("cat-file", "-e", f"{expected_v3_commit}^{{commit}}").returncode == 0
+    file_hashes: dict[str, str] = {}
+    modified_vs_v3: list[str] = []
+    missing_files: list[str] = []
+    for rel in BASELINE_PRODUCTION_FILES:
+        fp = repo_root / rel
+        if not fp.is_file():
+            missing_files.append(rel)
+            modified_vs_v3.append(rel)
+            continue
+        disk_bytes = fp.read_bytes()
+        file_hashes[rel] = hashlib.sha256(disk_bytes).hexdigest()
+        if has_expected_ref:
+            show_proc = _git("show", f"{expected_v3_commit}:{rel}")
+            if show_proc.returncode != 0 or show_proc.stdout != disk_bytes:
+                modified_vs_v3.append(rel)
+        else:
+            modified_vs_v3.append(rel)
+
+    identical = bool(has_expected_ref and not missing_files and not modified_vs_v3 and not dirty_status)
+    return {
+        "actual_git_head": actual_head,
+        "actual_branch": actual_branch,
+        "frozen_v3_reference_commit": expected_v3_commit,
+        "frozen_v3_commit_present": has_expected_ref,
+        "dirty_production_status": dirty_status,
+        "missing_production_files": missing_files,
+        "modified_production_files": sorted(set(modified_vs_v3)),
+        "production_source_identical_to_v3": identical,
+        "matches_frozen_v3_production_source": identical,
+        "source_snapshot_kind": "frozen_v3_equivalent" if identical else "modified_candidate",
+        "source_file_sha256": file_hashes,
+    }
 
 
 def _load_flat_csv(path: Path) -> pd.DataFrame:
@@ -116,7 +186,7 @@ def _smooth_probs(probs: np.ndarray, smooth_window: int | None) -> np.ndarray:
     return p.copy()
 
 
-def _dataset_profile(path: Path, df: pd.DataFrame) -> dict[str, Any]:
+def _dataset_profile(path: Path, df: pd.DataFrame, repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     lines = path.read_text().splitlines()
     rep_indices = sorted({0, min(1, len(df) - 1), len(df) // 2, max(0, len(df) - 2), len(df) - 1})
     rep_rows = []
@@ -129,7 +199,7 @@ def _dataset_profile(path: Path, df: pd.DataFrame) -> dict[str, Any]:
             }
         )
     return {
-        "repo_relative_path": str(path.relative_to(REPO_ROOT)),
+        "repo_relative_path": str(path.relative_to(repo_root)),
         "bytes": path.stat().st_size,
         "sha256": _sha256(path),
         "raw_lines_including_header": len(lines),
@@ -256,7 +326,11 @@ def _collect_env_deps() -> dict[str, str]:
     return out
 
 
-def compute_baseline_snapshot(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
+def compute_baseline_snapshot(
+    repo_root: Path = REPO_ROOT,
+    source_provenance: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    source_prov = source_provenance or inspect_source_provenance(repo_root)
     legacy_path = repo_root / "Trading Strategies Backtesting System" / "SPY_5_years"
     cached_spy_path = repo_root / "data" / "SPY.csv"
     if not legacy_path.is_file():
@@ -485,10 +559,17 @@ def compute_baseline_snapshot(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     eng_ma_m = res_eng_ma.metrics
     eng_pure_m = res_eng_pure.metrics
 
+    captured_commit = (
+        source_prov["frozen_v3_reference_commit"]
+        if source_prov.get("matches_frozen_v3_production_source")
+        else (source_prov.get("actual_git_head") or "UNKNOWN_MODIFIED_SOURCE")
+    )
+
     return {
         "schema_version": 2,
         "baseline_id": "LEGACY:SPY_5Y",
-        "captured_from_commit": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
+        "captured_from_commit": captured_commit,
+        "source_provenance": source_prov,
         "provenance": {
             "capture_script": "scripts/capture_legacy_baseline.py",
             "verify_script": "scripts/verify_legacy_baseline.py",
@@ -520,8 +601,8 @@ def compute_baseline_snapshot(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
             },
         },
         "datasets": {
-            "LEGACY:SPY_5Y": _dataset_profile(legacy_path, df_legacy),
-            "data/SPY.csv": _dataset_profile(cached_spy_path, df_cached),
+            "LEGACY:SPY_5Y": _dataset_profile(legacy_path, df_legacy, repo_root),
+            "data/SPY.csv": _dataset_profile(cached_spy_path, df_cached, repo_root),
             "spy_overlap_comparison": {
                 "overlap_dates": int(len(overlap_idx)),
                 "overlap_first": overlap_idx.min().strftime("%Y-%m-%d"),
@@ -614,10 +695,17 @@ def compute_baseline_snapshot(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Explicit manual capture of Legacy Baseline A.")
+    parser.add_argument("--repo-root", type=Path, default=REPO_ROOT, help="Repository root containing source and datasets")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUTPUT_PATH, help="Destination JSON file")
     parser.add_argument("--write", action="store_true", help="Required flag to overwrite an existing baseline fixture")
+    parser.add_argument(
+        "--allow-modified-source",
+        action="store_true",
+        help="Explicitly allow capturing from modified production source (never labels output as frozen v3)",
+    )
     args = parser.parse_args()
 
+    repo_root = args.repo_root.resolve()
     if args.out.exists() and not args.write:
         print(
             f"ERROR: Refusing to overwrite existing baseline {args.out} without explicit --write flag.",
@@ -625,8 +713,19 @@ def main() -> int:
         )
         return 2
 
+    source_prov = inspect_source_provenance(repo_root)
+    if not source_prov["matches_frozen_v3_production_source"] and not args.allow_modified_source:
+        print(
+            "ERROR: Refusing to capture Baseline A from source that does not match frozen v3 "
+            f"({EXPECTED_FROZEN_V3_COMMIT}); modified={source_prov['modified_production_files']}, "
+            f"dirty={source_prov['dirty_production_status']}, v3_present={source_prov['frozen_v3_commit_present']}. "
+            "Pass --allow-modified-source to capture explicitly tagged modified_candidate evidence.",
+            file=sys.stderr,
+        )
+        return 2
+
     os.environ.setdefault("MPLBACKEND", "Agg")
-    snap = compute_baseline_snapshot(REPO_ROOT)
+    snap = compute_baseline_snapshot(repo_root, source_provenance=source_prov)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(snap, indent=2) + "\n")
     lr4 = snap["strategy_and_model_baselines_legacy_spy_5y"]["oos_240d_LogisticRegression_4F_MLHybrid"]
