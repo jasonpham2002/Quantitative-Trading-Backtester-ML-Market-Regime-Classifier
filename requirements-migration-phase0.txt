@@ -1,0 +1,27 @@
+# Reproducible Phase 0 Migration Environment Spec (CPython 3.14.7, macOS arm64)
+# Created in `.venv-tv-migration` with `include-system-site-packages = false` and NO `polars`.
+# NOTE: Original `requirements.txt` and `.venv` are intentionally untouched in Phase 0.
+#
+# BLOCKED BUILD DEPENDENCY (host lacks rustc, cargo, cmake):
+#   tradingview-rs @ git+https://github.com/vnquants/tradingview-rs.git@5794fe4a6f0cfc94383d588f59a389b2ab193389#subdirectory=crates/tradingview-py
+#   (Python binding version 0.4.7 unreleased; PyPI/crates.io latest is 0.4.5.)
+#   Local source build also requires: Rust stable (rustc/cargo), CMake, Clang/GCC, Perl (for wreq/BoringSSL).
+
+numpy==2.5.5
+pandas==3.0.3
+matplotlib==3.11.2
+yfinance==1.9.0
+torch==2.16.0
+scikit-learn==1.10.0
+xgboost==3.4.1
+lightgbm==4.7.0
+fastapi==0.168.3
+uvicorn==0.58.0
+pydantic==2.14.4
+pyarrow==26.0.1
+httpx==0.29.0
+python-dotenv==1.2.4
+websockets==17.4
+exchange-calendars==4.13.4
+playwright==1.66.1
+maturin==1.16.0

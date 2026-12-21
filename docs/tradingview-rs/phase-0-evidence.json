@@ -1,0 +1,678 @@
+{
+  "phase": "Phase 0",
+  "generated_at_local": "2026-12-20",
+  "repositories": {
+    "QuantBacktester": {
+      "path": "/Users/jasonpham/PycharmProjects/QuantBacktester",
+      "base_branch": "v3",
+      "base_commit": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
+      "migration_branch": "codex/tradingview-rs-migration",
+      "origin": "https://github.com/jasonpham2002/DATA-3401-Honors-Project.git",
+      "extra_worktree": "/Users/jasonpham/.gemini/antigravity/worktrees/DATA-3401-Honors-Project/project_status_review (acfe384)"
+    },
+    "tradingview-rs": {
+      "path": "/Users/jasonpham/tradingview-rs/tradingview-rs",
+      "branch": "main",
+      "commit": "5794fe4a6f0cfc94383d588f59a389b2ab193389",
+      "origin": "https://github.com/jasonpham2002/tradingview-rs.git",
+      "core_crate_version": "0.5.0",
+      "python_binding_version": "0.4.7",
+      "read_only": true
+    }
+  },
+  "protected_files_pre_phase0": {
+    "Trading Strategies Backtesting System/SPY_5_years": {
+      "bytes": 115777,
+      "sha256": "b064ed66db2296ff6d4d8f1751c28d531bf955f110a57da26ea8821352d04237"
+    },
+    "data/SPY.csv": {
+      "bytes": 122043,
+      "sha256": "2adb569c1a52751aa43799cd85ca427f2943af88ceb543102e9cf92e849ea248"
+    },
+    "data/AAPL.csv": {
+      "bytes": 118423,
+      "sha256": "10944d1fe692f4b1dac6891ec9ef0b18966ccc35ed56060d0bc9c0119cc0e07e"
+    },
+    "data/NVDA.csv": {
+      "bytes": 119382,
+      "sha256": "4038960e12e1f3a89727f7830a9129f9c3573c10235eedbd1bbc8efe0a12e890"
+    },
+    "data/AMZN.csv": {
+      "bytes": 114283,
+      "sha256": "dd0587e17eea41a3f8cc08400348cca1c1a65e7e9c0a1c9a26bc9803d776891e"
+    },
+    "data/GOOGL.csv": {
+      "bytes": 521624,
+      "sha256": "f9db90a66d1a976af33d17996a427e334adf07809f8de0927a0213b10a9fe516"
+    },
+    "data/TSLA.csv": {
+      "bytes": 112524,
+      "sha256": "1f92ea3c65381ba8846de4eefbcc49040c50381cf03e4804f501c134fdd0daeb"
+    },
+    "data/runs.db": {
+      "bytes": 18366464,
+      "sha256": "7f79f4cb495f7ceb30d5b4d1c8342e84e66ff320568014054524317d63f0f380"
+    },
+    "data/runs.db-wal": {
+      "bytes": 4206552,
+      "sha256": "dc11718bd8d5e49af25fc957257ddb23aab29677f52c8c37200d601ab42367b9"
+    },
+    "data/runs.db-shm": {
+      "bytes": 32768,
+      "sha256": "1d1022a6f83ad9f64258dd3102587009b9e2fce4753983dc6e12d55028e6e0f8"
+    },
+    ".venv/pyvenv.cfg": {
+      "bytes": 517,
+      "sha256": "408a219bbb15862f688619159bdb67d0a9ab3ed15791e3d99955d16dbd319168"
+    }
+  },
+  "sqlite_copy_inspection": {
+    "journal_mode": "wal",
+    "tables": {
+      "runs": 79,
+      "jobs": 50
+    },
+    "runs_by_ticker": {
+      "AAPL": 1,
+      "NVDA": 16,
+      "SPY": 62
+    },
+    "integrity_check": "ok"
+  },
+  "probe_6_isolated_baseline": {
+    "workspace_A_original_discovery": {
+      "label": "A_original_discovery",
+      "disposable_runs_db_created": true,
+      "unit_and_api": {
+        "exit_code": 1,
+        "elapsed_sec": 24.811,
+        "summary": {
+          "per_file_discovered": {
+            "test_adversarial_m2_challenger3.py": 14,
+            "test_adversarial_m2_challenger4.py": 9,
+            "test_adversarial_m3_challenger.py": 11,
+            "test_adversarial_m4_challenger.py": 14,
+            "test_ml_ensembles_and_pure_ml.py": 5,
+            "test_stress_m2_challenger2.py": 29,
+            "test_stress_m3_challenger2.py": 25,
+            "test_v2_features.py": 7,
+            "test_v3_features.py": 9,
+            "test_web_engine_and_api.py": 13
+          },
+          "discovered": 136,
+          "executed": 136,
+          "passed": 135,
+          "failed": 1,
+          "errors": 0,
+          "skipped": 0,
+          "failures_detail": [
+            [
+              "test_run_backtest_macrossover_spy_baseline (tests.test_web_engine_and_api.TestEngineFacade.test_run_backtest_macrossover_spy_baseline)",
+              "Traceback (most recent call last):\n  File \"/private/tmp/qb_phase0_baseline_A/tests/test_web_engine_and_api.py\", line 123, in test_run_backtest_macrossover_spy_baseline\n    self.assertAlmostEqual(payload[\"metrics\"][\"total_return\"], 0.1854, places=3)\n    ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: 0.14210389160156237 != 0.1854 within 3 places (0.043296108398437644 difference)\n"
+            ]
+          ],
+          "errors_detail": [],
+          "skipped_detail": [],
+          "elapsed_sec": 12.492
+        }
+      },
+      "e2e_4tier": {
+        "exit_code": 0,
+        "elapsed_sec": 10.249,
+        "summary_line": [
+          "SUMMARY: 89 Tests | 89 Passed | 0 Skipped | 0 Failed | 0 Errors"
+        ]
+      },
+      "harnesses": {
+        "tests/challenge_m1_harness.py": {
+          "exit_code": 0,
+          "elapsed_sec": 0.284,
+          "last_lines": [
+            "",
+            "======================================================================",
+            "PASSED: ALL EMPIRICAL CHALLENGE CHECKS PASSED WITH 0 FAILURES!",
+            "======================================================================"
+          ]
+        },
+        "tests/challenge_m2_harness.py": {
+          "exit_code": 1,
+          "elapsed_sec": 0.024,
+          "last_lines": [
+            "File \"/private/tmp/qb_phase0_baseline_A/tests/challenge_m2_harness.py\", line 383",
+            "    \"\"\"predict must correctly handle threshold=0.0 (all 1s), threshold=1.0 (all 0s), and smoothing options.\"\"\"",
+            "                                                        ^",
+            "SyntaxError: invalid decimal literal"
+          ]
+        },
+        "tests/challenge_m3_harness.py": {
+          "exit_code": 1,
+          "elapsed_sec": 11.026,
+          "last_lines": [
+            "----------------------------------------------------------------------",
+            "Ran 19 tests in 2.535s",
+            "",
+            "FAILED (failures=1)"
+          ]
+        },
+        "tests/challenge_m4_harness.py": {
+          "exit_code": 0,
+          "elapsed_sec": 15.778,
+          "last_lines": [
+            "----------------------------------------------------------------------",
+            "Ran 24 tests in 5.525s",
+            "",
+            "OK"
+          ]
+        },
+        "tests/stress_test_challenger2.py": {
+          "exit_code": 0,
+          "elapsed_sec": 0.343,
+          "last_lines": [
+            "----------------------------------------------------------------------",
+            "Ran 27 tests in 0.061s",
+            "",
+            "OK"
+          ]
+        }
+      }
+    },
+    "workspace_B_controlled_SPY_5_years": {
+      "label": "B_controlled_SPY_5_years",
+      "disposable_runs_db_created": true,
+      "unit_and_api": {
+        "exit_code": 0,
+        "elapsed_sec": 22.875,
+        "summary": {
+          "per_file_discovered": {
+            "test_adversarial_m2_challenger3.py": 14,
+            "test_adversarial_m2_challenger4.py": 9,
+            "test_adversarial_m3_challenger.py": 11,
+            "test_adversarial_m4_challenger.py": 14,
+            "test_ml_ensembles_and_pure_ml.py": 5,
+            "test_stress_m2_challenger2.py": 29,
+            "test_stress_m3_challenger2.py": 25,
+            "test_v2_features.py": 7,
+            "test_v3_features.py": 9,
+            "test_web_engine_and_api.py": 13
+          },
+          "discovered": 136,
+          "executed": 136,
+          "passed": 136,
+          "failed": 0,
+          "errors": 0,
+          "skipped": 0,
+          "failures_detail": [],
+          "errors_detail": [],
+          "skipped_detail": [],
+          "elapsed_sec": 12.913
+        }
+      },
+      "e2e_4tier": {
+        "exit_code": 0,
+        "elapsed_sec": 2.658,
+        "summary_line": [
+          "SUMMARY: 89 Tests | 89 Passed | 0 Skipped | 0 Failed | 0 Errors"
+        ]
+      },
+      "harnesses": {
+        "tests/challenge_m1_harness.py": {
+          "exit_code": 0,
+          "elapsed_sec": 0.229,
+          "last_lines": [
+            "",
+            "======================================================================",
+            "PASSED: ALL EMPIRICAL CHALLENGE CHECKS PASSED WITH 0 FAILURES!",
+            "======================================================================"
+          ]
+        },
+        "tests/challenge_m2_harness.py": {
+          "exit_code": 1,
+          "elapsed_sec": 0.024,
+          "last_lines": [
+            "File \"/private/tmp/qb_phase0_baseline_B/tests/challenge_m2_harness.py\", line 383",
+            "    \"\"\"predict must correctly handle threshold=0.0 (all 1s), threshold=1.0 (all 0s), and smoothing options.\"\"\"",
+            "                                                        ^",
+            "SyntaxError: invalid decimal literal"
+          ]
+        },
+        "tests/challenge_m3_harness.py": {
+          "exit_code": 1,
+          "elapsed_sec": 11.825,
+          "last_lines": [
+            "----------------------------------------------------------------------",
+            "Ran 19 tests in 2.497s",
+            "",
+            "FAILED (failures=1)"
+          ]
+        },
+        "tests/challenge_m4_harness.py": {
+          "exit_code": 0,
+          "elapsed_sec": 6.504,
+          "last_lines": [
+            "----------------------------------------------------------------------",
+            "Ran 24 tests in 5.197s",
+            "",
+            "OK"
+          ]
+        },
+        "tests/stress_test_challenger2.py": {
+          "exit_code": 0,
+          "elapsed_sec": 0.252,
+          "last_lines": [
+            "----------------------------------------------------------------------",
+            "Ran 27 tests in 0.049s",
+            "",
+            "OK"
+          ]
+        }
+      }
+    }
+  },
+  "probe_1_environment_and_build": {
+    "status": "BLOCKED",
+    "reason": "Host lacks rustc, cargo, maturin (globally), rustup, and cmake (required for tradingview-rs/wreq/BoringSSL source build).",
+    "maturin_build_attempt": {
+      "cmd": ".venv-tv-migration/bin/maturin build --release --manifest-path /tmp/tv_rs_build_src/crates/tradingview-py/Cargo.toml --out /tmp/tv_wheels",
+      "pyo3_forward_compat_env": false,
+      "exit_code": 1,
+      "error": "Cargo metadata failed. Do you have cargo in your PATH? No such file or directory (os error 2)"
+    },
+    "remote_pin_reachability": {
+      "jasonpham2002/tradingview-rs": "5794fe4a6f0cfc94383d588f59a389b2ab193389 (VERIFIED \u2014 LIVE via git ls-remote)",
+      "vnquants/tradingview-rs": "5794fe4a6f0cfc94383d588f59a389b2ab193389 (VERIFIED \u2014 LIVE via git ls-remote; tag v0.4.5 -> 205773565f8292341108559b32916659aeb4cb41)",
+      "pypi_latest_version": "0.4.5",
+      "crates_io_latest_version": "0.4.5"
+    },
+    "migration_venv": {
+      "path": ".venv-tv-migration",
+      "python": "3.14.7",
+      "include_system_site_packages": false,
+      "polars_installed": false,
+      "parquet_roundtrip": "OK (pyarrow 26.0.1, pandas 3.0.3)",
+      "exchange_calendars": "OK (4.13.4; XNYS early closes 2025: 2025-07-03, 2025-11-28, 2025-12-24; DST 2025-03-07 14:30-21:00Z -> 2025-03-10 13:30-20:00Z)",
+      "playwright": "1.66.1 import OK; cached chromium-1254 & chromium_headless_shell-1254 present in ~/Library/Caches/ms-playwright",
+      "installed_package_count": 75
+    },
+    "wheel_built": null,
+    "wheel_sha256": null
+  },
+  "probe_2_offline_contracts": {
+    "label": "phase0_offline_contracts",
+    "status": "passed",
+    "exit_code": 0,
+    "elapsed_sec": 0.312,
+    "summary": {
+      "per_file_discovered": {
+        "test_tv_contract.py": 15
+      },
+      "discovered": 15,
+      "executed": 15,
+      "passed": 10,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 5,
+      "elapsed_sec": 0.01,
+      "failures": [],
+      "errors_list": [],
+      "skipped_list": [
+        [
+          "test_client_signatures_and_getter_only_auth_token (tests.test_tv_contract.TestTradingViewRuntimeContracts.test_client_signatures_and_getter_only_auth_token)",
+          "BLOCKED: tradingview-rs 0.4.7 wheel not installed (cargo/rustc/cmake absent on host)"
+        ],
+        [
+          "test_fundamental_series_to_pandas_without_polars (tests.test_tv_contract.TestTradingViewRuntimeContracts.test_fundamental_series_to_pandas_without_polars)",
+          "BLOCKED: tradingview-rs 0.4.7 wheel not installed (cargo/rustc/cmake absent on host)"
+        ],
+        [
+          "test_historical_batch_dict_and_failed (tests.test_tv_contract.TestTradingViewRuntimeContracts.test_historical_batch_dict_and_failed)",
+          "BLOCKED: tradingview-rs 0.4.7 wheel not installed (cargo/rustc/cmake absent on host)"
+        ],
+        [
+          "test_historical_series_to_pandas_without_polars (tests.test_tv_contract.TestTradingViewRuntimeContracts.test_historical_series_to_pandas_without_polars)",
+          "BLOCKED: tradingview-rs 0.4.7 wheel not installed (cargo/rustc/cmake absent on host)"
+        ],
+        [
+          "test_runtime_enum_hashability_probe (tests.test_tv_contract.TestTradingViewRuntimeContracts.test_runtime_enum_hashability_probe)",
+          "BLOCKED: tradingview-rs 0.4.7 wheel not installed (cargo/rustc/cmake absent on host)"
+        ]
+      ]
+    },
+    "stderr_tail": "ha256_intact (tests.test_tv_contract.TestLegacyBaselineAContracts.test_legacy_spy_5_years_sha256_intact) ... ok\ntest_client_signatures_and_getter_only_auth_token (tests.test_tv_contract.TestTradingViewRuntimeContracts.test_client_signatures_and_getter_only_auth_token) ... skipped 'BLOCKED: tradingview-rs 0.4.7 wheel not installed (cargo/rustc/cmake absent on host)'\ntest_fundamental_series_to_pandas_without_polars (tests.test_tv_contract.TestTradingViewRuntimeContracts.test_fundamental_series_to_pandas_without_polars) ... skipped 'BLOCKED: tradingview-rs 0.4.7 wheel not installed (cargo/rustc/cmake absent on host)'\ntest_historical_batch_dict_and_failed (tests.test_tv_contract.TestTradingViewRuntimeContracts.test_historical_batch_dict_and_failed) ... skipped 'BLOCKED: tradingview-rs 0.4.7 wheel not installed (cargo/rustc/cmake absent on host)'\ntest_historical_series_to_pandas_without_polars (tests.test_tv_contract.TestTradingViewRuntimeContracts.test_historical_series_to_pandas_without_polars) ... skipped 'BLOCKED: tradingview-rs 0.4.7 wheel not installed (cargo/rustc/cmake absent on host)'\ntest_runtime_enum_hashability_probe (tests.test_tv_contract.TestTradingViewRuntimeContracts.test_runtime_enum_hashability_probe) ... skipped 'BLOCKED: tradingview-rs 0.4.7 wheel not installed (cargo/rustc/cmake absent on host)'\ntest_exceptions_and_historical_batch_contract (tests.test_tv_contract.TestTradingViewSourceContracts.test_exceptions_and_historical_batch_contract) ... ok\ntest_mock_validators_and_fund_ids (tests.test_tv_contract.TestTradingViewSourceContracts.test_mock_validators_and_fund_ids) ... ok\ntest_stub_pagination_stop_exact_8_literals (tests.test_tv_contract.TestTradingViewSourceContracts.test_stub_pagination_stop_exact_8_literals) ... ok\ntest_stub_signatures_and_no_timeout_secs (tests.test_tv_contract.TestTradingViewSourceContracts.test_stub_signatures_and_no_timeout_secs) ... ok\ntest_synthetic_equal_quarter_fixture_preserves_duplicates (tests.test_tv_contract.TestTradingViewSourceContracts.test_synthetic_equal_quarter_fixture_preserves_duplicates) ... ok\ntest_upstream_known_defects_still_present_in_source (tests.test_tv_contract.TestTradingViewSourceContracts.test_upstream_known_defects_still_present_in_source) ... ok\ntest_upstream_versions_match_pin (tests.test_tv_contract.TestTradingViewSourceContracts.test_upstream_versions_match_pin) ... ok\n\n----------------------------------------------------------------------\nRan 15 tests in 0.010s\n\nOK (skipped=5)\n"
+  },
+  "probe_3_fundamentals": {
+    "status": "BLOCKED",
+    "reason": "tradingview-rs 0.4.7 wheel not built/installed (cargo/rustc/cmake absent on host)"
+  },
+  "probe_4_economic_calendar": {
+    "status": "BLOCKED",
+    "reason": "tradingview-rs 0.4.7 wheel not built/installed (cargo/rustc/cmake absent on host)"
+  },
+  "probe_5a_symbol_search_v3_http": {
+    "status": "VERIFIED \u2014 LIVE",
+    "queries": {
+      "SPY": {
+        "status": 200,
+        "count": 50,
+        "keys": [
+          "cik_code",
+          "country",
+          "currency-logoid",
+          "currency_code",
+          "cusip",
+          "description",
+          "exchange",
+          "found_by_cusip",
+          "found_by_isin",
+          "isin",
+          "logo",
+          "logoid",
+          "options_source_id",
+          "provider_id",
+          "source2",
+          "source_id",
+          "source_logoid",
+          "symbol",
+          "type",
+          "typespecs"
+        ],
+        "top3": [
+          {
+            "symbol": "<em>SPY</em>",
+            "exchange": "AMEX",
+            "type": "fund",
+            "currency_code": "USD",
+            "description": "SPDR S&P 500 ETF TRUST",
+            "country": "US",
+            "provider_id": "ice",
+            "source_id": "AMEX",
+            "typespecs": [
+              "etf"
+            ]
+          },
+          {
+            "symbol": "<em>SPY</em>",
+            "exchange": "Pyth",
+            "type": "stock",
+            "currency_code": "USD",
+            "description": "<em>SPY</em> / US DOLLAR",
+            "country": null,
+            "provider_id": "pyth",
+            "source_id": "PYTH",
+            "typespecs": [
+              "crypto",
+              "oracle"
+            ]
+          },
+          {
+            "symbol": "<em>SPY</em>",
+            "exchange": "BYMA",
+            "type": "dr",
+            "currency_code": "ARS",
+            "description": "SPDR S&P 500 ETF Trust Cert Deposito Arg Repr 0.05 Sh",
+            "country": "AR",
+            "provider_id": "ice",
+            "source_id": "BCBA",
+            "typespecs": null
+          }
+        ]
+      },
+      "AAPL": {
+        "status": 200,
+        "count": 50,
+        "keys": [
+          "cik_code",
+          "country",
+          "currency-logoid",
+          "currency_code",
+          "cusip",
+          "description",
+          "exchange",
+          "found_by_cusip",
+          "found_by_isin",
+          "is_primary_listing",
+          "isin",
+          "logo",
+          "logoid",
+          "options_source_id",
+          "provider_id",
+          "source2",
+          "source_id",
+          "source_logoid",
+          "symbol",
+          "type",
+          "typespecs"
+        ],
+        "top3": [
+          {
+            "symbol": "<em>AAPL</em>",
+            "exchange": "NASDAQ",
+            "type": "stock",
+            "currency_code": "USD",
+            "description": "Apple Inc.",
+            "country": "US",
+            "provider_id": "ice",
+            "source_id": "NASDAQ",
+            "typespecs": [
+              "common"
+            ]
+          },
+          {
+            "symbol": "<em>AAPL</em>",
+            "exchange": "TSX",
+            "type": "dr",
+            "currency_code": "CAD",
+            "description": "Apple Inc. Shs Canadian Depositary Receipt Repr Shs Reg S",
+            "country": "CA",
+            "provider_id": "ice",
+            "source_id": "TSX",
+            "typespecs": null
+          },
+          {
+            "symbol": "<em>AAPL</em>",
+            "exchange": "BMV",
+            "type": "futures",
+            "currency_code": "MXN",
+            "description": "<em>AAPL</em> Futures",
+            "country": "MX",
+            "provider_id": "ice",
+            "source_id": "BMV",
+            "typespecs": null
+          }
+        ]
+      },
+      "BTCUSD": {
+        "status": 200,
+        "count": 50,
+        "keys": [
+          "base-currency-logoid",
+          "currency-logoid",
+          "currency_code",
+          "description",
+          "exchange",
+          "found_by_cusip",
+          "found_by_isin",
+          "logo",
+          "prefix",
+          "provider_id",
+          "source2",
+          "source_id",
+          "source_logoid",
+          "symbol",
+          "type",
+          "typespecs"
+        ],
+        "top3": [
+          {
+            "symbol": "<em>BTCUSD</em>",
+            "exchange": "Bitstamp",
+            "type": "spot",
+            "currency_code": "USD",
+            "description": "<em>Bitcoin</em> / U.S. dollar",
+            "country": null,
+            "provider_id": "bitstamp",
+            "source_id": "BITSTAMP",
+            "typespecs": [
+              "crypto"
+            ]
+          },
+          {
+            "symbol": "<em>BTCUSD</em>",
+            "exchange": "CRYPTO",
+            "type": "spot",
+            "currency_code": "USD",
+            "description": "<em>Bitcoin</em>",
+            "country": null,
+            "provider_id": "tvc",
+            "source_id": "CRYPTO",
+            "typespecs": [
+              "crypto",
+              "cryptoasset",
+              "synthetic"
+            ]
+          },
+          {
+            "symbol": "<em>BTCUSD</em>",
+            "exchange": "Coinbase",
+            "type": "spot",
+            "currency_code": "USD",
+            "description": "<em>Bitcoin</em> / US Dollar",
+            "country": null,
+            "provider_id": "coinbase",
+            "source_id": "COINBASE",
+            "typespecs": [
+              "crypto"
+            ]
+          }
+        ]
+      },
+      "BTCUSDT": {
+        "status": 200,
+        "count": 50,
+        "keys": [
+          "base-currency-logoid",
+          "currency-logoid",
+          "currency_code",
+          "description",
+          "exchange",
+          "found_by_cusip",
+          "found_by_isin",
+          "logo",
+          "prefix",
+          "provider_id",
+          "source2",
+          "source_id",
+          "source_logoid",
+          "symbol",
+          "type",
+          "typespecs"
+        ],
+        "top3": [
+          {
+            "symbol": "<em>BTCUSDT</em>",
+            "exchange": "Binance",
+            "type": "spot",
+            "currency_code": "USDT",
+            "description": "Bitcoin / TetherUS",
+            "country": null,
+            "provider_id": "binance",
+            "source_id": "BINANCE",
+            "typespecs": [
+              "crypto"
+            ]
+          },
+          {
+            "symbol": "<em>BTCUSDT</em>",
+            "exchange": "OKX",
+            "type": "spot",
+            "currency_code": "USDT",
+            "description": "Bitcoin/USDT",
+            "country": null,
+            "provider_id": "okx",
+            "source_id": "OKX",
+            "typespecs": [
+              "crypto"
+            ]
+          },
+          {
+            "symbol": "<em>BTCUSDT</em>",
+            "exchange": "Bybit",
+            "type": "spot",
+            "currency_code": "USDT",
+            "description": "<em>BTCUSDT</em> SPOT",
+            "country": null,
+            "provider_id": "bybit",
+            "source_id": "BYBIT",
+            "typespecs": [
+              "crypto"
+            ]
+          }
+        ]
+      },
+      "EURUSD": {
+        "status": 200,
+        "count": 50,
+        "keys": [
+          "base-currency-logoid",
+          "currency-logoid",
+          "currency_code",
+          "description",
+          "exchange",
+          "found_by_cusip",
+          "found_by_isin",
+          "logo",
+          "options_source_id",
+          "prefix",
+          "provider_id",
+          "source2",
+          "source_id",
+          "source_logoid",
+          "symbol",
+          "type"
+        ],
+        "top3": [
+          {
+            "symbol": "<em>EURUSD</em>",
+            "exchange": "ICE",
+            "type": "forex",
+            "currency_code": "USD",
+            "description": "EURO / U.S. DOLLAR",
+            "country": null,
+            "provider_id": "ice",
+            "source_id": "FX_IDC",
+            "typespecs": null
+          },
+          {
+            "symbol": "<em>EURUSD</em>",
+            "exchange": "OANDA",
+            "type": "forex",
+            "currency_code": "USD",
+            "description": "EUR/USD",
+            "country": null,
+            "provider_id": "oanda",
+            "source_id": "OANDA",
+            "typespecs": null
+          },
+          {
+            "symbol": "<em>EURUSD</em>",
+            "exchange": "FXCM",
+            "type": "forex",
+            "currency_code": "USD",
+            "description": "Euro vs. US Dollar",
+            "country": null,
+            "provider_id": "fxcm",
+            "source_id": "FXCM",
+            "typespecs": null
+          }
+        ]
+      }
+    }
+  },
+  "probe_5a_ws_historical": {
+    "status": "BLOCKED",
+    "reason": "tradingview-rs 0.4.7 wheel not built/installed (cargo/rustc/cmake absent on host)"
+  },
+  "probe_5b_live_subscriptions": {
+    "status": "BLOCKED",
+    "reason": "tradingview-rs 0.4.7 wheel not built/installed (cargo/rustc/cmake absent on host)"
+  }
+}

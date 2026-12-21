@@ -1,0 +1,708 @@
+{
+  "schema_version": 1,
+  "baseline_id": "LEGACY:SPY_5Y",
+  "captured_from_commit": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
+  "environment": {
+    "python": "3.14.7 (v3.14.7:823f0323ee6, Aug  5 2026, 07:07:01) [Clang 21.0.0 (clang-2100.1.1.101)]",
+    "dependencies": {
+      "numpy": "2.5.1",
+      "pandas": "3.0.3",
+      "matplotlib": "3.11.0",
+      "scikit-learn": "1.9.0",
+      "xgboost": "3.4.1",
+      "lightgbm": "4.7.0",
+      "torch": "2.15.0",
+      "yfinance": "1.7.0",
+      "fastapi": "0.166.0",
+      "uvicorn": "0.56.0",
+      "pydantic": "2.14.4"
+    },
+    "reproducibility": {
+      "float_atol": 1e-10,
+      "metric_atol": 1e-06,
+      "notes": "NumPy LogisticRegression is deterministic; PyTorch/XGBoost/LightGBM tolerances should be slightly looser across platforms."
+    }
+  },
+  "datasets": {
+    "LEGACY:SPY_5Y": {
+      "repo_relative_path": "Trading Strategies Backtesting System/SPY_5_years",
+      "bytes": 115777,
+      "sha256": "b064ed66db2296ff6d4d8f1751c28d531bf955f110a57da26ea8821352d04237",
+      "raw_lines_including_header": 1257,
+      "header_preview": [
+        "Price,Close,High,Low,Open,Volume",
+        "Ticker,SPY,SPY,SPY,SPY,SPY",
+        "Date,,,,,",
+        "2021-09-02,423.5653381347656,424.369106938718,422.36901184150173,423.68684470342555,42501000"
+      ],
+      "rows": 1254,
+      "columns": [
+        "Close",
+        "High",
+        "Low",
+        "Open",
+        "Volume"
+      ],
+      "first_date": "2021-09-02",
+      "last_date": "2026-09-01",
+      "index_tz": "None",
+      "duplicate_timestamps": 0,
+      "null_counts": {
+        "Close": 0,
+        "High": 0,
+        "Low": 0,
+        "Open": 0,
+        "Volume": 0
+      },
+      "representative_rows": [
+        {
+          "date": "2021-09-02",
+          "Open": 423.6868447034255,
+          "High": 424.369106938718,
+          "Low": 422.3690118415018,
+          "Close": 423.5653381347656,
+          "Volume": 42501000.0
+        },
+        {
+          "date": "2021-09-03",
+          "Open": 422.4343619875005,
+          "High": 423.97649682090514,
+          "Low": 422.0324491397837,
+          "Close": 423.4624328613281,
+          "Volume": 47170500.0
+        },
+        {
+          "date": "2024-03-04",
+          "Open": 497.0360730146448,
+          "High": 499.1425115484434,
+          "Low": 497.0069230762816,
+          "Close": 497.2981262207031,
+          "Volume": 49799300.0
+        },
+        {
+          "date": "2026-08-31",
+          "Open": 767.3300170898438,
+          "High": 768.0,
+          "Low": 764.719970703125,
+          "Close": 767.0499877929688,
+          "Volume": 38810800.0
+        },
+        {
+          "date": "2026-09-01",
+          "Open": 762.010009765625,
+          "High": 764.6699829101562,
+          "Low": 759.47998046875,
+          "Close": 761.780029296875,
+          "Volume": 40112421.0
+        }
+      ]
+    },
+    "data/SPY.csv": {
+      "repo_relative_path": "data/SPY.csv",
+      "bytes": 122043,
+      "sha256": "2adb569c1a52751aa43799cd85ca427f2943af88ceb543102e9cf92e849ea248",
+      "raw_lines_including_header": 1326,
+      "header_preview": [
+        "Date,Open,High,Low,Close,Volume",
+        "2021-09-02,422.6373493891215,423.31792162382027,421.3227808707356,422.5161437988281,42501000",
+        "2021-09-03,421.3879584056777,422.92627324819495,420.9870411281163,422.4134826660156,47170500",
+        "2021-09-07,422.0685927572297,422.161830008836,420.23192986344264,420.9031982421875,51671500"
+      ],
+      "rows": 1325,
+      "columns": [
+        "Open",
+        "High",
+        "Low",
+        "Close",
+        "Volume"
+      ],
+      "first_date": "2021-09-02",
+      "last_date": "2026-12-11",
+      "index_tz": "None",
+      "duplicate_timestamps": 0,
+      "null_counts": {
+        "Open": 0,
+        "High": 0,
+        "Low": 0,
+        "Close": 0,
+        "Volume": 0
+      },
+      "representative_rows": [
+        {
+          "date": "2021-09-02",
+          "Open": 422.6373493891215,
+          "High": 423.3179216238202,
+          "Low": 421.3227808707356,
+          "Close": 422.5161437988281,
+          "Volume": 42501000.0
+        },
+        {
+          "date": "2021-09-03",
+          "Open": 421.3879584056777,
+          "High": 422.92627324819495,
+          "Low": 420.9870411281163,
+          "Close": 422.4134826660156,
+          "Volume": 47170500.0
+        },
+        {
+          "date": "2024-04-23",
+          "Open": 487.3893089914972,
+          "High": 491.5756989172583,
+          "Low": 485.2038373746558,
+          "Close": 491.1483154296875,
+          "Volume": 64633600.0
+        },
+        {
+          "date": "2026-12-10",
+          "Open": 717.9600219726562,
+          "High": 725.5800170898438,
+          "Low": 702.75,
+          "Close": 703.5,
+          "Volume": 69841500.0
+        },
+        {
+          "date": "2026-12-11",
+          "Open": 702.8400268554688,
+          "High": 711.4299926757812,
+          "Low": 701.7899780273438,
+          "Close": 705.2899780273438,
+          "Volume": 61104900.0
+        }
+      ]
+    },
+    "spy_overlap_comparison": {
+      "overlap_dates": 1254,
+      "overlap_first": "2021-09-02",
+      "overlap_last": "2026-09-01",
+      "close_diff_count_nonzero": 1254,
+      "close_diff_count_gt_1e_6": 1254,
+      "close_abs_diff_min": 0.840606689453125,
+      "close_abs_diff_max": 1.92681884765625,
+      "close_abs_diff_mean": 1.2673086990770162,
+      "close_pct_diff_min": 0.24765608342490397,
+      "close_pct_diff_max": 0.2477414957956224,
+      "close_pct_diff_mean": 0.2477044819846181,
+      "volume_diff_count_nonzero": 1,
+      "ratio_first_date": 0.9975229457146852,
+      "ratio_last_date": 0.9975229556852958,
+      "sample_comparisons": [
+        {
+          "date": "2021-09-02",
+          "spy_5_years_close": 423.5653381347656,
+          "data_spy_csv_close": 422.5161437988281,
+          "abs_diff": 1.0491943359375,
+          "pct_diff": 0.2477054285314721
+        },
+        {
+          "date": "2024-03-04",
+          "spy_5_years_close": 497.2981262207031,
+          "data_spy_csv_close": 496.0663146972656,
+          "abs_diff": 1.2318115234375,
+          "pct_diff": 0.24770081737464997
+        },
+        {
+          "date": "2026-09-01",
+          "spy_5_years_close": 761.780029296875,
+          "data_spy_csv_close": 759.89306640625,
+          "abs_diff": 1.886962890625,
+          "pct_diff": 0.24770443147041696
+        }
+      ]
+    },
+    "other_cached_csvs": {
+      "AAPL": {
+        "sha256": "10944d1fe692f4b1dac6891ec9ef0b18966ccc35ed56060d0bc9c0119cc0e07e",
+        "rows": 1254,
+        "first_date": "2021-09-02",
+        "last_date": "2026-09-01",
+        "bytes": 118423,
+        "header_first_line": "Date,Open,High,Low,Close,Volume"
+      },
+      "NVDA": {
+        "sha256": "4038960e12e1f3a89727f7830a9129f9c3573c10235eedbd1bbc8efe0a12e890",
+        "rows": 1254,
+        "first_date": "2021-09-02",
+        "last_date": "2026-09-01",
+        "bytes": 119382,
+        "header_first_line": "Date,Open,High,Low,Close,Volume"
+      },
+      "AMZN": {
+        "sha256": "dd0587e17eea41a3f8cc08400348cca1c1a65e7e9c0a1c9a26bc9803d776891e",
+        "rows": 1254,
+        "first_date": "2021-09-02",
+        "last_date": "2026-09-01",
+        "bytes": 114283,
+        "header_first_line": "Date,Open,High,Low,Close,Volume"
+      },
+      "GOOGL": {
+        "sha256": "f9db90a66d1a976af33d17996a427e334adf07809f8de0927a0213b10a9fe516",
+        "rows": 5544,
+        "first_date": "2004-08-19",
+        "last_date": "2026-09-01",
+        "bytes": 521624,
+        "header_first_line": "Date,Open,High,Low,Close,Volume"
+      },
+      "TSLA": {
+        "sha256": "1f92ea3c65381ba8846de4eefbcc49040c50381cf03e4804f501c134fdd0daeb",
+        "rows": 1254,
+        "first_date": "2021-09-02",
+        "last_date": "2026-09-01",
+        "bytes": 112524,
+        "header_first_line": "Date,Open,High,Low,Close,Volume"
+      }
+    },
+    "engine_discovery_without_data_spy_csv": {
+      "SPY": [
+        "SPY",
+        "Trading Strategies Backtesting System/SPY_5_years",
+        "csv"
+      ],
+      "AAPL": [
+        "AAPL",
+        "data/AAPL.csv",
+        "csv"
+      ],
+      "AMZN": [
+        "AMZN",
+        "data/AMZN.csv",
+        "csv"
+      ],
+      "GOOGL": [
+        "GOOGL",
+        "data/GOOGL.csv",
+        "csv"
+      ],
+      "NVDA": [
+        "NVDA",
+        "data/NVDA.csv",
+        "csv"
+      ],
+      "TSLA": [
+        "TSLA",
+        "data/TSLA.csv",
+        "csv"
+      ]
+    },
+    "discovery_override_note": "In engine.py:202-218, LEGACY_SPY_PATH populates found['SPY'] first, then data/SPY.csv overwrites found['SPY'] when present."
+  },
+  "ml_features": {
+    "source_file": "Market_Regime_Prediction/preprocessing_pipeline.py",
+    "basic_4f": {
+      "feature_count": 4,
+      "feature_names_ordered": [
+        "ret_5d",
+        "vol_20d",
+        "rsi_14",
+        "sma50_ratio"
+      ],
+      "raw_rows": 1254,
+      "clean_rows": 1200,
+      "warmup_and_tail_dropped": 54,
+      "clean_first_date": "2021-11-11",
+      "clean_last_date": "2026-08-25",
+      "first_3_clean_rows_raw": [
+        {
+          "date": "2021-11-11",
+          "ret_5d": -0.0067250882304472626,
+          "vol_20d": 0.0043042687732822325,
+          "rsi_14": 71.03934548926094,
+          "sma50_ratio": 1.0364258768047816,
+          "target": 1
+        },
+        {
+          "date": "2021-11-12",
+          "ret_5d": -0.0026893063099950876,
+          "vol_20d": 0.004299859614467358,
+          "rsi_14": 72.21399682255498,
+          "sma50_ratio": 1.0435234645630673,
+          "target": 1
+        },
+        {
+          "date": "2021-11-15",
+          "ret_5d": -0.0031988309382415814,
+          "vol_20d": 0.004320276756519153,
+          "rsi_14": 71.94808267994415,
+          "sma50_ratio": 1.0431447126355444,
+          "target": 1
+        }
+      ],
+      "last_3_clean_rows_raw": [
+        {
+          "date": "2026-08-21",
+          "ret_5d": -0.01367964523916132,
+          "vol_20d": 0.008304449919119073,
+          "rsi_14": 57.62741662031861,
+          "sma50_ratio": 1.018843299059242,
+          "target": 1
+        },
+        {
+          "date": "2026-08-24",
+          "ret_5d": -0.011906780916194903,
+          "vol_20d": 0.008366146021438028,
+          "rsi_14": 40.49802034267464,
+          "sma50_ratio": 1.015103796890545,
+          "target": 1
+        },
+        {
+          "date": "2026-08-25",
+          "ret_5d": -0.002006696251227069,
+          "vol_20d": 0.008371779792366101,
+          "rsi_14": 45.40936584539076,
+          "sma50_ratio": 1.0176426339960916,
+          "target": 1
+        }
+      ],
+      "target_positive_rate_clean": 0.7008333333333333
+    },
+    "extended_14f": {
+      "feature_count": 14,
+      "feature_names_ordered": [
+        "candle_body",
+        "intraday_range",
+        "volume_ratio",
+        "ret_1d",
+        "ret_5d",
+        "ret_10d",
+        "vol_10d",
+        "vol_20d",
+        "sma20_ratio",
+        "sma50_ratio",
+        "rsi_14",
+        "macd_norm",
+        "macd_hist_norm",
+        "vol_regime"
+      ],
+      "raw_rows": 1254,
+      "clean_rows": 1200,
+      "warmup_and_tail_dropped": 54,
+      "clean_first_date": "2021-11-11",
+      "clean_last_date": "2026-08-25",
+      "first_3_clean_rows_raw": [
+        {
+          "date": "2021-11-11",
+          "candle_body": -0.0030953815865008196,
+          "intraday_range": 0.0033206300135916133,
+          "volume_ratio": 0.6362453445740908,
+          "ret_1d": 0.00032349768391659595,
+          "ret_5d": -0.0067250882304472626,
+          "ret_10d": 0.011891231794866952,
+          "vol_10d": 0.004179898507516173,
+          "vol_20d": 0.0043042687732822325,
+          "sma20_ratio": 1.0113131412954792,
+          "sma50_ratio": 1.0364258768047816,
+          "rsi_14": 71.03934548926094,
+          "macd_norm": 0.01292264882513627,
+          "macd_hist_norm": 0.0006243129825119709,
+          "vol_regime": 0.9711053446177444,
+          "target": 1
+        },
+        {
+          "date": "2021-11-12",
+          "candle_body": 0.004622449946368574,
+          "intraday_range": 0.008025338857981791,
+          "volume_ratio": 0.9877017355675946,
+          "ret_1d": 0.007546890942004447,
+          "ret_5d": -0.0026893063099950876,
+          "ret_10d": 0.017463236466624066,
+          "vol_10d": 0.004641572319544769,
+          "vol_20d": 0.004299859614467358,
+          "sma20_ratio": 1.0165734563602242,
+          "sma50_ratio": 1.0435234645630673,
+          "rsi_14": 72.21399682255498,
+          "macd_norm": 0.012699419039831055,
+          "macd_hist_norm": 0.00039456174770194607,
+          "vol_regime": 1.0794706403857042,
+          "target": 1
+        },
+        {
+          "date": "2021-11-15",
+          "candle_body": -0.002581986033702157,
+          "intraday_range": 0.005519514392939449,
+          "volume_ratio": 0.8802659881433293,
+          "ret_1d": 0.00034235485390565756,
+          "ret_5d": -0.0031988309382415814,
+          "ret_10d": 0.016063959537893302,
+          "vol_10d": 0.004662709363742627,
+          "vol_20d": 0.004320276756519153,
+          "sma20_ratio": 1.0146874852001997,
+          "sma50_ratio": 1.0431447126355444,
+          "rsi_14": 71.94808267994415,
+          "macd_norm": 0.012478676195483178,
+          "macd_hist_norm": 0.00014242407140376887,
+          "vol_regime": 1.0792617044221957,
+          "target": 1
+        }
+      ],
+      "last_3_clean_rows_raw": [
+        {
+          "date": "2026-08-21",
+          "candle_body": -0.00043080359650490564,
+          "intraday_range": 0.004805924902810206,
+          "volume_ratio": 0.8482618334990122,
+          "ret_1d": 0.0040912604472485015,
+          "ret_5d": -0.01367964523916132,
+          "ret_10d": -0.00975097505014566,
+          "vol_10d": 0.004938320228770901,
+          "vol_20d": 0.008304449919119073,
+          "sma20_ratio": 1.0044508048925291,
+          "sma50_ratio": 1.018843299059242,
+          "rsi_14": 57.62741662031861,
+          "macd_norm": 0.007448243425179862,
+          "macd_hist_norm": -0.0012341462157502568,
+          "vol_regime": 0.5946595159705415,
+          "target": 1
+        },
+        {
+          "date": "2026-08-24",
+          "candle_body": -0.0017129874520317226,
+          "intraday_range": 0.004112740164998866,
+          "volume_ratio": 0.70891381373025,
+          "ret_1d": -0.0029384110198065194,
+          "ret_5d": -0.011906780916194903,
+          "ret_10d": -0.012366995112008228,
+          "vol_10d": 0.004968972619229516,
+          "vol_20d": 0.008366146021438028,
+          "sma20_ratio": 0.9999004271616013,
+          "sma50_ratio": 1.015103796890545,
+          "rsi_14": 40.49802034267464,
+          "macd_norm": 0.0065486651286436,
+          "macd_hist_norm": -0.0017274497028955886,
+          "vol_regime": 0.5939380626518889,
+          "target": 1
+        },
+        {
+          "date": "2026-08-25",
+          "candle_body": -0.0003263026114166879,
+          "intraday_range": 0.004870078252920689,
+          "volume_ratio": 0.6127571277597594,
+          "ret_1d": 0.003195937672779925,
+          "ret_5d": -0.002006696251227069,
+          "ret_10d": -0.006034603961788121,
+          "vol_10d": 0.005097824464609444,
+          "vol_20d": 0.008371779792366101,
+          "sma20_ratio": 1.0014532907837868,
+          "sma50_ratio": 1.0176426339960916,
+          "rsi_14": 45.40936584539076,
+          "macd_norm": 0.005987850767362623,
+          "macd_hist_norm": -0.0018095187040682026,
+          "vol_regime": 0.6089295860797715,
+          "target": 1
+        }
+      ],
+      "target_positive_rate_clean": 0.7008333333333333
+    },
+    "edge_cases": {
+      "flat_price_last_row": {
+        "rsi_14": 0.0,
+        "vol_10d": 0.0,
+        "vol_20d": 0.0,
+        "vol_regime": 0.0,
+        "sma20_ratio": 1.0,
+        "sma50_ratio": 1.0,
+        "candle_body": 0.0,
+        "intraday_range": 0.0
+      },
+      "zero_volume_last_row": {
+        "volume_ratio": 0.0
+      },
+      "flat_price_warmup_nan_counts": {
+        "candle_body": 0,
+        "intraday_range": 0,
+        "volume_ratio": 19,
+        "ret_1d": 1,
+        "ret_5d": 5,
+        "ret_10d": 10,
+        "vol_10d": 10,
+        "vol_20d": 20,
+        "sma20_ratio": 19,
+        "sma50_ratio": 49,
+        "rsi_14": 13,
+        "macd_norm": 0,
+        "macd_hist_norm": 0,
+        "vol_regime": 20
+      },
+      "note": "Matches exact existing preprocessing_pipeline.py (flat rsi_14=0.0, zero volume_ratio=0.0, flat vol_regime=0.0)."
+    }
+  },
+  "splits_on_legacy_spy_5y": {
+    "80_20": {
+      "train_rows": 960,
+      "test_rows": 240,
+      "train_range": [
+        "2021-11-11",
+        "2025-09-10"
+      ],
+      "test_range": [
+        "2025-09-11",
+        "2026-08-25"
+      ],
+      "test_always_bullish_acc": 0.8083333333333333
+    },
+    "65_15_20": {
+      "train_rows": 780,
+      "val_rows": 180,
+      "test_rows": 240,
+      "train_range": [
+        "2021-11-11",
+        "2024-12-18"
+      ],
+      "val_range": [
+        "2024-12-19",
+        "2025-09-10"
+      ],
+      "test_range": [
+        "2025-09-11",
+        "2026-08-25"
+      ]
+    },
+    "4way_hpo_purge5": {
+      "train_rows": 660,
+      "val_rows": 144,
+      "tune_rows": 156,
+      "test_rows": 235,
+      "purge_gap": 5,
+      "excluded_rows": 5,
+      "test_range": [
+        "2025-09-18",
+        "2026-08-25"
+      ]
+    },
+    "wf_cv_4fold_expanding_purge5": [
+      {
+        "fold": 1,
+        "train_rows": 535,
+        "test_rows": 165,
+        "train_end": "2023-12-28",
+        "test_start": "2024-01-08"
+      },
+      {
+        "fold": 2,
+        "train_rows": 700,
+        "test_rows": 165,
+        "train_end": "2024-08-26",
+        "test_start": "2024-09-04"
+      },
+      {
+        "fold": 3,
+        "train_rows": 865,
+        "test_rows": 165,
+        "train_end": "2025-04-24",
+        "test_start": "2025-05-02"
+      },
+      {
+        "fold": 4,
+        "train_rows": 1030,
+        "test_rows": 165,
+        "train_end": "2025-12-18",
+        "test_start": "2025-12-29"
+      }
+    ]
+  },
+  "strategy_and_model_baselines_legacy_spy_5y": {
+    "oos_240d_MACrossover_20_50": {
+      "total_return": 0.13719767028808594,
+      "sharpe_ratio": 1.2727632296900602,
+      "max_drawdown": -0.05047870646937378,
+      "win_rate": 1.0,
+      "profit_factor": null,
+      "buy_hold": 0.1775564341610916,
+      "total_trades": 2
+    },
+    "oos_240d_RSIMeanReversion_14_30_70": {
+      "total_return": 0.08915732482910156,
+      "sharpe_ratio": 1.4959437968789824,
+      "max_drawdown": -0.04554872157009913,
+      "win_rate": 1.0,
+      "profit_factor": null,
+      "buy_hold": 0.1775564341610916,
+      "total_trades": 2
+    },
+    "oos_240d_LogisticRegression_4F_MLHybrid": {
+      "feature_set": "basic",
+      "split": "80_20",
+      "learning_rate": 0.05,
+      "n_epochs": 3000,
+      "class_weight": "balanced",
+      "threshold": 0.22,
+      "smooth_window": 3,
+      "accuracy": 0.8375,
+      "precision": 0.8604651162790697,
+      "recall": 0.9536082474226805,
+      "f1_score": 0.9046454767726162,
+      "roc_auc": 0.0,
+      "final_train_cost": 0.33628478286299407,
+      "hybrid_backtest": {
+        "total_return": 0.1695516571044922,
+        "sharpe_ratio": 1.5408083541847253,
+        "max_drawdown": -0.044737963923242884,
+        "win_rate": 1.0,
+        "profit_factor": null,
+        "buy_hold": 0.1775564341610916,
+        "total_trades": 3
+      }
+    },
+    "oos_240d_LogisticRegression_14F_MLHybrid": {
+      "feature_set": "extended",
+      "split": "65_15_20",
+      "learning_rate": 0.05,
+      "n_epochs": 3000,
+      "class_weight": "balanced",
+      "threshold": 0.3,
+      "smooth_window": 3,
+      "accuracy": 0.8541666666666666,
+      "precision": 0.8767772511848341,
+      "recall": 0.9536082474226805,
+      "f1_score": 0.9135802469135802,
+      "roc_auc": 0.0,
+      "final_train_cost": 0.3453678651235181,
+      "hybrid_backtest": {
+        "total_return": 0.1695516571044922,
+        "sharpe_ratio": 1.5408083541847253,
+        "max_drawdown": -0.044737963923242884,
+        "win_rate": 1.0,
+        "profit_factor": null,
+        "buy_hold": 0.1775564341610916,
+        "total_trades": 3
+      }
+    },
+    "full_5y_MACrossover_20_50_SPY_5_years": {
+      "total_return": 0.18540724487304688,
+      "sharpe_ratio": 0.3622594033499378,
+      "max_drawdown": -0.28798525353693394,
+      "win_rate": 0.5,
+      "profit_factor": 1.6409314019533712,
+      "buy_hold": 0.7984947320087361,
+      "total_trades": 12
+    },
+    "full_window_MACrossover_20_50_data_SPY_csv": {
+      "total_return": 0.14210389160156237,
+      "sharpe_ratio": 0.28162096507778706,
+      "max_drawdown": -0.2882720654316148,
+      "win_rate": 0.5,
+      "profit_factor": 1.4904854445595022,
+      "buy_hold": 0.6692616090029266,
+      "total_trades": 12
+    },
+    "same_overlap_1254d_MACrossover_20_50_data_SPY_csv": {
+      "total_return": 0.18378814453124986,
+      "sharpe_ratio": 0.3598606597983168,
+      "max_drawdown": -0.2882720654316148,
+      "win_rate": 0.5,
+      "profit_factor": 1.634362709980738,
+      "buy_hold": 0.7984947499853557,
+      "total_trades": 12
+    },
+    "engine_run_backtest_B_SPY_MACrossover": {
+      "total_return": 0.18540724487304688,
+      "sharpe_ratio": 0.3622594033499378,
+      "max_drawdown": -0.28798525353693394,
+      "total_trades": 12
+    },
+    "engine_run_backtest_B_SPY_PureML_LR": {
+      "total_return": 0.10213764709472656,
+      "sharpe_ratio": 1.0189921241152384,
+      "max_drawdown": -0.05122240315740385,
+      "total_trades": 5
+    }
+  }
+}
