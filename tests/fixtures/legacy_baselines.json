@@ -1,7 +1,19 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "baseline_id": "LEGACY:SPY_5Y",
   "captured_from_commit": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
+  "provenance": {
+    "capture_script": "scripts/capture_legacy_baseline.py",
+    "verify_script": "scripts/verify_legacy_baseline.py",
+    "test_suite": "tests/test_legacy_regression_baselines.py",
+    "untracked_dataset_provisioning": "Legacy CSVs are intentionally untracked in Git. Copy 'Trading Strategies Backtesting System/SPY_5_years' and data/{SPY,AAPL,NVDA,AMZN,GOOGL,TSLA}.csv into the workspace and verify SHA-256 checksums before running verification.",
+    "reproduction_commands": [
+      ".venv/bin/python scripts/verify_legacy_baseline.py",
+      ".venv-tv-migration/bin/python scripts/verify_legacy_baseline.py",
+      ".venv-tv-migration/bin/python -m unittest tests/test_legacy_regression_baselines.py -v"
+    ],
+    "profit_factor_null_policy": "Backtest.cal_metrics() returns numpy.inf when tot_lose==0 and tot_win>0; JSON sanitization serializes non-finite floats as null. Every backtest entry records profit_factor_status to distinguish 'positive_infinity_no_losing_trades' from 'undefined_nan', 'zero_no_winning_trades', and 'finite'."
+  },
   "environment": {
     "python": "3.14.7 (v3.14.7:823f0323ee6, Aug  5 2026, 07:07:01) [Clang 21.0.0 (clang-2100.1.1.101)]",
     "dependencies": {
@@ -20,7 +32,8 @@
     "reproducibility": {
       "float_atol": 1e-10,
       "metric_atol": 1e-06,
-      "notes": "NumPy LogisticRegression is deterministic; PyTorch/XGBoost/LightGBM tolerances should be slightly looser across platforms."
+      "roc_auc_cross_check_atol": 1e-12,
+      "notes": "NumPy LogisticRegression is deterministic (zero RNG); PyTorch/GBDT tolerances may vary across platforms."
     }
   },
   "datasets": {
@@ -57,42 +70,42 @@
       "representative_rows": [
         {
           "date": "2021-09-02",
-          "Open": 423.6868447034255,
+          "Close": 423.5653381347656,
           "High": 424.369106938718,
           "Low": 422.3690118415018,
-          "Close": 423.5653381347656,
+          "Open": 423.6868447034255,
           "Volume": 42501000.0
         },
         {
           "date": "2021-09-03",
-          "Open": 422.4343619875005,
+          "Close": 423.4624328613281,
           "High": 423.97649682090514,
           "Low": 422.0324491397837,
-          "Close": 423.4624328613281,
+          "Open": 422.4343619875005,
           "Volume": 47170500.0
         },
         {
           "date": "2024-03-04",
-          "Open": 497.0360730146448,
+          "Close": 497.2981262207031,
           "High": 499.1425115484434,
           "Low": 497.0069230762816,
-          "Close": 497.2981262207031,
+          "Open": 497.0360730146448,
           "Volume": 49799300.0
         },
         {
           "date": "2026-08-31",
-          "Open": 767.3300170898438,
+          "Close": 767.0499877929688,
           "High": 768.0,
           "Low": 764.719970703125,
-          "Close": 767.0499877929688,
+          "Open": 767.3300170898438,
           "Volume": 38810800.0
         },
         {
           "date": "2026-09-01",
-          "Open": 762.010009765625,
+          "Close": 761.780029296875,
           "High": 764.6699829101562,
           "Low": 759.47998046875,
-          "Close": 761.780029296875,
+          "Open": 762.010009765625,
           "Volume": 40112421.0
         }
       ]
@@ -287,6 +300,21 @@
   },
   "ml_features": {
     "source_file": "Market_Regime_Prediction/preprocessing_pipeline.py",
+    "target_alignment": {
+      "horizon": 5,
+      "raw_rows": 1254,
+      "trailing_nan_target_rows": 5,
+      "total_nan_target_rows": 54,
+      "non_null_target_rows": 1200,
+      "first_clean_date": "2021-11-11",
+      "first_clean_sma50": 419.5595227050781,
+      "first_clean_close_plus_5": 440.43060302734375,
+      "first_clean_target": 1,
+      "last_clean_date": "2026-08-25",
+      "last_clean_raw_index_pos": 1248,
+      "last_5_raw_dates_have_nan_target": true,
+      "basic_and_ext_target_identical": true
+    },
     "basic_4f": {
       "feature_count": 4,
       "feature_names_ordered": [
@@ -605,8 +633,9 @@
       "max_drawdown": -0.05047870646937378,
       "win_rate": 1.0,
       "profit_factor": null,
+      "profit_factor_status": "positive_infinity_no_losing_trades",
       "buy_hold": 0.1775564341610916,
-      "total_trades": 2
+      "total_trades": 3
     },
     "oos_240d_RSIMeanReversion_14_30_70": {
       "total_return": 0.08915732482910156,
@@ -614,8 +643,9 @@
       "max_drawdown": -0.04554872157009913,
       "win_rate": 1.0,
       "profit_factor": null,
+      "profit_factor_status": "positive_infinity_no_losing_trades",
       "buy_hold": 0.1775564341610916,
-      "total_trades": 2
+      "total_trades": 4
     },
     "oos_240d_LogisticRegression_4F_MLHybrid": {
       "feature_set": "basic",
@@ -625,11 +655,34 @@
       "class_weight": "balanced",
       "threshold": 0.22,
       "smooth_window": 3,
+      "test_rows": 240,
+      "test_positive_count": 194,
+      "test_negative_count": 46,
+      "always_bullish_baseline": 0.8083333333333333,
+      "confusion_matrix": {
+        "tn": 16,
+        "fp": 30,
+        "fn": 9,
+        "tp": 185
+      },
       "accuracy": 0.8375,
       "precision": 0.8604651162790697,
       "recall": 0.9536082474226805,
       "f1_score": 0.9046454767726162,
-      "roc_auc": 0.0,
+      "roc_auc": 0.8564545047064097,
+      "roc_auc_score_convention": "raw_predicted_probabilities (lr.predict_proba(X_test).ravel()); smoothed recorded separately as roc_auc_smoothed_proba",
+      "roc_auc_raw_proba": 0.8564545047064097,
+      "roc_auc_raw_proba_repo_np": 0.8564545047064097,
+      "roc_auc_smoothed_proba": 0.8443523083818916,
+      "roc_auc_smoothed_proba_repo_np": 0.8443523083818915,
+      "roc_auc_unique_raw_probs": 240,
+      "roc_auc_unique_smoothed_probs": 240,
+      "logistic_regression_evaluate_returns_roc_auc": false,
+      "roc_auc_correction_history": {
+        "checkpoint_0fd45694_recorded": 0.0,
+        "root_cause": "LogisticRegression.evaluate(y_true, y_pred) does not accept y_prob or return 'ROC-AUC'; checkpoint 0fd45694 used ev.get('ROC-AUC', 0.0), silently recording 0.0 instead of real AUC or null.",
+        "corrected_by": "scripts/capture_legacy_baseline.py (verified via _roc_auc_np and sklearn.metrics.roc_auc_score)"
+      },
       "final_train_cost": 0.33628478286299407,
       "hybrid_backtest": {
         "total_return": 0.1695516571044922,
@@ -637,8 +690,9 @@
         "max_drawdown": -0.044737963923242884,
         "win_rate": 1.0,
         "profit_factor": null,
+        "profit_factor_status": "positive_infinity_no_losing_trades",
         "buy_hold": 0.1775564341610916,
-        "total_trades": 3
+        "total_trades": 5
       }
     },
     "oos_240d_LogisticRegression_14F_MLHybrid": {
@@ -649,11 +703,34 @@
       "class_weight": "balanced",
       "threshold": 0.3,
       "smooth_window": 3,
+      "test_rows": 240,
+      "test_positive_count": 194,
+      "test_negative_count": 46,
+      "always_bullish_baseline": 0.8083333333333333,
+      "confusion_matrix": {
+        "tn": 20,
+        "fp": 26,
+        "fn": 9,
+        "tp": 185
+      },
       "accuracy": 0.8541666666666666,
       "precision": 0.8767772511848341,
       "recall": 0.9536082474226805,
       "f1_score": 0.9135802469135802,
-      "roc_auc": 0.0,
+      "roc_auc": 0.8759524876736889,
+      "roc_auc_score_convention": "raw_predicted_probabilities (lr.predict_proba(X_test).ravel()); smoothed recorded separately as roc_auc_smoothed_proba",
+      "roc_auc_raw_proba": 0.8759524876736889,
+      "roc_auc_raw_proba_repo_np": 0.8759524876736888,
+      "roc_auc_smoothed_proba": 0.8676602420439266,
+      "roc_auc_smoothed_proba_repo_np": 0.8676602420439264,
+      "roc_auc_unique_raw_probs": 240,
+      "roc_auc_unique_smoothed_probs": 240,
+      "logistic_regression_evaluate_returns_roc_auc": false,
+      "roc_auc_correction_history": {
+        "checkpoint_0fd45694_recorded": 0.0,
+        "root_cause": "LogisticRegression.evaluate(y_true, y_pred) does not accept y_prob or return 'ROC-AUC'; checkpoint 0fd45694 used ev.get('ROC-AUC', 0.0), silently recording 0.0 instead of real AUC or null.",
+        "corrected_by": "scripts/capture_legacy_baseline.py (verified via _roc_auc_np and sklearn.metrics.roc_auc_score)"
+      },
       "final_train_cost": 0.3453678651235181,
       "hybrid_backtest": {
         "total_return": 0.1695516571044922,
@@ -661,8 +738,9 @@
         "max_drawdown": -0.044737963923242884,
         "win_rate": 1.0,
         "profit_factor": null,
+        "profit_factor_status": "positive_infinity_no_losing_trades",
         "buy_hold": 0.1775564341610916,
-        "total_trades": 3
+        "total_trades": 5
       }
     },
     "full_5y_MACrossover_20_50_SPY_5_years": {
@@ -671,8 +749,9 @@
       "max_drawdown": -0.28798525353693394,
       "win_rate": 0.5,
       "profit_factor": 1.6409314019533712,
+      "profit_factor_status": "finite",
       "buy_hold": 0.7984947320087361,
-      "total_trades": 12
+      "total_trades": 23
     },
     "full_window_MACrossover_20_50_data_SPY_csv": {
       "total_return": 0.14210389160156237,
@@ -680,8 +759,9 @@
       "max_drawdown": -0.2882720654316148,
       "win_rate": 0.5,
       "profit_factor": 1.4904854445595022,
+      "profit_factor_status": "finite",
       "buy_hold": 0.6692616090029266,
-      "total_trades": 12
+      "total_trades": 24
     },
     "same_overlap_1254d_MACrossover_20_50_data_SPY_csv": {
       "total_return": 0.18378814453124986,
@@ -689,8 +769,9 @@
       "max_drawdown": -0.2882720654316148,
       "win_rate": 0.5,
       "profit_factor": 1.634362709980738,
+      "profit_factor_status": "finite",
       "buy_hold": 0.7984947499853557,
-      "total_trades": 12
+      "total_trades": 23
     },
     "engine_run_backtest_B_SPY_MACrossover": {
       "total_return": 0.18540724487304688,
@@ -699,6 +780,13 @@
       "total_trades": 12
     },
     "engine_run_backtest_B_SPY_PureML_LR": {
+      "strategy": "PureMLStrategy",
+      "model_type": "logistic_regression",
+      "feature_set": "basic",
+      "n_epochs": 3000,
+      "entry_threshold": 0.45,
+      "exit_threshold": 0.35,
+      "smooth_window": 3,
       "total_return": 0.10213764709472656,
       "sharpe_ratio": 1.0189921241152384,
       "max_drawdown": -0.05122240315740385,

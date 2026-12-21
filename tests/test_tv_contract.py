@@ -1,23 +1,25 @@
-"""Phase 0 binding contract, mock-validator, and Legacy Baseline A offline tests.
+"""Phase 0 binding contract, strict mock-validator, and runtime Probe 2 offline tests.
 
 Separates:
   1. Source-level contract checks against the read-only pinned `tradingview-rs` checkout
      (`5794fe4a6f0cfc94383d588f59a389b2ab193389`).
-  2. Offline runtime binding contract checks against the installed `tradingview` module
-     (marked cleanly skipped with explicit BLOCKED reason if the 0.4.7 wheel is absent).
-  3. Immutable Legacy Baseline A (`LEGACY:SPY_5Y`) integrity, ordered 4F/14F features,
-     and flat-price / zero-volume / constant-volatility edge-case regression checks.
+  2. Offline runtime binding contract checks against the installed `tradingview-rs 0.4.7`
+     module (distinguishing `missing_module` vs broken native/ABI load failure!).
+  3. Strict mock validators (`validate_binding_call`, `validate_mock_return`,
+     `assert_valid_pagination_stop`) enforcing exact `0.4.7` stub signatures and shapes.
 """
 
 from __future__ import annotations
 
 import ast
-import hashlib
+import asyncio
+import importlib.metadata
 import inspect
 import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import unittest
 from typing import Any
@@ -26,28 +28,35 @@ import numpy as np
 import pandas as pd
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-BACKTEST_DIR = REPO_ROOT / "Trading Strategies Backtesting System"
-ML_DIR = REPO_ROOT / "Market_Regime_Prediction"
 TV_RS_ROOT = Path(os.environ.get("TV_RS_ROOT", "/Users/jasonpham/tradingview-rs/tradingview-rs"))
-LEGACY_BASELINE_PATH = REPO_ROOT / "tests" / "fixtures" / "legacy_baselines.json"
+EXPECTED_TV_RS_COMMIT = "5794fe4a6f0cfc94383d588f59a389b2ab193389"
+EXPECTED_TV_RS_VERSION = "0.4.7"
 
-for _p in (str(REPO_ROOT), str(BACKTEST_DIR), str(ML_DIR)):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-from preprocessing_pipeline import Pipeline
-from tests.fixtures.synthetic_ohlcv import (
-    make_equal_quarter_fundamentals,
-    make_flat_price_ohlcv,
-    make_zero_volume_ohlcv,
-)
+from tests.fixtures.synthetic_ohlcv import make_equal_quarter_fundamentals  # noqa: E402
 
+# Distinguish genuinely absent package from a broken native wheel/ABI error.
+TV_IMPORT_STATUS: str
+TV_IMPORT_ERROR: str | None = None
 try:
     import tradingview as tv  # type: ignore[import-not-found]
-    HAS_TRADINGVIEW = True
-except ImportError:
+except ModuleNotFoundError as _exc:
+    if getattr(_exc, "name", None) == "tradingview":
+        tv = None  # type: ignore[assignment]
+        TV_IMPORT_STATUS = "missing_module"
+        TV_IMPORT_ERROR = f"{type(_exc).__name__}: {_exc}"
+    else:
+        tv = None  # type: ignore[assignment]
+        TV_IMPORT_STATUS = "broken_native_binding"
+        TV_IMPORT_ERROR = f"{type(_exc).__name__}: {_exc}"
+except (ImportError, OSError) as _exc:
     tv = None  # type: ignore[assignment]
-    HAS_TRADINGVIEW = False
+    TV_IMPORT_STATUS = "broken_native_binding"
+    TV_IMPORT_ERROR = f"{type(_exc).__name__}: {_exc}"
+else:
+    TV_IMPORT_STATUS = "installed_ok"
 
 
 EXPECTED_PAGINATION_STOPS: frozenset[str] = frozenset(
@@ -96,6 +105,96 @@ REQUIRED_LOWERCASE_FUND_IDS: tuple[str, ...] = (
     "total_equity",
 )
 
+# Exact parameter contracts derived from pinned tradingview-py 0.4.7 __init__.pyi
+_BINDING_CALL_SPECS: dict[str, dict[str, Any]] = {
+    "TradingViewClient": {
+        "positional": [("auth_token", False)],
+        "kwonly": {"server"},
+        "enum_args": {"server": "DataServer"},
+    },
+    "from_cookies": {
+        "positional": [("cookies_json", True)],
+        "kwonly": {"server"},
+        "enum_args": {"server": "DataServer"},
+    },
+    "export_cookies": {"positional": [], "kwonly": set(), "enum_args": {}},
+    "get_tradingview_token": {"positional": [], "kwonly": set(), "enum_args": {}},
+    "get_historical": {
+        "positional": [
+            ("symbol", True),
+            ("exchange", True),
+            ("interval", False),
+            ("n_bars", False),
+            ("with_replay", False),
+            ("as_dataframe", False),
+        ],
+        "kwonly": {
+            "server", "from_timestamp", "max_bars", "max_pages",
+            "page_size", "page_delay", "adjustment", "session_type",
+            "currency", "allow_partial", "drop_incomplete_last_bar",
+        },
+        "enum_args": {
+            "interval": "Interval",
+            "server": "DataServer",
+            "adjustment": "MarketAdjustment",
+            "session_type": "SessionType",
+        },
+    },
+    "get_historical_batch": {
+        "positional": [
+            ("symbols", True),
+            ("interval", False),
+            ("n_bars", False),
+            ("max_concurrency", False),
+            ("as_dataframe", False),
+        ],
+        "kwonly": {
+            "server", "from_timestamp", "max_bars", "max_pages",
+            "page_size", "page_delay", "adjustment", "session_type",
+            "currency", "allow_partial", "drop_incomplete_last_bar",
+        },
+        "enum_args": {
+            "interval": "Interval",
+            "server": "DataServer",
+            "adjustment": "MarketAdjustment",
+            "session_type": "SessionType",
+        },
+    },
+    "get_fundamental": {
+        "positional": [
+            ("symbol", True),
+            ("exchange", True),
+            ("fund_id", True),
+            ("period", False),
+            ("n_bars", False),
+            ("as_dataframe", False),
+        ],
+        "kwonly": {"server"},
+        "enum_args": {"period": "FinancialPeriod", "server": "DataServer"},
+    },
+    "get_economic_calendar": {
+        "positional": [
+            ("countries", False),
+            ("from_timestamp", False),
+            ("to_timestamp", False),
+            ("min_importance", False),
+            ("as_dataframe", False),
+        ],
+        "kwonly": set(),
+        "enum_args": {"min_importance": "EconomicImportance"},
+    },
+    "subscribe_quotes": {
+        "positional": [("symbols", True), ("callback", False)],
+        "kwonly": {"server"},
+        "enum_args": {"server": "DataServer"},
+    },
+    "subscribe_bars": {
+        "positional": [("symbols", True), ("interval", False), ("callback", False)],
+        "kwonly": {"server"},
+        "enum_args": {"interval": "Interval", "server": "DataServer"},
+    },
+}
+
 
 def assert_valid_pagination_stop(value: str | None) -> None:
     """Strict mock validator rejecting invented PaginationStop aliases."""
@@ -105,24 +204,104 @@ def assert_valid_pagination_stop(value: str | None) -> None:
         )
 
 
+def validate_binding_call(method_name: str, args: tuple[Any, ...] = (), kwargs: dict[str, Any] | None = None) -> None:
+    """Strict validator rejecting arbitrary unsupported kwargs, missing mandatory args,
+    keyword-only args passed positionally, duplicate bindings, invalid enum types,
+    and blacklisted `Interval.ThreeHours`.
+    """
+    kw = dict(kwargs or {})
+    if method_name not in _BINDING_CALL_SPECS:
+        raise AssertionError(f"Unknown binding method {method_name!r}")
+    spec = _BINDING_CALL_SPECS[method_name]
+    pos_spec: list[tuple[str, bool]] = spec["positional"]
+    kwonly_spec: set[str] = spec["kwonly"]
+    enum_args: dict[str, str] = spec["enum_args"]
+
+    if len(args) > len(pos_spec):
+        raise AssertionError(
+            f"{method_name} received {len(args)} positional args (max {len(pos_spec)}); "
+            f"keyword-only params {sorted(kwonly_spec)} cannot be passed positionally"
+        )
+
+    bound: dict[str, Any] = {}
+    for (pname, _req), val in zip(pos_spec, args):
+        bound[pname] = val
+
+    pos_names = {p for p, _ in pos_spec}
+    allowed_kw = pos_names | kwonly_spec
+    unknown_kw = set(kw.keys()) - allowed_kw
+    if unknown_kw:
+        raise AssertionError(f"{method_name} received unsupported kwarg(s): {sorted(unknown_kw)}")
+
+    for k, v in kw.items():
+        if k in bound:
+            raise AssertionError(f"{method_name} received duplicate argument {k!r} (positional and keyword)")
+        bound[k] = v
+
+    missing = [pname for pname, req in pos_spec if req and pname not in bound]
+    if missing:
+        raise AssertionError(f"{method_name} missing mandatory argument(s): {missing}")
+
+    if tv is not None:
+        for arg_name, enum_name in enum_args.items():
+            if arg_name in bound and bound[arg_name] is not None:
+                expected_cls = getattr(tv, enum_name)
+                val = bound[arg_name]
+                if not isinstance(val, expected_cls):
+                    raise AssertionError(
+                        f"{method_name}.{arg_name} must be {enum_name} (or None), got {type(val).__name__}: {val!r}"
+                    )
+                if enum_name == "Interval" and val == tv.Interval.ThreeHours:
+                    raise AssertionError(
+                        f"{method_name}.{arg_name}: Interval.ThreeHours is blacklisted due to upstream ThreeHours->TwoHours bug"
+                    )
+
+
 def assert_valid_binding_kwargs(method_name: str, kwargs: dict[str, Any]) -> None:
-    """Strict mock validator ensuring downstream mocks match verified 0.4.7 stubs."""
-    disallowed: dict[str, set[str]] = {
-        "TradingViewClient": {"timeout_secs"},
-        "from_cookies": {"timeout_secs"},
-        "get_historical": {"to_timestamp", "timeout_secs"},
-        "get_historical_batch": {"to_timestamp", "timeout_secs"},
-    }
-    bad = set(kwargs.keys()) & disallowed.get(method_name, set())
-    if bad:
-        raise AssertionError(f"{method_name} received unsupported kwarg(s): {sorted(bad)}")
+    """Backward-compatible wrapper around validate_binding_call."""
+    validate_binding_call(method_name, (), kwargs)
+
+
+def validate_mock_return(method_name: str, result: Any) -> None:
+    """Strict mock-return contract validator matching tradingview-rs 0.4.7 types."""
+    if tv is None:
+        raise AssertionError("tradingview runtime required for return-contract validation")
+    if method_name == "get_historical":
+        if not isinstance(result, tv.HistoricalSeries):
+            raise AssertionError(f"get_historical mock must return HistoricalSeries, got {type(result).__name__}")
+        assert_valid_pagination_stop(result.pagination_stop)
+    elif method_name == "get_historical_batch":
+        if not isinstance(result, tv.HistoricalBatch) or not isinstance(result, dict):
+            raise AssertionError(f"get_historical_batch mock must return HistoricalBatch(dict), got {type(result).__name__}")
+        if not hasattr(result, "failed") or not isinstance(result.failed, dict):
+            raise AssertionError("HistoricalBatch mock must expose dict `.failed`")
+        for key, val in result.items():
+            if ":" not in key:
+                raise AssertionError(f"HistoricalBatch key {key!r} must be canonical EXCHANGE:SYMBOL")
+            if not isinstance(val, tv.HistoricalSeries):
+                raise AssertionError(f"HistoricalBatch[{key!r}] must be HistoricalSeries, got {type(val).__name__}")
+            assert_valid_pagination_stop(val.pagination_stop)
+    elif method_name == "get_fundamental":
+        if not isinstance(result, tv.FundamentalSeries):
+            raise AssertionError(f"get_fundamental mock must return FundamentalSeries, got {type(result).__name__}")
+    elif method_name == "get_economic_calendar":
+        if not isinstance(result, list) or not all(isinstance(x, tv.EconomicEvent) for x in result):
+            raise AssertionError("get_economic_calendar mock must return list[EconomicEvent]")
 
 
 @unittest.skipUnless(TV_RS_ROOT.exists(), "Read-only tradingview-rs source checkout not present")
 class TestTradingViewSourceContracts(unittest.TestCase):
     """VERIFIED — SOURCE checks against read-only tradingview-rs @ 5794fe4a."""
 
-    def test_upstream_versions_match_pin(self) -> None:
+    def test_upstream_checkout_commit_and_versions_match_pin(self) -> None:
+        gp = subprocess.run(
+            ["git", "-C", str(TV_RS_ROOT), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        self.assertEqual(gp.stdout.strip(), EXPECTED_TV_RS_COMMIT)
         core_toml = (TV_RS_ROOT / "crates" / "tradingview" / "Cargo.toml").read_text()
         py_toml = (TV_RS_ROOT / "crates" / "tradingview-py" / "Cargo.toml").read_text()
         py_proj = (TV_RS_ROOT / "crates" / "tradingview-py" / "pyproject.toml").read_text()
@@ -162,6 +341,8 @@ class TestTradingViewSourceContracts(unittest.TestCase):
         self.assertEqual(_kwonly(methods["__init__"]), ["server"])
         self.assertEqual(_args(methods["from_cookies"]), ["cls", "cookies_json"])
         self.assertEqual(_kwonly(methods["from_cookies"]), ["server"])
+        self.assertEqual(_args(methods["export_cookies"]), ["self"])
+        self.assertEqual(_args(methods["get_tradingview_token"]), ["self"])
         self.assertEqual(_args(methods["get_historical"])[:6], ["self", "symbol", "exchange", "interval", "n_bars", "with_replay"])
         self.assertIn("drop_incomplete_last_bar", _kwonly(methods["get_historical"]))
         self.assertNotIn("to_timestamp", _kwonly(methods["get_historical"]))
@@ -175,12 +356,7 @@ class TestTradingViewSourceContracts(unittest.TestCase):
 
     def test_upstream_known_defects_still_present_in_source(self) -> None:
         enums_rs = (TV_RS_ROOT / "crates" / "tradingview-py" / "src" / "models" / "enums.rs").read_text()
-        self.assertIn(
-            "Interval::ThreeHours => tradingview::models::Interval::TwoHours",
-            enums_rs,
-            "Verify whether upstream ThreeHours->TwoHours defect is still present",
-        )
-        # All 6 PyO3 enums use #[pyclass(eq, eq_int, from_py_object)] without `hash`
+        self.assertIn("Interval::ThreeHours => tradingview::models::Interval::TwoHours", enums_rs)
         pyclass_attrs = re.findall(r"#\[pyclass\(([^)]+)\)\]\s*#\[derive[^\]]+\]\s*pub enum (\w+)", enums_rs)
         self.assertEqual(len(pyclass_attrs), 6)
         for attrs, name in pyclass_attrs:
@@ -195,32 +371,27 @@ class TestTradingViewSourceContracts(unittest.TestCase):
         self.assertIn("unwrap_or_else(|| chrono::Utc::now().timestamp())", streaming_rs)
         self.assertIn("mpsc::channel::<QuoteTick>(1024)", client_rs)
         self.assertIn("mpsc::channel::<CandleUpdate>(1024)", client_rs)
-        self.assertNotIn("session_type", client_rs.split("pub fn subscribe_bars")[1].split("pub fn get_fundamental")[0])
-        self.assertNotIn("adjustment", client_rs.split("pub fn subscribe_bars")[1].split("pub fn get_fundamental")[0])
+        sub_bars_body = client_rs.split("pub fn subscribe_bars")[1].split("pub fn get_fundamental")[0]
+        self.assertNotIn("session_type", sub_bars_body)
+        self.assertNotIn("adjustment", sub_bars_body)
 
-    def test_exceptions_and_historical_batch_contract(self) -> None:
+    def test_fundamental_registry_is_case_sensitive_lowercase_source(self) -> None:
+        """NOTE: Local lowercase string check alone does NOT prove registry membership.
+        Source check verifies binary_search_by sensitivity; live Probe 3 verifies actual upstream IDs."""
+        reg_rs = (TV_RS_ROOT / "crates" / "tradingview" / "src" / "fundamental" / "registry.rs").read_text()
+        self.assertIn("binary_search_by", reg_rs)
+        for fid in REQUIRED_LOWERCASE_FUND_IDS:
+            self.assertEqual(fid, fid.lower())
+        for iv in BLACKLISTED_INTERVALS:
+            self.assertNotIn(iv, ALLOWED_INTERVALS)
+
+    def test_exceptions_and_historical_batch_source_contract(self) -> None:
         errors_rs = (TV_RS_ROOT / "crates" / "tradingview-py" / "src" / "errors.rs").read_text()
         for exc_name in EXPECTED_EXCEPTIONS:
             self.assertRegex(errors_rs, rf'm\.add\(\s*"{exc_name}"')
         batch_py = (TV_RS_ROOT / "crates" / "tradingview-py" / "python" / "tradingview" / "_batch.py").read_text()
         self.assertIn("class HistoricalBatch(dict[str, Any]):", batch_py)
         self.assertIn("self.failed = dict(failed or {})", batch_py)
-
-    def test_mock_validators_and_fund_ids(self) -> None:
-        for s in EXPECTED_PAGINATION_STOPS:
-            assert_valid_pagination_stop(s)
-        assert_valid_pagination_stop(None)
-        for bad in ("target_reached", "server_limit", "max_bars", "error"):
-            with self.assertRaises(AssertionError):
-                assert_valid_pagination_stop(bad)
-        with self.assertRaises(AssertionError):
-            assert_valid_binding_kwargs("TradingViewClient", {"timeout_secs": 10})
-        with self.assertRaises(AssertionError):
-            assert_valid_binding_kwargs("get_historical", {"to_timestamp": 123})
-        for fid in REQUIRED_LOWERCASE_FUND_IDS:
-            self.assertEqual(fid, fid.lower())
-        for iv in BLACKLISTED_INTERVALS:
-            self.assertNotIn(iv, ALLOWED_INTERVALS)
 
     def test_synthetic_equal_quarter_fixture_preserves_duplicates(self) -> None:
         pts = make_equal_quarter_fundamentals()
@@ -231,89 +402,222 @@ class TestTradingViewSourceContracts(unittest.TestCase):
         self.assertEqual(len({p["timestamp"] for p in pts}), 8)
 
 
-@unittest.skipUnless(HAS_TRADINGVIEW, "BLOCKED: tradingview-rs 0.4.7 wheel not installed (cargo/rustc/cmake absent on host)")
 class TestTradingViewRuntimeContracts(unittest.TestCase):
-    """VERIFIED — OFFLINE RUNTIME checks against installed tradingview module."""
+    """VERIFIED — OFFLINE RUNTIME checks against installed tradingview-rs 0.4.7.
 
-    def test_client_signatures_and_getter_only_auth_token(self) -> None:
-        sig_init = inspect.signature(tv.TradingViewClient.__init__)
-        self.assertNotIn("timeout_secs", sig_init.parameters)
-        sig_fc = inspect.signature(tv.TradingViewClient.from_cookies)
-        self.assertNotIn("timeout_secs", sig_fc.parameters)
-        c = tv.TradingViewClient(server=tv.DataServer.ProData)
-        with self.assertRaises(AttributeError):
-            c.auth_token = "mutated"  # type: ignore[misc]
+    NEVER skips silently when tradingview fails to load due to ABI/dyld error.
+    """
 
-    def test_runtime_enum_hashability_probe(self) -> None:
+    def setUp(self) -> None:
+        if TV_IMPORT_STATUS == "broken_native_binding":
+            self.fail(f"Broken native tradingview binding (NOT an optional skip!): {TV_IMPORT_ERROR}")
+        if TV_IMPORT_STATUS != "installed_ok":
+            self.skipTest(f"BLOCKED: tradingview-rs 0.4.7 not installed ({TV_IMPORT_ERROR})")
+
+    def test_distribution_version_provenance_and_module_origin(self) -> None:
+        dist = importlib.metadata.distribution("tradingview-rs")
+        self.assertEqual(dist.version, EXPECTED_TV_RS_VERSION)
+        mod_path = Path(tv.__file__).resolve()
+        ext_path = Path(tv._tradingview.__file__).resolve()
+        self.assertTrue(str(mod_path).startswith(str(Path(sys.prefix).resolve())))
+        self.assertTrue(str(ext_path).startswith(str(Path(sys.prefix).resolve())))
+        du_raw = dist.read_text("direct_url.json")
+        self.assertIsNotNone(du_raw, "Installed wheel/package must carry direct_url.json provenance")
+        du = json.loads(du_raw or "{}")
+        # Either local wheel archive with sha256 or pinned git URL matching exact commit
+        if "vcs_info" in du:
+            self.assertEqual(du["vcs_info"].get("commit_id"), EXPECTED_TV_RS_COMMIT)
+        else:
+            hashes = (du.get("archive_info") or {}).get("hashes") or {}
+            self.assertIn("sha256", hashes, f"Wheel provenance missing sha256: {du}")
+
+    def test_all_6_enums_empirically_unhashable_and_not_dict_keys(self) -> None:
+        """Records exact empirical runtime behavior: ALL 6 PyO3 enums raise TypeError."""
         for enum_name in EXPECTED_ENUM_NAMES:
             cls = getattr(tv, enum_name)
-            first_member = next(v for k, v in vars(cls).items() if not k.startswith("_") and isinstance(v, cls))
-            # Just record/assert hashability check executes cleanly without crashing runner
-            try:
-                _ = hash(first_member)
-            except TypeError:
-                pass
+            member = next(v for k, v in vars(cls).items() if not k.startswith("_") and isinstance(v, cls))
+            with self.assertRaises(TypeError) as ctx_h:
+                _ = hash(member)
+            self.assertIn("unhashable type", str(ctx_h.exception))
+            with self.assertRaises(TypeError) as ctx_d:
+                _ = {member: "canonical"}
+            self.assertIn("unhashable type", str(ctx_d.exception))
+
+    def test_public_method_signatures_and_auth_cookie_contracts(self) -> None:
+        # Runtime signatures exposed by PyO3 (note __init__ exposes (*args, **kwargs))
+        sig_fc = inspect.signature(tv.TradingViewClient.from_cookies)
+        self.assertEqual(list(sig_fc.parameters.keys()), ["cookies_json", "server"])
+        self.assertEqual(sig_fc.parameters["server"].kind, inspect.Parameter.KEYWORD_ONLY)
+
+        sig_gh = inspect.signature(tv.TradingViewClient.get_historical)
+        self.assertEqual(
+            list(sig_gh.parameters.keys())[:7],
+            ["self", "symbol", "exchange", "interval", "n_bars", "with_replay", "as_dataframe"],
+        )
+        self.assertIn("drop_incomplete_last_bar", sig_gh.parameters)
+        self.assertEqual(sig_gh.parameters["drop_incomplete_last_bar"].kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertNotIn("timeout_secs", sig_gh.parameters)
+        self.assertNotIn("to_timestamp", sig_gh.parameters)
+
+        sig_gb = inspect.signature(tv.TradingViewClient.get_historical_batch)
+        self.assertEqual(sig_gb.parameters["max_concurrency"].default, 4)
+
+        sig_gf = inspect.signature(tv.TradingViewClient.get_fundamental)
+        self.assertEqual(list(sig_gf.parameters.keys())[:7], ["self", "symbol", "exchange", "fund_id", "period", "n_bars", "as_dataframe"])
+        self.assertEqual(sig_gf.parameters["n_bars"].default, 20)
+
+        sig_ec = inspect.signature(tv.TradingViewClient.get_economic_calendar)
+        self.assertEqual(list(sig_ec.parameters.keys())[:6], ["self", "countries", "from_timestamp", "to_timestamp", "min_importance", "as_dataframe"])
+
+        sig_sq = inspect.signature(tv.TradingViewClient.subscribe_quotes)
+        self.assertEqual(list(sig_sq.parameters.keys()), ["self", "symbols", "callback", "server"])
+        sig_sb = inspect.signature(tv.TradingViewClient.subscribe_bars)
+        self.assertEqual(list(sig_sb.parameters.keys()), ["self", "symbols", "interval", "callback", "server"])
+
+        self.assertTrue(callable(tv.QuoteSubscription.stop))
+        self.assertTrue(callable(tv.BarSubscription.stop))
+
+        # Getter-only auth_token and safe synthetic cookies round-trip (zero real secrets)
+        c = tv.TradingViewClient(server=tv.DataServer.ProData)
+        self.assertIsNone(c.auth_token)
+        self.assertFalse(c.is_authenticated)
+        self.assertEqual(c.server, tv.DataServer.ProData)
+        with self.assertRaises(AttributeError):
+            c.auth_token = "mutated"  # type: ignore[misc]
+        with self.assertRaises(tv.AuthenticationError):
+            c.export_cookies()
+
+        async def _check_anon_token() -> None:
+            with self.assertRaises(tv.AuthenticationError):
+                await c.get_tradingview_token()
+
+        asyncio.run(_check_anon_token())
+
+        fc = tv.TradingViewClient.from_cookies(
+            json.dumps({"session": "SYNTH_SESS", "session_signature": "SYNTH_SIG"}),
+            server=tv.DataServer.ProData,
+        )
+        exported = json.loads(fc.export_cookies())
+        self.assertEqual(exported["session"], "SYNTH_SESS")
+        self.assertEqual(exported["session_signature"], "SYNTH_SIG")
+        self.assertFalse(fc.is_authenticated)  # No auth_token yet until token refresh
+
+        with self.assertRaises(ValueError):
+            tv.TradingViewClient.from_cookies("not-json")
+        with self.assertRaises(tv.AuthenticationError):
+            tv.TradingViewClient.from_cookies(json.dumps({"session": "", "session_signature": ""}))
+
+    def test_strict_mock_validators_catch_all_invalid_patterns(self) -> None:
+        # Valid calls pass
+        validate_binding_call("TradingViewClient", (), {"server": tv.DataServer.ProData})
+        validate_binding_call("get_historical", ("SPY", "AMEX"), {"interval": tv.Interval.OneDay, "drop_incomplete_last_bar": True})
+        validate_binding_call("get_historical_batch", ([("SPY", "AMEX")],), {"max_concurrency": 4})
+        validate_binding_call("get_fundamental", ("AAPL", "NASDAQ", "total_revenue"), {"period": tv.FinancialPeriod.FiscalQuarter})
+        validate_binding_call("get_economic_calendar", (), {"countries": ["US"], "min_importance": tv.EconomicImportance.Medium})
+
+        # Arbitrary unsupported kwarg rejected
+        with self.assertRaises(AssertionError):
+            validate_binding_call("get_historical", ("SPY", "AMEX"), {"bogus_kwarg": 123})
+        with self.assertRaises(AssertionError):
+            validate_binding_call("TradingViewClient", (), {"timeout_secs": 10})
+        with self.assertRaises(AssertionError):
+            validate_binding_call("get_historical", ("SPY", "AMEX"), {"to_timestamp": 999})
+        # Missing mandatory arg rejected
+        with self.assertRaises(AssertionError):
+            validate_binding_call("get_historical", ("SPY",), {})
+        # Keyword-only arg passed positionally rejected
+        with self.assertRaises(AssertionError):
+            validate_binding_call("TradingViewClient", ("tok", tv.DataServer.ProData), {})
+        # Duplicate positional+keyword rejected
+        with self.assertRaises(AssertionError):
+            validate_binding_call("get_historical", ("SPY", "AMEX"), {"symbol": "AAPL"})
+        # Invalid enum & blacklisted Interval.ThreeHours rejected
+        with self.assertRaises(AssertionError):
+            validate_binding_call("get_historical", ("SPY", "AMEX"), {"interval": "1D"})
+        with self.assertRaises(AssertionError):
+            validate_binding_call("get_historical", ("SPY", "AMEX"), {"interval": tv.Interval.ThreeHours})
+        # Invalid PaginationStop rejected
+        for s in EXPECTED_PAGINATION_STOPS:
+            assert_valid_pagination_stop(s)
+        assert_valid_pagination_stop(None)
+        for bad in ("target_reached", "server_limit", "max_bars", "error"):
+            with self.assertRaises(AssertionError):
+                assert_valid_pagination_stop(bad)
+        # Invalid return shapes rejected
+        good_hs = tv.HistoricalSeries("SPY", "AMEX", tv.Interval.OneDay, [tv.Bar(1735689600, 1, 2, 0.5, 1.5, 10)], pagination_stop="reached_from")
+        validate_mock_return("get_historical", good_hs)
+        with self.assertRaises(AssertionError):
+            validate_mock_return("get_historical", {"bars": []})
+        bad_stop_hs = tv.HistoricalSeries("SPY", "AMEX", tv.Interval.OneDay, [], pagination_stop="target_reached")
+        with self.assertRaises(AssertionError):
+            validate_mock_return("get_historical", bad_stop_hs)
+        good_batch = tv.HistoricalBatch({"AMEX:SPY": good_hs}, failed={"BAD:SYM": "SymbolNotFoundError"})
+        validate_mock_return("get_historical_batch", good_batch)
+        with self.assertRaises(AssertionError):
+            validate_mock_return("get_historical_batch", {"AMEX:SPY": good_hs})
+        with self.assertRaises(AssertionError):
+            validate_mock_return("get_historical_batch", tv.HistoricalBatch({"SPY": good_hs}, failed={}))
 
     def test_historical_series_to_pandas_without_polars(self) -> None:
-        with self.assertRaises(ImportError):
+        with self.assertRaises(ModuleNotFoundError):
             __import__("polars")
         bars = [
-            tv.Bar(1735689600, 100.0, 102.0, 99.0, 101.0, 1000.0),
+            tv.Bar(1735689600, 100.0, 102.0, 99.0, 101.0, 0.0),
             tv.Bar(1735776000, 101.0, 103.0, 100.0, 102.5, float("nan")),
+            tv.Bar(1735776000, 101.5, 104.0, 100.5, 103.0, 500.0),
         ]
         series = tv.HistoricalSeries("SPY", "AMEX", tv.Interval.OneDay, bars, pagination_stop="reached_from")
         df = series.to_pandas()
         self.assertIsInstance(df, pd.DataFrame)
-        self.assertEqual(len(df), 2)
+        self.assertEqual(list(df.columns), ["timestamp", "open", "high", "low", "close", "volume"])
+        self.assertEqual(str(df["timestamp"].dtype), "int64")
+        self.assertEqual(len(df), 3)
+        self.assertEqual(float(df["volume"].iloc[0]), 0.0)
         self.assertTrue(np.isnan(df["volume"].iloc[1]))
+        # Duplicates are preserved natively; caller deduplicates explicitly
+        self.assertEqual(int(df["timestamp"].duplicated().sum()), 1)
 
-    def test_fundamental_series_to_pandas_without_polars(self) -> None:
-        pts = [tv.FundamentalPoint(1735689600, 100.0, 0), tv.FundamentalPoint(1743379200, 100.0, 1)]
+    def test_fundamental_series_to_pandas_preserves_equal_quarters(self) -> None:
+        pts = [
+            tv.FundamentalPoint(1711843200, 100.0, 0),
+            tv.FundamentalPoint(1719705600, 105.0, 1),
+            tv.FundamentalPoint(1727654400, 105.0, 2),
+        ]
         fs = tv.FundamentalSeries("AAPL", "NASDAQ", "total_revenue", tv.FinancialPeriod.FiscalQuarter, pts)
         df = fs.to_pandas()
         self.assertIsInstance(df, pd.DataFrame)
-        self.assertEqual(len(df), 2)
+        self.assertEqual(list(df.columns), ["symbol", "exchange", "fund_id", "period", "timestamp", "value", "index"])
+        self.assertEqual(len(df), 3)
+        self.assertEqual(float(df["value"].iloc[1]), 105.0)
+        self.assertEqual(float(df["value"].iloc[2]), 105.0)
 
-    def test_historical_batch_dict_and_failed(self) -> None:
+    def test_symbol_info_batch_and_exception_hierarchy(self) -> None:
+        si = tv.SymbolInfo(
+            "AMEX:SPY", "SPY", "AMEX",
+            listed_exchange="ARCA",
+            description="SPDR S&P 500 ETF TRUST",
+            market_type="fund",
+            currency_code="USD",
+            timezone="America/New_York",
+            session="0930-1600",
+            pricescale=100,
+            minmov=1,
+            delay=0,
+        )
+        self.assertAlmostEqual(si.tick_size, 0.01)
+        self.assertAlmostEqual(si.tick_size_at(500.0), 0.01)
+        d = si.to_dict()
+        self.assertEqual(d["id"], "AMEX:SPY")
+        self.assertEqual(d["delay"], 0)
+
         b = tv.HistoricalBatch({"AMEX:SPY": "ok"}, failed={"BAD:SYM": "SymbolNotFoundError: missing"})
         self.assertIsInstance(b, dict)
         self.assertEqual(b["AMEX:SPY"], "ok")
         self.assertIn("BAD:SYM", b.failed)
 
-
-class TestLegacyBaselineAContracts(unittest.TestCase):
-    """VERIFIED — OFFLINE RUNTIME checks against LEGACY:SPY_5Y and exact 4F/14F behavior."""
-
-    def setUp(self) -> None:
-        self.baseline = json.loads(LEGACY_BASELINE_PATH.read_text())
-
-    def test_legacy_spy_5_years_sha256_intact(self) -> None:
-        exp = self.baseline["datasets"]["LEGACY:SPY_5Y"]["sha256"]
-        path = REPO_ROOT / "Trading Strategies Backtesting System" / "SPY_5_years"
-        self.assertTrue(path.exists(), "LEGACY:SPY_5Y fixture missing")
-        actual = hashlib.sha256(path.read_bytes()).hexdigest()
-        self.assertEqual(actual, exp)
-
-    def test_exact_ordered_4f_and_14f_feature_names(self) -> None:
-        flat = make_flat_price_ohlcv(80)
-        p_basic = Pipeline(flat, feature_set="basic")
-        p_ext = Pipeline(flat, feature_set="extended")
-        self.assertEqual(
-            p_basic.feature_names,
-            self.baseline["ml_features"]["basic_4f"]["feature_names_ordered"],
-        )
-        self.assertEqual(
-            p_ext.feature_names,
-            self.baseline["ml_features"]["extended_14f"]["feature_names_ordered"],
-        )
-        self.assertEqual(p_ext.feature_names[:3], ["candle_body", "intraday_range", "volume_ratio"])
-
-    def test_exact_existing_edge_cases_preserved(self) -> None:
-        flat_f = Pipeline(make_flat_price_ohlcv(80), feature_set="extended").generate_features()
-        zvol_f = Pipeline(make_zero_volume_ohlcv(80), feature_set="extended").generate_features()
-        self.assertEqual(float(flat_f["rsi_14"].iloc[-1]), 0.0)
-        self.assertEqual(float(flat_f["vol_regime"].iloc[-1]), 0.0)
-        self.assertEqual(float(zvol_f["volume_ratio"].iloc[-1]), 0.0)
+        for exc_name in EXPECTED_EXCEPTIONS:
+            cls = getattr(tv, exc_name)
+            self.assertTrue(issubclass(cls, tv.TradingViewError), f"{exc_name} must inherit TradingViewError")
 
 
 if __name__ == "__main__":
