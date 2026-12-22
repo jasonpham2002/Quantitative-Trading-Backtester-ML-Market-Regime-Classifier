@@ -10,6 +10,7 @@ import sqlite3
 import threading
 import time
 from typing import Any, Callable
+import uuid
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_DB_PATH = REPO_ROOT / "data" / "runs.db"
@@ -130,38 +131,200 @@ def create_wal_safe_backup(db_path: Path, target_ver: int) -> Path:
     return backup_path
 
 
-def restore_from_backup(backup_path: Path | str, target_db_path: Path | str) -> None:
-    """Restores a SQLite database from a verified backup using sqlite3.Connection.backup()."""
+def restore_from_backup(
+    backup_path: Path | str,
+    target_db_path: Path | str,
+    *,
+    _hook: Callable[[str, dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Failure-safe offline SQLite restoration preserving committed target WAL state (P2-10).
+
+    Coordinates exclusively via ``<target_dir>/locks/db_migration.lock``, rejects active
+    incompatible database users, validates the source backup and isolated temp candidate
+    before touching the target, captures a WAL-safe rollback snapshot of an existing target,
+    and automatically recovers the target on any mid-swap or post-swap failure.
+    """
     bp = Path(backup_path).resolve()
     tp = Path(target_db_path).resolve()
     if not bp.exists() or not bp.is_file():
         raise FileNotFoundError(f"Backup file not found: {bp}")
 
-    chk = sqlite3.connect(f"file:{bp}?mode=ro", uri=True, timeout=10.0)
-    try:
-        row = chk.execute("PRAGMA integrity_check").fetchone()
-    finally:
-        chk.close()
-    if row is None or str(row[0]).lower() != "ok":
-        raise RuntimeError(f"Refusing to restore corrupt backup {bp}: {row!r}")
-
     tp.parent.mkdir(parents=True, exist_ok=True)
-    # Remove stale WAL/SHM companions only when replacing target from clean backup
-    for suffix in ("-wal", "-shm"):
-        companion = Path(f"{tp}{suffix}")
-        if companion.exists():
-            companion.unlink()
+    locks_dir = tp.parent / "locks"
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = locks_dir / "db_migration.lock"
 
-    src = sqlite3.connect(f"file:{bp}?mode=ro", uri=True, timeout=10.0)
-    dst = sqlite3.connect(str(tp), timeout=10.0)
+    def _fire(stage: str, ctx: dict[str, Any]) -> None:
+        if _hook is not None:
+            _hook(stage, ctx)
+
+    def _probe_exclusive_idle(db_fp: Path) -> None:
+        if not db_fp.exists():
+            return
+        probe = sqlite3.connect(str(db_fp), isolation_level=None, timeout=0.05)
+        try:
+            probe.execute("PRAGMA busy_timeout=50")
+            try:
+                probe.execute("BEGIN EXCLUSIVE")
+            except sqlite3.OperationalError as exc:
+                raise RuntimeError(
+                    f"Target database is actively locked/in use; aborting offline restore: {exc}"
+                ) from exc
+            try:
+                probe.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        finally:
+            probe.close()
+
+    def _inspect_sqlite_ro(db_fp: Path, label: str) -> tuple[list[str], int]:
+        chk = sqlite3.connect(f"file:{db_fp}?mode=ro", uri=True, timeout=5.0)
+        try:
+            row = chk.execute("PRAGMA integrity_check").fetchone()
+            if row is None or str(row[0]).lower() != "ok":
+                raise RuntimeError(f"SQLite integrity check failed for {label} ({db_fp}): {row!r}")
+            tables = sorted(
+                str(r[0])
+                for r in chk.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()
+            )
+            if "runs" not in tables:
+                raise RuntimeError(f"{label} missing required 'runs' table: {tables}")
+            runs_cnt = int(chk.execute("SELECT COUNT(*) FROM runs").fetchone()[0])
+            return tables, runs_cnt
+        finally:
+            chk.close()
+
+    def _safe_unlink(p: Path | None) -> None:
+        if p is None:
+            return
+        try:
+            if p.exists():
+                p.unlink()
+        except OSError:
+            pass
+
+    lock_fh = lock_path.open("a+", encoding="utf-8")
+    tmp_candidate: Path | None = None
+    rollback_bundle: Path | None = None
+    target_replaced = False
     try:
-        src.backup(dst)
-        dst.commit()
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(
+                f"Another migration or restoration already holds {lock_path}; aborting."
+            ) from exc
+
+        ctx: dict[str, Any] = {"backup_path": bp, "target_path": tp}
+        _fire("after_lock", ctx)
+
+        # Reject incompatible active database users before doing any write
+        _probe_exclusive_idle(tp)
+
+        # Validate source backup read-only
+        src_tables, src_runs_cnt = _inspect_sqlite_ro(bp, "source backup")
+        _fire("after_backup_read", ctx)
+
+        # Build isolated candidate DB in the same directory so os.replace is atomic
+        nonce = uuid.uuid4().hex[:12]
+        safe_name = _SAFE_DB_NAME_RE.sub("_", tp.name)
+        tmp_candidate = tp.parent / f".{safe_name}.restore.{nonce}.tmp"
+        ctx["tmp_candidate"] = tmp_candidate
+        _fire("after_tmp_create", ctx)
+
+        src = sqlite3.connect(f"file:{bp}?mode=ro", uri=True, timeout=10.0)
+        dst = sqlite3.connect(str(tmp_candidate), timeout=10.0)
+        try:
+            src.backup(dst)
+            dst.execute("PRAGMA journal_mode=DELETE")
+            dst.commit()
+        finally:
+            dst.close()
+            src.close()
+        _fsync_path(tmp_candidate)
+        _fire("after_backup_exec", ctx)
+
+        cand_tables, cand_runs_cnt = _inspect_sqlite_ro(tmp_candidate, "restored candidate")
+        if cand_tables != src_tables or cand_runs_cnt != src_runs_cnt:
+            raise RuntimeError(
+                f"Candidate parity mismatch vs backup: tables {cand_tables} != {src_tables} "
+                f"or runs {cand_runs_cnt} != {src_runs_cnt}"
+            )
+        _fire("after_candidate_integrity", ctx)
+
+        # Capture WAL-safe rollback snapshot of existing target (including uncheckpointed WAL rows!)
+        if tp.exists():
+            rollback_bundle = tp.parent / f".{safe_name}.rollback.{nonce}.bak"
+            ctx["rollback_bundle"] = rollback_bundle
+            t_src = sqlite3.connect(str(tp), timeout=10.0)
+            t_dst = sqlite3.connect(str(rollback_bundle), timeout=10.0)
+            try:
+                t_src.backup(t_dst)
+                t_dst.execute("PRAGMA journal_mode=DELETE")
+                t_dst.commit()
+            finally:
+                t_dst.close()
+                t_src.close()
+            _fsync_path(rollback_bundle)
+            _inspect_sqlite_ro(rollback_bundle, "target rollback snapshot")
+
+            # Re-verify no incompatible user appeared while building candidate
+            _probe_exclusive_idle(tp)
+
+        _fire("before_replace", ctx)
+
+        # Atomically replace target main DB file FIRST (sidecars untouched until after replace!)
+        os.replace(tmp_candidate, tp)
+        target_replaced = True
+        tmp_candidate = None
+        _fire("during_replace", ctx)
+
+        for suffix in ("-wal", "-shm"):
+            _safe_unlink(Path(f"{tp}{suffix}"))
+        _fsync_path(tp)
+        _fsync_path(tp.parent)
+
+        final_tables, final_runs_cnt = _inspect_sqlite_ro(tp, "restored target")
+        if final_tables != src_tables or final_runs_cnt != src_runs_cnt:
+            raise RuntimeError(
+                f"Restored target parity mismatch: tables {final_tables} != {src_tables} "
+                f"or runs {final_runs_cnt} != {src_runs_cnt}"
+            )
+        _fire("after_replace", ctx)
+
+        # Only delete rollback bundle once restoration is fully verified
+        _safe_unlink(rollback_bundle)
+        rollback_bundle = None
+        return {
+            "status": "restored",
+            "backup_path": str(bp),
+            "target_path": str(tp),
+            "tables": final_tables,
+            "runs_count": final_runs_cnt,
+        }
+    except Exception:
+        # Automatic recovery preserving all original committed WAL state!
+        if target_replaced and rollback_bundle is not None and rollback_bundle.exists():
+            try:
+                os.replace(rollback_bundle, tp)
+                rollback_bundle = None
+                for suffix in ("-wal", "-shm"):
+                    _safe_unlink(Path(f"{tp}{suffix}"))
+                _fsync_path(tp)
+                _fsync_path(tp.parent)
+            except Exception:
+                # Retain rollback_bundle on disk as last-resort recovery artifact
+                pass
+        _safe_unlink(tmp_candidate)
+        if not target_replaced:
+            _safe_unlink(rollback_bundle)
+        raise
     finally:
-        dst.close()
-        src.close()
-    _fsync_path(tp)
-    _fsync_path(tp.parent)
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lock_fh.close()
 
 
 def _create_base_tables(conn: sqlite3.Connection) -> None:
