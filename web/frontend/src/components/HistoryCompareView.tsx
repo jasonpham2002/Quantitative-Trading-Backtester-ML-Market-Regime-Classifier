@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowUpRight, Check, Pencil, Trash2 } from "lucide-react";
+import { ArrowUpRight, Check, Pencil, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 import {
   ColorType,
   CrosshairMode,
@@ -12,15 +12,19 @@ import { compareHistoryRuns, deleteHistoryRun, updateHistoryLabel } from "../api
 import type {
   BacktestConfig,
   CompareRunsResponse,
+  DatasetInfo,
   SavedRunSummary,
   ThemeMode,
 } from "../types/backtest";
 
 interface HistoryCompareViewProps {
   runs: SavedRunSummary[];
+  datasets: DatasetInfo[];
   theme: ThemeMode;
   onRefreshHistory: () => Promise<void>;
   onLoadConfig: (config: BacktestConfig) => void;
+  onReplaySnapshot?: (run: SavedRunSummary) => void;
+  onRerunLatest?: (run: SavedRunSummary, explicitDatasetId?: string) => void;
 }
 
 // Distinct non-violet palette for up to 4 overlaid strategies
@@ -28,9 +32,12 @@ const SERIES_COLORS = ["#3b82f6", "#10b981", "#f59e0b", "#ec4899"];
 
 export function HistoryCompareView({
   runs,
+  datasets,
   theme,
   onRefreshHistory,
   onLoadConfig,
+  onReplaySnapshot,
+  onRerunLatest,
 }: HistoryCompareViewProps) {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [compareData, setCompareData] = useState<CompareRunsResponse | null>(null);
@@ -38,6 +45,8 @@ export function HistoryCompareView({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editValue, setEditValue] = useState("");
   const [search, setSearch] = useState("");
+  const [unknownPromptRunId, setUnknownPromptRunId] = useState<string | null>(null);
+  const [explicitDatasetChoice, setExplicitDatasetChoice] = useState<string>("AMEX:SPY");
 
   const chartElRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -305,6 +314,99 @@ export function HistoryCompareView({
                         </button>
                       </div>
                     </div>
+
+                    {(() => {
+                      const prov = run.data_provenance ?? run.metadata?.data_provenance ?? null;
+                      const provider = run.provider ?? prov?.provider ?? "legacy_unknown";
+                      const snapSha = run.snapshot_sha256 ?? prov?.snapshot_sha256 ?? null;
+                      const manifestId = run.replay_manifest_id ?? prov?.replay_manifest_id ?? null;
+                      const canReplay = provider === "tradingview" && Boolean(snapSha && manifestId);
+                      const isUnknown = provider === "legacy_unknown";
+                      return (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 4 }}>
+                          <div className="legend-row mono" style={{ fontSize: 11, justifyContent: "space-between", flexWrap: "wrap", gap: 4 }}>
+                            <span className={`badge ${isUnknown ? "badge--warn" : "badge--neutral"}`}>
+                              {provider}
+                              {run.canonical_symbol ? ` · ${run.canonical_symbol}` : ""}
+                            </span>
+                            {snapSha && (
+                              <span style={{ opacity: 0.72 }} title={`Snapshot SHA-256: ${snapSha}`}>
+                                snap {snapSha.slice(0, 8)}
+                                {run.dataset_version ? ` v${run.dataset_version}` : ""}
+                              </span>
+                            )}
+                          </div>
+                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                            {onReplaySnapshot && (
+                              <button
+                                type="button"
+                                className="mini-btn"
+                                disabled={!canReplay}
+                                title={
+                                  canReplay
+                                    ? "Replay exact pinned immutable snapshot (zero refresh)"
+                                    : "Original immutable TradingView snapshot unavailable for this run"
+                                }
+                                onClick={() => onReplaySnapshot(run)}
+                              >
+                                <RotateCcw size={11} />
+                                <span>Replay Original Snapshot</span>
+                              </button>
+                            )}
+                            {onRerunLatest && (
+                              <button
+                                type="button"
+                                className="mini-btn"
+                                title={
+                                  isUnknown
+                                    ? "Select an explicit dataset before re-running this legacy_unknown record"
+                                    : "Re-run on latest refreshed data and record new provenance"
+                                }
+                                onClick={() => {
+                                  if (isUnknown) {
+                                    setUnknownPromptRunId(run.run_id);
+                                    setExplicitDatasetChoice(datasets.find((d) => d.id === "AMEX:SPY")?.id ?? datasets[0]?.id ?? "AMEX:SPY");
+                                  } else {
+                                    onRerunLatest(run);
+                                  }
+                                }}
+                              >
+                                <RefreshCw size={11} />
+                                <span>Re-run on Latest Refreshed Data</span>
+                              </button>
+                            )}
+                          </div>
+                          {isUnknown && unknownPromptRunId === run.run_id && onRerunLatest && (
+                            <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", paddingTop: 2 }}>
+                              <span style={{ fontSize: 11, color: "var(--warn, #f59e0b)" }}>
+                                Unknown provenance — pick dataset:
+                              </span>
+                              <select
+                                aria-label="Select explicit dataset for legacy run"
+                                className="select"
+                                style={{ height: 26, fontSize: 11.5, width: "auto" }}
+                                value={explicitDatasetChoice}
+                                onChange={(e) => setExplicitDatasetChoice(e.target.value)}
+                              >
+                                {datasets.map((d) => (
+                                  <option key={d.id} value={d.id}>{d.id}</option>
+                                ))}
+                              </select>
+                              <button
+                                type="button"
+                                className="mini-btn"
+                                onClick={() => {
+                                  setUnknownPromptRunId(null);
+                                  onRerunLatest(run, explicitDatasetChoice);
+                                }}
+                              >
+                                Confirm Re-run
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     <div className="legend-row mono" style={{ fontSize: 12, justifyContent: "space-between" }}>
                       <span style={{ color: "var(--muted)" }}>

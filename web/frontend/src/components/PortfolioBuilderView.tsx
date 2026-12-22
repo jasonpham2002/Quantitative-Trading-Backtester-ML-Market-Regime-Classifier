@@ -54,7 +54,7 @@ export function PortfolioBuilderView({
   const [customWeights, setCustomWeights] = useState<Record<string, number>>({});
 
   const [quickOpen, setQuickOpen] = useState(false);
-  const [quickTicker, setQuickTicker] = useState("QQQ");
+  const [quickTicker, setQuickTicker] = useState("NASDAQ:QQQ");
   const [quickStrategy, setQuickStrategy] = useState<BacktestConfig["strategy"]>("MACrossover");
   const [quickAdding, setQuickAdding] = useState(false);
 

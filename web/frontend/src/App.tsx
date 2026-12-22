@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   cancelJob,
   getDatasets,
+  getHealth,
   getHistory,
   getJobDetail,
   getJobs,
@@ -26,6 +27,7 @@ import type {
   BacktestResultPayload,
   DatasetInfo,
   FrictionStressResultPayload,
+  HealthInfo,
   JobSummary,
   MonteCarloResultPayload,
   ParamValue,
@@ -57,15 +59,20 @@ export function App() {
   const [strategies, setStrategies] = useState<StrategySchema[]>([]);
   const [sweepSchemas, setSweepSchemas] = useState<SweepSchema[]>([]);
   const [historyRuns, setHistoryRuns] = useState<SavedRunSummary[]>([]);
+  const [health, setHealth] = useState<HealthInfo | null>(null);
 
   const [config, setConfig] = useState<BacktestConfig>({
-    dataset_id: "SPY",
+    dataset_id: "AMEX:SPY",
     strategy: "MACrossover",
     start_date: null,
     end_date: null,
     starting_capital: 100000,
     commission_pct: 0,
     slippage_bps: 0,
+    adjustment: "dividends",
+    session_type: "regular",
+    drop_incomplete_last_bar: true,
+    allow_partial_history: false,
     params: { short_window: 20, long_window: 50 },
   });
 
@@ -158,30 +165,39 @@ export function App() {
 
   useEffect(() => {
     let active = true;
-    Promise.all([getDatasets(), getStrategies(), getSweepSchemas(), getHistory(100), getJobs(40)])
-      .then(([dsList, stratList, sweepList, histList, jobList]) => {
+    Promise.all([getDatasets(), getStrategies(), getSweepSchemas(), getHistory(100), getJobs(40), getHealth().catch(() => null)])
+      .then(([dsList, stratList, sweepList, histList, jobList, healthInfo]) => {
         if (!active) return;
         setDatasets(dsList);
         setStrategies(stratList);
         setSweepSchemas(sweepList);
         setHistoryRuns(histList);
         setJobs(jobList);
+        if (healthInfo) setHealth(healthInfo);
 
-        const defaultDs = dsList.find((d) => d.id === "SPY") ?? dsList[0];
+        const defaultDs =
+          dsList.find((d) => d.id === "AMEX:SPY" && d.cached) ??
+          dsList.find((d) => d.id === "LEGACY:SPY_5Y") ??
+          dsList.find((d) => d.cached) ??
+          dsList[0];
         const defaultStrat = stratList.find((s) => s.id === "MACrossover") ?? stratList[0];
         const initialConfig: BacktestConfig = {
-          dataset_id: defaultDs ? defaultDs.id : "SPY",
+          dataset_id: defaultDs ? defaultDs.id : "AMEX:SPY",
           strategy: defaultStrat ? defaultStrat.id : "MACrossover",
           start_date: defaultDs ? defaultDs.start_date : null,
           end_date: defaultDs ? defaultDs.end_date : null,
           starting_capital: 100000,
           commission_pct: 0,
           slippage_bps: 0,
+          adjustment: "dividends",
+          session_type: "regular",
+          drop_incomplete_last_bar: true,
+          allow_partial_history: false,
           params: defaultStrat ? buildDefaultParams(defaultStrat) : { short_window: 20, long_window: 50 },
         };
         setConfig(initialConfig);
 
-        if (!initializedRef.current && defaultDs) {
+        if (!initializedRef.current && defaultDs && defaultDs.cached) {
           initializedRef.current = true;
           void executeRun(initialConfig, false);
         }
@@ -250,6 +266,42 @@ export function App() {
     void executeRun(savedCfg, false);
   };
 
+  const handleReplaySnapshot = (run: SavedRunSummary) => {
+    const prov = run.data_provenance ?? run.metadata?.data_provenance ?? null;
+    const sha = run.snapshot_sha256 ?? prov?.snapshot_sha256 ?? null;
+    const manifestId = run.replay_manifest_id ?? prov?.replay_manifest_id ?? null;
+    const dsVer = run.dataset_version ?? prov?.dataset_version ?? null;
+    const replayCfg: BacktestConfig = {
+      ...run.config,
+      dataset_id: run.canonical_symbol ?? run.config.dataset_id,
+      cache_only: true,
+      force_refresh: false,
+      snapshot_sha256: sha,
+      replay_manifest_id: manifestId,
+      expected_dataset_version: dsVer,
+    };
+    setConfig(replayCfg);
+    setActiveMode("backtest");
+    void executeRun(replayCfg, false);
+  };
+
+  const handleRerunLatest = (run: SavedRunSummary, explicitDatasetId?: string) => {
+    const targetDataset = explicitDatasetId || run.canonical_symbol || run.config.dataset_id;
+    const isLegacyTarget = targetDataset === "LEGACY:SPY_5Y" || targetDataset.startsWith("LEGACY_CSV:");
+    const rerunCfg: BacktestConfig = {
+      ...run.config,
+      dataset_id: targetDataset,
+      force_refresh: !isLegacyTarget,
+      cache_only: false,
+      snapshot_sha256: null,
+      replay_manifest_id: null,
+      expected_dataset_version: null,
+    };
+    setConfig(rerunCfg);
+    setActiveMode("backtest");
+    void executeRun(rerunCfg, true);
+  };
+
   const handleCancelJob = async (jobId: string) => {
     try {
       const updated = await cancelJob(jobId);
@@ -303,6 +355,7 @@ export function App() {
         totalJobsCount={jobs.length}
         onOpenJobs={() => setJobsOpen(true)}
         metadata={result ? result.metadata : null}
+        health={health}
         sidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen((v) => !v)}
       />
@@ -319,6 +372,8 @@ export function App() {
             isRunning={isRunning}
             progress={progress}
             errorMessage={errorMessage}
+            provenance={result ? result.metadata.data_provenance ?? null : null}
+            health={health}
             isOpen={sidebarOpen}
             onClose={() => setSidebarOpen(false)}
           />
@@ -393,9 +448,12 @@ export function App() {
       {activeMode === "history" && (
         <HistoryCompareView
           runs={historyRuns}
+          datasets={datasets}
           theme={theme}
           onRefreshHistory={refreshHistory}
           onLoadConfig={handleLoadFromHistory}
+          onReplaySnapshot={handleReplaySnapshot}
+          onRerunLatest={handleRerunLatest}
         />
       )}
 

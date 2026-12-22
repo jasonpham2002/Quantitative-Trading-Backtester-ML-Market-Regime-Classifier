@@ -11,7 +11,7 @@ import {
   PanelLeft,
   Sun,
 } from "lucide-react";
-import type { AppMode, BacktestMetadata, ThemeMode } from "../types/backtest";
+import type { AppMode, BacktestMetadata, HealthInfo, ThemeMode } from "../types/backtest";
 
 interface TopBarProps {
   theme: ThemeMode;
@@ -23,6 +23,7 @@ interface TopBarProps {
   totalJobsCount: number;
   onOpenJobs: () => void;
   metadata: BacktestMetadata | null;
+  health?: HealthInfo | null;
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
 }
@@ -37,6 +38,7 @@ export function TopBar({
   totalJobsCount,
   onOpenJobs,
   metadata,
+  health,
   sidebarOpen,
   onToggleSidebar,
 }: TopBarProps) {
@@ -111,6 +113,25 @@ export function TopBar({
               <span className="meta-pill__label">Asset</span>
               <span className="mono">{metadata.ticker}</span>
             </span>
+            {metadata.data_provenance && (
+              <span
+                className="meta-pill meta-pill--hide-md"
+                title={[
+                  `Provider: ${metadata.data_provenance.provider}`,
+                  metadata.data_provenance.served_from ? `Served from: ${metadata.data_provenance.served_from}` : null,
+                  metadata.data_provenance.snapshot_sha256 ? `Snapshot: ${metadata.data_provenance.snapshot_sha256}` : null,
+                  metadata.data_provenance.fetched_at_utc ? `Fetched: ${metadata.data_provenance.fetched_at_utc}` : null,
+                  health?.feed_delay_note || null,
+                ].filter(Boolean).join("\n")}
+              >
+                <span className="meta-pill__label">Source</span>
+                <span className="mono">
+                  {metadata.data_provenance.provider === "tradingview"
+                    ? `TV · ${metadata.data_provenance.served_from === "manifest_replay" ? "replay" : metadata.data_provenance.cache_status || "live"}`
+                    : metadata.data_provenance.provider}
+                </span>
+              </span>
+            )}
             <span className="meta-pill meta-pill--hide-md">
               <span className="meta-pill__label">Engine</span>
               <span className="mono">{metadata.runtime_ms.toFixed(0)} ms</span>

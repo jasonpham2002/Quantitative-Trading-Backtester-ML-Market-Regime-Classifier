@@ -5,6 +5,8 @@ import type {
   DatasetInfo,
   FrictionStressRequest,
   FrictionStressResultPayload,
+  HealthInfo,
+  InstrumentIdentity,
   JobDetail,
   JobSummary,
   MonteCarloRequest,
@@ -36,6 +38,23 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
     throw new Error(message);
   }
   return res.json() as Promise<T>;
+}
+
+export async function getHealth(): Promise<HealthInfo> {
+  return fetchJson<HealthInfo>("/api/health");
+}
+
+export async function searchSymbols(
+  query: string,
+  limit = 15,
+  signal?: AbortSignal
+): Promise<InstrumentIdentity[]> {
+  const params = new URLSearchParams({ q: query, limit: String(limit) });
+  const data = await fetchJson<{ query: string; results: InstrumentIdentity[] }>(
+    `/api/symbols/search?${params.toString()}`,
+    { signal }
+  );
+  return data.results;
 }
 
 export async function getDatasets(): Promise<DatasetInfo[]> {

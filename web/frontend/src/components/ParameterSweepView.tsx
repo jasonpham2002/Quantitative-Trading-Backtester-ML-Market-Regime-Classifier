@@ -192,6 +192,10 @@ export function ParameterSweepView({
           starting_capital: startingCapital,
           commission_pct: commissionPct,
           slippage_bps: slippageBps,
+          adjustment: baseConfig.adjustment ?? "dividends",
+          session_type: baseConfig.session_type ?? "regular",
+          drop_incomplete_last_bar: baseConfig.drop_incomplete_last_bar ?? true,
+          allow_partial_history: baseConfig.allow_partial_history ?? false,
           params: fixedParams,
           x_axis: {
             name: xSpec.name,
@@ -290,7 +294,7 @@ export function ParameterSweepView({
                   </option>
                 ))}
                 {!cachedDatasets.some((d) => d.id === datasetId) && (
-                  <option value={datasetId}>{datasetId} (yfinance)</option>
+                  <option value={datasetId}>{datasetId} (TradingView)</option>
                 )}
               </select>
             </div>

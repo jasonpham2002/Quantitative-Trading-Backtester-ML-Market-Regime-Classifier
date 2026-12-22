@@ -134,6 +134,10 @@ export function WalkForwardView({
           train_ratio: trainRatio,
           purge_gap: purgeGap,
           optimize_metric: optimizeMetric,
+          adjustment: baseConfig.adjustment ?? "dividends",
+          session_type: baseConfig.session_type ?? "regular",
+          drop_incomplete_last_bar: baseConfig.drop_incomplete_last_bar ?? true,
+          allow_partial_history: baseConfig.allow_partial_history ?? false,
           params,
         },
         (p) => setProgress(p)
@@ -271,7 +275,7 @@ export function WalkForwardView({
             >
               {datasets.map((d) => (
                 <option key={d.id} value={d.id}>
-                  {d.name} {d.cached ? `(Cached)` : `(yfinance)`}
+                  {d.name} {d.cached ? `(Cached)` : `(TradingView)`}
                 </option>
               ))}
             </select>

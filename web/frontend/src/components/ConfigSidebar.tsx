@@ -1,14 +1,19 @@
 import { useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, Loader2, Play, X } from "lucide-react";
 import type {
+  AdjustmentMode,
   BacktestConfig,
+  DataProvenance,
   DatasetInfo,
+  HealthInfo,
   ParamValue,
   ProgressState,
+  SessionMode,
   StrategyParamSchema,
   StrategySchema,
 } from "../types/backtest";
 import { DynamicParamField } from "./DynamicParamField";
+import { SymbolSearchInput } from "./SymbolSearchInput";
 
 interface ConfigSidebarProps {
   datasets: DatasetInfo[];
@@ -20,11 +25,14 @@ interface ConfigSidebarProps {
   isRunning: boolean;
   progress: ProgressState | null;
   errorMessage: string | null;
+  provenance?: DataProvenance | null;
+  health?: HealthInfo | null;
   isOpen: boolean;
   onClose: () => void;
 }
 
-const TICKER_PATTERN = /^[A-Z0-9.\-^=]{1,20}$/;
+const DATASET_ID_PATTERN =
+  /^(LEGACY:SPY_5Y|LEGACY_CSV:[A-Z0-9._-]{1,20}|[A-Z0-9._-]{1,20}(:[A-Z0-9._!&^-]{1,24})?)$/;
 const HPO_TUNED_FIELDS = new Set([
   "hidden_dim",
   "torch_lr",
@@ -56,33 +64,36 @@ export function ConfigSidebar({
   isRunning,
   progress,
   errorMessage,
+  provenance,
+  health,
   isOpen,
   onClose,
 }: ConfigSidebarProps) {
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [customTicker, setCustomTicker] = useState("");
   const [dropdownId, setDropdownId] = useState(config.dataset_id);
 
   useEffect(() => {
-    const match = datasets.find(
-      (d) => d.id === config.dataset_id || d.ticker === config.dataset_id
-    );
+    const match = datasets.find((d) => d.id === config.dataset_id);
     if (match) {
       setDropdownId(match.id);
-      if (customTicker && match.cached) {
-        setCustomTicker("");
-      }
     }
-  }, [datasets, config.dataset_id, customTicker]);
+  }, [datasets, config.dataset_id]);
 
-  const cachedDatasets = useMemo(() => datasets.filter((d) => d.cached), [datasets]);
-  const watchlistDatasets = useMemo(() => datasets.filter((d) => !d.cached), [datasets]);
+  const legacyDatasets = useMemo(
+    () => datasets.filter((d) => d.source === "legacy_csv" || d.source === "legacy_csv_local"),
+    [datasets]
+  );
+  const tvCachedDatasets = useMemo(
+    () => datasets.filter((d) => d.source === "tradingview" && d.cached),
+    [datasets]
+  );
+  const watchlistDatasets = useMemo(
+    () => datasets.filter((d) => d.source === "tradingview" && !d.cached),
+    [datasets]
+  );
 
   const activeDataset = useMemo(
-    () =>
-      datasets.find(
-        (d) => d.id === config.dataset_id || d.ticker === config.dataset_id
-      ) ?? null,
+    () => datasets.find((d) => d.id === config.dataset_id) ?? null,
     [datasets, config.dataset_id]
   );
 
@@ -115,8 +126,8 @@ export function ConfigSidebar({
   const hyperParams = visibleParams.filter((p) => p.group === "ML hyperparameters");
 
   const validationError = useMemo(() => {
-    if (!config.dataset_id || !TICKER_PATTERN.test(config.dataset_id)) {
-      return "Enter a valid ticker symbol (e.g. SPY, AAPL, TSLA, BRK-B).";
+    if (!config.dataset_id || !DATASET_ID_PATTERN.test(config.dataset_id)) {
+      return "Enter a valid canonical symbol (e.g. AMEX:SPY, NASDAQ:AAPL, LEGACY:SPY_5Y).";
     }
     if (config.start_date && config.end_date && config.end_date < config.start_date) {
       return "End date must be on or after Start date.";
@@ -214,31 +225,32 @@ export function ConfigSidebar({
 
   const handleDatasetChange = (datasetId: string) => {
     setDropdownId(datasetId);
-    setCustomTicker("");
     const ds = datasets.find((d) => d.id === datasetId);
     onChangeConfig((prev) => ({
       ...prev,
       dataset_id: datasetId,
+      snapshot_sha256: null,
+      replay_manifest_id: null,
+      expected_dataset_version: null,
+      cache_only: false,
       start_date: ds && ds.start_date ? ds.start_date : prev.start_date,
       end_date: ds && ds.end_date ? ds.end_date : prev.end_date,
     }));
   };
 
-  const handleCustomTickerChange = (raw: string) => {
-    const cleaned = raw.toUpperCase().replace(/\s+/g, "");
-    setCustomTicker(cleaned);
-    if (cleaned.length > 0) {
-      onChangeConfig((prev) => ({ ...prev, dataset_id: cleaned }));
-    } else {
-      const fallback = dropdownId || (datasets[0]?.id ?? "SPY");
-      const ds = datasets.find((d) => d.id === fallback);
-      onChangeConfig((prev) => ({
-        ...prev,
-        dataset_id: fallback,
-        start_date: ds && ds.start_date ? ds.start_date : prev.start_date,
-        end_date: ds && ds.end_date ? ds.end_date : prev.end_date,
-      }));
-    }
+  const handleSearchSelect = (sym: string) => {
+    const ds = datasets.find((d) => d.id === sym);
+    if (ds) setDropdownId(ds.id);
+    onChangeConfig((prev) => ({
+      ...prev,
+      dataset_id: sym,
+      snapshot_sha256: null,
+      replay_manifest_id: null,
+      expected_dataset_version: null,
+      cache_only: false,
+      start_date: ds && ds.start_date ? ds.start_date : prev.start_date,
+      end_date: ds && ds.end_date ? ds.end_date : prev.end_date,
+    }));
   };
 
   const isMlStrategy = config.strategy === "MLHybridStrategy" || config.strategy === "PureMLStrategy";
@@ -251,6 +263,9 @@ export function ConfigSidebar({
   const testPct = Math.max(0, 100 - trainPct - valPct - tunePct);
 
   const isCached = Boolean(activeDataset?.cached);
+  const isLegacyDataset = config.dataset_id === "LEGACY:SPY_5Y" || config.dataset_id.startsWith("LEGACY_CSV:");
+  const coverageWarn = provenance?.coverage_report?.decision === "WARN";
+  const provWarnings = provenance?.warnings ?? [];
 
   return (
     <aside className={`sidebar ${isOpen ? "sidebar--open" : ""}`} aria-label="Run configuration">
@@ -264,9 +279,11 @@ export function ConfigSidebar({
                 isCached ? "sidebar-section__badge--cached" : "sidebar-section__badge--remote"
               }`}
             >
-              {isCached && activeDataset?.rows
-                ? `${activeDataset.rows} bars · cached`
-                : "yfinance · on demand"}
+              {isLegacyDataset && activeDataset?.rows
+                ? `${activeDataset.rows} bars · legacy CSV`
+                : isCached && activeDataset?.rows
+                ? `${activeDataset.rows} bars · TV cached`
+                : "TradingView · on demand"}
             </span>
             <button
               type="button"
@@ -281,28 +298,37 @@ export function ConfigSidebar({
 
           <div className="field">
             <label className="field__label" htmlFor="dataset-select">
-              Ticker / dataset
+              Dataset / instrument
             </label>
             <select
               id="dataset-select"
               className="select"
-              value={customTicker ? dropdownId : config.dataset_id}
+              value={datasets.some((d) => d.id === config.dataset_id) ? config.dataset_id : dropdownId}
               onChange={(e) => handleDatasetChange(e.target.value)}
             >
-              {cachedDatasets.length > 0 && (
-                <optgroup label="Cached locally">
-                  {cachedDatasets.map((ds) => (
+              {tvCachedDatasets.length > 0 && (
+                <optgroup label="TradingView cached (Parquet)">
+                  {tvCachedDatasets.map((ds) => (
                     <option key={ds.id} value={ds.id}>
-                      {ds.name} (Cached · {ds.rows}d)
+                      {ds.name} ({ds.rows}d)
                     </option>
                   ))}
                 </optgroup>
               )}
               {watchlistDatasets.length > 0 && (
-                <optgroup label="Yahoo Finance watchlist (fetch on demand)">
+                <optgroup label="TradingView watchlist (on demand)">
                   {watchlistDatasets.map((ds) => (
                     <option key={ds.id} value={ds.id}>
-                      {ds.name} (yfinance)
+                      {ds.name}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {legacyDatasets.length > 0 && (
+                <optgroup label="Legacy CSV datasets (frozen)">
+                  {legacyDatasets.map((ds) => (
+                    <option key={ds.id} value={ds.id}>
+                      {ds.name} ({ds.rows}d)
                     </option>
                   ))}
                 </optgroup>
@@ -312,46 +338,144 @@ export function ConfigSidebar({
 
           <div className="field">
             <div className="field__label-row">
-              <label className="field__label" htmlFor="custom-ticker" style={{ whiteSpace: "nowrap" }}>
-                Custom ticker
+              <label className="field__label" htmlFor="symbol-search-input" style={{ whiteSpace: "nowrap" }}>
+                Symbol search
               </label>
-              {customTicker && (
-                <span
-                  className="field__hint mono"
-                  style={{ color: "var(--action)", whiteSpace: "nowrap", fontSize: 12 }}
-                >
-                  Active: {customTicker}
-                </span>
-              )}
+              <span
+                className="field__hint mono"
+                style={{ color: "var(--action)", whiteSpace: "nowrap", fontSize: 11.5 }}
+              >
+                {config.dataset_id}
+              </span>
             </div>
-            <div className="custom-ticker-row">
-              <input
-                id="custom-ticker"
-                type="text"
-                className="input input--mono"
-                placeholder="e.g. TSLA, AMD, BTC-USD"
-                value={customTicker}
-                style={{ paddingRight: customTicker ? 28 : 10 }}
-                onChange={(e) => handleCustomTickerChange(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !isRunning && !validationError) {
-                    e.preventDefault();
-                    onRun();
-                  }
-                }}
-              />
-              {customTicker && (
-                <button
-                  type="button"
-                  className="custom-ticker-clear"
-                  aria-label="Clear custom ticker"
-                  onClick={() => handleCustomTickerChange("")}
-                >
-                  <X size={13} />
-                </button>
-              )}
-            </div>
+            <SymbolSearchInput
+              id="symbol-search-input"
+              value={config.dataset_id}
+              datasets={datasets}
+              onSelect={handleSearchSelect}
+              onEnterSubmit={() => {
+                if (!isRunning && !validationError) onRun();
+              }}
+            />
           </div>
+
+          {!isLegacyDataset && (
+            <>
+              <div className="field-row-2">
+                <div className="field">
+                  <label className="field__label" htmlFor="adjustment-select">
+                    Adjustment
+                  </label>
+                  <select
+                    id="adjustment-select"
+                    className="select"
+                    value={config.adjustment ?? "dividends"}
+                    onChange={(e) =>
+                      onChangeConfig((prev) => ({
+                        ...prev,
+                        adjustment: e.target.value as AdjustmentMode,
+                      }))
+                    }
+                  >
+                    <option value="dividends">Dividends</option>
+                    <option value="splits">Splits only</option>
+                    <option value="unadjusted">Unadjusted</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label className="field__label" htmlFor="session-select">
+                    Session
+                  </label>
+                  <select
+                    id="session-select"
+                    className="select"
+                    value={config.session_type ?? "regular"}
+                    onChange={(e) =>
+                      onChangeConfig((prev) => ({
+                        ...prev,
+                        session_type: e.target.value as SessionMode,
+                      }))
+                    }
+                  >
+                    <option value="regular">Regular</option>
+                    <option value="extended">Extended</option>
+                    <option value="premarket">Pre-market</option>
+                    <option value="postmarket">Post-market</option>
+                  </select>
+                </div>
+              </div>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <label className="toggle-field">
+                  <input
+                    id="drop-incomplete-toggle"
+                    type="checkbox"
+                    checked={config.drop_incomplete_last_bar ?? true}
+                    onChange={(e) =>
+                      onChangeConfig((prev) => ({
+                        ...prev,
+                        drop_incomplete_last_bar: e.target.checked,
+                      }))
+                    }
+                  />
+                  <span className="field__label">Drop incomplete last bar</span>
+                </label>
+                <label className="toggle-field">
+                  <input
+                    id="allow-partial-toggle"
+                    type="checkbox"
+                    checked={config.allow_partial_history ?? false}
+                    onChange={(e) =>
+                      onChangeConfig((prev) => ({
+                        ...prev,
+                        allow_partial_history: e.target.checked,
+                      }))
+                    }
+                  />
+                  <span className="field__label">Allow partial history</span>
+                </label>
+              </div>
+            </>
+          )}
+
+          {provenance && (
+            <div
+              className="split-notice"
+              aria-label="Data provenance"
+              style={{ fontSize: 11.5, display: "flex", flexDirection: "column", gap: 3 }}
+            >
+              <div>
+                <strong>{provenance.provider}</strong>
+                {provenance.canonical_symbol ? ` · ${provenance.canonical_symbol}` : ""}
+                {provenance.served_from ? ` · ${provenance.served_from}` : ""}
+              </div>
+              {provenance.snapshot_sha256 && (
+                <div className="mono" title={provenance.snapshot_sha256}>
+                  SHA: {provenance.snapshot_sha256.slice(0, 12)}…
+                  {provenance.dataset_version ? ` · v${provenance.dataset_version}` : ""}
+                </div>
+              )}
+              {provenance.fetched_at_utc && (
+                <div className="mono">Fetched: {provenance.fetched_at_utc.slice(0, 19)}Z</div>
+              )}
+              {provenance.effective_adjustment_public && (
+                <div>
+                  Adj: {provenance.effective_adjustment_public} · Sess: {provenance.requested_session_type || "regular"}
+                  {provenance.session_verification_status === "unverified_upstream_request_only"
+                    ? " (req-only)"
+                    : ""}
+                </div>
+              )}
+              {(coverageWarn || provWarnings.length > 0) && (
+                <div style={{ color: "var(--warn, #f59e0b)" }}>
+                  Warning: {provWarnings[0] || "Partial history coverage warning"}
+                </div>
+              )}
+              {health?.feed_delay_note && provenance.provider === "tradingview" && (
+                <div style={{ opacity: 0.78 }}>{health.feed_delay_note}</div>
+              )}
+            </div>
+          )}
 
           <div className="field-row-2">
             <div className="field">

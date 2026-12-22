@@ -1,17 +1,94 @@
 export type ThemeMode = "dark" | "light";
 export type AppMode = "backtest" | "sweep" | "wfa" | "portfolio" | "history";
 
+export interface InstrumentIdentity {
+  canonical_symbol: string;
+  provider_symbol: string;
+  provider_exchange: string;
+  display_exchange?: string | null;
+  asset_class: string;
+  instrument_type?: string | null;
+  quote_currency?: string | null;
+  exchange_timezone?: string | null;
+  calendar_id?: string | null;
+  session?: string | null;
+  feed_delay_sec?: number | null;
+  resolution_source?: string;
+}
+
+export interface DataProvenance {
+  provider: string;
+  provider_version?: string | null;
+  dataset_id?: string | null;
+  canonical_symbol?: string | null;
+  requested_symbol?: string | null;
+  effective_symbol?: string | null;
+  interval?: string | null;
+  requested_adjustment?: string | null;
+  effective_adjustment?: string | null;
+  requested_adjustment_public?: string | null;
+  effective_adjustment_public?: string | null;
+  adjustment_fallback_reason?: string | null;
+  requested_session_type?: string | null;
+  sent_session_type?: string | null;
+  effective_session_type?: string | null;
+  session_verification_status?: string | null;
+  requested_start_utc?: string | null;
+  requested_end_utc?: string | null;
+  effective_first_utc?: string | null;
+  effective_last_utc?: string | null;
+  calendar_id?: string | null;
+  exchange_timezone?: string | null;
+  data_server?: string | null;
+  feed_delay_sec?: number | null;
+  row_count?: number | null;
+  cache_status?: string | null;
+  served_from?: string | null;
+  snapshot_sha256?: string | null;
+  replay_manifest_id?: string | null;
+  dataset_version?: number | null;
+  finalized_only?: boolean | null;
+  fetched_at_utc?: string | null;
+  accessed_at_utc?: string | null;
+  coverage_report?: {
+    decision?: string;
+    expected_sessions_count?: number | null;
+    actual_sessions_count?: number;
+    missing_interior_sessions?: string[];
+    issues?: Array<{ code: string; severity: string; message: string }>;
+  } | null;
+  warnings?: string[];
+}
+
+export interface HealthInfo {
+  status: string;
+  torch_device?: string;
+  provider: string;
+  tradingview_rs_version: string;
+  auth_mode: string;
+  data_server: string;
+  feed_delay_note: string;
+}
+
+export type AdjustmentMode = "dividends" | "splits" | "unadjusted";
+export type SessionMode = "regular" | "extended" | "premarket" | "postmarket";
+
 export interface DatasetInfo {
   id: string;
   ticker: string;
+  canonical_symbol?: string | null;
   name: string;
   filename: string | null;
   format: string;
   cached: boolean;
-  source: "local" | "yfinance";
+  source: "legacy_csv" | "legacy_csv_local" | "tradingview" | "local" | "yfinance";
+  dataset_kind?: "legacy_spy_5y" | "legacy_csv" | "tradingview_cached" | "tradingview_watchlist";
   rows: number | null;
   start_date: string | null;
   end_date: string | null;
+  snapshot_sha256?: string | null;
+  replay_manifest_id?: string | null;
+  dataset_version?: number | null;
 }
 
 export interface StrategyParamOption {
@@ -54,6 +131,16 @@ export interface BacktestConfig {
   params: Record<string, ParamValue>;
   save_to_history?: boolean;
   run_label?: string | null;
+  interval?: string;
+  adjustment?: AdjustmentMode;
+  session_type?: SessionMode;
+  drop_incomplete_last_bar?: boolean;
+  allow_partial_history?: boolean;
+  force_refresh?: boolean;
+  cache_only?: boolean;
+  snapshot_sha256?: string | null;
+  replay_manifest_id?: string | null;
+  expected_dataset_version?: number | null;
 }
 
 export interface BacktestMetrics {
@@ -134,6 +221,7 @@ export interface BacktestMetadata {
   slippage_bps: number;
   params: Record<string, ParamValue | null>;
   runtime_ms: number;
+  data_provenance?: DataProvenance | null;
 }
 
 export interface HpoTrialRow {
@@ -405,6 +493,11 @@ export interface SweepRequest {
   commission_pct: number;
   slippage_bps: number;
   params: Record<string, ParamValue>;
+  adjustment?: AdjustmentMode;
+  session_type?: SessionMode;
+  drop_incomplete_last_bar?: boolean;
+  allow_partial_history?: boolean;
+  force_refresh?: boolean;
   x_axis: {
     name: string;
     label: string;
@@ -451,6 +544,7 @@ export interface SweepResultPayload {
     valid_cells: number;
     runtime_ms: number;
     base_params: Record<string, ParamValue>;
+    data_provenance?: DataProvenance | null;
   };
   x_axis: { name: string; label: string; values: number[] };
   y_axis: { name: string; label: string; values: number[] };
@@ -474,6 +568,16 @@ export interface SavedRunSummary {
   config: BacktestConfig;
   metrics: BacktestMetrics;
   metadata: BacktestMetadata;
+  provider?: string;
+  canonical_symbol?: string | null;
+  interval?: string;
+  adjustment?: string | null;
+  session_type?: string | null;
+  snapshot_sha256?: string | null;
+  replay_manifest_id?: string | null;
+  dataset_version?: number | null;
+  fetched_at_utc?: string | null;
+  data_provenance?: DataProvenance | null;
   ml_summary: {
     model_label: string | null;
     model_type: string | null;
@@ -521,6 +625,11 @@ export interface WalkForwardRequest {
   purge_gap: number;
   optimize_metric: "sharpe_ratio" | "total_return";
   params: Record<string, ParamValue>;
+  adjustment?: AdjustmentMode;
+  session_type?: SessionMode;
+  drop_incomplete_last_bar?: boolean;
+  allow_partial_history?: boolean;
+  force_refresh?: boolean;
 }
 
 export interface WalkForwardFold {
@@ -558,6 +667,7 @@ export interface WalkForwardResultPayload {
     commission_pct: number;
     slippage_bps: number;
     runtime_ms: number;
+    data_provenance?: DataProvenance | null;
   };
   stitched_metrics: {
     total_return: number;
