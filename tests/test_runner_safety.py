@@ -844,11 +844,53 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
                     base.append(cand)
             return base[:count]
 
-        unit_ids_136 = _make_ids("tests.test_existing.T", 136, [phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE_ID])
+        def _build_per_file_ids(files_counts: dict[str, int], anchors: list[str] | None = None) -> tuple[list[str], dict[str, list[str]]]:
+            pf_ids: dict[str, list[str]] = {fk: [] for fk in files_counts}
+            for anch in (anchors or []):
+                mod = anch.split(".")[1]
+                fk = f"{mod}.py"
+                if fk in pf_ids and len(pf_ids[fk]) < files_counts[fk]:
+                    pf_ids[fk].append(anch)
+            all_ids: list[str] = []
+            for fk, cnt in files_counts.items():
+                mod = fk[:-3]
+                idx = 0
+                while len(pf_ids[fk]) < cnt:
+                    cand = f"tests.{mod}.T.test_case_{idx:03d}"
+                    idx += 1
+                    if cand not in pf_ids[fk]:
+                        pf_ids[fk].append(cand)
+                all_ids.extend(pf_ids[fk])
+            return all_ids, pf_ids
+
+        unit_file_counts = {
+            "test_adversarial_m2_challenger3.py": 14,
+            "test_adversarial_m2_challenger4.py": 9,
+            "test_adversarial_m3_challenger.py": 11,
+            "test_adversarial_m4_challenger.py": 14,
+            "test_ml_ensembles_and_pure_ml.py": 5,
+            "test_stress_m2_challenger2.py": 29,
+            "test_stress_m3_challenger2.py": 25,
+            "test_v2_features.py": 7,
+            "test_v3_features.py": 9,
+            "test_web_engine_and_api.py": 13,
+        }
+        unit_ids_136, unit_pf_ids_136 = _build_per_file_ids(unit_file_counts, [phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE_ID])
         e2e_ids_89 = _make_ids("tests.e2e.test_tier1_features.T", 89)
-        p0_ids_63 = _make_ids("tests.test_p0.T", 63, sorted(phase0_readiness.MANDATORY_PHASE0_ANCHOR_TEST_IDS))
-        p1_ids_28 = _make_ids("tests.test_p1.T", 28, sorted(phase0_readiness.MANDATORY_PHASE1_ANCHOR_TEST_IDS))
+        p0_file_counts = {
+            "test_tv_contract.py": 10,
+            "test_legacy_regression_baselines.py": 10,
+            "test_runner_safety.py": 20,
+            "test_streaming_failure_paths.py": 23,
+        }
+        p0_ids_63, p0_pf_ids_63 = _build_per_file_ids(p0_file_counts, sorted(phase0_readiness.MANDATORY_PHASE0_ANCHOR_TEST_IDS))
+        p1_file_counts = {
+            "test_tv_provider_and_cache.py": 16,
+            "test_phase1_hardening.py": 12,
+        }
+        p1_ids_28, p1_pf_ids_28 = _build_per_file_ids(p1_file_counts, sorted(phase0_readiness.MANDATORY_PHASE1_ANCHOR_TEST_IDS))
         live_ids_7 = sorted(phase0_readiness.MANDATORY_LIVE_TEST_IDS)
+        live_pf_ids_7 = {"test_live_tv_integration.py": list(live_ids_7)}
 
         def _make_ws_block(sha: str, is_cand: bool) -> dict[str, Any]:
             harnesses = {
@@ -864,13 +906,20 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
                     "status": "failed",
                     "summary": {
                         "discovered": 136, "executed": 136, "passed": 135, "failed": 1, "errors": 0, "skipped": 0,
+                        "unexpected_successes": 0,
                         "failures": [phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE_ID],
+                        "failures_detail": [[phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE_ID, "AssertionError: SPY baseline"]],
+                        "errors_list": [], "errors_detail": [], "skipped_list": [],
+                        "per_file_discovered": dict(unit_file_counts),
+                        "per_file_discovered_ids": copy.deepcopy(unit_pf_ids_136),
                         "discovered_test_ids": list(unit_ids_136),
                         "executed_test_ids": list(unit_ids_136),
                         "passed_test_ids": [x for x in unit_ids_136 if x != phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE_ID],
                         "failed_test_ids": [phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE_ID],
                         "errored_test_ids": [],
                         "skipped_test_ids": [],
+                        "expected_failure_test_ids": [],
+                        "unexpected_success_test_ids": [],
                         "duplicate_discovered_test_ids": [],
                         "duplicate_executed_test_ids": [],
                     },
@@ -894,13 +943,19 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
                     "status": "passed",
                     "summary": {
                         "discovered": 136, "executed": 136, "passed": 136, "failed": 0, "errors": 0, "skipped": 0,
-                        "failures": [],
+                        "unexpected_successes": 0,
+                        "failures": [], "failures_detail": [],
+                        "errors_list": [], "errors_detail": [], "skipped_list": [],
+                        "per_file_discovered": dict(unit_file_counts),
+                        "per_file_discovered_ids": copy.deepcopy(unit_pf_ids_136),
                         "discovered_test_ids": list(unit_ids_136),
                         "executed_test_ids": list(unit_ids_136),
                         "passed_test_ids": list(unit_ids_136),
                         "failed_test_ids": [],
                         "errored_test_ids": [],
                         "skipped_test_ids": [],
+                        "expected_failure_test_ids": [],
+                        "unexpected_success_test_ids": [],
                         "duplicate_discovered_test_ids": [],
                         "duplicate_executed_test_ids": [],
                     },
@@ -952,35 +1007,33 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
 
         p0_sum = {
             "discovered": 63, "executed": 63, "passed": 63, "failed": 0, "errors": 0, "skipped": 0,
-            "unexpected_successes": 0, "failures": [],
+            "unexpected_successes": 0, "failures": [], "failures_detail": [],
+            "errors_list": [], "errors_detail": [], "skipped_list": [],
             "missing_files": [], "zero_test_files": [], "loader_errors": [],
             "duplicate_discovered_test_ids": [], "duplicate_executed_test_ids": [],
             "discovered_test_ids": list(p0_ids_63),
             "executed_test_ids": list(p0_ids_63),
             "passed_test_ids": list(p0_ids_63),
             "failed_test_ids": [], "errored_test_ids": [], "skipped_test_ids": [],
+            "expected_failure_test_ids": [], "unexpected_success_test_ids": [],
             "test_names": list(p0_ids_63),
-            "per_file_discovered": {
-                "test_tv_contract.py": 10,
-                "test_legacy_regression_baselines.py": 10,
-                "test_runner_safety.py": 20,
-                "test_streaming_failure_paths.py": 23,
-            },
+            "per_file_discovered": dict(p0_file_counts),
+            "per_file_discovered_ids": copy.deepcopy(p0_pf_ids_63),
         }
         p1_sum = {
             "discovered": 28, "executed": 28, "passed": 28, "failed": 0, "errors": 0, "skipped": 0,
-            "unexpected_successes": 0, "failures": [],
+            "unexpected_successes": 0, "failures": [], "failures_detail": [],
+            "errors_list": [], "errors_detail": [], "skipped_list": [],
             "missing_files": [], "zero_test_files": [], "loader_errors": [],
             "duplicate_discovered_test_ids": [], "duplicate_executed_test_ids": [],
             "discovered_test_ids": list(p1_ids_28),
             "executed_test_ids": list(p1_ids_28),
             "passed_test_ids": list(p1_ids_28),
             "failed_test_ids": [], "errored_test_ids": [], "skipped_test_ids": [],
+            "expected_failure_test_ids": [], "unexpected_success_test_ids": [],
             "test_names": list(p1_ids_28),
-            "per_file_discovered": {
-                "test_tv_provider_and_cache.py": 16,
-                "test_phase1_hardening.py": 12,
-            },
+            "per_file_discovered": dict(p1_file_counts),
+            "per_file_discovered_ids": copy.deepcopy(p1_pf_ids_28),
         }
         runner_results: dict[str, Any] = {
             "preflight": {
@@ -1026,13 +1079,17 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
                 "unittest_live_tv_integration": {
                     "status": "passed",
                     "discovered": 7, "executed": 7, "passed": 7, "skipped": 0, "failed": 0, "errors": 0,
-                    "unexpected_successes": 0, "failures": [],
+                    "unexpected_successes": 0, "failures": [], "failures_detail": [],
+                    "errors_list": [], "errors_detail": [], "skipped_list": [],
                     "missing_files": [], "zero_test_files": [], "loader_errors": [],
                     "duplicate_discovered_test_ids": [], "duplicate_executed_test_ids": [],
                     "discovered_test_ids": list(live_ids_7),
                     "executed_test_ids": list(live_ids_7),
                     "passed_test_ids": list(live_ids_7),
                     "failed_test_ids": [], "errored_test_ids": [], "skipped_test_ids": [],
+                    "expected_failure_test_ids": [], "unexpected_success_test_ids": [],
+                    "per_file_discovered": {"test_live_tv_integration.py": 7},
+                    "per_file_discovered_ids": copy.deepcopy(live_pf_ids_7),
                     "test_names": list(live_ids_7),
                 },
                 "structured_spy_and_representative_assets": {
@@ -1444,11 +1501,15 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
         sm_sub = copy.deepcopy(sm)
         sm_sub.update({
             "discovered": 2, "executed": 2, "passed": 2, "failed": 0, "errors": 0, "skipped": 0,
+            "failures": [], "failures_detail": [], "errors_list": [], "errors_detail": [], "skipped_list": [],
             "discovered_test_ids": ["tests.test_ok.A.test_one", "tests.test_ok.A.test_fake"],
             "executed_test_ids": ["tests.test_ok.A.test_one", "tests.test_ok.A.test_fake"],
             "passed_test_ids": ["tests.test_ok.A.test_one", "tests.test_ok.A.test_fake"],
+            "failed_test_ids": [], "errored_test_ids": [], "skipped_test_ids": [],
+            "expected_failure_test_ids": [], "unexpected_success_test_ids": [],
             "duplicate_discovered_test_ids": [], "duplicate_executed_test_ids": [],
             "per_file_discovered": {"test_ok.py": 2},
+            "per_file_discovered_ids": {"test_ok.py": ["tests.test_ok.A.test_one", "tests.test_ok.A.test_fake"]},
         })
         ok_sub, sub_probs, _ = phase0_readiness._reconcile_unit_summary(
             sm_sub, "passed", label="sub", min_files=("test_ok.py",),
@@ -1522,11 +1583,44 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
                     out.append(c)
             return out[:count]
 
-        unit_ids = _ids("tests.test_existing.T", 136, [phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE_ID])
+        def _build_pf(counts: dict[str, int], anchors: list[str] | None = None) -> tuple[list[str], dict[str, list[str]]]:
+            pf_ids: dict[str, list[str]] = {fk: [] for fk in counts}
+            for anch in (anchors or []):
+                fk = f"{anch.split('.')[1]}.py"
+                if fk in pf_ids and len(pf_ids[fk]) < counts[fk]:
+                    pf_ids[fk].append(anch)
+            all_out: list[str] = []
+            for fk, cnt in counts.items():
+                mod = fk[:-3]
+                idx = 0
+                while len(pf_ids[fk]) < cnt:
+                    c = f"tests.{mod}.T.test_{idx:03d}"
+                    idx += 1
+                    if c not in pf_ids[fk]:
+                        pf_ids[fk].append(c)
+                all_out.extend(pf_ids[fk])
+            return all_out, pf_ids
+
+        unit_fc = {
+            "test_adversarial_m2_challenger3.py": 14,
+            "test_adversarial_m2_challenger4.py": 9,
+            "test_adversarial_m3_challenger.py": 11,
+            "test_adversarial_m4_challenger.py": 14,
+            "test_ml_ensembles_and_pure_ml.py": 5,
+            "test_stress_m2_challenger2.py": 29,
+            "test_stress_m3_challenger2.py": 25,
+            "test_v2_features.py": 7,
+            "test_v3_features.py": 9,
+            "test_web_engine_and_api.py": 13,
+        }
+        unit_ids, unit_pf_ids = _build_pf(unit_fc, [phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE_ID])
         e2e_ids = _ids("tests.e2e.test_t.T", 89)
-        p0_ids = _ids("tests.test_p0.T", 65, sorted(phase0_readiness.MANDATORY_PHASE0_ANCHOR_TEST_IDS))
-        p1_ids = _ids("tests.test_p1.T", 41, sorted(phase0_readiness.MANDATORY_PHASE1_ANCHOR_TEST_IDS))
+        p0_fc = {"test_tv_contract.py": 31, "test_legacy_regression_baselines.py": 6, "test_runner_safety.py": 17, "test_streaming_failure_paths.py": 11}
+        p0_ids, p0_pf_ids = _build_pf(p0_fc, sorted(phase0_readiness.MANDATORY_PHASE0_ANCHOR_TEST_IDS))
+        p1_fc = {"test_tv_provider_and_cache.py": 16, "test_phase1_hardening.py": 25}
+        p1_ids, p1_pf_ids = _build_pf(p1_fc, sorted(phase0_readiness.MANDATORY_PHASE1_ANCHOR_TEST_IDS))
         live_ids = sorted(phase0_readiness.MANDATORY_LIVE_TEST_IDS)
+        live_pf_ids = {"test_live_tv_integration.py": list(live_ids)}
 
         m2_err = '  File "tests/challenge_m2_harness.py", line 383\n    threshold=0.0 (all 1s), threshold=1.0 (all 0s)\nSyntaxError: invalid decimal literal\n'
         m3_err = "Ran 19 tests in 1.2s\nFAILED (failures=1)\nFAIL: test_16_spy_benchmark_metrics_thresholds (__main__.Milestone3RecurrentChallengeHarness.test_16_spy_benchmark_metrics_thresholds)\nAssertionError: 0.8482743164500225 not greater than or equal to 0.85 : GRU ROC-AUC 0.8483 < 0.85\n"
@@ -1540,6 +1634,7 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
             }
             def _one(is_a: bool) -> dict[str, Any]:
                 fails = [phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE_ID] if is_a else []
+                f_det = [[phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE_ID, "AssertionError: SPY baseline"]] if is_a else []
                 return {
                     "status": "executed",
                     "meta": {"cleaned_up": True, "missing_datasets": [], "dataset_hash_mismatches": []},
@@ -1547,10 +1642,15 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
                         "status": "failed" if is_a else "passed",
                         "summary": {
                             "discovered": 136, "executed": 136, "passed": 135 if is_a else 136, "failed": 1 if is_a else 0,
-                            "errors": 0, "skipped": 0, "unexpected_successes": 0, "failures": fails,
+                            "errors": 0, "skipped": 0, "unexpected_successes": 0,
+                            "failures": fails, "failures_detail": f_det,
+                            "errors_list": [], "errors_detail": [], "skipped_list": [],
+                            "per_file_discovered": dict(unit_fc),
+                            "per_file_discovered_ids": copy.deepcopy(unit_pf_ids),
                             "discovered_test_ids": list(unit_ids), "executed_test_ids": list(unit_ids),
                             "passed_test_ids": [x for x in unit_ids if x not in fails],
                             "failed_test_ids": list(fails), "errored_test_ids": [], "skipped_test_ids": [],
+                            "expected_failure_test_ids": [], "unexpected_success_test_ids": [],
                             "duplicate_discovered_test_ids": [], "duplicate_executed_test_ids": [],
                         },
                     },
@@ -1614,24 +1714,39 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
 
         p0_sum = {
             "discovered": 65, "executed": 65, "passed": 65, "failed": 0, "errors": 0, "skipped": 0,
-            "unexpected_successes": 0, "failures": [], "missing_files": [], "zero_test_files": [], "loader_errors": [],
+            "unexpected_successes": 0, "failures": [], "failures_detail": [],
+            "errors_list": [], "errors_detail": [], "skipped_list": [],
+            "missing_files": [], "zero_test_files": [], "loader_errors": [],
             "duplicate_discovered_test_ids": [], "duplicate_executed_test_ids": [],
             "discovered_test_ids": list(p0_ids), "executed_test_ids": list(p0_ids),
-            "per_file_discovered": {"test_tv_contract.py": 31, "test_legacy_regression_baselines.py": 6, "test_runner_safety.py": 17, "test_streaming_failure_paths.py": 11},
+            "passed_test_ids": list(p0_ids), "failed_test_ids": [], "errored_test_ids": [], "skipped_test_ids": [],
+            "expected_failure_test_ids": [], "unexpected_success_test_ids": [],
+            "per_file_discovered": dict(p0_fc),
+            "per_file_discovered_ids": copy.deepcopy(p0_pf_ids),
         }
         p1_sum = {
             "discovered": 41, "executed": 41, "passed": 41, "failed": 0, "errors": 0, "skipped": 0,
-            "unexpected_successes": 0, "failures": [], "missing_files": [], "zero_test_files": [], "loader_errors": [],
+            "unexpected_successes": 0, "failures": [], "failures_detail": [],
+            "errors_list": [], "errors_detail": [], "skipped_list": [],
+            "missing_files": [], "zero_test_files": [], "loader_errors": [],
             "duplicate_discovered_test_ids": [], "duplicate_executed_test_ids": [],
             "discovered_test_ids": list(p1_ids), "executed_test_ids": list(p1_ids),
-            "per_file_discovered": {"test_tv_provider_and_cache.py": 16, "test_phase1_hardening.py": 25},
+            "passed_test_ids": list(p1_ids), "failed_test_ids": [], "errored_test_ids": [], "skipped_test_ids": [],
+            "expected_failure_test_ids": [], "unexpected_success_test_ids": [],
+            "per_file_discovered": dict(p1_fc),
+            "per_file_discovered_ids": copy.deepcopy(p1_pf_ids),
         }
         live_sum = {
             "discovered": 7, "executed": 7, "passed": 7, "failed": 0, "errors": 0, "skipped": 0,
-            "unexpected_successes": 0, "failures": [], "missing_files": [], "zero_test_files": [], "loader_errors": [],
+            "unexpected_successes": 0, "failures": [], "failures_detail": [],
+            "errors_list": [], "errors_detail": [], "skipped_list": [],
+            "missing_files": [], "zero_test_files": [], "loader_errors": [],
             "duplicate_discovered_test_ids": [], "duplicate_executed_test_ids": [],
             "discovered_test_ids": list(live_ids), "executed_test_ids": list(live_ids),
+            "passed_test_ids": list(live_ids), "failed_test_ids": [], "errored_test_ids": [], "skipped_test_ids": [],
+            "expected_failure_test_ids": [], "unexpected_success_test_ids": [],
             "per_file_discovered": {"test_live_tv_integration.py": 7},
+            "per_file_discovered_ids": copy.deepcopy(live_pf_ids),
         }
         base_rr: dict[str, Any] = {
             "preflight": {
@@ -1758,6 +1873,365 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
                     target_key = "candidate" if name == "13_malformed_e2e_summary" else "frozen_v3"
                     delta = run_all_tests.classify_regression_delta(ev_m["phase_1b_regression_comparison"][target_key]["isolated_workspaces"])
                     self.assertTrue(delta["has_new_regression"], f"classify_regression_delta missed {name}")
+
+    def test_r02a_outcome_and_per_file_identity_reconciliation_all_18_cases(self) -> None:
+        """R-02A: All 18 required outcome partition & per-file identity reconciliation cases + live/historical + CLI exit."""
+        ev0_real = REPO_ROOT / "docs" / "tradingview-rs" / "phase-0-evidence.json"
+        ev0_obj = json.loads(ev0_real.read_text(encoding="utf-8"))
+        head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
+        head_tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=REPO_ROOT, text=True).strip()
+        known_wsa = phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE_ID
+
+        def _build_pf(counts: dict[str, int], anchors: list[str] | None = None) -> tuple[list[str], dict[str, list[str]]]:
+            pf_ids: dict[str, list[str]] = {fk: [] for fk in counts}
+            for anch in (anchors or []):
+                fk = f"{anch.split('.')[1]}.py"
+                if fk in pf_ids and len(pf_ids[fk]) < counts[fk]:
+                    pf_ids[fk].append(anch)
+            all_out: list[str] = []
+            for fk, cnt in counts.items():
+                mod = fk[:-3]
+                idx = 0
+                while len(pf_ids[fk]) < cnt:
+                    c = f"tests.{mod}.T.test_{idx:03d}"
+                    idx += 1
+                    if c not in pf_ids[fk]:
+                        pf_ids[fk].append(c)
+                all_out.extend(pf_ids[fk])
+            return all_out, pf_ids
+
+        def _mk_ok_summary(counts: dict[str, int], anchors: list[str] | None = None) -> dict[str, Any]:
+            all_ids, pf_ids = _build_pf(counts, anchors)
+            n = len(all_ids)
+            return {
+                "discovered": n, "executed": n, "passed": n, "failed": 0, "errors": 0, "skipped": 0,
+                "unexpected_successes": 0, "failures": [], "failures_detail": [],
+                "errors_list": [], "errors_detail": [], "skipped_list": [],
+                "missing_files": [], "zero_test_files": [], "loader_errors": [],
+                "duplicate_discovered_test_ids": [], "duplicate_executed_test_ids": [],
+                "per_file_discovered": dict(counts),
+                "per_file_discovered_ids": pf_ids,
+                "discovered_test_ids": list(all_ids),
+                "executed_test_ids": list(all_ids),
+                "passed_test_ids": list(all_ids),
+                "failed_test_ids": [], "errored_test_ids": [], "skipped_test_ids": [],
+                "expected_failure_test_ids": [], "unexpected_success_test_ids": [],
+            }
+
+        unit_fc = {
+            "test_adversarial_m2_challenger3.py": 14, "test_adversarial_m2_challenger4.py": 9,
+            "test_adversarial_m3_challenger.py": 11, "test_adversarial_m4_challenger.py": 14,
+            "test_ml_ensembles_and_pure_ml.py": 5, "test_stress_m2_challenger2.py": 29,
+            "test_stress_m3_challenger2.py": 25, "test_v2_features.py": 7,
+            "test_v3_features.py": 9, "test_web_engine_and_api.py": 13,
+        }
+        p0_fc = {"test_tv_contract.py": 31, "test_legacy_regression_baselines.py": 6, "test_runner_safety.py": 19, "test_streaming_failure_paths.py": 11}
+        p1_fc = {"test_tv_provider_and_cache.py": 16, "test_phase1_hardening.py": 29}
+        live_fc = {"test_live_tv_integration.py": 7}
+
+        # Valid Case 17 (pure pass) & Case 18 (Workspace A known failure)
+        ok_b = _mk_ok_summary(unit_fc, [known_wsa])
+        ok_res_17, probs_17, _ = phase0_readiness._reconcile_unit_summary(
+            ok_b, "passed", label="case17_wsb",
+            min_files=phase0_readiness.EXPECTED_EXISTING_UNIT_FILES, exact_files=True,
+            min_discovered=136, allow_failures=False, require_identities=True, require_per_file=True,
+        )
+        self.assertTrue(ok_res_17, probs_17)
+
+        ok_a = copy.deepcopy(ok_b)
+        ok_a.update({
+            "passed": 135, "failed": 1,
+            "failures": [known_wsa],
+            "failures_detail": [[known_wsa, "AssertionError: SPY baseline"]],
+            "passed_test_ids": [x for x in ok_b["executed_test_ids"] if x != known_wsa],
+            "failed_test_ids": [known_wsa],
+        })
+        ok_res_18, probs_18, _ = phase0_readiness._reconcile_unit_summary(
+            ok_a, "failed", label="case18_wsa",
+            min_files=phase0_readiness.EXPECTED_EXISTING_UNIT_FILES, exact_files=True,
+            min_discovered=136, allow_failures=True,
+            expected_failure_set=phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE_ACCEPTED,
+            require_identities=True, require_per_file=True,
+        )
+        self.assertTrue(ok_res_18, probs_18)
+
+        # Cases 1–16: Every contradictory/malformed mutation MUST fail cleanly with diagnostic!
+        def _swap_pf_wrong_file(s: dict[str, Any]) -> None:
+            f0, f1 = "test_adversarial_m2_challenger3.py", "test_adversarial_m2_challenger4.py"
+            s["per_file_discovered_ids"][f0][0], s["per_file_discovered_ids"][f1][0] = (
+                s["per_file_discovered_ids"][f1][0], s["per_file_discovered_ids"][f0][0]
+            )
+
+        def _dup_across_files(s: dict[str, Any]) -> None:
+            f0, f1 = "test_adversarial_m2_challenger3.py", "test_adversarial_m2_challenger4.py"
+            s["per_file_discovered_ids"][f1][0] = s["per_file_discovered_ids"][f0][0]
+
+        def _sub_pf_id_same_count(s: dict[str, Any]) -> None:
+            f0 = "test_adversarial_m2_challenger3.py"
+            s["per_file_discovered_ids"][f0][0] = "tests.test_adversarial_m2_challenger3.T.test_fake_sub"
+
+        cases_1_to_16: list[tuple[str, dict[str, Any], str, bool, Callable[[dict[str, Any]], None]]] = [
+            ("01_unexec_id_in_passed", ok_a, "failed", True, lambda s: s["passed_test_ids"].__setitem__(0, "tests.fake.Fake.test_unexec")),
+            ("02_swap_failed_and_passed_ids", ok_a, "failed", True, lambda s: s.update({"failed_test_ids": [s["passed_test_ids"][0]], "passed_test_ids": [known_wsa] + s["passed_test_ids"][1:]})),
+            ("03_overlap_passed_and_failed", ok_a, "failed", True, lambda s: s["passed_test_ids"].__setitem__(0, known_wsa)),
+            ("04_omit_executed_id_from_outcomes", ok_b, "passed", False, lambda s: s["passed_test_ids"].pop(0)),
+            ("05_failed_test_ids_disagree_with_failures", ok_a, "failed", True, lambda s: s.update({"failed_test_ids": [s["passed_test_ids"][0]]})),
+            ("06_failures_detail_disagree_with_failed_ids", ok_a, "failed", True, lambda s: s.update({"failures_detail": [[s["passed_test_ids"][0], "boom"]]})),
+            ("07_errors_detail_disagree_with_errored_ids", ok_b, "passed", False, lambda s: s.update({"errors_detail": [[s["executed_test_ids"][0], "err"]]})),
+            ("08_skipped_list_disagree_with_skipped_ids", ok_b, "passed", False, lambda s: s.update({"skipped_list": [[s["executed_test_ids"][0], "skip reason"]]})),
+            ("09a_remove_passed_test_ids", ok_b, "passed", False, lambda s: s.pop("passed_test_ids")),
+            ("09b_remove_expected_failure_test_ids", ok_b, "passed", False, lambda s: s.pop("expected_failure_test_ids")),
+            ("09c_remove_unexpected_success_test_ids", ok_b, "passed", False, lambda s: s.pop("unexpected_success_test_ids")),
+            ("10_duplicate_outcome_id_same_length", ok_b, "passed", False, lambda s: s["passed_test_ids"].__setitem__(-1, s["passed_test_ids"][0])),
+            ("11_substitute_per_file_id_same_count", ok_b, "passed", False, _sub_pf_id_same_count),
+            ("12_move_id_to_incorrect_file", ok_b, "passed", False, _swap_pf_wrong_file),
+            ("13_duplicate_id_across_files", ok_b, "passed", False, _dup_across_files),
+            ("14_remove_per_file_discovered_ids", ok_b, "passed", False, lambda s: s.pop("per_file_discovered_ids")),
+            ("15_per_file_id_count_mismatch", ok_b, "passed", False, lambda s: s["per_file_discovered_ids"]["test_adversarial_m2_challenger3.py"].pop()),
+            ("16a_malformed_failures_detail_entry", ok_a, "failed", True, lambda s: s.update({"failures_detail": [{"bad": 1}]})),
+            ("16b_malformed_skipped_list_entry", ok_b, "passed", False, lambda s: s.update({"skipped_list": [["not_fq_id", "reason"]]})),
+            ("16c_malformed_per_file_ids_type", ok_b, "passed", False, lambda s: s.update({"per_file_discovered_ids": ["bad"]})),
+            ("16d_extra_file_in_per_file_discovered", ok_b, "passed", False, lambda s: (s["per_file_discovered"].update({"test_extra.py": 1}), s["per_file_discovered_ids"].update({"test_extra.py": ["tests.test_extra.T.test_x"]}))),
+        ]
+        for label, base_sm, st, allow_f, mut in cases_1_to_16:
+            sm_m = copy.deepcopy(base_sm)
+            mut(sm_m)
+            ok_m, probs_m, _ = phase0_readiness._reconcile_unit_summary(
+                sm_m, st, label=label,
+                min_files=phase0_readiness.EXPECTED_EXISTING_UNIT_FILES, exact_files=True,
+                min_discovered=136, allow_failures=allow_f,
+                expected_failure_set=phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE_ACCEPTED if allow_f else None,
+                require_identities=True, require_per_file=True,
+            )
+            self.assertFalse(ok_m, f"R-02A case {label} unexpectedly passed!")
+            self.assertTrue(probs_m, f"R-02A case {label} lacked diagnostic!")
+
+        # Verify equivalent live (Path A & Path B) and offline mutations through evaluate_phase1_readiness + CLI exit!
+        e2e_ids = [f"tests.e2e.test_t.T.test_{i:03d}" for i in range(89)]
+        m2_err = '  File "tests/challenge_m2_harness.py", line 383\n    threshold=0.0 (all 1s), threshold=1.0 (all 0s)\nSyntaxError: invalid decimal literal\n'
+        m3_err = "Ran 19 tests in 1.2s\nFAILED (failures=1)\nFAIL: test_16_spy_benchmark_metrics_thresholds (__main__.Milestone3RecurrentChallengeHarness.test_16_spy_benchmark_metrics_thresholds)\nAssertionError: 0.8482743164500225 not greater than or equal to 0.85 : GRU ROC-AUC 0.8483 < 0.85\n"
+        harnesses = {
+            h: ({"status": "failed", "stderr_tail": m2_err, "stdout_tail": ""} if h == "tests/challenge_m2_harness.py"
+                else {"status": "failed", "stderr_tail": m3_err, "stdout_tail": ""} if h == "tests/challenge_m3_harness.py"
+                else {"status": "passed", "stderr_tail": "", "stdout_tail": ""})
+            for h in phase0_readiness.EXPECTED_STANDALONE_HARNESSES
+        }
+        p0_ok = _mk_ok_summary(p0_fc, sorted(phase0_readiness.MANDATORY_PHASE0_ANCHOR_TEST_IDS))
+        p1_ok = _mk_ok_summary(p1_fc, sorted(phase0_readiness.MANDATORY_PHASE1_ANCHOR_TEST_IDS))
+        live_ok = _mk_ok_summary(live_fc, sorted(phase0_readiness.MANDATORY_LIVE_TEST_IDS))
+        # Ensure live_ok uses exact MANDATORY_LIVE_TEST_IDS (no extra synthetic ones)
+        live_list = sorted(phase0_readiness.MANDATORY_LIVE_TEST_IDS)
+        live_ok.update({
+            "per_file_discovered_ids": {"test_live_tv_integration.py": list(live_list)},
+            "discovered_test_ids": list(live_list),
+            "executed_test_ids": list(live_list),
+            "passed_test_ids": list(live_list),
+        })
+
+        def _mk_ws(sha: str, is_cand: bool) -> dict[str, Any]:
+            def _w(is_a: bool) -> dict[str, Any]:
+                return {
+                    "status": "executed",
+                    "meta": {"cleaned_up": True, "missing_datasets": [], "dataset_hash_mismatches": []},
+                    "existing_unit_and_api": {"status": "failed" if is_a else "passed", "summary": copy.deepcopy(ok_a if is_a else ok_b)},
+                    "e2e_4tier": {"status": "passed", "summary": {
+                        "discovered": 89, "executed": 89, "passed": 89, "skipped": 0, "failed": 0, "errors": 0,
+                        "discovered_test_ids": list(e2e_ids), "executed_test_ids": list(e2e_ids),
+                        "duplicate_discovered_test_ids": [], "duplicate_executed_test_ids": [],
+                    }},
+                    "standalone_harnesses": copy.deepcopy(harnesses),
+                }
+            blk: dict[str, Any] = {
+                "provenance_stage": "newly_obtained_final_pass",
+                "resolved_commit_sha": sha,
+                "regression_delta": {"has_new_regression": False},
+                "isolated_workspaces": {"workspace_A": _w(True), "workspace_B": _w(False)},
+            }
+            if is_cand:
+                st_raw = subprocess.run(["git", "status", "--porcelain=v1", "-z"], cwd=REPO_ROOT, capture_output=True).stdout
+                st_tokens = [t.decode("utf-8", errors="replace") for t in st_raw.split(b"\0") if t]
+                mod_m: dict[str, str] = {}
+                add_m: dict[str, str] = {}
+                ti = 0
+                while ti < len(st_tokens):
+                    tok = st_tokens[ti]
+                    xy, rp = tok[:2], tok[3:]
+                    if ("R" in xy or "C" in xy) and ti + 1 < len(st_tokens):
+                        rp = st_tokens[ti + 1]
+                        ti += 2
+                    else:
+                        ti += 1
+                    if rp and rp not in phase0_readiness.SELF_REFERENTIAL_DOC_EXCLUSIONS:
+                        fp = REPO_ROOT / rp
+                        if fp.is_file():
+                            h = hashlib.sha256(fp.read_bytes()).hexdigest()
+                            tracked = subprocess.run(["git", "ls-files", "--error-unmatch", rp], cwd=REPO_ROOT, capture_output=True).returncode == 0
+                            (mod_m if tracked else add_m)[rp] = h
+                exec_fp_c = phase0_readiness.compute_execution_source_fingerprint_for_repo(
+                    REPO_ROOT, sha, modified_files=mod_m, added_files=add_m
+                )["execution_source_fingerprint"]
+                blk["source_mode"] = "candidate"
+                blk["source_provenance"] = {
+                    "source_mode": "candidate", "resolved_commit_sha": sha, "git_tree_sha": head_tree,
+                    "has_pending_modifications": bool(mod_m or add_m),
+                    "modified_files": mod_m, "added_files": add_m, "deleted_files": [], "renamed_files": [],
+                    "pending_file_hashes": {**mod_m, **add_m},
+                    "candidate_snapshot_fingerprint": hashlib.sha256(json.dumps({
+                        "git_tree_sha": head_tree, "modified_files": dict(sorted(mod_m.items())),
+                        "added_files": dict(sorted(add_m.items())), "deleted_files": [], "renamed_files": [],
+                    }, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+                    "execution_source_fingerprint": exec_fp_c,
+                }
+            return blk
+
+        live_fp_cur = phase0_readiness.compute_live_verified_production_fingerprint(REPO_ROOT)["live_verified_production_fingerprint"]
+        base_rr: dict[str, Any] = {
+            "preflight": {
+                "tradingview": {"status": "installed_ok", "version": phase0_readiness.EXPECTED_TV_RS_VERSION, "polars_installed": False},
+                "upstream_source": {"exists": True, "matches_pin": True, "head_commit": phase0_readiness.EXPECTED_TV_RS_COMMIT},
+            },
+            "suites": {
+                "phase0_offline_contracts": {"status": "passed", "summary": copy.deepcopy(p0_ok)},
+                "phase1_offline_contracts": {"status": "passed", "summary": copy.deepcopy(p1_ok)},
+                "live_tv_integration": {"status": "passed", "summary": copy.deepcopy(live_ok)},
+            },
+        }
+        base_ev1: dict[str, Any] = {
+            "evidence_metadata": {
+                "schema_version": 4, "tradingview_rs_version": phase0_readiness.EXPECTED_TV_RS_VERSION,
+                "pinned_upstream_commit": phase0_readiness.EXPECTED_TV_RS_COMMIT,
+                "frozen_v3_commit": phase0_readiness.EXPECTED_FROZEN_V3_COMMIT,
+                "checkpoint_0fd45694": phase0_readiness.EXPECTED_CHECKPOINT_0FD45694,
+                "checkpoint_edf7f6f": phase0_readiness.EXPECTED_CHECKPOINT_EDF7F6F,
+                "checkpoint_ed33788a": phase0_readiness.EXPECTED_CHECKPOINT_ED33788A,
+                "phase_1a_commit": phase0_readiness.EXPECTED_CHECKPOINT_1C2DB8F,
+                "live_verified_production_fingerprint": live_fp_cur,
+            },
+            "protected_files_pre_phase1b_original": copy.deepcopy(ev0_obj["protected_files_pre_phase0"]),
+            "protected_files_post_phase1b": copy.deepcopy(ev0_obj["protected_files_pre_phase0"]),
+            "protected_files_all_identical": True,
+            "phase_1a_summary": {"sec_vintage_independent_corroboration": {"status": "passed", "total_original_corroborated": 34, "total_latest_corroborated": 34}},
+            "phase_1b_offline_verification": {
+                "phase0_offline_contracts": {"summary": copy.deepcopy(p0_ok)},
+                "phase1_offline_contracts": {"summary": copy.deepcopy(p1_ok)},
+                "baseline_a_dual_venv": {
+                    "original_venv": {"passed": True, "checks": 313, "mismatches": 0},
+                    "migration_venv": {"passed": True, "checks": 313, "mismatches": 0},
+                    "roc_auc_values": dict(phase0_readiness.EXPECTED_BASELINE_A_AUC),
+                },
+            },
+            "phase_1b_live_integration": {
+                "unittest_live_tv_integration": {"status": "passed", **copy.deepcopy(live_ok)},
+                "structured_spy_and_representative_assets": {
+                    "spy_5y": {
+                        "canonical_symbol": "AMEX:SPY", "requested_start_date": "2021-12-23", "requested_end_date": "2026-12-20",
+                        "rows": 1252, "requests_after_cold_miss": 1, "requests_after_subwindow_hit": 1, "requests_after_force_refresh": 2,
+                        "replay_exact_match": True, "disk_sha256_matches": True, "snapshot_sha256": "a" * 64, "replay_manifest_id": "b" * 64,
+                        "original_provenance_preserved": True, "original_fetched_at_utc": "2026-12-22T01:00:00+00:00",
+                        "dataset_version_cold": 1, "dataset_version_after_refresh": 1,
+                        "coverage_decision_cold": "PROCEED", "refresh_coverage_decision": "PROCEED",
+                        "cross_identity_replay_rejected": True,
+                        "cross_identity_rejection_details": {"cross_symbol_aapl": True, "cross_adjustment_none": True, "cross_session_extended": True, "cross_interval_1W": True},
+                    },
+                    "representative_assets": [
+                        {"canonical_symbol": s, "matches_expected": True, "rows": 62, "coverage_decision": "PROCEED",
+                         "cache_hit_zero_extra_reqs": True, "replay_exact_match": True,
+                         "effective_adjustment": ("none" if "BTC" in s else "dividends"),
+                         "snapshot_sha256": "c" * 64, "replay_manifest_id": "d" * 64,
+                         "original_provenance_preserved": True, "original_fetched_at_utc": "2026-12-22T01:00:00+00:00"}
+                        for s in ("NASDAQ:AAPL", "COINBASE:BTCUSD", "BINANCE:BTCUSDT", "FX_IDC:EURUSD")
+                    ],
+                    "fx_completed_week_boundaries": {
+                        "status": "passed", "winter_passed": True, "summer_passed": True,
+                        "seasons": {
+                            "winter_2025_01": {"passed": True, "coverage_decision": "PROCEED", "cache_hit_zero_extra_reqs": True, "full_week_bars": [{}] * 5,
+                                               "monday_only_sessions": ["2025-01-06"], "tuesday_only_sessions": ["2025-01-07"], "friday_only_sessions": ["2025-01-10"],
+                                               "mon_thu_sessions": ["2025-01-06", "2025-01-07", "2025-01-08", "2025-01-09"],
+                                               "replay_matches": {"mon": True, "tue": True, "fri": True, "mon_thu": True, "full_week": True}},
+                            "summer_2025_07": {"passed": True, "coverage_decision": "PROCEED", "cache_hit_zero_extra_reqs": True, "full_week_bars": [{}] * 5,
+                                               "monday_only_sessions": ["2025-07-07"], "tuesday_only_sessions": ["2025-07-08"], "friday_only_sessions": ["2025-07-11"],
+                                               "mon_thu_sessions": ["2025-07-07", "2025-07-08", "2025-07-09", "2025-07-10"],
+                                               "replay_matches": {"mon": True, "tue": True, "fri": True, "mon_thu": True, "full_week": True}},
+                        },
+                    },
+                },
+            },
+            "phase_1b_regression_comparison": {
+                "frozen_v3": _mk_ws(phase0_readiness.EXPECTED_FROZEN_V3_COMMIT, False),
+                "candidate": _mk_ws(head_sha, True),
+            },
+        }
+        with tempfile.TemporaryDirectory(prefix="qb_r02a_e2e_") as td:
+            ev1_p = Path(td) / "ev1.json"
+            ev1_p.write_text(json.dumps(base_ev1))
+            # Both Path B & Path A pass cleanly on valid complete inventories
+            res_b = phase0_readiness.evaluate_phase1_readiness(
+                runner_results=base_rr, phase0_evidence_path=ev0_real, phase1_evidence_path=ev1_p,
+                repo_root=REPO_ROOT, require_live_smoke=True,
+            )
+            self.assertEqual(res_b["verdict"], "PASS", res_b["blocking_failures"])
+            rr_a = copy.deepcopy(base_rr)
+            rr_a["suites"].pop("live_tv_integration")
+            res_a = phase0_readiness.evaluate_phase1_readiness(
+                runner_results=rr_a, phase0_evidence_path=ev0_real, phase1_evidence_path=ev1_p,
+                repo_root=REPO_ROOT, require_live_smoke=False,
+            )
+            self.assertEqual(res_a["verdict"], "PASS", res_a["blocking_failures"])
+
+            # Path A live historical mutation: missing per_file_discovered_ids
+            ev_hist_bad = copy.deepcopy(base_ev1)
+            ev_hist_bad["phase_1b_live_integration"]["unittest_live_tv_integration"].pop("per_file_discovered_ids")
+            ev1_p.write_text(json.dumps(ev_hist_bad))
+            res_hb = phase0_readiness.evaluate_phase1_readiness(
+                runner_results=rr_a, phase0_evidence_path=ev0_real, phase1_evidence_path=ev1_p,
+                repo_root=REPO_ROOT, require_live_smoke=False,
+            )
+            self.assertEqual(res_hb["verdict"], "FAIL")
+            self.assertEqual(res_hb["categories"]["live_integration_smoke"], "failed")
+
+            # Path B live fresh mutation: swapped outcome ID
+            rr_b_bad = copy.deepcopy(base_rr)
+            rr_b_bad["suites"]["live_tv_integration"]["summary"]["passed_test_ids"][0] = "tests.test_live_tv_integration.Fake.test_unexec"
+            ev1_p.write_text(json.dumps(base_ev1))
+            res_bb = phase0_readiness.evaluate_phase1_readiness(
+                runner_results=rr_b_bad, phase0_evidence_path=ev0_real, phase1_evidence_path=ev1_p,
+                repo_root=REPO_ROOT, require_live_smoke=True,
+            )
+            self.assertEqual(res_bb["verdict"], "FAIL")
+            self.assertEqual(res_bb["categories"]["live_integration_smoke"], "failed")
+
+            # Full candidate WSA swap mutation + CLI nonzero exit check
+            ev_cli_bad = copy.deepcopy(base_ev1)
+            wsa_sm = ev_cli_bad["phase_1b_regression_comparison"]["candidate"]["isolated_workspaces"]["workspace_A"]["existing_unit_and_api"]["summary"]
+            wsa_sm["failed_test_ids"] = [wsa_sm["passed_test_ids"][0]]
+            wsa_sm["passed_test_ids"] = [known_wsa] + wsa_sm["passed_test_ids"][1:]
+            ev1_p.write_text(json.dumps(ev_cli_bad))
+            res_cli_m = phase0_readiness.evaluate_phase1_readiness(
+                runner_results=rr_a, phase0_evidence_path=ev0_real, phase1_evidence_path=ev1_p,
+                repo_root=REPO_ROOT, require_live_smoke=False,
+            )
+            self.assertEqual(res_cli_m["verdict"], "FAIL")
+            self.assertEqual(res_cli_m["categories"]["candidate_regression"], "failed")
+            # Confirm CLI returns nonzero exit on contradictory evidence (without recursive subprocess test execution)
+            cli_stub = (
+                "import json, sys; from pathlib import Path; "
+                f"sys.path.insert(0, {str(REPO_ROOT / 'scripts')!r}); "
+                "import run_all_tests; "
+                f"pf = json.loads({json.dumps(base_rr['preflight'])!r}); "
+                f"suites = json.loads({json.dumps(rr_a['suites'])!r}); "
+                "run_all_tests._run_preflight = lambda *_a, **_kw: pf; "
+                "run_all_tests._run_unittest_group = lambda label, *_a, **_kw: suites[label]; "
+                f"sys.argv = ['run_all_tests.py', '--evaluate-phase1-readiness', '--evidence', {str(ev0_real)!r}, '--phase1-evidence', {str(ev1_p)!r}]; "
+                "raise SystemExit(run_all_tests.main())"
+            )
+            clean_env = dict(os.environ)
+            clean_env.pop("QB_RUNNER_ACTIVE", None)
+            cli_proc = subprocess.run(
+                [sys.executable, "-c", cli_stub],
+                cwd=str(REPO_ROOT), env=clean_env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(cli_proc.returncode, 0, "Expected nonzero CLI exit on contradictory R-02A evidence")
+            self.assertIn("FAIL", cli_proc.stdout)
 
 
 if __name__ == "__main__":

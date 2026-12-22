@@ -205,6 +205,18 @@ EXPECTED_STANDALONE_HARNESSES: tuple[str, ...] = (
     "tests/challenge_m4_harness.py",
     "tests/stress_test_challenger2.py",
 )
+EXPECTED_EXISTING_UNIT_FILES: tuple[str, ...] = (
+    "test_adversarial_m2_challenger3.py",
+    "test_adversarial_m2_challenger4.py",
+    "test_adversarial_m3_challenger.py",
+    "test_adversarial_m4_challenger.py",
+    "test_ml_ensembles_and_pure_ml.py",
+    "test_stress_m2_challenger2.py",
+    "test_stress_m3_challenger2.py",
+    "test_v2_features.py",
+    "test_v3_features.py",
+    "test_web_engine_and_api.py",
+)
 KNOWN_PREEXISTING_WSA_FAILURE = (
     "test_run_backtest_macrossover_spy_baseline "
     "(tests.test_web_engine_and_api.TestEngineFacade.test_run_backtest_macrossover_spy_baseline)"
@@ -218,8 +230,10 @@ KNOWN_PREEXISTING_WSA_FAILURE_ACCEPTED: frozenset[str] = frozenset(
 KNOWN_PREEXISTING_FAILED_HARNESSES: frozenset[str] = frozenset(
     {"tests/challenge_m2_harness.py", "tests/challenge_m3_harness.py"}
 )
-_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
-_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX40_RE = re.compile(r"\A[0-9a-f]{40}\Z", re.ASCII)
+_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
+_FQ_TEST_ID_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*){2,}\Z", re.ASCII)
+_TEST_FILE_NAME_RE = re.compile(r"\Atest_[A-Za-z0-9_]+\.py\Z", re.ASCII)
 
 
 def _is_int(val: Any) -> bool:
@@ -237,6 +251,7 @@ def _validate_test_id_list(
     *,
     allow_empty: bool = False,
     reject_duplicates: bool = True,
+    require_fq: bool = False,
 ) -> list[str] | None:
     if not isinstance(val, list):
         probs.append(f"{label} must be list of str, got {type(val).__name__}")
@@ -245,6 +260,9 @@ def _validate_test_id_list(
     for idx, item in enumerate(val):
         if not isinstance(item, str) or not item.strip():
             probs.append(f"{label}[{idx}] must be non-empty str, got {type(item).__name__}")
+            return None
+        if require_fq and not _FQ_TEST_ID_RE.fullmatch(item):
+            probs.append(f"{label}[{idx}] is not a valid fully qualified test ID: {item!r}")
             return None
         out.append(item)
     if not allow_empty and len(out) == 0:
@@ -262,12 +280,45 @@ def _validate_test_id_list(
     return out
 
 
+def _validate_detail_pairs(
+    val: Any,
+    label: str,
+    probs: list[str],
+    *,
+    require_nonempty_detail: bool,
+) -> list[str] | None:
+    """Validates runner detail pairs like failures_detail/errors_detail/skipped_list (R-02A)."""
+    if not isinstance(val, list):
+        probs.append(f"{label} must be list of [test_id, detail] pairs, got {type(val).__name__}")
+        return None
+    ids: list[str] = []
+    seen: set[str] = set()
+    for idx, entry in enumerate(val):
+        if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+            probs.append(f"{label}[{idx}] must be a 2-element [test_id, detail] pair")
+            return None
+        tid, detail = entry[0], entry[1]
+        if not isinstance(tid, str) or not _FQ_TEST_ID_RE.fullmatch(tid):
+            probs.append(f"{label}[{idx}][0] is not a valid fully qualified test ID: {tid!r}")
+            return None
+        if not isinstance(detail, str) or (require_nonempty_detail and not detail.strip()):
+            probs.append(f"{label}[{idx}][1] must be {'non-empty ' if require_nonempty_detail else ''}str")
+            return None
+        if tid in seen:
+            probs.append(f"{label} contains duplicate test ID: {tid!r}")
+            return None
+        seen.add(tid)
+        ids.append(tid)
+    return ids
+
+
 def _reconcile_unit_summary(
     sm: Any,
     status: Any,
     *,
     label: str,
     min_files: tuple[str, ...] | None = None,
+    exact_files: bool = False,
     mandatory_ids: frozenset[str] | None = None,
     min_discovered: int = 1,
     allow_failures: bool = False,
@@ -275,7 +326,7 @@ def _reconcile_unit_summary(
     require_identities: bool = True,
     require_per_file: bool = True,
 ) -> tuple[bool, list[str], dict[str, list[str]]]:
-    """Strictly reconciles counts, per-file discovery, failures, and test IDs without unsafe ops (R-01, R-02)."""
+    """Strictly reconciles counts, per-file discovery, failures, outcome partitions, and test IDs (R-01, R-02, R-02A)."""
     probs: list[str] = []
     ids_out: dict[str, list[str]] = {}
     if not isinstance(sm, dict):
@@ -313,6 +364,10 @@ def _reconcile_unit_summary(
         probs.append(f"{label}.errors={err_c} (must be 0)")
     if skp_c != 0:
         probs.append(f"{label}.skipped={skp_c} (must be 0)")
+    if "expected_failures" in sm:
+        exp_f = sm.get("expected_failures")
+        if not _is_nonneg_int(exp_f) or exp_f != 0:
+            probs.append(f"{label}.expected_failures={exp_f!r} (must be 0)")
     if "unexpected_successes" in sm:
         unexp = sm.get("unexpected_successes")
         if not _is_nonneg_int(unexp) or unexp != 0:
@@ -326,6 +381,7 @@ def _reconcile_unit_summary(
             elif lv:
                 probs.append(f"{label}.{list_k} non-empty: {lv[:5]}")
 
+    pf_valid: dict[str, int] | None = None
     if require_per_file or min_files is not None or "per_file_discovered" in sm:
         pf = sm.get("per_file_discovered")
         if not isinstance(pf, dict):
@@ -334,7 +390,10 @@ def _reconcile_unit_summary(
             pf_total = 0
             pf_ok = True
             for fk, fv in pf.items():
-                if not isinstance(fk, str) or not _is_nonneg_int(fv):
+                if not isinstance(fk, str) or not _TEST_FILE_NAME_RE.fullmatch(fk):
+                    probs.append(f"{label}.per_file_discovered invalid file key {fk!r}")
+                    pf_ok = False
+                elif not _is_nonneg_int(fv):
                     probs.append(f"{label}.per_file_discovered[{fk!r}]={fv!r} invalid")
                     pf_ok = False
                 elif fv == 0:
@@ -346,16 +405,28 @@ def _reconcile_unit_summary(
                 absent = [mf for mf in min_files if not (_is_nonneg_int(pf.get(mf)) and pf[mf] > 0)]
                 if absent:
                     probs.append(f"{label} missing mandatory test file(s): {absent}")
+                    pf_ok = False
+                if exact_files:
+                    extra_files = sorted(k for k in pf.keys() if not isinstance(k, str) or k not in set(min_files))
+                    if extra_files:
+                        probs.append(f"{label} unexpected extra test file(s) in per_file_discovered: {extra_files}")
+                        pf_ok = False
             if pf_ok and pf_total != disc:
                 probs.append(f"{label}.per_file_discovered sum={pf_total} != discovered={disc}")
+                pf_ok = False
+            if pf_ok:
+                pf_valid = dict(pf)
 
     fails = sm.get("failures", [])
+    fails_valid: list[str] | None = None
     if not isinstance(fails, list):
         probs.append(f"{label}.failures must be list, got {type(fails).__name__}")
     else:
         bad_f = [i for i, x in enumerate(fails) if not isinstance(x, str) or not x.strip()]
         if bad_f:
             probs.append(f"{label}.failures contains non-string entry at index {bad_f[:3]}")
+        elif len(set(fails)) != len(fails):
+            probs.append(f"{label}.failures contains duplicate entries")
         elif len(fails) != fld_c:
             probs.append(f"{label}.failures len={len(fails)} != failed={fld_c}")
         elif allow_failures:
@@ -365,8 +436,11 @@ def _reconcile_unit_summary(
                     probs.append(f"{label} unexpected failure(s): {unexpected[:5]}")
                 if fld_c != 1 or len(fails) != 1:
                     probs.append(f"{label} expected exactly 1 known failure, got {fld_c}")
+            fails_valid = list(fails)
         elif fld_c != 0 or fails:
             probs.append(f"{label} unexpected failures: {fails[:5]}")
+        else:
+            fails_valid = list(fails)
 
     if allow_failures:
         if fld_c == 0 and status != "passed":
@@ -377,18 +451,21 @@ def _reconcile_unit_summary(
         probs.append(f"{label} status={status!r} (expected 'passed')")
 
     if require_identities:
-        d_ids = _validate_test_id_list(sm.get("discovered_test_ids"), f"{label}.discovered_test_ids", probs)
-        e_ids = _validate_test_id_list(sm.get("executed_test_ids"), f"{label}.executed_test_ids", probs)
+        d_ids = _validate_test_id_list(sm.get("discovered_test_ids"), f"{label}.discovered_test_ids", probs, require_fq=True)
+        e_ids = _validate_test_id_list(sm.get("executed_test_ids"), f"{label}.executed_test_ids", probs, require_fq=True)
+        sd: set[str] | None = None
+        se: set[str] | None = None
         if d_ids is not None:
             ids_out["discovered_test_ids"] = d_ids
+            sd = set(d_ids)
             if len(d_ids) != disc:
                 probs.append(f"{label}.discovered_test_ids len={len(d_ids)} != discovered={disc}")
         if e_ids is not None:
             ids_out["executed_test_ids"] = e_ids
+            se = set(e_ids)
             if len(e_ids) != exec_c:
                 probs.append(f"{label}.executed_test_ids len={len(e_ids)} != executed={exec_c}")
-        if d_ids is not None and e_ids is not None:
-            sd, se = set(d_ids), set(e_ids)
+        if sd is not None and se is not None:
             if sd != se:
                 missing_e = sorted(sd - se)[:5]
                 extra_e = sorted(se - sd)[:5]
@@ -397,23 +474,199 @@ def _reconcile_unit_summary(
                 missing_m = sorted(mandatory_ids - se)
                 if missing_m:
                     probs.append(f"{label} missing mandatory test ID(s): {missing_m[:5]}")
-        # Optional outcome identity reconciliation when present
-        if "passed_test_ids" in sm:
-            p_ids = _validate_test_id_list(sm.get("passed_test_ids"), f"{label}.passed_test_ids", probs, allow_empty=(pas_c == 0))
-            if p_ids is not None and len(p_ids) != pas_c:
-                probs.append(f"{label}.passed_test_ids len={len(p_ids)} != passed={pas_c}")
-        if "failed_test_ids" in sm:
-            f_ids = _validate_test_id_list(sm.get("failed_test_ids"), f"{label}.failed_test_ids", probs, allow_empty=(fld_c == 0))
-            if f_ids is not None and len(f_ids) != fld_c:
-                probs.append(f"{label}.failed_test_ids len={len(f_ids)} != failed={fld_c}")
-        if "errored_test_ids" in sm:
-            er_ids = _validate_test_id_list(sm.get("errored_test_ids"), f"{label}.errored_test_ids", probs, allow_empty=(err_c == 0))
-            if er_ids is not None and len(er_ids) != err_c:
-                probs.append(f"{label}.errored_test_ids len={len(er_ids)} != errors={err_c}")
-        if "skipped_test_ids" in sm:
-            sk_ids = _validate_test_id_list(sm.get("skipped_test_ids"), f"{label}.skipped_test_ids", probs, allow_empty=(skp_c == 0))
-            if sk_ids is not None and len(sk_ids) != skp_c:
-                probs.append(f"{label}.skipped_test_ids len={len(sk_ids)} != skipped={skp_c}")
+
+        # R-02A: Require complete outcome identity inventories (missing key -> FAIL!)
+        outcome_specs: tuple[tuple[str, int, bool], ...] = (
+            ("passed_test_ids", pas_c, pas_c == 0),
+            ("failed_test_ids", fld_c, fld_c == 0),
+            ("errored_test_ids", err_c, err_c == 0),
+            ("skipped_test_ids", skp_c, skp_c == 0),
+            ("expected_failure_test_ids", 0, True),
+            ("unexpected_success_test_ids", 0, True),
+        )
+        outcome_sets: dict[str, set[str]] = {}
+        outcome_lists: dict[str, list[str]] = {}
+        for okey, exp_len, allow_emp in outcome_specs:
+            if okey not in sm:
+                probs.append(f"{label} missing required outcome inventory {okey}")
+                continue
+            oids = _validate_test_id_list(
+                sm.get(okey),
+                f"{label}.{okey}",
+                probs,
+                allow_empty=allow_emp,
+                reject_duplicates=True,
+                require_fq=True,
+            )
+            if oids is None:
+                continue
+            outcome_lists[okey] = oids
+            outcome_sets[okey] = set(oids)
+            if len(oids) != exp_len:
+                probs.append(f"{label}.{okey} len={len(oids)} != expected count={exp_len}")
+
+        if "passed_test_ids" in outcome_lists:
+            ids_out["passed_test_ids"] = outcome_lists["passed_test_ids"]
+        if "failed_test_ids" in outcome_lists:
+            ids_out["failed_test_ids"] = outcome_lists["failed_test_ids"]
+
+        # Unexecuted IDs in any outcome inventory
+        if se is not None:
+            for okey, oset in outcome_sets.items():
+                unexec = sorted(oset - se)
+                if unexec:
+                    probs.append(f"{label}.{okey} contains unexecuted test ID(s): {unexec[:5]}")
+
+        # Mutually exclusive outcomes cannot overlap
+        o_keys_present = list(outcome_sets.keys())
+        for i in range(len(o_keys_present)):
+            for j in range(i + 1, len(o_keys_present)):
+                ka, kb = o_keys_present[i], o_keys_present[j]
+                overlap = sorted(outcome_sets[ka] & outcome_sets[kb])
+                if overlap:
+                    probs.append(f"{label} overlapping outcome IDs between {ka} and {kb}: {overlap[:5]}")
+
+        # Complete terminal outcome partition check
+        if se is not None and len(outcome_sets) == len(outcome_specs):
+            union_all: set[str] = set()
+            for oset in outcome_sets.values():
+                union_all |= oset
+            omitted = sorted(se - union_all)
+            if omitted:
+                probs.append(f"{label} executed test ID(s) omitted from terminal outcomes: {omitted[:5]}")
+            total_o = sum(len(v) for v in outcome_lists.values())
+            if total_o != exec_c:
+                probs.append(f"{label} terminal outcome identity count sum={total_o} != executed={exec_c}")
+
+        # Correspondence between failed_test_ids, failures, and failures_detail
+        sf = outcome_sets.get("failed_test_ids")
+        if sf is not None:
+            if allow_failures and expected_failure_set is not None:
+                bad_fid = sorted(sf - expected_failure_set)
+                if bad_fid:
+                    probs.append(f"{label}.failed_test_ids unexpected failure ID(s): {bad_fid[:5]}")
+            if fails_valid is not None and set(fails_valid) != sf:
+                probs.append(
+                    f"{label}.failed_test_ids disagrees with failures "
+                    f"(failed_test_ids={sorted(sf)[:3]} failures={sorted(set(fails_valid))[:3]})"
+                )
+        if "failures_detail" not in sm:
+            probs.append(f"{label} missing required failures_detail")
+        else:
+            fd_ids = _validate_detail_pairs(
+                sm.get("failures_detail"),
+                f"{label}.failures_detail",
+                probs,
+                require_nonempty_detail=True,
+            )
+            if fd_ids is not None and sf is not None and set(fd_ids) != sf:
+                probs.append(
+                    f"{label}.failures_detail IDs disagree with failed_test_ids "
+                    f"(detail={sorted(set(fd_ids))[:3]} failed_test_ids={sorted(sf)[:3]})"
+                )
+
+        # Correspondence between errored_test_ids, errors_list, and errors_detail
+        ser = outcome_sets.get("errored_test_ids")
+        if "errors_list" not in sm:
+            probs.append(f"{label} missing required errors_list")
+        else:
+            el_ids = _validate_test_id_list(
+                sm.get("errors_list"),
+                f"{label}.errors_list",
+                probs,
+                allow_empty=(err_c == 0),
+                reject_duplicates=True,
+                require_fq=True,
+            )
+            if el_ids is not None and ser is not None and set(el_ids) != ser:
+                probs.append(f"{label}.errors_list disagrees with errored_test_ids")
+        if "errors_detail" not in sm:
+            probs.append(f"{label} missing required errors_detail")
+        else:
+            ed_ids = _validate_detail_pairs(
+                sm.get("errors_detail"),
+                f"{label}.errors_detail",
+                probs,
+                require_nonempty_detail=True,
+            )
+            if ed_ids is not None and ser is not None and set(ed_ids) != ser:
+                probs.append(f"{label}.errors_detail IDs disagree with errored_test_ids")
+
+        # Correspondence between skipped_test_ids and skipped_list
+        ssk = outcome_sets.get("skipped_test_ids")
+        if "skipped_list" not in sm:
+            probs.append(f"{label} missing required skipped_list")
+        else:
+            skd_ids = _validate_detail_pairs(
+                sm.get("skipped_list"),
+                f"{label}.skipped_list",
+                probs,
+                require_nonempty_detail=False,
+            )
+            if skd_ids is not None and ssk is not None and set(skd_ids) != ssk:
+                probs.append(f"{label}.skipped_list IDs disagree with skipped_test_ids")
+
+        # R-02A: Per-file discovery identity reconciliation
+        if require_per_file:
+            pf_ids_raw = sm.get("per_file_discovered_ids")
+            if not isinstance(pf_ids_raw, dict):
+                probs.append(f"{label}.per_file_discovered_ids must be dict, got {type(pf_ids_raw).__name__}")
+            elif pf_valid is not None:
+                if set(pf_ids_raw.keys()) != set(pf_valid.keys()):
+                    missing_fk = sorted(set(pf_valid.keys()) - set(pf_ids_raw.keys()))
+                    extra_fk = sorted(set(pf_ids_raw.keys()) - set(pf_valid.keys()))
+                    probs.append(
+                        f"{label}.per_file_discovered_ids keys mismatch per_file_discovered "
+                        f"(missing={missing_fk[:5]} extra={extra_fk[:5]})"
+                    )
+                seen_across_files: dict[str, str] = {}
+                union_pf: set[str] = set()
+                pf_ids_all_ok = True
+                for fk, exp_cnt in pf_valid.items():
+                    if fk not in pf_ids_raw:
+                        pf_ids_all_ok = False
+                        continue
+                    flist = _validate_test_id_list(
+                        pf_ids_raw.get(fk),
+                        f"{label}.per_file_discovered_ids[{fk!r}]",
+                        probs,
+                        allow_empty=False,
+                        reject_duplicates=True,
+                        require_fq=True,
+                    )
+                    if flist is None:
+                        pf_ids_all_ok = False
+                        continue
+                    if len(flist) != exp_cnt:
+                        probs.append(
+                            f"{label}.per_file_discovered_ids[{fk!r}] len={len(flist)} != per_file_discovered[{fk!r}]={exp_cnt}"
+                        )
+                        pf_ids_all_ok = False
+                    expected_prefix = f"tests.{fk[:-3]}."
+                    for tid in flist:
+                        if not tid.startswith(expected_prefix):
+                            probs.append(
+                                f"{label}.per_file_discovered_ids[{fk!r}] contains ID belonging to wrong module: {tid!r} (expected prefix {expected_prefix!r})"
+                            )
+                            pf_ids_all_ok = False
+                            break
+                    for tid in flist:
+                        prev_fk = seen_across_files.get(tid)
+                        if prev_fk is not None:
+                            probs.append(
+                                f"{label}.per_file_discovered_ids duplicates ID across files {prev_fk!r} and {fk!r}: {tid!r}"
+                            )
+                            pf_ids_all_ok = False
+                        else:
+                            seen_across_files[tid] = fk
+                        union_pf.add(tid)
+                if pf_ids_all_ok and sd is not None and union_pf != sd:
+                    missing_d = sorted(sd - union_pf)[:5]
+                    extra_d = sorted(union_pf - sd)[:5]
+                    probs.append(
+                        f"{label}.per_file_discovered_ids union mismatch vs discovered_test_ids "
+                        f"(missing={missing_d} extra={extra_d})"
+                    )
 
     return (len(probs) == 0), probs, ids_out
 
@@ -1395,11 +1648,13 @@ def _evaluate_regression_block(
                     sm,
                     unit.get("status"),
                     label=f"{ws_key}.existing_unit_and_api",
+                    min_files=EXPECTED_EXISTING_UNIT_FILES,
+                    exact_files=True,
                     min_discovered=136,
                     allow_failures=(ws_key == "workspace_A"),
                     expected_failure_set=KNOWN_PREEXISTING_WSA_FAILURE_ACCEPTED if ws_key == "workspace_A" else None,
                     require_identities=True,
-                    require_per_file=False,
+                    require_per_file=True,
                 )
                 if not ok_u:
                     problems.extend(u_probs)
@@ -2134,6 +2389,7 @@ def evaluate_phase1_readiness(
             st,
             label=suite_key,
             min_files=min_files,
+            exact_files=True,
             mandatory_ids=mandatory_ids,
             min_discovered=len(min_files),
             allow_failures=False,
@@ -2196,6 +2452,7 @@ def evaluate_phase1_readiness(
                 live_entry.get("status"),
                 label="live_tv_integration",
                 min_files=("test_live_tv_integration.py",),
+                exact_files=True,
                 mandatory_ids=MANDATORY_LIVE_TEST_IDS,
                 min_discovered=EXPECTED_LIVE_TEST_MIN,
                 allow_failures=False,
@@ -2225,11 +2482,13 @@ def evaluate_phase1_readiness(
                 ut_live,
                 ut_live.get("status"),
                 label="unittest_live_tv_integration",
+                min_files=("test_live_tv_integration.py",),
+                exact_files=True,
                 mandatory_ids=MANDATORY_LIVE_TEST_IDS,
                 min_discovered=EXPECTED_LIVE_TEST_MIN,
                 allow_failures=False,
                 require_identities=True,
-                require_per_file=False,
+                require_per_file=True,
             )
             if not live_fp_ok:
                 ok_lh = False
@@ -2485,10 +2744,22 @@ def evaluate_phase1_readiness(
                     c_disc = _validate_test_id_list(cu.get("discovered_test_ids"), f"{wk}.candidate.discovered_test_ids", parity_probs)
                     if f_disc is not None and c_disc is not None and set(c_disc) != set(f_disc):
                         parity_probs.append(f"{wk} unit discovered_test_ids mismatch vs frozen (missing={sorted(set(f_disc)-set(c_disc))[:3]} extra={sorted(set(c_disc)-set(f_disc))[:3]})")
-                    f_exec = _validate_test_id_list(fu.get("executed_test_ids"), f"{wk}.frozen.executed_test_ids", parity_probs)
-                    c_exec = _validate_test_id_list(cu.get("executed_test_ids"), f"{wk}.candidate.executed_test_ids", parity_probs)
+                    f_exec = _validate_test_id_list(fu.get("executed_test_ids"), f"{wk}.frozen.executed_test_ids", parity_probs, require_fq=True)
+                    c_exec = _validate_test_id_list(cu.get("executed_test_ids"), f"{wk}.candidate.executed_test_ids", parity_probs, require_fq=True)
                     if f_exec is not None and c_exec is not None and set(c_exec) != set(f_exec):
                         parity_probs.append(f"{wk} unit executed_test_ids mismatch vs frozen")
+                    f_fids = _validate_test_id_list(fu.get("failed_test_ids"), f"{wk}.frozen.failed_test_ids", parity_probs, allow_empty=(wk == "workspace_B"), require_fq=True)
+                    c_fids = _validate_test_id_list(cu.get("failed_test_ids"), f"{wk}.candidate.failed_test_ids", parity_probs, allow_empty=(wk == "workspace_B"), require_fq=True)
+                    if f_fids is not None and c_fids is not None:
+                        new_fids = sorted(set(c_fids) - set(f_fids))
+                        if new_fids:
+                            parity_probs.append(f"{wk} candidate introduced new failed_test_ids vs frozen: {new_fids[:5]}")
+                    f_pids = _validate_test_id_list(fu.get("passed_test_ids"), f"{wk}.frozen.passed_test_ids", parity_probs, allow_empty=False, require_fq=True)
+                    c_pids = _validate_test_id_list(cu.get("passed_test_ids"), f"{wk}.candidate.passed_test_ids", parity_probs, allow_empty=False, require_fq=True)
+                    if f_pids is not None and c_pids is not None:
+                        lost_pids = sorted(set(f_pids) - set(c_pids))
+                        if lost_pids:
+                            parity_probs.append(f"{wk} candidate lost previously passing test IDs vs frozen: {lost_pids[:5]}")
 
                     f_e2e = f_ws.get("e2e_4tier")
                     c_e2e = c_ws.get("e2e_4tier")
