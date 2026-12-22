@@ -271,9 +271,16 @@ class TestLivePhase1ProviderAndCache(unittest.TestCase):
             self.assertEqual(provider.request_count, 1)
             self.assertGreater(len(r2.df), 200)
 
-            # Replay exact immutable snapshot
+            # Replay exact immutable snapshot & reject incompatible identity (H-04, §18.1 step 19)
             replayed = cache.replay_snapshot(sha1, start_date=start_d, end_date=end_d)
             pd.testing.assert_frame_equal(r1.df, replayed, check_freq=False)
+            from tv_cache import SnapshotIdentityMismatchError
+            with self.assertRaises(SnapshotIdentityMismatchError):
+                cache.get_ohlcv("NASDAQ:AAPL", snapshot_sha256=sha1)
+            with self.assertRaises(SnapshotIdentityMismatchError):
+                cache.get_ohlcv("AMEX:SPY", adjustment="none", snapshot_sha256=sha1)
+            with self.assertRaises(SnapshotIdentityMismatchError):
+                cache.get_ohlcv("AMEX:SPY", session_type="extended", snapshot_sha256=sha1)
 
             # Representative additional instruments
             for raw, exp_canon, exp_adj in (
@@ -286,6 +293,37 @@ class TestLivePhase1ProviderAndCache(unittest.TestCase):
                 self.assertEqual(rr.provenance.canonical_symbol, exp_canon)
                 self.assertEqual(rr.provenance.effective_adjustment, exp_adj)
                 self.assertGreater(len(rr.df), 20)
+
+
+    def test_live_fx_completed_week_boundaries(self) -> None:
+        """§18.3: Completed winter (EST 22:00Z) & summer (EDT 21:00Z) FX weeks logical session filtering."""
+        import tempfile
+        import pandas as pd
+        from tv_cache import MarketDataCache
+        from tv_provider import ProviderConfig, TradingViewProvider
+        from tv_symbols import SymbolResolver
+
+        with tempfile.TemporaryDirectory(prefix="qb_phase1_fx_live_") as td:
+            resolver = SymbolResolver(cache_root=td)
+            provider = TradingViewProvider(ProviderConfig(data_server="prodata"), resolver=resolver)
+            cache = MarketDataCache(td, provider)
+            for label, mon, tue, thu, fri in (
+                ("winter_2025_01", "2025-01-06", "2025-01-07", "2025-01-09", "2025-01-10"),
+                ("summer_2025_07", "2025-07-07", "2025-07-08", "2025-07-10", "2025-07-11"),
+            ):
+                full_r = cache.get_ohlcv("FX_IDC:EURUSD", start_date=mon, end_date=fri, adjustment="dividends")
+                self.assertEqual(len(full_r.df), 5, f"{label} full week expected 5 bars")
+                self.assertEqual(full_r.coverage.decision, "PROCEED", f"{label} full week decision")
+                reqs_before = provider.request_count
+                mon_r = cache.get_ohlcv("FX_IDC:EURUSD", start_date=mon, end_date=mon)
+                tue_r = cache.get_ohlcv("FX_IDC:EURUSD", start_date=tue, end_date=tue)
+                mth_r = cache.get_ohlcv("FX_IDC:EURUSD", start_date=mon, end_date=thu)
+                self.assertEqual(provider.request_count, reqs_before, f"{label} subwindows must hit cache")
+                self.assertEqual(len(mon_r.df), 1, f"{label} Monday-only must return 1 bar")
+                self.assertEqual(len(tue_r.df), 1, f"{label} Tuesday-only must return 1 bar")
+                self.assertEqual(len(mth_r.df), 4, f"{label} Mon-Thu must return 4 bars")
+                rep_mon = cache.replay_snapshot(full_r.provenance.snapshot_sha256, start_date=mon, end_date=mon)
+                pd.testing.assert_frame_equal(mon_r.df, rep_mon, check_freq=False)
 
 
 if __name__ == "__main__":

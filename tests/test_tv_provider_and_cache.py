@@ -607,10 +607,11 @@ class TestCoverageReportBoundaries(unittest.TestCase):
         # Missing ratio boundaries: 0.01 (OVERRIDABLE) and 0.05 (HARD) even with max_consec=4!
         # 200 days: drop 2 non-adjacent -> 1.0% -> OVERRIDABLE; drop 10 non-adjacent -> 5.0% -> HARD
         d200 = pd.date_range("2024-01-01", periods=200, freq="D", tz="UTC")
+        d200_end = d200[-1].strftime("%Y-%m-%d")
         df200 = pd.DataFrame({"Open": 100.0, "High": 102.0, "Low": 99.0, "Close": 101.0, "Volume": 10.0}, index=d200)
-        r_1pct, _, _ = evaluate_coverage(df200.drop(df200.index[[10, 20]]), calendar=cal, now_utc=dt.datetime(2026, 1, 1, tzinfo=UTC))
+        r_1pct, _, _ = evaluate_coverage(df200.drop(df200.index[[10, 20]]), calendar=cal, requested_start_date="2024-01-01", requested_end_date=d200_end, now_utc=dt.datetime(2026, 1, 1, tzinfo=UTC))
         self.assertEqual(next(i for i in r_1pct.issues if i.code == "MISSING_INTERIOR_SESSIONS").severity, "REJECT_OVERRIDABLE")
-        r_5pct, _, _ = evaluate_coverage(df200.drop(df200.index[list(range(10, 14)) + [20, 22, 24, 26, 28, 30]]), calendar=cal, now_utc=dt.datetime(2026, 1, 1, tzinfo=UTC))
+        r_5pct, _, _ = evaluate_coverage(df200.drop(df200.index[list(range(10, 14)) + [20, 22, 24, 26, 28, 30]]), calendar=cal, requested_start_date="2024-01-01", requested_end_date=d200_end, now_utc=dt.datetime(2026, 1, 1, tzinfo=UTC))
         self.assertEqual(next(i for i in r_5pct.issues if i.code == "MISSING_INTERIOR_SESSIONS").severity, "REJECT_HARD")
 
         # Dropped rows boundaries on 1000 rows: 2->WARN, 3..5->OVERRIDABLE, 6->HARD
@@ -771,7 +772,11 @@ class TestCacheIntegrityCorporateActionsAndGC(unittest.TestCase):
             mode["step"] = "incomplete_full_refresh"
             rr_bad = cache2.get_ohlcv("AMEX:SPY", start_date=initial_dates[0], end_date=extended_dates[-1])
             self.assertEqual(rr_bad.coverage.decision, "REJECT")
-            self.assertEqual(rr_bad.provenance.snapshot_sha256, sha_orig)
+            self.assertIsNone(rr_bad.provenance.snapshot_sha256)
+            self.assertEqual(rr_bad.provenance.prior_unrevised_snapshot_sha256, sha_orig)
+            self.assertTrue(rr_bad.df.empty)
+            meta2_chk = json.loads(next((c2_dir / "ohlcv").glob("*.meta.json")).read_text())
+            self.assertEqual(meta2_chk["active_snapshot_sha256"], sha_orig)
 
             # 4. Valid dividend revision full refresh publishes v2 AND preserves v1!
             mode["step"] = "dividend_revision_full"
@@ -790,7 +795,8 @@ class TestCacheIntegrityCorporateActionsAndGC(unittest.TestCase):
             rt_tr = cache3.get_ohlcv("AMEX:SPY", start_date=initial_dates[0], end_date=extended_dates[-1])
             self.assertEqual(rt_tr.provenance.revision_status, "full_refresh_depth_truncated")
             self.assertEqual(rt_tr.provenance.prior_unrevised_snapshot_sha256, full_sha)
-            self.assertEqual(rt_tr.provenance.history_coverage_loss_bars, 25)
+            # initial_dates = [0..39], extended_dates[-15:] = [30..44] -> 30 exact earlier bars lost!
+            self.assertEqual(rt_tr.provenance.history_coverage_loss_bars, 30)
             self.assertEqual(rt_tr.coverage.decision, "REJECT")
             self.assertTrue(any(i.code == "UNRECOVERABLE_PRE_REVISION_HISTORY" and i.severity == "REJECT_HARD" for i in rt_tr.coverage.issues))
             # Original 40-bar unrevised snapshot preserved intact!
@@ -843,7 +849,9 @@ class TestCacheIntegrityCorporateActionsAndGC(unittest.TestCase):
             )
             self.assertEqual(rtm_bad.coverage.decision, "REJECT")
             self.assertEqual(rtm_bad.provenance.revision_status, "rejected_incomplete_full_refresh")
-            self.assertEqual(rtm_bad.provenance.snapshot_sha256, full_sha5)
+            self.assertIsNone(rtm_bad.provenance.snapshot_sha256)
+            self.assertEqual(rtm_bad.provenance.prior_unrevised_snapshot_sha256, full_sha5)
+            self.assertTrue(rtm_bad.df.empty)
             meta5_after = json.loads(next((c5_dir / "ohlcv").glob("*.meta.json")).read_text())
             self.assertEqual(meta5_after, meta5_before)
 

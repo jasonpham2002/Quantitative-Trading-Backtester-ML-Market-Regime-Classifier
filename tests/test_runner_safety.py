@@ -795,6 +795,276 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
             self.assertEqual(res_miss["status"], "failed")
             self.assertTrue(res_miss["summary"]["missing_files"])
 
+    def test_evaluate_phase1_readiness_positive_and_negative(self) -> None:
+        """H-01, H-02, H-03: Direct positive & negative checks for 8-category evaluate_phase1_readiness."""
+        ev0_real = REPO_ROOT / "docs" / "tradingview-rs" / "phase-0-evidence.json"
+        self.assertTrue(ev0_real.is_file())
+        ev0_obj = json.loads(ev0_real.read_text(encoding="utf-8"))
+        head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
+        head_tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=REPO_ROOT, text=True).strip()
+        exec_fp_res = phase0_readiness.compute_execution_source_fingerprint_for_repo(REPO_ROOT, head_sha)
+        self.assertTrue(exec_fp_res["ok"])
+        exec_fp = exec_fp_res["execution_source_fingerprint"]
+        snap_fp = hashlib.sha256(
+            json.dumps(
+                {
+                    "git_tree_sha": head_tree,
+                    "modified_files": {},
+                    "added_files": {},
+                    "deleted_files": [],
+                    "renamed_files": [],
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+
+        m2_err = (
+            "  File \"tests/challenge_m2_harness.py\", line 383\n"
+            "    threshold=0.0 (all 1s), threshold=1.0 (all 0s)\n"
+            "SyntaxError: invalid decimal literal\n"
+        )
+        m3_err = (
+            "Ran 19 tests in 1.2s\n"
+            "FAILED (failures=1)\n"
+            "FAIL: test_16_spy_benchmark_metrics_thresholds (__main__.Milestone3RecurrentChallengeHarness.test_16_spy_benchmark_metrics_thresholds)\n"
+            "AssertionError: 0.8482743164500225 not greater than or equal to 0.85 : GRU ROC-AUC 0.8483 < 0.85\n"
+        )
+
+        def _make_ws_block(sha: str, is_cand: bool) -> dict[str, Any]:
+            harnesses = {
+                h: ({"status": "failed", "stderr_tail": m2_err, "stdout_tail": ""} if h == "tests/challenge_m2_harness.py"
+                    else {"status": "failed", "stderr_tail": m3_err, "stdout_tail": ""} if h == "tests/challenge_m3_harness.py"
+                    else {"status": "passed", "stderr_tail": "", "stdout_tail": ""})
+                for h in phase0_readiness.EXPECTED_STANDALONE_HARNESSES
+            }
+            ws_a = {
+                "status": "executed",
+                "meta": {"cleaned_up": True, "missing_datasets": [], "dataset_hash_mismatches": []},
+                "existing_unit_and_api": {"status": "failed", "summary": {"discovered": 136, "passed": 135, "failed": 1, "errors": 0, "failures": [phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE]}},
+                "e2e_4tier": {"status": "passed"},
+                "standalone_harnesses": copy.deepcopy(harnesses),
+            }
+            ws_b = {
+                "status": "executed",
+                "meta": {"cleaned_up": True, "missing_datasets": [], "dataset_hash_mismatches": []},
+                "existing_unit_and_api": {"status": "passed", "summary": {"discovered": 136, "passed": 136, "failed": 0, "errors": 0, "failures": []}},
+                "e2e_4tier": {"status": "passed"},
+                "standalone_harnesses": copy.deepcopy(harnesses),
+            }
+            blk: dict[str, Any] = {
+                "provenance_stage": "newly_obtained_final_pass",
+                "resolved_commit_sha": sha,
+                "isolated_workspaces": {"workspace_A": ws_a, "workspace_B": ws_b},
+            }
+            if is_cand:
+                blk["source_mode"] = "candidate"
+                blk["source_provenance"] = {
+                    "source_mode": "candidate",
+                    "resolved_commit_sha": sha,
+                    "git_tree_sha": head_tree,
+                    "has_pending_modifications": False,
+                    "modified_files": {},
+                    "added_files": {},
+                    "deleted_files": [],
+                    "renamed_files": [],
+                    "candidate_snapshot_fingerprint": snap_fp,
+                    "execution_source_fingerprint": exec_fp,
+                }
+            return blk
+
+        pf_map: dict[str, Any] = {}
+        for rel in (
+            "Trading Strategies Backtesting System/SPY_5_years",
+            "data/SPY.csv", "data/AAPL.csv", "data/AMZN.csv",
+            "data/NVDA.csv", "data/GOOGL.csv", "data/TSLA.csv",
+            "data/runs.db", "data/runs.db-wal", "data/runs.db-shm",
+            ".venv/pyvenv.cfg",
+        ):
+            raw = (REPO_ROOT / rel).read_bytes()
+            pf_map[rel] = {"sha256": hashlib.sha256(raw).hexdigest(), "size_bytes": len(raw)}
+
+        p0_sum = {
+            "discovered": 63, "passed": 63, "failed": 0, "errors": 0, "skipped": 0,
+            "missing_files": [], "zero_test_files": [],
+            "per_file_discovered": {
+                "test_tv_contract.py": 10,
+                "test_legacy_regression_baselines.py": 10,
+                "test_runner_safety.py": 20,
+                "test_streaming_failure_paths.py": 23,
+            },
+        }
+        p1_sum = {
+            "discovered": 28, "passed": 28, "failed": 0, "errors": 0, "skipped": 0,
+            "missing_files": [], "zero_test_files": [],
+            "per_file_discovered": {
+                "test_tv_provider_and_cache.py": 16,
+                "test_phase1_hardening.py": 12,
+            },
+        }
+        runner_results: dict[str, Any] = {
+            "preflight": {
+                "tradingview": {"status": "installed_ok", "version": phase0_readiness.EXPECTED_TV_RS_VERSION, "polars_installed": False},
+                "upstream_source": {"exists": True, "matches_pin": True, "head_commit": phase0_readiness.EXPECTED_TV_RS_COMMIT},
+            },
+            "suites": {
+                "phase0_offline_contracts": {"status": "passed", "summary": copy.deepcopy(p0_sum)},
+                "phase1_offline_contracts": {"status": "passed", "summary": copy.deepcopy(p1_sum)},
+            },
+        }
+        ev1: dict[str, Any] = {
+            "evidence_metadata": {
+                "schema_version": 4,
+                "tradingview_rs_version": phase0_readiness.EXPECTED_TV_RS_VERSION,
+                "pinned_upstream_commit": phase0_readiness.EXPECTED_TV_RS_COMMIT,
+                "frozen_v3_commit": phase0_readiness.EXPECTED_FROZEN_V3_COMMIT,
+                "checkpoint_0fd45694": phase0_readiness.EXPECTED_CHECKPOINT_0FD45694,
+                "checkpoint_edf7f6f": phase0_readiness.EXPECTED_CHECKPOINT_EDF7F6F,
+                "checkpoint_ed33788a": phase0_readiness.EXPECTED_CHECKPOINT_ED33788A,
+                "phase_1a_commit": phase0_readiness.EXPECTED_CHECKPOINT_1C2DB8F,
+            },
+            "protected_files_post_phase1b": pf_map,
+            "protected_files_all_identical": True,
+            "phase_1a_summary": {
+                "sec_vintage_independent_corroboration": {
+                    "status": "passed", "total_original_corroborated": 30, "total_latest_corroborated": 30,
+                }
+            },
+            "phase_1b_offline_verification": {
+                "phase0_offline_contracts": {"summary": copy.deepcopy(p0_sum)},
+                "phase1_offline_contracts": {"summary": copy.deepcopy(p1_sum)},
+                "baseline_a_dual_venv": {
+                    "original_venv": {"passed": True, "checks": 313},
+                    "migration_venv": {"passed": True, "checks": 313},
+                    "roc_auc_values": dict(phase0_readiness.EXPECTED_BASELINE_A_AUC),
+                },
+            },
+            "phase_1b_live_integration": {
+                "unittest_live_tv_integration": {"status": "passed", "tests_run": 7},
+                "structured_spy_and_representative_assets": {
+                    "spy_5y": {
+                        "canonical_symbol": "AMEX:SPY", "rows": 1250,
+                        "requests_after_cold_miss": 1, "requests_after_subwindow_hit": 1,
+                        "replay_exact_match": True, "disk_sha256_matches": True,
+                        "coverage_decision_cold": "PROCEED", "cross_identity_replay_rejected": True,
+                    },
+                    "representative_assets": [
+                        {"canonical_symbol": s, "matches_expected": True, "rows": 100, "coverage_decision": "PROCEED"}
+                        for s in ("NASDAQ:AAPL", "COINBASE:BTCUSD", "BINANCE:BTCUSDT", "FX_IDC:EURUSD")
+                    ],
+                    "fx_completed_week_boundaries": {"status": "passed", "winter_passed": True, "summer_passed": True},
+                },
+            },
+            "phase_1b_regression_comparison": {
+                "frozen_v3": _make_ws_block(phase0_readiness.EXPECTED_FROZEN_V3_COMMIT, False),
+                "candidate": _make_ws_block(head_sha, True),
+            },
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            ev1_p = Path(td) / "phase-1-evidence.json"
+            # Positive case (if working tree has uncommitted execution files during dev, mark pending overlay cleanly)
+            rc_st = subprocess.run(["git", "status", "--porcelain"], cwd=REPO_ROOT, capture_output=True, text=True).stdout
+            dirty_exec = [
+                ln[3:].strip().strip('"') for ln in rc_st.splitlines()
+                if ln[3:].strip().strip('"') and ln[3:].strip().strip('"') not in phase0_readiness.SELF_REFERENTIAL_DOC_EXCLUSIONS
+            ]
+            if dirty_exec:
+                mod_m: dict[str, str] = {}
+                add_m: dict[str, str] = {}
+                for rel in dirty_exec:
+                    fp = REPO_ROOT / rel
+                    if not fp.is_file():
+                        continue
+                    h = hashlib.sha256(fp.read_bytes()).hexdigest()
+                    tracked = subprocess.run(["git", "ls-files", "--error-unmatch", rel], cwd=REPO_ROOT, capture_output=True).returncode == 0
+                    if tracked:
+                        mod_m[rel] = h
+                    else:
+                        add_m[rel] = h
+                sp_c = ev1["phase_1b_regression_comparison"]["candidate"]["source_provenance"]
+                sp_c["has_pending_modifications"] = True
+                sp_c["modified_files"] = mod_m
+                sp_c["added_files"] = add_m
+                sp_c["pending_file_hashes"] = {**mod_m, **add_m}
+                sp_c["candidate_snapshot_fingerprint"] = hashlib.sha256(
+                    json.dumps(
+                        {
+                            "git_tree_sha": head_tree,
+                            "modified_files": dict(sorted(mod_m.items())),
+                            "added_files": dict(sorted(add_m.items())),
+                            "deleted_files": [],
+                            "renamed_files": [],
+                        },
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                ).hexdigest()
+                sp_c["execution_source_fingerprint"] = phase0_readiness.compute_execution_source_fingerprint_for_repo(
+                    REPO_ROOT, head_sha, modified_files=mod_m, added_files=add_m
+                )["execution_source_fingerprint"]
+
+            ev1_p.write_text(json.dumps(ev1), encoding="utf-8")
+            ok_res = phase0_readiness.evaluate_phase1_readiness(
+                runner_results=runner_results,
+                phase0_evidence_path=ev0_real,
+                phase1_evidence_path=ev1_p,
+                repo_root=REPO_ROOT,
+            )
+            self.assertEqual(ok_res["verdict"], "PASS", f"Expected PASS, got {ok_res['blocking_failures']}")
+            for cat in phase0_readiness.PHASE1_MANDATORY_CATEGORIES:
+                self.assertIn(ok_res["categories"][cat], phase0_readiness.ACCEPTABLE_CATEGORY_STATUSES)
+
+            # Negative (a): Non-dict phase1_evidence roots ([], null) -> FAIL without crashing
+            for bad_raw in ("[]", "null"):
+                ev1_p.write_text(bad_raw, encoding="utf-8")
+                nr = phase0_readiness.evaluate_phase1_readiness(
+                    runner_results=runner_results, phase0_evidence_path=ev0_real, phase1_evidence_path=ev1_p, repo_root=REPO_ROOT
+                )
+                self.assertEqual(nr["verdict"], "FAIL")
+
+            # Negative (b): Missing test_phase1_hardening.py in per_file_discovered -> FAIL
+            ev1_p.write_text(json.dumps(ev1), encoding="utf-8")
+            rr_miss = copy.deepcopy(runner_results)
+            rr_miss["suites"]["phase1_offline_contracts"]["summary"]["per_file_discovered"].pop("test_phase1_hardening.py")
+            nr_b = phase0_readiness.evaluate_phase1_readiness(
+                runner_results=rr_miss, phase0_evidence_path=ev0_real, phase1_evidence_path=ev1_p, repo_root=REPO_ROOT
+            )
+            self.assertEqual(nr_b["verdict"], "FAIL")
+
+            # Negative (c): Tampered roc_auc_values -> FAIL
+            ev1_c = copy.deepcopy(ev1)
+            ev1_c["phase_1b_offline_verification"]["baseline_a_dual_venv"]["roc_auc_values"]["basic_raw"] = 0.5000
+            ev1_p.write_text(json.dumps(ev1_c), encoding="utf-8")
+            self.assertEqual(
+                phase0_readiness.evaluate_phase1_readiness(
+                    runner_results=runner_results, phase0_evidence_path=ev0_real, phase1_evidence_path=ev1_p, repo_root=REPO_ROOT
+                )["verdict"],
+                "FAIL",
+            )
+
+            # Negative (d): spy_5y.cross_identity_replay_rejected = False -> FAIL
+            ev1_d = copy.deepcopy(ev1)
+            ev1_d["phase_1b_live_integration"]["structured_spy_and_representative_assets"]["spy_5y"]["cross_identity_replay_rejected"] = False
+            ev1_p.write_text(json.dumps(ev1_d), encoding="utf-8")
+            self.assertEqual(
+                phase0_readiness.evaluate_phase1_readiness(
+                    runner_results=runner_results, phase0_evidence_path=ev0_real, phase1_evidence_path=ev1_p, repo_root=REPO_ROOT
+                )["verdict"],
+                "FAIL",
+            )
+
+            # Negative (e): Tampered execution_source_fingerprint against live REPO_ROOT -> FAIL
+            ev1_e = copy.deepcopy(ev1)
+            ev1_e["phase_1b_regression_comparison"]["candidate"]["source_provenance"]["execution_source_fingerprint"] = "a" * 64
+            ev1_p.write_text(json.dumps(ev1_e), encoding="utf-8")
+            self.assertEqual(
+                phase0_readiness.evaluate_phase1_readiness(
+                    runner_results=runner_results, phase0_evidence_path=ev0_real, phase1_evidence_path=ev1_p, repo_root=REPO_ROOT
+                )["verdict"],
+                "FAIL",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,1255 @@
+"""Comprehensive Phase 1 hardening acceptance suite (H-04 through H-13).
+
+Covers every audited defect and boundary condition deterministically offline:
+  - H-04: Immutable dataset-identity manifests & cross-symbol/adj/session/interval/version replay rejection
+  - H-05: Centralized publication validation, rejected tail append, equal/greater-row-count depth loss,
+          exact 50% overlap, volume 0.99%/1.00%/1.01% boundaries, TRUE synthetic 50,000 -> 15,000
+          depth-truncation + tail persistence + full recovery, publication failure injection
+  - H-06: FX & date-window half-open/logical-session filtering (Mon/Tue/Fri/Mon-Thu/Fri-Mon/weekend/
+          start-only/end-only/DST), stale no-end-date detection, unexpected sessions, unknown calendar,
+          inverted range & naive datetime rejection
+  - H-07: Strict zero-network cache_only=True & contradictory flag rejections
+  - H-08: Barrier-driven concurrent GC + publication + replay + 4-process stress + manifest protection
+  - H-09: Batch recovery (fallback, auth renewal, single-flight cookie refresh, transient partial retry,
+          permanent/uncertain non-retry, retry cap enforcement, unknown/missing/duplicate handling)
+  - H-10: Elastic anti-starvation wave acquisition (stream=1 + batch=4 on cap=4), max_connections=1
+          stream contention, process-wide shared TokenBucket across multiple providers, deterministic
+          post-grant/late-grant cancellation lifetime, loop-safe httpx.AsyncClient binding
+  - H-11: Honest session provenance, original fetched_at_utc/dataset_version preservation on hit/replay,
+          full traceback + log + exception secret redaction
+  - H-12: Symlink escapes, path traversal, non-shadowing corrupt collision probing, strict
+          provider_version compatibility, malformed manifest/meta rejection
+  - H-13: Complete CoverageReport exact gap/ratio/dropped/stop/precedence boundaries
+"""
+
+from __future__ import annotations
+
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import datetime as dt
+import hashlib
+import io
+import json
+import logging
+import multiprocessing
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import traceback
+from typing import Any
+import unittest
+
+import httpx
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BT_DIR = REPO_ROOT / "Trading Strategies Backtesting System"
+for _p in (str(REPO_ROOT), str(BT_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import tradingview as tv  # type: ignore[import-not-found]
+
+from market_calendar import CalendarRangeError, get_market_calendar
+from tests.test_tv_contract import validate_binding_call, validate_mock_return
+from tv_cache import (
+    AmbiguousSnapshotError,
+    CacheCorruptionError,
+    CacheMissError,
+    InvalidCacheRequestError,
+    MarketDataCache,
+    SnapshotIdentityMismatchError,
+    UnverifiedSnapshotProvenanceError,
+    compare_overlap_for_revision,
+    evaluate_coverage,
+)
+from tv_provider import (
+    ConnectionBudget,
+    ExpiredCredentialsError,
+    InvalidCredentialsError,
+    ProviderConfig,
+    ProviderTimeoutError,
+    TradingViewProvider,
+    get_process_token_bucket,
+    redact_secrets,
+    reset_process_connection_budget_for_tests,
+    reset_process_token_bucket_for_tests,
+)
+from tv_symbols import OfflineSymbolUnavailableError, SymbolResolver
+
+UTC = dt.timezone.utc
+
+
+def _make_bars(
+    dates: list[str],
+    *,
+    base: float = 100.0,
+    factor: float = 1.0,
+    volume: float = 1000.0,
+    hour: int = 14,
+    minute: int = 30,
+) -> list[tv.Bar]:
+    out: list[tv.Bar] = []
+    for i, ds in enumerate(dates):
+        d = dt.date.fromisoformat(ds)
+        ts = int(dt.datetime(d.year, d.month, d.day, hour, minute, tzinfo=UTC).timestamp())
+        c = (base + i * 0.25) * factor
+        out.append(tv.Bar(ts, c - 0.1 * factor, c + 0.5 * factor, c - 0.5 * factor, c, volume))
+    return out
+
+
+def _make_hs(
+    sym: str,
+    exch: str,
+    dates: list[str],
+    *,
+    factor: float = 1.0,
+    base: float = 100.0,
+    volume: float = 1000.0,
+    hour: int = 14,
+    minute: int = 30,
+    mtype: str = "fund",
+    ccy: str = "USD",
+    tz: str = "America/New_York",
+    ps: str | None = "reached_from",
+    dropped: int = 0,
+    last_complete: bool | None = True,
+) -> tv.HistoricalSeries:
+    si = tv.SymbolInfo(
+        f"{exch}:{sym}", sym, exch, listed_exchange=exch,
+        market_type=mtype, currency_code=ccy, timezone=tz,
+        pricescale=100, minmov=1, delay=0,
+    )
+    hs = tv.HistoricalSeries(
+        sym, exch, tv.Interval.OneDay,
+        _make_bars(dates, base=base, factor=factor, volume=volume, hour=hour, minute=minute),
+        symbol_info=si, pages_fetched=1, pagination_stop=ps,
+        dropped_rows=dropped, last_bar_complete=last_complete,
+    )
+    validate_mock_return("get_historical", hs)
+    return hs
+
+
+class _StrictMockClient:
+    def __init__(self, auth_token: str | None, server: Any, handler: Any) -> None:
+        self._auth_token = auth_token
+        self.server = server
+        self._handler = handler
+
+    @property
+    def auth_token(self) -> str | None:
+        return self._auth_token
+
+    async def get_historical(self, *args: Any, **kwargs: Any) -> Any:
+        validate_binding_call("get_historical", args, kwargs)
+        res = await self._handler("get_historical", self, args, kwargs)
+        validate_mock_return("get_historical", res)
+        return res
+
+    async def get_historical_batch(self, *args: Any, **kwargs: Any) -> Any:
+        validate_binding_call("get_historical_batch", args, kwargs)
+        res = await self._handler("get_historical_batch", self, args, kwargs)
+        validate_mock_return("get_historical_batch", res)
+        return res
+
+    async def get_tradingview_token(self) -> str:
+        return await self._handler("get_tradingview_token", self, (), {})
+
+
+class _FailFastNetworkClient:
+    def __init__(self, *_a: Any, **_kw: Any) -> None:
+        pass
+
+    async def get_historical(self, *_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("NETWORK FORBIDDEN: get_historical called!")
+
+    async def get_historical_batch(self, *_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("NETWORK FORBIDDEN: get_historical_batch called!")
+
+
+def _fail_fast_http(_req: httpx.Request) -> httpx.Response:
+    raise AssertionError(f"NETWORK FORBIDDEN: HTTP {_req.url}")
+
+
+def _mp_h08_writer(td: str, symbol: str, factor: float, barrier: Any, out_q: Any) -> None:
+    try:
+        dates = ["2025-11-24", "2025-11-25", "2025-11-26", "2025-11-28"]
+        async def _h(_m: str, _c: Any, a: tuple[Any, ...], _kw: dict[str, Any]) -> Any:
+            return _make_hs(a[0], a[1], dates, factor=factor)
+        prov = TradingViewProvider(
+            ProviderConfig(data_server="data"),
+            resolver=SymbolResolver(cache_root=td),
+            client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _h),
+        )
+        cache = MarketDataCache(td, prov, clock_fn=lambda: dt.datetime(2025, 11, 29, 12, 0, tzinfo=UTC))
+        barrier.wait(timeout=10)
+        res = cache.get_ohlcv(symbol, start_date=dates[0], end_date=dates[-1])
+        out_q.put({
+            "ok": True, "role": "writer", "symbol": symbol,
+            "sha": str(res.provenance.snapshot_sha256),
+            "mid": str(res.provenance.replay_manifest_id),
+        })
+    except BaseException as exc:
+        out_q.put({"ok": False, "role": "writer", "error": f"{type(exc).__name__}: {exc}"})
+
+
+class _MpEmptyRef:
+    def get_referenced_snapshot_shas(self, kind: str = "ohlcv") -> set[str]:
+        return set()
+
+
+def _mp_h08_gc(td: str, barrier: Any, out_q: Any) -> None:
+    try:
+        cache = MarketDataCache(td, provider=None, clock_fn=lambda: dt.datetime(2025, 11, 29, 12, 0, tzinfo=UTC))
+        barrier.wait(timeout=10)
+        st = cache.prune_unreferenced_snapshots(_MpEmptyRef(), keep_latest_per_key=0, max_age_days=0)
+        out_q.put({"ok": st.get("status") == "ok", "role": "gc", "status": st.get("status")})
+    except BaseException as exc:
+        out_q.put({"ok": False, "role": "gc", "error": f"{type(exc).__name__}: {exc}"})
+
+
+class TestH04ImmutableSnapshotIdentity(unittest.TestCase):
+    def test_cross_symbol_adj_session_interval_version_and_shared_bytes_replay(self) -> None:
+        eq_dates = ["2025-11-17", "2025-11-18", "2025-11-19", "2025-11-20", "2025-11-21"]
+        cr_dates = ["2025-11-17", "2025-11-18", "2025-11-19", "2025-11-20", "2025-11-21"]
+
+        async def _h(_m: str, _c: Any, a: tuple[Any, ...], _kw: dict[str, Any]) -> Any:
+            # Deliberately return IDENTICAL bar bytes for AMEX:SPY and NASDAQ:QQQ to prove
+            # content SHA-256 alone cannot uniquely identify economic instruments!
+            if a[1] in ("COINBASE", "BINANCE"):
+                return _make_hs(a[0], a[1], cr_dates, hour=0, minute=0, mtype="spot", ccy="USDT" if a[0].endswith("USDT") else "USD", tz="UTC")
+            return _make_hs(a[0], a[1], eq_dates, base=100.0, factor=1.0, volume=1000.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            prov = TradingViewProvider(
+                ProviderConfig(data_server="data"),
+                resolver=SymbolResolver(cache_root=td),
+                client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _h),
+            )
+            cache = MarketDataCache(td, prov, clock_fn=lambda: dt.datetime(2025, 11, 22, 12, 0, tzinfo=UTC))
+
+            spy = cache.get_ohlcv("AMEX:SPY", start_date="2025-11-17", end_date="2025-11-21")
+            spy_sha = str(spy.provenance.snapshot_sha256)
+            spy_mid = str(spy.provenance.replay_manifest_id)
+            self.assertEqual(spy.provenance.dataset_version, 1)
+
+            # Fail-fast offline cache instance for ALL replay tests!
+            http_fail = httpx.Client(transport=httpx.MockTransport(_fail_fast_http))
+            offline_prov = TradingViewProvider(
+                ProviderConfig(data_server="data"),
+                resolver=SymbolResolver(cache_root=td, sync_client=http_fail),
+                client_factory=_FailFastNetworkClient,
+            )
+            off_cache = MarketDataCache(td, offline_prov, clock_fn=lambda: dt.datetime(2026, 5, 1, 0, 0, tzinfo=UTC))
+            try:
+                # 1. SPY snapshot requested as AAPL -> REJECTED!
+                with self.assertRaises(SnapshotIdentityMismatchError):
+                    off_cache.get_ohlcv("NASDAQ:AAPL", snapshot_sha256=spy_sha)
+                # 2. Wrong adjustment (dividends snapshot requested as none) -> REJECTED!
+                with self.assertRaises(SnapshotIdentityMismatchError):
+                    off_cache.get_ohlcv("AMEX:SPY", adjustment="none", snapshot_sha256=spy_sha)
+                # 3. Wrong session (regular snapshot requested as extended) -> REJECTED!
+                with self.assertRaises(SnapshotIdentityMismatchError):
+                    off_cache.get_ohlcv("AMEX:SPY", session_type="extended", snapshot_sha256=spy_sha)
+                # 4. Wrong interval -> REJECTED!
+                with self.assertRaises(SnapshotIdentityMismatchError):
+                    off_cache.get_ohlcv("AMEX:SPY", interval="1h", snapshot_sha256=spy_sha)
+                # 5. Wrong dataset version -> REJECTED!
+                with self.assertRaises(SnapshotIdentityMismatchError):
+                    off_cache.get_ohlcv("AMEX:SPY", snapshot_sha256=spy_sha, expected_dataset_version=99)
+                # 6. BTCUSD requested as BTCUSDT -> REJECTED!
+                btc = cache.get_ohlcv("COINBASE:BTCUSD", start_date="2025-11-17", end_date="2025-11-21")
+                with self.assertRaises(SnapshotIdentityMismatchError):
+                    off_cache.get_ohlcv("BINANCE:BTCUSDT", snapshot_sha256=btc.provenance.snapshot_sha256)
+
+                # 7. Two distinct logical keys sharing IDENTICAL Parquet bytes!
+                qqq = cache.get_ohlcv("NASDAQ:QQQ", start_date="2025-11-17", end_date="2025-11-21")
+                self.assertEqual(qqq.provenance.snapshot_sha256, spy_sha)
+                self.assertNotEqual(qqq.provenance.replay_manifest_id, spy_mid)
+                # Bare SHA without logical_key is AMBIGUOUS!
+                with self.assertRaises(AmbiguousSnapshotError):
+                    off_cache.replay_snapshot(spy_sha)
+                # With canonical symbol or manifest_id, BOTH replay cleanly with zero network!
+                r_spy = off_cache.get_ohlcv("AMEX:SPY", snapshot_sha256=spy_sha, start_date="2025-11-17", end_date="2025-11-21")
+                r_qqq = off_cache.get_ohlcv("NASDAQ:QQQ", replay_manifest_id=qqq.provenance.replay_manifest_id, start_date="2025-11-17", end_date="2025-11-21")
+                pd.testing.assert_frame_equal(spy.df, r_spy.df, check_freq=False)
+                pd.testing.assert_frame_equal(qqq.df, r_qqq.df, check_freq=False)
+                self.assertEqual(r_spy.provenance.canonical_symbol, "AMEX:SPY")
+                self.assertEqual(r_qqq.provenance.canonical_symbol, "NASDAQ:QQQ")
+                # H-11: ORIGINAL fetched_at_utc & dataset_version preserved on replay (distinct from accessed_at_utc!)
+                self.assertEqual(r_spy.provenance.fetched_at_utc, spy.provenance.fetched_at_utc)
+                self.assertNotEqual(r_spy.provenance.accessed_at_utc, spy.provenance.fetched_at_utc)
+                self.assertEqual(r_spy.provenance.dataset_version, 1)
+                self.assertEqual(r_spy.provenance.served_from, "manifest_replay")
+
+                # 8. Raw Parquet without manifest -> UnverifiedSnapshotProvenanceError!
+                fake_sha = "a" * 64
+                (Path(td) / "snapshots" / "ohlcv" / f"{fake_sha}.parquet").write_bytes(b"raw")
+                with self.assertRaises(UnverifiedSnapshotProvenanceError):
+                    off_cache.replay_snapshot(fake_sha)
+
+                # 9. Tampered immutable manifest self-hash -> CacheCorruptionError!
+                mp = Path(td) / "snapshots" / "manifests" / f"{spy_mid}.json"
+                orig_txt = mp.read_text()
+                tampered = json.loads(orig_txt)
+                tampered["body"]["row_count"] = 999
+                mp.write_text(json.dumps(tampered))
+                with self.assertRaises(CacheCorruptionError):
+                    off_cache.replay_snapshot(replay_manifest_id=spy_mid)
+                mp.write_text(orig_txt)
+
+                # 10. Valid snapshot remains replayable even after active pointer is deleted!
+                for meta_f in (Path(td) / "ohlcv").glob("*.meta.json"):
+                    meta_f.unlink()
+                replayed_after_ptr_gone = off_cache.get_ohlcv("AMEX:SPY", replay_manifest_id=spy_mid)
+                pd.testing.assert_frame_equal(spy.df, replayed_after_ptr_gone.df, check_freq=False)
+            finally:
+                http_fail.close()
+
+
+class TestH05PublicationDepthAndSynthetic50k(unittest.TestCase):
+    def test_overlap_50pct_exact_and_volume_ratio_thresholds(self) -> None:
+        idx = pd.date_range("2025-01-01", periods=20, freq="D", tz="UTC")
+        base_df = pd.DataFrame({"Open": 100.0, "High": 101.0, "Low": 99.0, "Close": 100.0, "Volume": 1000.0}, index=idx)
+
+        # Exact 50% missing (10 shared of 20 expected) MUST trigger OVERLAP_MISSING_GE_50PCT!
+        self.assertEqual(compare_overlap_for_revision(base_df, base_df.iloc[:10])["reason"], "OVERLAP_MISSING_GE_50PCT")
+        # 11 shared of 20 (45% missing) must NOT trigger OVERLAP_MISSING_GE_50PCT!
+        self.assertEqual(compare_overlap_for_revision(base_df, base_df.iloc[:11])["status"], "match")
+
+        # Volume denominator max(|v_c|, |v_f|): 0.99% pass, 1.00% pass, 1.01% triggers revision!
+        for frac, exp_rev in ((0.0099, False), (0.01, False), (0.0101, True)):
+            # Construct v_fresh so (v_fresh - 1000) / v_fresh == frac -> v_fresh = 1000 / (1 - frac)
+            v_fresh = 1000.0 / (1.0 - frac)
+            fv = base_df.copy()
+            fv["Volume"] = v_fresh
+            res = compare_overlap_for_revision(base_df, fv)
+            self.assertEqual(res["revision_detected"], exp_rev, f"frac={frac} got {res}")
+
+    def test_rejected_tail_append_equal_and_greater_row_depth_loss_and_failure_injection(self) -> None:
+        xnys = get_market_calendar("XNYS")
+        all_d = xnys.expected_sessions("2025-01-02", "2025-04-30")
+        init_d = all_d[:25]
+        # 6 missing interior sessions on tail append -> REJECT_HARD!
+        bad_tail_d = init_d[5:] + all_d[31:36]
+        # Equal-length shift losing earlier history while gaining newer rows!
+        shifted_eq_d = all_d[5:30]  # 25 rows (same as init_d), loses 5 earlier bars!
+        # Greater-row-count shift losing earlier history!
+        shifted_gt_d = all_d[2:35]  # 33 rows (> 25), STILL loses 2 earlier bars!
+
+        mode = {"step": "init"}
+
+        async def _h(_m: str, _c: Any, a: tuple[Any, ...], _kw: dict[str, Any]) -> Any:
+            if mode["step"] == "init":
+                return _make_hs(a[0], a[1], init_d)
+            if mode["step"] == "bad_tail":
+                return _make_hs(a[0], a[1], bad_tail_d, ps="timeout")
+            if mode["step"] == "shifted_eq":
+                return _make_hs(a[0], a[1], shifted_eq_d)
+            if mode["step"] == "shifted_gt":
+                return _make_hs(a[0], a[1], shifted_gt_d)
+            raise AssertionError(mode["step"])
+
+        with tempfile.TemporaryDirectory() as td:
+            prov = TradingViewProvider(
+                ProviderConfig(data_server="data"),
+                resolver=SymbolResolver(cache_root=td),
+                client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _h),
+            )
+            cache = MarketDataCache(td, prov, clock_fn=lambda: dt.datetime(2025, 5, 2, tzinfo=UTC))
+            r0 = cache.get_ohlcv("AMEX:SPY", start_date=init_d[0], end_date=init_d[-1])
+            sha0 = str(r0.provenance.snapshot_sha256)
+            meta_fp = next((Path(td) / "ohlcv").glob("*.meta.json"))
+            meta0 = json.loads(meta_fp.read_text())
+
+            # 1. Rejected tail append leaves pointer untouched & returns empty df + snapshot_sha256=None
+            mode["step"] = "bad_tail"
+            r_bad = cache.get_ohlcv("AMEX:SPY", start_date=init_d[0], end_date=all_d[35], allow_partial_history=True)
+            self.assertEqual(r_bad.coverage.decision, "REJECT")
+            self.assertIsNone(r_bad.provenance.snapshot_sha256)
+            self.assertTrue(r_bad.df.empty)
+            self.assertEqual(json.loads(meta_fp.read_text()), meta0)
+
+            # 2. Equal-length replacement losing earlier bars -> REJECTED!
+            mode["step"] = "shifted_eq"
+            r_eq = cache.get_ohlcv("AMEX:SPY", start_date=init_d[0], end_date=shifted_eq_d[-1], force_refresh=True, allow_partial_history=True)
+            self.assertEqual(r_eq.coverage.decision, "REJECT")
+            self.assertEqual(json.loads(meta_fp.read_text())["active_snapshot_sha256"], sha0)
+
+            # 3. Greater-row-count replacement losing earlier bars -> REJECTED!
+            mode["step"] = "shifted_gt"
+            r_gt = cache.get_ohlcv("AMEX:SPY", start_date=init_d[0], end_date=shifted_gt_d[-1], force_refresh=True, allow_partial_history=True)
+            self.assertEqual(r_gt.coverage.decision, "REJECT")
+            self.assertEqual(json.loads(meta_fp.read_text())["active_snapshot_sha256"], sha0)
+
+            # 4. Publication failure injection mid-meta-write preserves previous active pointer!
+            orig_write = cache._write_meta_atomic
+            def _boom_meta(*_a: Any, **_kw: Any) -> None:
+                raise OSError("disk full during pointer replace")
+            cache._write_meta_atomic = _boom_meta  # type: ignore[method-assign]
+            mode["step"] = "init"
+            with self.assertRaises(OSError):
+                cache.get_ohlcv("AMEX:SPY", start_date=init_d[0], end_date=init_d[-1], force_refresh=True)
+            cache._write_meta_atomic = orig_write  # type: ignore[method-assign]
+            self.assertEqual(json.loads(meta_fp.read_text()), meta0)
+
+    def test_true_synthetic_50000_to_15000_depth_protection_and_recovery(self) -> None:
+        """H-05: True 50,000 -> 15,000 depth shrinkage using synthetic UTC daily calendar (no live fetch)."""
+        crypto_cal = get_market_calendar("CRYPTO_24_7")
+        # 50,000 consecutive UTC days anchored at 1970-01-01 .. ~2106 (within CRYPTO_24_7 range -> we use 1970..2099)!
+        # Use 1900-based? Actually CRYPTO_24_7 starts 1970-01-01, 50,000 days ends 2106 -> use pandas timestamps
+        # starting 1970-01-01 directly in cache storage & mocked provider with 1D calendar-free? Even better:
+        # 50,000 bars fits strictly inside MarketDataCache._write_snapshot_atomic using synthetic CRYPTO_24_7?
+        # Wait: CRYPTO_24_7.last_supported_date is 2100-12-31 (47,846 days). Use 50,000 consecutive 1D-shaped UTC bars
+        # by injecting a lightweight 50,000-day calendar stub (calendar=None? No, full date-span!) so zero dates overflow!
+        idx_50k = pd.date_range("1900-01-01", periods=50000, freq="D", tz="UTC", name="timestamp_utc").as_unit("ns")
+        close_50k = np.linspace(100.0, 200.0, 50000, dtype="float64")
+        df_50k = pd.DataFrame(
+            {"Open": close_50k - 0.1, "High": close_50k + 0.5, "Low": close_50k - 0.5, "Close": close_50k, "Volume": 1000.0},
+            index=idx_50k,
+        )
+        df_15k_rev = (df_50k.iloc[-15000:].copy())
+        for col in ("Open", "High", "Low", "Close"):
+            df_15k_rev[col] = df_15k_rev[col] * 0.5  # 2-for-1 split adjustment!
+
+        df_50k_ext = pd.concat([
+            df_50k * 0.5,
+            pd.DataFrame(
+                {"Open": [99.9], "High": [100.5], "Low": [99.5], "Close": [100.0], "Volume": [1000.0]},
+                index=pd.DatetimeIndex([idx_50k[-1] + pd.Timedelta(days=1)], tz="UTC").as_unit("ns"),
+            ),
+        ])
+        df_15k_tail = pd.concat([
+            df_15k_rev,
+            pd.DataFrame(
+                {"Open": [99.9], "High": [100.5], "Low": [99.5], "Close": [100.0], "Volume": [1000.0]},
+                index=pd.DatetimeIndex([idx_50k[-1] + pd.Timedelta(days=1)], tz="UTC").as_unit("ns"),
+            ),
+        ])
+
+        class _Mock50kProvider:
+            def __init__(self) -> None:
+                self.resolver = SymbolResolver()
+                self.step = "initial"
+                self.ident = self.resolver.resolve("CRYPTO_TEST:BTC") if False else self.resolver.resolve("COINBASE:BTCUSD")
+
+            def _resolve_effective_adjustment(self, _ident: Any, _req: str) -> tuple[str, str | None]:
+                return "none", "crypto_unadjusted"
+
+            def get_historical(self, *_a: Any, **kw: Any) -> Any:
+                from tv_provider import HistoricalFetchResult
+                if self.step == "initial":
+                    d, ps = df_50k, "reached_from"
+                elif self.step == "split_truncated":
+                    from_dt = kw.get("start_utc")
+                    if from_dt is not None and from_dt > df_50k.index[100].to_pydatetime():
+                        d, ps = df_15k_tail.iloc[-25:], "reached_from"
+                    else:
+                        d, ps = df_15k_tail, "bar_limit"
+                elif self.step == "tail_after_trunc":
+                    d, ps = df_15k_tail.iloc[-25:], "reached_from"
+                elif self.step == "full_recovery":
+                    d, ps = df_50k_ext, "reached_from"
+                else:
+                    raise AssertionError(self.step)
+                return HistoricalFetchResult(
+                    df=d, identity=self.ident, interval="1D",
+                    requested_adjustment="none", effective_adjustment="none", adjustment_fallback_reason=None,
+                    requested_session_type="regular", effective_session_type="regular",
+                    sent_session_type="regular", session_verification_status="verified_daily_regular_contract",
+                    data_server="data", pagination_stop=ps, pages_fetched=10,
+                    dropped_rows_upstream=0, dropped_rows_local=0, duplicates_removed=0,
+                    is_complete_upstream=(ps == "reached_from"), last_bar_complete_upstream=True,
+                    feed_delay_sec=0, fetched_at_utc="2036-12-01T00:00:00+00:00", retry_attempts=1,
+                    raw_symbol_info={"id": "COINBASE:BTCUSD"},
+                )
+
+        # Temporarily expand calendar bounds on returned instance cleanly via monkeypatch inside test
+        import tv_cache as tvc_mod
+        class _WideCal:
+            calendar_id = "CRYPTO_24_7"
+            def utc_to_session_date(self, ts: Any, provider_hint: Any = None) -> str:
+                return pd.Timestamp(ts).tz_convert("UTC").strftime("%Y-%m-%d")
+            def expected_sessions(self, s: str, e: str) -> list[str]:
+                return [d.strftime("%Y-%m-%d") for d in pd.date_range(s[:10], e[:10], freq="D")]
+            def latest_expected_finalized_session(self, **_kw: Any) -> str:
+                return (idx_50k[-1] + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+            def is_cache_fresh(self, last_ts: Any, **_kw: Any) -> bool:
+                return self.utc_to_session_date(last_ts) >= self.latest_expected_finalized_session()
+            def evaluate_bar_finalization(self, *_a: Any, **_kw: Any) -> Any:
+                from market_calendar import FinalizationDecision
+                return FinalizationDecision("finalized", True, "synthetic")
+            def date_range_to_utc_half_open_bounds(self, s: str, e: str) -> tuple[dt.datetime, dt.datetime]:
+                return (
+                    dt.datetime.fromisoformat(s[:10]).replace(tzinfo=UTC),
+                    dt.datetime.fromisoformat(e[:10]).replace(tzinfo=UTC) + dt.timedelta(days=1),
+                )
+            def filter_df_by_session_dates(self, df: pd.DataFrame, s: str | None = None, e: str | None = None, **_kw: Any) -> pd.DataFrame:
+                out = df
+                if s:
+                    out = out[out.index >= pd.Timestamp(s[:10], tz="UTC")]
+                if e:
+                    out = out[out.index < pd.Timestamp(e[:10], tz="UTC") + pd.Timedelta(days=1)]
+                return out.copy()
+            def analyze_expected_session_gaps(self, actual: list[str], s: str, e: str) -> dict[str, Any]:
+                s_d, e_d = dt.date.fromisoformat(s[:10]), dt.date.fromisoformat(e[:10])
+                total = (e_d - s_d).days + 1
+                a_set = sorted(set(actual))
+                present = len(a_set)
+                lead = 0
+                trail = 0
+                if a_set:
+                    lead = max(0, (dt.date.fromisoformat(a_set[0]) - s_d).days)
+                    trail = max(0, (e_d - dt.date.fromisoformat(a_set[-1])).days)
+                interior = max(0, total - present - lead - trail)
+                return {
+                    "calendar_id": "CRYPTO_24_7", "expected_sessions_count": total,
+                    "authorized_closures_count": 0,
+                    "leading_missing": [s[:10]] * lead, "trailing_missing": [e[:10]] * trail,
+                    "interior_missing": ["x"] * interior, "unexpected_sessions": [],
+                    "max_consecutive_interior_missing": interior,
+                    "missing_interior_pct": (interior / total) if total else 0.0,
+                    "missing_interior_denominator": total, "interior_missing_runs": [],
+                }
+
+        orig_get_cal = tvc_mod.get_market_calendar
+        tvc_mod.get_market_calendar = lambda *_a, **_kw: _WideCal()  # type: ignore[assignment]
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                prov = _Mock50kProvider()
+                cache = MarketDataCache(td, prov, clock_fn=lambda: dt.datetime(2036, 12, 1, tzinfo=UTC))  # type: ignore[arg-type]
+                s0 = idx_50k[0].strftime("%Y-%m-%d")
+                e0 = idx_50k[-1].strftime("%Y-%m-%d")
+                e1 = (idx_50k[-1] + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+
+                r0 = cache.get_ohlcv("COINBASE:BTCUSD", start_date=s0, end_date=e0)
+                self.assertEqual(len(r0.df), 50000)
+                sha_50k = str(r0.provenance.snapshot_sha256)
+                mid_50k = str(r0.provenance.replay_manifest_id)
+                self.assertEqual(r0.provenance.dataset_version, 1)
+
+                # Trigger split + truncation: 50,000 -> 15,001 bars (35,000 historical bars lost!)
+                prov.step = "split_truncated"
+                r_tr = cache.get_ohlcv("COINBASE:BTCUSD", start_date=s0, end_date=e1)
+                self.assertEqual(r_tr.provenance.revision_status, "full_refresh_depth_truncated")
+                self.assertEqual(r_tr.provenance.prior_unrevised_snapshot_sha256, sha_50k)
+                self.assertEqual(r_tr.provenance.history_coverage_loss_bars, 35000)
+                self.assertEqual(r_tr.coverage.decision, "REJECT")
+                self.assertTrue(any(i.code == "UNRECOVERABLE_PRE_REVISION_HISTORY" and i.severity == "REJECT_HARD" for i in r_tr.coverage.issues))
+
+                # Safe recent subwindow serves revised 0.5x prices cleanly!
+                recent_s = df_15k_rev.index[0].strftime("%Y-%m-%d")
+                r_rec = cache.get_ohlcv("COINBASE:BTCUSD", start_date=recent_s, end_date=e1)
+                self.assertEqual(r_rec.provenance.cache_status, "hit")
+                self.assertEqual(r_rec.coverage.decision, "PROCEED")
+                self.assertAlmostEqual(float(r_rec.df["Close"].iloc[0]), float(df_15k_rev["Close"].iloc[0]), places=6)
+
+                # Original 50,000-row snapshot still replays byte-for-byte intact!
+                rep_50k = cache.replay_snapshot(replay_manifest_id=mid_50k)
+                self.assertEqual(len(rep_50k), 50000)
+                pd.testing.assert_frame_equal(r0.df, rep_50k, check_freq=False)
+
+                # Ordinary tail refresh does NOT clear full_refresh_depth_truncated state!
+                prov.step = "tail_after_trunc"
+                r_tail = cache.get_ohlcv("COINBASE:BTCUSD", start_date=recent_s, end_date=e1)
+                meta_mid = json.loads(next((Path(td) / "ohlcv").glob("*.meta.json")).read_text())
+                self.assertEqual(meta_mid["revision_status"], "full_refresh_depth_truncated")
+                self.assertEqual(meta_mid["active_snapshot_sha256"], sha_50k)
+                self.assertEqual(r_tail.provenance.revision_status, "full_refresh_depth_truncated")
+
+                # Full recovery clears truncated state cleanly!
+                prov.step = "full_recovery"
+                r_full = cache.get_ohlcv("COINBASE:BTCUSD", start_date=s0, end_date=e1, force_refresh=True)
+                self.assertEqual(r_full.coverage.decision, "PROCEED")
+                self.assertEqual(r_full.provenance.revision_status, "clean")
+                self.assertEqual(len(r_full.df), 50001)
+                self.assertEqual(r_full.provenance.dataset_version, 2)
+        finally:
+            tvc_mod.get_market_calendar = orig_get_cal
+        _ = crypto_cal
+
+
+class TestH06FXDateWindowsAndCoverage(unittest.TestCase):
+    def test_fx_monday_tuesday_friday_dst_one_sided_weekend_and_naive(self) -> None:
+        fx = get_market_calendar("FX_24_5")
+        # Winter week Mon 2025-11-24..Fri 2025-11-28 (bars Sun..Thu 22:00Z)
+        w_bars = ["2025-11-23", "2025-11-24", "2025-11-25", "2025-11-26", "2025-11-27"]
+        # Summer week Mon 2025-07-07..Fri 2025-07-11 (bars Sun..Thu 21:00Z)
+        s_bars = ["2025-07-06", "2025-07-07", "2025-07-08", "2025-07-09", "2025-07-10"]
+        mode = {"bars": w_bars, "hour": 22}
+
+        async def _h(_m: str, _c: Any, a: tuple[Any, ...], _kw: dict[str, Any]) -> Any:
+            return _make_hs(a[0], a[1], mode["bars"], base=1.10, hour=mode["hour"], minute=0, mtype="forex")
+
+        with tempfile.TemporaryDirectory() as td:
+            prov = TradingViewProvider(
+                ProviderConfig(data_server="data"),
+                resolver=SymbolResolver(cache_root=td),
+                client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _h),
+            )
+            cache = MarketDataCache(td, prov, clock_fn=lambda: dt.datetime(2025, 11, 29, 12, 0, tzinfo=UTC))
+            # Full winter week cached
+            full_w = cache.get_ohlcv("FX_IDC:EURUSD", start_date="2025-11-24", end_date="2025-11-28")
+            self.assertEqual(len(full_w.df), 5)
+            # Monday-only returns strictly 1 bar (Sun 22:00Z), NOT Tuesday!
+            mon = cache.get_ohlcv("FX_IDC:EURUSD", start_date="2025-11-24", end_date="2025-11-24")
+            self.assertEqual([t.isoformat() for t in mon.df.index], ["2025-11-23T22:00:00+00:00"])
+            # Tuesday-only returns strictly Mon 22:00Z
+            tue = cache.get_ohlcv("FX_IDC:EURUSD", start_date="2025-11-25", end_date="2025-11-25")
+            self.assertEqual([t.isoformat() for t in tue.df.index], ["2025-11-24T22:00:00+00:00"])
+            # Mon-Thu returns strictly 4 bars
+            m_th = cache.get_ohlcv("FX_IDC:EURUSD", start_date="2025-11-24", end_date="2025-11-27")
+            self.assertEqual(len(m_th.df), 4)
+            # Start-only and end-only one-sided windows
+            so = cache.get_ohlcv("FX_IDC:EURUSD", start_date="2025-11-27")
+            self.assertEqual(len(so.df), 2)  # Thu + Fri
+            eo = cache.get_ohlcv("FX_IDC:EURUSD", end_date="2025-11-25", cache_only=True)
+            self.assertEqual(len(eo.df), 2)  # Mon + Tue
+            # Replay of Monday-only matches verbatim!
+            rep_mon = cache.replay_snapshot(full_w.provenance.snapshot_sha256, start_date="2025-11-24", end_date="2025-11-24")
+            pd.testing.assert_frame_equal(mon.df, rep_mon, check_freq=False)
+            # Inverted range rejected
+            with self.assertRaises(CalendarRangeError):
+                cache.get_ohlcv("FX_IDC:EURUSD", start_date="2025-11-28", end_date="2025-11-24")
+
+            # Summer EDT (21:00Z)
+            idx_s = pd.DatetimeIndex([dt.datetime.fromisoformat(d).replace(hour=21, tzinfo=UTC) for d in s_bars])
+            df_s = pd.DataFrame({"Open": 1.1, "High": 1.2, "Low": 1.0, "Close": 1.1, "Volume": 1.0}, index=idx_s)
+            self.assertEqual(len(fx.filter_df_by_session_dates(df_s, "2025-07-07", "2025-07-07")), 1)
+            self.assertEqual(len(fx.filter_df_by_session_dates(df_s, "2025-07-12", "2025-07-13")), 0)  # weekend-only
+
+        # Naive datetime rejected loudly
+        with self.assertRaises(ValueError):
+            fx.utc_to_session_date(dt.datetime(2025, 11, 24, 22, 0))
+
+    def test_stale_no_end_unexpected_sessions_unknown_calendar_and_full_coverage_boundaries(self) -> None:
+        cal = get_market_calendar("CRYPTO_24_7")
+        d1000 = pd.date_range("2022-01-01", periods=1000, freq="D", tz="UTC")
+        df1000 = pd.DataFrame({"Open": 100.0, "High": 102.0, "Low": 99.0, "Close": 101.0, "Volume": 10.0}, index=d1000)
+        end_s = d1000[-1].strftime("%Y-%m-%d")
+
+        # Stale no-end-date query MUST NOT return PROCEED!
+        stale, _, _ = evaluate_coverage(df1000.iloc[:10], calendar=cal, requested_end_date=None, now_utc=dt.datetime(2026, 1, 1, tzinfo=UTC))
+        self.assertEqual(stale.decision, "REJECT")
+        self.assertTrue(any(i.code == "END_COVERAGE_SHORTFALL" for i in stale.issues))
+
+        # Unknown calendar emits UNKNOWN_CALENDAR_COVERAGE WARN
+        unk, _, _ = evaluate_coverage(df1000, calendar=None, now_utc=dt.datetime(2026, 1, 1, tzinfo=UTC))
+        self.assertTrue(any(i.code == "UNKNOWN_CALENDAR_COVERAGE" and i.severity == "WARN" for i in unk.issues))
+
+        # Unexpected weekend session on XNYS emits UNEXPECTED_SESSIONS (never silent PROCEED!)
+        xnys = get_market_calendar("XNYS")
+        wknd_df = pd.DataFrame(
+            {"Open": 100.0, "High": 101.0, "Low": 99.0, "Close": 100.0, "Volume": 10.0},
+            index=pd.DatetimeIndex(["2025-11-24T14:30:00Z", "2025-11-23T14:30:00Z"], tz="UTC"),
+        ).sort_index()
+        unexp, _, _ = evaluate_coverage(wknd_df, calendar=xnys, requested_start_date="2025-11-24", requested_end_date="2025-11-24", now_utc=dt.datetime(2025, 11, 29, tzinfo=UTC))
+        self.assertTrue(any(i.code == "UNEXPECTED_SESSIONS" for i in unexp.issues))
+        self.assertNotEqual(unexp.decision, "PROCEED")
+
+        # Exact consecutive gaps: 0, 1, 2, 3 (WARN), 4, 5 (OVERRIDABLE), 6 (HARD)
+        for gap_len, exp_sev in ((0, None), (1, "WARN"), (2, "WARN"), (3, "WARN"), (4, "REJECT_OVERRIDABLE"), (5, "REJECT_OVERRIDABLE"), (6, "REJECT_HARD")):
+            sub = df1000.drop(df1000.index[list(range(10, 10 + gap_len))]) if gap_len else df1000
+            rep, _, _ = evaluate_coverage(sub, calendar=cal, requested_start_date="2022-01-01", requested_end_date=end_s, now_utc=dt.datetime(2026, 1, 1, tzinfo=UTC))
+            iss = [i for i in rep.issues if i.code == "MISSING_INTERIOR_SESSIONS"]
+            if exp_sev is None:
+                self.assertEqual(iss, [])
+                self.assertEqual(rep.decision, "PROCEED")
+            else:
+                self.assertEqual(iss[0].severity, exp_sev, f"gap={gap_len}")
+
+        # Exact missing-ratio boundaries around 0.01 and 0.05 (use 1000 rows, non-adjacent drops!)
+        for n_drop, exp_sev in ((9, "WARN"), (10, "REJECT_OVERRIDABLE"), (11, "REJECT_OVERRIDABLE"), (49, "REJECT_OVERRIDABLE"), (50, "REJECT_HARD"), (51, "REJECT_HARD")):
+            drops = [i * 10 + 1 for i in range(n_drop)]
+            sub = df1000.drop(df1000.index[drops])
+            rep, _, _ = evaluate_coverage(sub, calendar=cal, requested_start_date="2022-01-01", requested_end_date=end_s, now_utc=dt.datetime(2026, 1, 1, tzinfo=UTC))
+            iss = next(i for i in rep.issues if i.code == "MISSING_INTERIOR_SESSIONS")
+            self.assertEqual(iss.severity, exp_sev, f"n_drop={n_drop} ratio={iss.detail['missing_pct']}")
+
+        # Exact dropped-row counts 0..6 and dropped-row ratios around 0.005 and 0.02!
+        for dr, exp_sev in ((0, None), (1, "WARN"), (2, "WARN"), (3, "REJECT_OVERRIDABLE"), (4, "REJECT_OVERRIDABLE"), (5, "REJECT_OVERRIDABLE"), (6, "REJECT_HARD")):
+            rep_d, _, _ = evaluate_coverage(df1000, calendar=cal, requested_start_date="2022-01-01", requested_end_date=end_s, now_utc=dt.datetime(2026, 1, 1, tzinfo=UTC), dropped_rows_upstream=dr)
+            iss = [i for i in rep_d.issues if i.code == "DROPPED_MALFORMED_ROWS"]
+            if exp_sev is None:
+                self.assertEqual(iss, [])
+            else:
+                self.assertEqual(iss[0].severity, exp_sev, f"dr={dr}")
+
+        # Ratio boundaries: dropped_ratio = dropped / (row_count + dropped)
+        # 2 dropped with row_count=399 -> 2/401=0.004987 (<0.005 -> WARN)
+        # 2 dropped with row_count=398 -> 2/400=0.005000 (==0.005 -> OVERRIDABLE)
+        # 2 dropped with row_count=397 -> 2/399=0.005013 (>0.005 -> OVERRIDABLE)
+        # 2 dropped with row_count=99  -> 2/101=0.019802 (<0.02  -> OVERRIDABLE)
+        # 2 dropped with row_count=98  -> 2/100=0.020000 (==0.02 -> HARD)
+        # 2 dropped with row_count=97  -> 2/99 =0.020202 (>0.02  -> HARD)
+        for rc, exp_sev in ((399, "WARN"), (398, "REJECT_OVERRIDABLE"), (397, "REJECT_OVERRIDABLE"), (99, "REJECT_OVERRIDABLE"), (98, "REJECT_HARD"), (97, "REJECT_HARD")):
+            sub = df1000.iloc[:rc]
+            rep_r, _, _ = evaluate_coverage(
+                sub, calendar=cal,
+                requested_start_date=sub.index[0].strftime("%Y-%m-%d"),
+                requested_end_date=sub.index[-1].strftime("%Y-%m-%d"),
+                now_utc=dt.datetime(2026, 1, 1, tzinfo=UTC), dropped_rows_upstream=2,
+            )
+            iss = next(i for i in rep_r.issues if i.code == "DROPPED_MALFORMED_ROWS")
+            self.assertEqual(iss.severity, exp_sev, f"row_count={rc} ratio={iss.detail['ratio']}")
+
+
+class TestH07CacheOnlyZeroNetwork(unittest.TestCase):
+    def test_cache_only_never_touches_http_or_provider_and_rejects_contradictions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            hc = httpx.Client(transport=httpx.MockTransport(_fail_fast_http))
+            res = SymbolResolver(cache_root=td, sync_client=hc)
+            prov = TradingViewProvider(ProviderConfig(data_server="data"), resolver=res, client_factory=_FailFastNetworkClient)
+            cache = MarketDataCache(td, prov)
+            try:
+                # Contradictory flags rejected before any I/O
+                with self.assertRaises(InvalidCacheRequestError):
+                    cache.get_ohlcv("AMEX:SPY", cache_only=True, force_refresh=True)
+                with self.assertRaises(InvalidCacheRequestError):
+                    cache.get_ohlcv("AMEX:SPY", snapshot_sha256="a" * 64, force_refresh=True)
+
+                # Unresolved bare symbol raises OfflineSymbolUnavailableError with zero HTTP!
+                with self.assertRaises(OfflineSymbolUnavailableError):
+                    cache.get_ohlcv("UNRESOLVEDXYZ", cache_only=True)
+
+                # Known canonical & curated miss raises CacheMissError with zero network!
+                with self.assertRaises(CacheMissError):
+                    cache.get_ohlcv("AMEX:SPY", cache_only=True)
+                with self.assertRaises(CacheMissError):
+                    cache.get_ohlcv("AAPL", cache_only=True)
+
+                # Expired symbol cache raises OfflineSymbolUnavailableError with zero HTTP!
+                (Path(td) / "symbol_cache.json").write_text(json.dumps({
+                    "EXPSYM|type=": {"cached_at": 1.0, "identity": {"canonical_symbol": "NYSE:EXPSYM", "provider_symbol": "EXPSYM", "provider_exchange": "NYSE"}}
+                }))
+                with self.assertRaises(OfflineSymbolUnavailableError):
+                    cache.get_ohlcv("EXPSYM", cache_only=True)
+            finally:
+                hc.close()
+
+
+class TestH08ConcurrentGCAndPublication(unittest.TestCase):
+    def test_writer_crash_before_meta_update_preserves_prior_pointer(self) -> None:
+        dates = ["2025-11-24", "2025-11-25", "2025-11-26"]
+        rev_flag = {"v": 1.0}
+
+        async def _h(_m: str, _c: Any, a: tuple[Any, ...], _kw: dict[str, Any]) -> Any:
+            return _make_hs(a[0], a[1], dates, factor=rev_flag["v"])
+
+        with tempfile.TemporaryDirectory() as td:
+            prov = TradingViewProvider(
+                ProviderConfig(data_server="data"),
+                resolver=SymbolResolver(cache_root=td),
+                client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _h),
+            )
+            cache = MarketDataCache(td, prov, clock_fn=lambda: dt.datetime(2025, 11, 29, 12, 0, tzinfo=UTC))
+            r1 = cache.get_ohlcv("AMEX:SPY", start_date=dates[0], end_date=dates[-1])
+            sha1 = str(r1.provenance.snapshot_sha256)
+            mid1 = str(r1.provenance.replay_manifest_id)
+            meta_files = list((Path(td) / "ohlcv").glob("*.meta.json"))
+            self.assertEqual(len(meta_files), 1)
+            meta_before = meta_files[0].read_text(encoding="utf-8")
+
+            # Simulate crash right after snapshot/manifest write, before meta pointer os.replace!
+            rev_flag["v"] = 2.0
+            orig_write_meta = cache._write_meta_atomic
+            def _boom(*_a: Any, **_kw: Any) -> None:
+                raise OSError("simulated crash before meta update")
+            cache._write_meta_atomic = _boom  # type: ignore[method-assign]
+            try:
+                with self.assertRaises(OSError):
+                    cache.get_ohlcv("AMEX:SPY", start_date=dates[0], end_date=dates[-1], force_refresh=True)
+            finally:
+                cache._write_meta_atomic = orig_write_meta  # type: ignore[method-assign]
+
+            self.assertEqual(meta_files[0].read_text(encoding="utf-8"), meta_before)
+            hit = cache.get_ohlcv("AMEX:SPY", start_date=dates[0], end_date=dates[-1], cache_only=True)
+            self.assertEqual(hit.provenance.snapshot_sha256, sha1)
+            self.assertEqual(hit.provenance.replay_manifest_id, mid1)
+
+    def test_multiprocess_4way_concurrent_publication_and_gc(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ctx = multiprocessing.get_context("spawn")
+            barrier = ctx.Barrier(4)
+            q: Any = ctx.Queue()
+            procs = [
+                ctx.Process(target=_mp_h08_writer, args=(td, "AMEX:SPY", 1.0, barrier, q)),
+                ctx.Process(target=_mp_h08_writer, args=(td, "NASDAQ:AAPL", 1.5, barrier, q)),
+                ctx.Process(target=_mp_h08_gc, args=(td, barrier, q)),
+                ctx.Process(target=_mp_h08_gc, args=(td, barrier, q)),
+            ]
+            for p in procs:
+                p.start()
+            for p in procs:
+                p.join(timeout=20)
+                self.assertEqual(p.exitcode, 0, f"worker pid={p.pid} exited with {p.exitcode}")
+            msgs = [q.get(timeout=5) for _ in range(4)]
+            errors = [m for m in msgs if not m.get("ok")]
+            self.assertEqual(errors, [], f"concurrent MP errors: {errors}")
+            writers = [m for m in msgs if m.get("role") == "writer"]
+            self.assertEqual(len(writers), 2)
+            reader_cache = MarketDataCache(td, provider=None, clock_fn=lambda: dt.datetime(2025, 11, 29, 12, 0, tzinfo=UTC))
+            for w in writers:
+                self.assertTrue((Path(td) / "snapshots" / "ohlcv" / f"{w['sha']}.parquet").is_file())
+                self.assertTrue((Path(td) / "snapshots" / "manifests" / f"{w['mid']}.json").is_file())
+                rep = reader_cache.replay_snapshot(replay_manifest_id=w["mid"])
+                self.assertEqual(len(rep), 4)
+
+    def test_concurrent_gc_publication_replay_and_abort_paths(self) -> None:
+        dates = ["2025-11-24", "2025-11-25", "2025-11-26", "2025-11-28"]
+
+        async def _h(_m: str, _c: Any, a: tuple[Any, ...], _kw: dict[str, Any]) -> Any:
+            return _make_hs(a[0], a[1], dates)
+
+        with tempfile.TemporaryDirectory() as td:
+            prov = TradingViewProvider(
+                ProviderConfig(data_server="data"),
+                resolver=SymbolResolver(cache_root=td),
+                client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _h),
+            )
+            cache = MarketDataCache(td, prov, clock_fn=lambda: dt.datetime(2025, 11, 29, 12, 0, tzinfo=UTC))
+
+            # 1. Registry error aborts GC safely
+            class _ErrRef:
+                def get_referenced_snapshot_shas(self, kind: str = "ohlcv") -> set[str]:
+                    raise RuntimeError("sqlite busy")
+            self.assertEqual(cache.prune_unreferenced_snapshots(_ErrRef())["status"], "aborted_reference_registry_error")
+
+            # 2. Barrier-driven concurrent writer publication + GC scan + replay reader!
+            barrier = threading.Barrier(3)
+            errors: list[BaseException] = []
+            pub_info: dict[str, str] = {}
+
+            def _writer() -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    r = cache.get_ohlcv("AMEX:SPY", start_date=dates[0], end_date=dates[-1])
+                    pub_info["sha"] = str(r.provenance.snapshot_sha256)
+                    pub_info["mid"] = str(r.provenance.replay_manifest_id)
+                except BaseException as exc:
+                    errors.append(exc)
+
+            def _gc() -> None:
+                try:
+                    class _EmptyRef:
+                        def get_referenced_snapshot_shas(self, kind: str = "ohlcv") -> set[str]:
+                            return set()
+                    barrier.wait(timeout=5)
+                    # max_age_days=0 ensures GC would aggressively delete anything NOT protected!
+                    cache.prune_unreferenced_snapshots(_EmptyRef(), keep_latest_per_key=0, max_age_days=0)
+                except BaseException as exc:
+                    errors.append(exc)
+
+            def _reader() -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    for _ in range(5):
+                        if "mid" in pub_info:
+                            df = cache.replay_snapshot(replay_manifest_id=pub_info["mid"])
+                            assert len(df) == 4
+                        time.sleep(0.01)
+                except BaseException as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=fn) for fn in (_writer, _gc, _reader)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+            self.assertEqual(errors, [])
+            # Published snapshot & manifest MUST survive aggressive GC!
+            self.assertTrue((Path(td) / "snapshots" / "ohlcv" / f"{pub_info['sha']}.parquet").is_file())
+            self.assertTrue((Path(td) / "snapshots" / "manifests" / f"{pub_info['mid']}.json").is_file())
+
+            # 3. Orphan manifest & snapshot deleted only when unreferenced and past age threshold
+            # Pinned manifest protects its underlying content_sha256 Parquet!
+            class _PinManifestOnly:
+                def get_referenced_snapshot_shas(self, kind: str = "ohlcv") -> set[str]:
+                    return {pub_info["mid"]}
+            res_pin = cache.prune_unreferenced_snapshots(_PinManifestOnly(), keep_latest_per_key=0, max_age_days=0)
+            self.assertEqual(res_pin["status"], "ok")
+            self.assertTrue((Path(td) / "snapshots" / "ohlcv" / f"{pub_info['sha']}.parquet").is_file())
+
+            # 4. Malformed meta aborts GC safely
+            bad_m = Path(td) / "ohlcv" / "corrupt.meta.json"
+            bad_m.write_text("{broken")
+            self.assertEqual(cache.prune_unreferenced_snapshots(_PinManifestOnly())["status"], "aborted_unreadable_meta")
+            bad_m.unlink()
+
+
+class TestH09H10BatchAuthStarvationPacingAndCancel(unittest.TestCase):
+    def test_batch_fallback_single_flight_auth_partial_retry_and_retry_cap(self) -> None:
+        # Invalid max_outer_retries > 1 rejected!
+        with self.assertRaises(ValueError):
+            ProviderConfig(max_outer_retries=2)
+
+        dates = ["2025-11-24", "2025-11-25"]
+        state = {"refresh_calls": 0, "batch_calls": 0, "ind_calls": {}}
+
+        async def _handler(method: str, client: Any, a: tuple[Any, ...], _kw: dict[str, Any]) -> Any:
+            if method == "get_tradingview_token":
+                await asyncio.sleep(0.03)
+                state["refresh_calls"] += 1
+                return "NEW_TOK_1"
+            if method == "get_historical_batch":
+                state["batch_calls"] += 1
+                if client.auth_token == "EXPIRED_TOK":
+                    raise tv.AuthenticationError("session expired")
+                if client.server == tv.DataServer.ProData:
+                    raise tv.ConnectionError("prodata down")
+                # Data fallback succeeds with 1 OK, 1 transient failure, 1 permanent failure, 1 uncertain failure + 1 unknown returned!
+                return tv.HistoricalBatch(
+                    {
+                        "AMEX:SPY": _make_hs("SPY", "AMEX", dates),
+                        "NYSE:UNKNOWN": _make_hs("UNKNOWN", "NYSE", dates),
+                    },
+                    failed={
+                        "NASDAQ:AAPL": "ConnectionError: socket reset",
+                        "NYSE:BADSYM": "SymbolNotFoundError: missing",
+                        "NASDAQ:MYST": "WeirdProtocolAnomaly: maybe",
+                    },
+                )
+            # Individual retry for transient NASDAQ:AAPL succeeds!
+            k = f"{a[1]}:{a[0]}"
+            state["ind_calls"][k] = state["ind_calls"].get(k, 0) + 1
+            return _make_hs(a[0], a[1], dates)
+
+        class _FakeTv:
+            Interval = tv.Interval
+            MarketAdjustment = tv.MarketAdjustment
+            SessionType = tv.SessionType
+            DataServer = tv.DataServer
+            AuthenticationError = tv.AuthenticationError
+            RateLimitError = tv.RateLimitError
+            SymbolNotFoundError = tv.SymbolNotFoundError
+            TimeoutError = tv.TimeoutError
+            ConnectionError = tv.ConnectionError
+            ProtocolError = tv.ProtocolError
+            IncompleteHistoryError = tv.IncompleteHistoryError
+            TradingViewError = tv.TradingViewError
+            class TradingViewClient:
+                @classmethod
+                def from_cookies(cls, _cj: str, *, server: Any) -> Any:
+                    return _StrictMockClient(None, server, _handler)
+
+        cfg = ProviderConfig(
+            auth_token="EXPIRED_TOK",
+            cookies_json='{"session":"S","session_signature":"SIG"}',
+            data_server="prodata", max_outer_retries=1, retry_base_backoff_sec=0.001,
+        )
+        prov = TradingViewProvider(
+            cfg, tv_module=_FakeTv,
+            budget=ConnectionBudget(4),
+            token_bucket=reset_process_token_bucket_for_tests(1000.0, 1000.0),
+            client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _handler),
+        )
+        ok_map, fail_map = prov.get_historical_batch(
+            ["AMEX:SPY", "AMEX:SPY", "NASDAQ:AAPL", "NYSE:BADSYM", "NASDAQ:MYST"]
+        )
+        self.assertEqual(state["refresh_calls"], 1)
+        self.assertEqual(sorted(ok_map.keys()), ["AMEX:SPY", "NASDAQ:AAPL"])
+        self.assertIn("NYSE:BADSYM", fail_map)
+        self.assertIn("NASDAQ:MYST", fail_map)
+        # SPY succeeded in batch -> NEVER refetched individually!
+        self.assertNotIn("AMEX:SPY", state["ind_calls"])
+        self.assertEqual(state["ind_calls"]["NASDAQ:AAPL"], 1)
+        self.assertTrue(prov.last_batch_diagnostics["fallback_used"])
+        self.assertEqual(prov.last_batch_diagnostics["duplicates_deduped"], 1)
+        self.assertEqual(prov.last_batch_diagnostics["unknown_returned"], ["NYSE:UNKNOWN"])
+
+    def test_elastic_batch_progress_with_stream_max1_shared_pacing_and_cancellation(self) -> None:
+        dates = ["2025-11-24", "2025-11-25"]
+
+        # 1. Persistent stream holds 1 of 4 slots -> 4-wide batch MUST proceed at width 3 immediately!
+        b4 = ConnectionBudget(max_connections=4)
+        s_lease = b4.acquire_slots(1, category="stream", timeout=1.0)
+        seen_widths: list[int] = []
+        async def _w_handler(_m: str, _c: Any, a: tuple[Any, ...], kw: dict[str, Any]) -> Any:
+            seen_widths.append(int(kw["max_concurrency"]))
+            return tv.HistoricalBatch({f"{ex}:{sy}": _make_hs(sy, ex, dates) for sy, ex in a[0]}, failed={})
+        prov_e = TradingViewProvider(
+            ProviderConfig(data_server="data", max_concurrency=4),
+            budget=b4,
+            token_bucket=reset_process_token_bucket_for_tests(1000.0, 1000.0),
+            client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _w_handler),
+        )
+        ok_e, fail_e = prov_e.get_historical_batch(["AMEX:SPY", "NASDAQ:AAPL", "NYSE:JPM", "NASDAQ:MSFT"], max_concurrency=4)
+        s_lease.release()
+        self.assertEqual(len(ok_e), 4)
+        self.assertEqual(fail_e, {})
+        self.assertTrue(all(w <= 3 for w in seen_widths))
+        self.assertEqual(b4.snapshot()["in_use_total"], 0)
+
+        # 2. max_connections=1 held by stream gives explicit diagnostic timeout
+        b1 = ConnectionBudget(max_connections=1)
+        s1 = b1.acquire_slots(1, category="stream", timeout=1.0)
+        with self.assertRaises(ProviderTimeoutError) as ctx1:
+            b1.acquire_up_to(1, 1, category="historical", timeout=0.08)
+        self.assertIn("max_connections=1", str(ctx1.exception))
+        s1.release()
+
+        # 3. Multiple providers WITHOUT manual limiter sharing share the process-wide TokenBucket!
+        reset_process_token_bucket_for_tests(rate_per_sec=2.0, burst=2.0)
+        p1 = TradingViewProvider(ProviderConfig(data_server="data"))
+        p2 = TradingViewProvider(ProviderConfig(data_server="data"))
+        self.assertIs(p1.token_bucket, p2.token_bucket)
+        self.assertIs(p1.token_bucket, get_process_token_bucket())
+
+        # 4. Post-grant cancellation: lease stays held until underlying coro actually terminates!
+        b_c = ConnectionBudget(max_connections=2)
+        started = asyncio.Event()
+        release_evt = asyncio.Event()
+        async def _slow_h(_m: str, _c: Any, a: tuple[Any, ...], _kw: dict[str, Any]) -> Any:
+            started.set()
+            try:
+                await release_evt.wait()
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.03)
+                raise
+            return _make_hs(a[0], a[1], dates)
+        prov_c = TradingViewProvider(
+            ProviderConfig(data_server="data"),
+            budget=b_c,
+            token_bucket=reset_process_token_bucket_for_tests(1000.0, 1000.0),
+            client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _slow_h),
+        )
+        async def _cancel_mid_op() -> None:
+            t = asyncio.create_task(prov_c.async_get_historical("AMEX:SPY"))
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+            self.assertEqual(b_c.snapshot()["in_use_total"], 1)
+            t.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await t
+            await asyncio.sleep(0.08)
+            self.assertEqual(b_c.snapshot()["in_use_total"], 0)
+        asyncio.run(_cancel_mid_op())
+
+        # 5. Loop-safe httpx.AsyncClient binding across TWO distinct event loops!
+        used_loops: list[int] = []
+        fallback_clients_created: list[int] = []
+        orig_async_client = httpx.AsyncClient
+
+        class _DummyAsyncClient:
+            async def get(self, *_a: Any, **_kw: Any) -> httpx.Response:
+                used_loops.append(id(asyncio.get_running_loop()))
+                return httpx.Response(
+                    200,
+                    json={"symbols": [{"symbol": "UNIQX", "exchange": "NYSE", "source_id": "NYSE", "type": "stock"}]},
+                    request=httpx.Request("GET", "https://symbol-search.tradingview.com/symbol_search/v3/"),
+                )
+
+        class _CallScopedAsyncClient:
+            def __init__(self, **_kw: Any) -> None:
+                fallback_clients_created.append(id(asyncio.get_running_loop()))
+            async def __aenter__(self) -> "_CallScopedAsyncClient":
+                return self
+            async def __aexit__(self, *_a: Any) -> None:
+                return None
+            async def get(self, *_a: Any, **_kw: Any) -> httpx.Response:
+                return httpx.Response(
+                    200,
+                    json={"symbols": [{"symbol": "UNIQY", "exchange": "NYSE", "source_id": "NYSE", "type": "stock"}]},
+                    request=httpx.Request("GET", "https://symbol-search.tradingview.com/symbol_search/v3/"),
+                )
+
+        sr_loop = SymbolResolver(async_client=_DummyAsyncClient())  # type: ignore[arg-type]
+        loop1 = asyncio.new_event_loop()
+        loop2 = asyncio.new_event_loop()
+        try:
+            self.assertNotEqual(id(loop1), id(loop2))
+            httpx.AsyncClient = _CallScopedAsyncClient  # type: ignore[misc]
+            loop1.run_until_complete(sr_loop._search_async("UNIQX"))
+            loop2.run_until_complete(sr_loop._search_async("UNIQY"))
+        finally:
+            httpx.AsyncClient = orig_async_client  # type: ignore[misc]
+            loop1.close()
+            loop2.close()
+        self.assertEqual(used_loops, [id(loop1)])
+        self.assertEqual(fallback_clients_created, [id(loop2)])
+        self.assertEqual(sr_loop._injected_async_loop_id, id(loop1))
+
+        # 6. Shared multi-provider aggregate pacing measurement (no manually shared limiter!)
+        reset_process_token_bucket_for_tests(rate_per_sec=12.0, burst=2.0)
+        async def _fast_h(_m: str, _c: Any, a: tuple[Any, ...], _kw: dict[str, Any]) -> Any:
+            return _make_hs(a[0], a[1], dates)
+        mp_p1 = TradingViewProvider(
+            ProviderConfig(data_server="data"),
+            client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _fast_h),
+        )
+        mp_p2 = TradingViewProvider(
+            ProviderConfig(data_server="data"),
+            client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _fast_h),
+        )
+        self.assertIs(mp_p1.token_bucket, mp_p2.token_bucket)
+        async def _burst_5() -> float:
+            t0 = time.monotonic()
+            await asyncio.gather(
+                mp_p1.async_get_historical("AMEX:SPY"),
+                mp_p2.async_get_historical("NASDAQ:AAPL"),
+                mp_p1.async_get_historical("NYSE:JPM"),
+                mp_p2.async_get_historical("NASDAQ:MSFT"),
+                mp_p1.async_get_historical("AMEX:SPY"),
+            )
+            return time.monotonic() - t0
+        elapsed_pace = asyncio.run(_burst_5())
+        # burst=2 immediate + 3 tokens at 12/s => >= 0.25s theoretical; assert >= 0.18s!
+        self.assertGreaterEqual(elapsed_pace, 0.18, f"expected shared aggregate pacing >= 0.18s, got {elapsed_pace:.3f}s")
+
+    def test_concurrent_single_flight_auth_and_unified_cross_server_retry_cap(self) -> None:
+        dates = ["2025-11-24", "2025-11-25"]
+        sf_state = {"refresh_calls": 0}
+
+        async def _sf_handler(method: str, client: Any, a: tuple[Any, ...], _kw: dict[str, Any]) -> Any:
+            if method == "get_tradingview_token":
+                await asyncio.sleep(0.04)
+                sf_state["refresh_calls"] += 1
+                return "REFRESHED_SINGLE_FLIGHT"
+            if client.auth_token == "STALE_TOK":
+                raise tv.AuthenticationError("expired")
+            return _make_hs(a[0], a[1], dates)
+
+        class _FakeTvSF:
+            Interval = tv.Interval
+            MarketAdjustment = tv.MarketAdjustment
+            SessionType = tv.SessionType
+            DataServer = tv.DataServer
+            AuthenticationError = tv.AuthenticationError
+            RateLimitError = tv.RateLimitError
+            SymbolNotFoundError = tv.SymbolNotFoundError
+            TimeoutError = tv.TimeoutError
+            ConnectionError = tv.ConnectionError
+            ProtocolError = tv.ProtocolError
+            IncompleteHistoryError = tv.IncompleteHistoryError
+            TradingViewError = tv.TradingViewError
+            class TradingViewClient:
+                @classmethod
+                def from_cookies(cls, _cj: str, *, server: Any) -> Any:
+                    return _StrictMockClient(None, server, _sf_handler)
+
+        prov_sf = TradingViewProvider(
+            ProviderConfig(
+                auth_token="STALE_TOK",
+                cookies_json='{"session":"S","session_signature":"SIG"}',
+                data_server="data", max_outer_retries=1, retry_base_backoff_sec=0.001,
+            ),
+            tv_module=_FakeTvSF,
+            budget=ConnectionBudget(4),
+            token_bucket=reset_process_token_bucket_for_tests(1000.0, 1000.0),
+            client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _sf_handler),
+        )
+        async def _two_concurrent() -> tuple[Any, Any]:
+            return await asyncio.gather(
+                prov_sf.async_get_historical("AMEX:SPY"),
+                prov_sf.async_get_historical("NASDAQ:AAPL"),
+            )
+        r_a, r_b = asyncio.run(_two_concurrent())
+        self.assertEqual(sf_state["refresh_calls"], 1)
+        self.assertEqual(len(r_a.df), 2)
+        self.assertEqual(len(r_b.df), 2)
+
+        # Unified cross-server retry cap: prodata fails ConnectionError -> data fallback fails ConnectionError
+        # Total dispatches across BOTH servers MUST be strictly 2 (NOT 4!).
+        dispatches: list[str] = []
+        async def _fail_both(_m: str, client: Any, _a: tuple[Any, ...], _kw: dict[str, Any]) -> Any:
+            dispatches.append(str(client.server))
+            raise tv.ConnectionError("socket down")
+        prov_cap = TradingViewProvider(
+            ProviderConfig(data_server="prodata", max_outer_retries=1, retry_base_backoff_sec=0.001),
+            budget=ConnectionBudget(2),
+            token_bucket=reset_process_token_bucket_for_tests(1000.0, 1000.0),
+            client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _fail_both),
+        )
+        with self.assertRaises(Exception):
+            prov_cap.get_historical("AMEX:SPY")
+        self.assertEqual(len(dispatches), 2, f"expected unified cross-server dispatch cap == 2, got {dispatches}")
+
+
+class TestH11H12ProvenanceRedactionAndFilesystem(unittest.TestCase):
+    def test_honest_session_provenance_and_full_traceback_redaction(self) -> None:
+        secret = "SYNTH_SUPER_SECRET_COOKIE_XYZ_987"
+        dates = ["2025-11-24", "2025-11-25"]
+        async def _h_ext(_m: str, _c: Any, a: tuple[Any, ...], _kw: dict[str, Any]) -> Any:
+            return _make_hs(a[0], a[1], dates)
+        prov_ok = TradingViewProvider(
+            ProviderConfig(data_server="data"),
+            client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _h_ext),
+        )
+        res_ext = prov_ok.get_historical("AMEX:SPY", session_type="extended")
+        self.assertEqual(res_ext.sent_session_type, "extended")
+        self.assertIsNone(res_ext.effective_session_type)
+        self.assertEqual(res_ext.session_verification_status, "unverified_upstream_request_only")
+
+        # Full traceback & logger.exception MUST NOT contain raw secret marker!
+        async def _h_fail(_m: str, _c: Any, _a: tuple[Any, ...], _kw: dict[str, Any]) -> Any:
+            raise tv.AuthenticationError(f"upstream rejected credential {secret} Bearer {secret}")
+        prov_s = TradingViewProvider(
+            ProviderConfig(data_server="data", auth_token=secret),
+            client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _h_fail),
+        )
+        tb_text = ""
+        buf = io.StringIO()
+        handler = logging.StreamHandler(buf)
+        log = logging.getLogger("test_redaction")
+        log.addHandler(handler)
+        try:
+            prov_s.get_historical("AMEX:SPY")
+        except Exception as exc:
+            tb_text = traceback.format_exc()
+            log.exception("caught")
+            self.assertNotIn(secret, str(exc))
+            self.assertNotIn(secret, repr(exc))
+        finally:
+            log.removeHandler(handler)
+        self.assertNotIn(secret, tb_text)
+        self.assertNotIn(secret, buf.getvalue())
+        self.assertNotIn(secret, redact_secrets(f"Cookie: {secret}; Bearer {secret}", (secret,)))
+
+    def test_symlink_escape_corrupt_collision_and_provider_version_compat(self) -> None:
+        dates = ["2025-11-24", "2025-11-25"]
+        async def _h(_m: str, _c: Any, a: tuple[Any, ...], _kw: dict[str, Any]) -> Any:
+            return _make_hs(a[0], a[1], dates)
+        with tempfile.TemporaryDirectory() as td:
+            prov = TradingViewProvider(
+                ProviderConfig(data_server="data"),
+                resolver=SymbolResolver(cache_root=td),
+                client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _h),
+            )
+            cache = MarketDataCache(
+                td, prov,
+                clock_fn=lambda: dt.datetime(2025, 11, 29, tzinfo=UTC),
+                key_hash_fn=lambda _k: "1234567890abcdef",
+            )
+            r_a = cache.get_ohlcv("NYSE:BRK.B", start_date=dates[0], end_date=dates[-1])
+            r_b = cache.get_ohlcv("NYSE:BRK_B", start_date=dates[0], end_date=dates[-1])
+            # Corrupt slot 0 (BRK.B) -> sibling slot 1 (BRK_B) MUST remain accessible (non-shadowing)!
+            meta_files = sorted((Path(td) / "ohlcv").glob("*.meta.json"))
+            self.assertEqual(len(meta_files), 2)
+            meta_files[0].write_text("{corrupt")
+            r_b_hit = cache.get_ohlcv("NYSE:BRK_B", start_date=dates[0], end_date=dates[-1], cache_only=True)
+            self.assertEqual(r_b_hit.provenance.canonical_symbol, "NYSE:BRK_B")
+
+            # Incompatible provider_version (even starting with 'tradingview-rs') MUST fail validation!
+            meta_b = json.loads(meta_files[1].read_text())
+            meta_b["provider_version"] = "tradingview-rs@99999999"
+            meta_files[1].write_text(json.dumps(meta_b))
+            with self.assertRaises(CacheCorruptionError):
+                cache.get_ohlcv("NYSE:BRK_B", cache_only=True)
+
+            # Symlink escape inside snapshots/ohlcv MUST raise CacheCorruptionError!
+            outside = Path(td) / "outside.parquet"
+            outside.write_bytes(b"outside")
+            sym_p = Path(td) / "snapshots" / "ohlcv" / f"{'b' * 64}.parquet"
+            sym_p.symlink_to(outside)
+            with self.assertRaises(CacheCorruptionError):
+                cache._read_and_validate_snapshot("b" * 64)
+            _ = r_a, r_b
+
+
+if __name__ == "__main__":
+    unittest.main()
