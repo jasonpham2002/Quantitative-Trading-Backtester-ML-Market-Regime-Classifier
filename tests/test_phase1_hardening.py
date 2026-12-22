@@ -2688,5 +2688,233 @@ class TestR05CombinedFullScaleDepthRecovery(unittest.TestCase):
             tvc_mod.get_market_calendar = orig_get_cal
 
 
+class TestR03AStrictSHA256AndDestructiveGCSafety(unittest.TestCase):
+    """R-03A: Exact full-string SHA-256 validation (22-case matrix) & 13 GC/replay/registration fixtures."""
+
+    def _build_fixture(self, td: str) -> tuple[MarketDataCache, dict[str, Any]]:
+        import tv_cache as tvc_mod
+        now_box = [dt.datetime(2027, 1, 1, 0, 0, tzinfo=UTC)]
+        cache = MarketDataCache(td, clock_fn=lambda: now_box[0])
+        xnys = get_market_calendar("XNYS")
+        d1 = xnys.expected_sessions("2025-01-02", "2025-01-17")
+        d2 = xnys.expected_sessions("2025-01-02", "2025-01-24")
+        idx1 = pd.DatetimeIndex([pd.Timestamp(f"{d}T14:30:00Z") for d in d1], name="timestamp_utc").as_unit("ns")
+        idx2 = pd.DatetimeIndex([pd.Timestamp(f"{d}T14:30:00Z") for d in d2], name="timestamp_utc").as_unit("ns")
+        df_v1 = pd.DataFrame({"Open": 100.0, "High": 101.0, "Low": 99.0, "Close": 100.5, "Volume": 1000.0}, index=idx1)
+        df_v2 = pd.DataFrame({"Open": 200.0, "High": 201.0, "Low": 199.0, "Close": 200.5, "Volume": 2000.0}, index=idx2)
+        df_orphan = pd.DataFrame({"Open": 300.0, "High": 301.0, "Low": 299.0, "Close": 300.5, "Volume": 3000.0}, index=idx1)
+        lkey = cache._build_logical_key("AMEX:SPY", "1D", "dividends", "regular")
+        ident = SymbolResolver().resolve_offline("AMEX:SPY")
+        sha_v1 = cache._write_snapshot_atomic(df_v1)
+        sha_v2 = cache._write_snapshot_atomic(df_v2)
+        sha_orphan = cache._write_snapshot_atomic(df_orphan)
+
+        def _mk_manifest(sha: str, df: pd.DataFrame, ver: int) -> str:
+            return cache._write_manifest_atomic({
+                "logical_key": lkey, "content_sha256": sha, "dataset_version": ver, "instrument": ident.to_dict(),
+                "provider": "tradingview", "provider_version": tvc_mod.PROVIDER_REVISION,
+                "fetched_at_utc": "2025-02-01T00:00:00+00:00",
+                "row_count": len(df), "first_bar_utc": df.index[0].isoformat(), "last_finalized_bar_utc": df.index[-1].isoformat(),
+                "data_server": "prodata", "requested_adjustment": "dividends", "effective_adjustment": "dividends",
+                "adjustment_fallback_reason": None, "requested_session_type": "regular", "sent_session_type": "regular",
+                "effective_session_type": None, "session_verification_status": "unverified_upstream_request_only",
+                "pagination_stop": "reached_from", "pages_fetched": 1, "is_complete_upstream": True,
+                "dropped_rows_upstream": 0, "dropped_rows_local": 0, "duplicates_removed": 0, "last_bar_complete_at_fetch": True,
+                "revision_status": "clean", "history_coverage_loss_bars": 0, "prior_unrevised_snapshot_sha256": None,
+            })
+
+        mid_v1 = _mk_manifest(sha_v1, df_v1, 1)
+        mid_v2 = _mk_manifest(sha_v2, df_v2, 2)
+        mid_orphan = _mk_manifest(sha_orphan, df_orphan, 1)
+        meta_path = cache.meta_dir / f"{cache._base_stem(lkey)}.meta.json"
+        meta = {
+            "cache_schema_version": tvc_mod.CACHE_SCHEMA_VERSION,
+            "logical_key": lkey, "provider_version": tvc_mod.PROVIDER_REVISION, "data_server": "prodata",
+            "instrument": ident.to_dict(), "dataset_version": 2,
+            "active_snapshot_sha256": sha_v2, "active_manifest_id": mid_v2,
+            "previous_snapshots": [{
+                "dataset_version": 1, "snapshot_sha256": sha_v1, "manifest_id": mid_v1,
+                "row_count": len(df_v1), "first_bar_utc": df_v1.index[0].isoformat(),
+                "last_finalized_bar_utc": df_v1.index[-1].isoformat(),
+            }],
+            "row_count": len(df_v2), "first_bar_utc": df_v2.index[0].isoformat(),
+            "last_finalized_bar_utc": df_v2.index[-1].isoformat(), "fetched_at_utc": "2025-02-01T00:00:00+00:00",
+            "revision_status": "clean",
+        }
+        cache._write_meta_atomic(meta_path, meta)
+        return cache, {
+            "lkey": lkey, "meta_path": meta_path, "meta": meta,
+            "sha_v1": sha_v1, "mid_v1": mid_v1, "sha_v2": sha_v2, "mid_v2": mid_v2,
+            "sha_orphan": sha_orphan, "mid_orphan": mid_orphan, "df_v1": df_v1, "df_v2": df_v2,
+        }
+
+    def _inv(self, cache: MarketDataCache) -> tuple[dict[str, str], dict[str, str]]:
+        snaps = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(cache.snapshots_dir.glob("*.parquet"))}
+        mans = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(cache.manifests_dir.glob("*.json"))}
+        return snaps, mans
+
+    def test_r03a_sha256_22_case_validation_matrix(self) -> None:
+        import tv_cache as tvc_mod
+        valid = "a1b2c3d4e5f60718" * 4  # Contains alphabetic hex chars a-f
+        self.assertEqual(len(valid), 64)
+        self.assertTrue(tvc_mod._is_sha64(valid))
+        self.assertEqual(tvc_mod._validate_reference_registry_response([valid]), {valid})
+
+        reject_cases: list[tuple[str, Any]] = [
+            ("trailing_lf", valid + "\n"),
+            ("trailing_crlf", valid + "\r\n"),
+            ("trailing_cr", valid + "\r"),
+            ("trailing_space", valid + " "),
+            ("leading_space", " " + valid),
+            ("leading_tab", "\t" + valid),
+            ("trailing_tab", valid + "\t"),
+            ("embedded_space", valid[:32] + " " + valid[33:]),
+            ("embedded_lf", valid[:32] + "\n" + valid[33:]),
+            ("embedded_null", valid[:32] + "\x00" + valid[33:]),
+            ("len_63", valid[:63]),
+            ("len_65", valid + "0"),
+            ("uppercase_hex", valid.upper()),
+            ("non_hex_g", valid[:-1] + "g"),
+            ("unicode_lookalike_cyrillic_a", "\u0430" + valid[1:]),
+            ("unicode_fullwidth_zero", "\uff10" + valid[1:]),
+            ("empty_str", ""),
+            ("none", None),
+            ("bool_true", True),
+            ("bool_false", False),
+            ("int_val", 123456),
+            ("list_val", [valid]),
+            ("dict_val", {valid: True}),
+            ("bytes_val", valid.encode("ascii")),
+        ]
+        for label, val in reject_cases:
+            self.assertFalse(tvc_mod._is_sha64(val), f"_is_sha64 accepted invalid case: {label}")
+            with self.assertRaises(tvc_mod._InvalidReferenceRegistryError, msg=label):
+                tvc_mod._validate_reference_registry_response([val])
+
+    def test_r03a_all_13_gc_replay_and_registration_integration_fixtures(self) -> None:
+        import copy
+        import tv_cache as tvc_mod
+
+        class _StaticReg:
+            def __init__(self, val: Any) -> None:
+                self._val = val
+            def get_referenced_snapshot_shas(self, kind: str = "ohlcv") -> Any:
+                return self._val
+
+        with tempfile.TemporaryDirectory(prefix="qb_r03a_gc_") as td:
+            cache, fx = self._build_fixture(td)
+            snaps0, mans0 = self._inv(cache)
+            meta0 = fx["meta_path"].read_text(encoding="utf-8")
+
+            # Cases 1–3: Malformed registry entries (content SHA\n, manifest ID\n, 99 valid + 1 malformed)
+            ninety_nine_valid = [f"{i:064x}" for i in range(1, 100)]
+            for label, val in (
+                ("1_trailing_nl_content_sha", {fx["sha_v1"] + "\n"}),
+                ("2_trailing_nl_manifest_id", {fx["mid_v1"] + "\n"}),
+                ("3_99_valid_plus_1_malformed", ninety_nine_valid + [fx["sha_v1"] + "\n"]),
+            ):
+                res = cache.prune_unreferenced_snapshots(_StaticReg(val), keep_latest_per_key=0, max_age_days=0)
+                self.assertEqual(res["status"], "aborted_reference_registry_invalid", f"{label}: {res}")
+                self.assertEqual(res["deleted"], [], label)
+                self.assertEqual(res["deleted_manifests"], [], label)
+                self.assertEqual(self._inv(cache), (snaps0, mans0), label)
+                self.assertEqual(fx["meta_path"].read_text(encoding="utf-8"), meta0, label)
+                self.assertFalse(cache.corrupt_dir.exists() and any(cache.corrupt_dir.iterdir()), label)
+                pd.testing.assert_frame_equal(cache.replay_snapshot(replay_manifest_id=fx["mid_v1"]), fx["df_v1"], check_freq=False)
+
+            # Cases 4–7: Malformed active SHA, active manifest, truncated ref, previous_snapshots ref
+            bad_metas: list[tuple[str, dict[str, Any]]] = []
+            m4 = copy.deepcopy(fx["meta"]); m4["active_snapshot_sha256"] = fx["sha_v2"] + "\n"
+            bad_metas.append(("4_active_sha_nl", m4))
+            m5 = copy.deepcopy(fx["meta"]); m5["active_manifest_id"] = fx["mid_v2"] + "\n"
+            bad_metas.append(("5_active_mid_nl", m5))
+            m6 = copy.deepcopy(fx["meta"]); m6.update({
+                "revision_status": "full_refresh_depth_truncated",
+                "prior_unrevised_snapshot_sha256": fx["sha_v2"],
+                "truncated_snapshot_sha256": fx["sha_v1"] + "\n",
+                "truncated_manifest_id": fx["mid_v1"],
+                "truncated_first_bar_utc": fx["df_v1"].index[0].isoformat(),
+                "truncated_dataset_version": 3,
+            })
+            bad_metas.append(("6_truncated_sha_nl", m6))
+            m7 = copy.deepcopy(fx["meta"]); m7["previous_snapshots"][0]["snapshot_sha256"] = fx["sha_v1"] + "\n"
+            bad_metas.append(("7_prev_snapshot_sha_nl", m7))
+            for label, bm in bad_metas:
+                cache._write_meta_atomic(fx["meta_path"], bm)
+                bm_raw = fx["meta_path"].read_text(encoding="utf-8")
+                res = cache.prune_unreferenced_snapshots(_StaticReg(set()), keep_latest_per_key=0, max_age_days=0)
+                self.assertEqual(res["status"], "aborted_invalid_meta", f"{label}: {res}")
+                self.assertEqual(res["deleted"], [], label)
+                self.assertEqual(res["deleted_manifests"], [], label)
+                self.assertEqual(self._inv(cache), (snaps0, mans0), label)
+                self.assertEqual(fx["meta_path"].read_text(encoding="utf-8"), bm_raw, label)
+                self.assertFalse(cache.corrupt_dir.exists() and any(cache.corrupt_dir.iterdir()), label)
+                pd.testing.assert_frame_equal(cache.replay_snapshot(replay_manifest_id=fx["mid_v2"]), fx["df_v2"], check_freq=False)
+            cache._write_meta_atomic(fx["meta_path"], fx["meta"])
+
+            # Case 8: Malformed replay identifiers rejected BEFORE lock or data access
+            lock_calls = {"n": 0}
+            orig_lock = cache._open_gc_lock
+            def _counting_lock(mode: int) -> Any:
+                lock_calls["n"] += 1
+                return orig_lock(mode)
+            cache._open_gc_lock = _counting_lock  # type: ignore[method-assign]
+            try:
+                for bad_sha in (fx["sha_v2"] + "\n", fx["sha_v2"].upper()):
+                    with self.assertRaises(tvc_mod.CacheCorruptionError):
+                        cache.replay_snapshot(bad_sha)
+                    with self.assertRaises(tvc_mod.CacheCorruptionError):
+                        cache.get_ohlcv("AMEX:SPY", snapshot_sha256=bad_sha)
+                for bad_mid in (fx["mid_v2"] + "\n", fx["mid_v2"].upper()):
+                    with self.assertRaises(tvc_mod.CacheCorruptionError):
+                        cache.replay_snapshot(replay_manifest_id=bad_mid)
+                    with self.assertRaises(tvc_mod.CacheCorruptionError):
+                        cache.get_ohlcv("AMEX:SPY", replay_manifest_id=bad_mid)
+                self.assertEqual(lock_calls["n"], 0, "Malformed replay ID accessed GC lock / cache data!")
+            finally:
+                cache._open_gc_lock = orig_lock  # type: ignore[method-assign]
+
+            # Case 9: Malformed register_snapshot_reference rejected BEFORE invoking register_fn
+            cb_calls = {"n": 0}
+            def _cb(_sha: str, _mid: str) -> None:
+                cb_calls["n"] += 1
+            for bad_s, bad_m in ((fx["sha_v1"] + "\n", fx["mid_v1"]), (fx["sha_v1"], fx["mid_v1"] + "\n"), (fx["sha_v1"].upper(), fx["mid_v1"])):
+                with self.assertRaises(tvc_mod.CacheCorruptionError):
+                    cache.register_snapshot_reference(snapshot_sha256=bad_s, replay_manifest_id=bad_m, register_fn=_cb)
+            self.assertEqual(cb_calls["n"], 0)
+
+            # Case 10: Valid SHA-only reference protects content AND manifest while pruning unrelated orphan
+            with tempfile.TemporaryDirectory(prefix="qb_r03a_shaonly_") as td10:
+                c10, f10 = self._build_fixture(td10)
+                r10 = c10.prune_unreferenced_snapshots(_StaticReg({f10["sha_v1"]}), keep_latest_per_key=0, max_age_days=0)
+                self.assertEqual(r10["status"], "ok", r10)
+                self.assertEqual(r10["deleted"], [f10["sha_orphan"]])
+                self.assertEqual(r10["deleted_manifests"], [f10["mid_orphan"]])
+                pd.testing.assert_frame_equal(c10.replay_snapshot(replay_manifest_id=f10["mid_v1"]), f10["df_v1"], check_freq=False)
+
+            # Case 11: Valid manifest-only reference protects manifest AND content while pruning unrelated orphan
+            with tempfile.TemporaryDirectory(prefix="qb_r03a_midonly_") as td11:
+                c11, f11 = self._build_fixture(td11)
+                r11 = c11.prune_unreferenced_snapshots(_StaticReg({f11["mid_v1"]}), keep_latest_per_key=0, max_age_days=0)
+                self.assertEqual(r11["status"], "ok", r11)
+                self.assertEqual(r11["deleted"], [f11["sha_orphan"]])
+                self.assertEqual(r11["deleted_manifests"], [f11["mid_orphan"]])
+                pd.testing.assert_frame_equal(c11.replay_snapshot(replay_manifest_id=f11["mid_v1"]), f11["df_v1"], check_freq=False)
+
+            # Case 12: Corrected valid registry restores normal GC operation
+            r12 = cache.prune_unreferenced_snapshots(_StaticReg({fx["sha_v1"]}), keep_latest_per_key=0, max_age_days=0)
+            self.assertEqual(r12["status"], "ok", r12)
+            self.assertEqual(r12["deleted"], [fx["sha_orphan"]])
+            self.assertEqual(r12["deleted_manifests"], [fx["mid_orphan"]])
+            pd.testing.assert_frame_equal(cache.replay_snapshot(replay_manifest_id=fx["mid_v1"]), fx["df_v1"], check_freq=False)
+
+            # Case 13: Valid empty registry deletes superseded v1 while preserving active v2
+            r13 = cache.prune_unreferenced_snapshots(_StaticReg(set()), keep_latest_per_key=0, max_age_days=0)
+            self.assertEqual(r13["status"], "ok", r13)
+            self.assertEqual(r13["deleted"], [fx["sha_v1"]])
+            self.assertEqual(r13["deleted_manifests"], [fx["mid_v1"]])
+            pd.testing.assert_frame_equal(cache.replay_snapshot(replay_manifest_id=fx["mid_v2"]), fx["df_v2"], check_freq=False)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -94,7 +94,7 @@ _DEPTH_ONLY_CODES: frozenset[str] = frozenset(
     {"PAGINATION_DEPTH_TRUNCATED", "START_COVERAGE_SHORTFALL", "HISTORY_DEPTH_LOSS"}
 )
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9_-]+")
-_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
 ALLOWED_REVISION_STATUSES: frozenset[str] = frozenset(
     {
         "clean",
@@ -666,7 +666,7 @@ def _is_nonneg_int(val: Any) -> bool:
 
 
 def _is_sha64(val: Any) -> bool:
-    return isinstance(val, str) and bool(_SHA256_RE.match(val))
+    return isinstance(val, str) and len(val) == 64 and bool(_SHA256_RE.fullmatch(val))
 
 
 def _parse_iso_utc_strict(val: Any, label: str) -> dt.datetime:
@@ -702,9 +702,9 @@ def _validate_reference_registry_response(raw: Any) -> set[str]:
         ) from None
     out: set[str] = set()
     for idx, item in enumerate(iterator):
-        if not isinstance(item, str) or not _SHA256_RE.match(item):
+        if not _is_sha64(item):
             raise _InvalidReferenceRegistryError(
-                f"reference registry entry[{idx}] is not a valid 64-char hex SHA-256: {item!r}"
+                f"reference registry entry[{idx}] is not a valid 64-char lowercase hex SHA-256: {item!r}"
             )
         out.add(item)
     return out
@@ -1268,7 +1268,7 @@ class MarketDataCache:
             raise
 
     def _read_and_validate_manifest(self, manifest_id: str) -> dict[str, Any]:
-        if not isinstance(manifest_id, str) or not _SHA256_RE.match(manifest_id):
+        if not _is_sha64(manifest_id):
             raise CacheCorruptionError(f"Invalid replay_manifest_id: {manifest_id!r}")
         mp = self._ensure_safe_file(self.manifests_dir / f"{manifest_id}.json")
         if not mp.is_file():
@@ -1289,7 +1289,8 @@ class MarketDataCache:
             recomputed = _sha256_json(body)
         except Exception as exc:
             raise CacheCorruptionError(f"Replay manifest {manifest_id} body not canonical JSON: {exc}") from None
-        if env.get("manifest_id") != manifest_id or recomputed != manifest_id:
+        env_mid = env.get("manifest_id")
+        if not _is_sha64(env_mid) or env_mid != manifest_id or recomputed != manifest_id:
             raise CacheCorruptionError(f"Replay manifest self-hash mismatch for {manifest_id}")
         missing = sorted(_REQUIRED_MANIFEST_BODY_KEYS - set(body.keys()))
         if missing:
@@ -1353,7 +1354,7 @@ class MarketDataCache:
             if mf.is_symlink() or mf.is_dir():
                 continue
             mid = mf.stem
-            if not _SHA256_RE.match(mid):
+            if not _is_sha64(mid):
                 continue
             try:
                 raw_env = json.loads(mf.read_text(encoding="utf-8"))
@@ -1382,7 +1383,7 @@ class MarketDataCache:
         expected_last_utc: str | None = None,
         quarantine_on_corrupt: bool = True,
     ) -> pd.DataFrame:
-        if not isinstance(snapshot_sha256, str) or not _SHA256_RE.match(snapshot_sha256):
+        if not _is_sha64(snapshot_sha256):
             raise CacheCorruptionError(f"Invalid snapshot SHA-256: {snapshot_sha256!r}")
         snap_path = self._ensure_safe_file(self.snapshots_dir / f"{snapshot_sha256}.parquet")
         if not snap_path.is_file():
@@ -1597,6 +1598,12 @@ class MarketDataCache:
         expected_dataset_version: int | None = None,
     ) -> tuple[pd.DataFrame, dict[str, Any], str]:
         """Loads and verifies an immutable snapshot strictly via verified identity manifest (zero network)."""
+        if replay_manifest_id is None and snapshot_sha256 is None:
+            raise InvalidCacheRequestError("Either snapshot_sha256 or replay_manifest_id is required")
+        if replay_manifest_id is not None and not _is_sha64(replay_manifest_id):
+            raise CacheCorruptionError(f"Invalid replay_manifest_id: {replay_manifest_id!r}")
+        if snapshot_sha256 is not None and not _is_sha64(snapshot_sha256):
+            raise CacheCorruptionError(f"Invalid snapshot SHA-256: {snapshot_sha256!r}")
         gc_fh = self._open_gc_lock(fcntl.LOCK_SH)
         try:
             chosen_mid: str
@@ -1617,10 +1624,7 @@ class MarketDataCache:
                         f"Manifest dataset_version {body['dataset_version']} != requested {expected_dataset_version}"
                     )
             else:
-                if snapshot_sha256 is None:
-                    raise InvalidCacheRequestError("Either snapshot_sha256 or replay_manifest_id is required")
-                if not isinstance(snapshot_sha256, str) or not _SHA256_RE.match(snapshot_sha256):
-                    raise CacheCorruptionError(f"Invalid snapshot SHA-256: {snapshot_sha256!r}")
+                assert snapshot_sha256 is not None
                 filtered, all_for_sha = self._find_manifests_for_snapshot(
                     snapshot_sha256,
                     logical_key=logical_key,
@@ -2171,6 +2175,10 @@ class MarketDataCache:
             raise InvalidCacheRequestError("cache_only=True cannot be combined with force_refresh=True")
         if (snapshot_sha256 is not None or replay_manifest_id is not None) and force_refresh:
             raise InvalidCacheRequestError("Immutable snapshot replay cannot be combined with force_refresh=True")
+        if snapshot_sha256 is not None and not _is_sha64(snapshot_sha256):
+            raise CacheCorruptionError(f"Invalid snapshot SHA-256: {snapshot_sha256!r}")
+        if replay_manifest_id is not None and not _is_sha64(replay_manifest_id):
+            raise CacheCorruptionError(f"Invalid replay_manifest_id: {replay_manifest_id!r}")
         if start_date and end_date and end_date[:10] < start_date[:10]:
             raise CalendarRangeError(f"end_date {end_date} precedes start_date {start_date}")
 
@@ -3291,6 +3299,13 @@ class MarketDataCache:
             protected_manifests: set[str] = set(pinned_raw)
             manifest_bodies: dict[str, dict[str, Any]] = {}
 
+            if self.snapshots_dir.exists():
+                for sf in self.snapshots_dir.glob("*.parquet"):
+                    if sf.is_symlink() or sf.is_dir():
+                        return {"status": "aborted_unsafe_snapshot_entry", "deleted": [], "deleted_manifests": [], "snapshot_file": sf.name}
+                    if not _is_sha64(sf.stem):
+                        return {"status": "aborted_unsafe_snapshot_entry", "deleted": [], "deleted_manifests": [], "snapshot_file": sf.name}
+
             if self.manifests_dir.exists():
                 for mf in self.manifests_dir.glob("*.json"):
                     if mf.is_symlink() or mf.is_dir():
@@ -3443,6 +3458,13 @@ class MarketDataCache:
             deleted_snaps: list[str] = []
             deleted_manifests: list[str] = []
             preserved_count = 0
+
+            if self.snapshots_dir.exists():
+                for sf in self.snapshots_dir.glob("*.parquet"):
+                    if sf.is_symlink() or sf.is_dir():
+                        return {"status": "aborted_unsafe_snapshot_entry", "deleted": [], "deleted_manifests": [], "snapshot_file": sf.name}
+                    if not _is_sha64(sf.stem):
+                        return {"status": "aborted_unsafe_snapshot_entry", "deleted": [], "deleted_manifests": [], "snapshot_file": sf.name}
 
             if self.manifests_dir.exists():
                 for fp in sorted(self.manifests_dir.glob("*.json")):
