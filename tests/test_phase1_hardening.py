@@ -663,6 +663,32 @@ class TestH06FXDateWindowsAndCoverage(unittest.TestCase):
             self.assertEqual(w_jul.coverage.decision, "PROCEED")
             self.assertEqual([fx.utc_to_session_date(pd.Timestamp(t)) for t in w_jul.df.index], jul_sess)
 
+        # Regression: weekend/holiday end_date (Sunday 2026-12-20) resolves to prior finalized session (Fri 2026-12-18)
+        # so repeated queries hit cache with 0 extra provider requests on both XNAS and FX_24_5!
+        now_sun = dt.datetime(2026, 12, 22, 0, 45, tzinfo=UTC)
+        wk_days = ["2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18"]
+        for sym, bar_dates, hr, mn in (
+            ("NASDAQ:AAPL", wk_days, 14, 30),
+            ("FX_IDC:EURUSD", [(dt.date.fromisoformat(d) - dt.timedelta(days=1)).isoformat() for d in wk_days], 22, 0),
+        ):
+            async def _wk_h(_m: str, _c: Any, a: tuple[Any, ...], _kw: dict[str, Any], _bd: list[str] = bar_dates, _h: int = hr, _mn: int = mn) -> Any:
+                return _make_hs(a[0], a[1], _bd, hour=_h, minute=_mn)
+            with tempfile.TemporaryDirectory() as td_wk:
+                prov_wk = TradingViewProvider(
+                    ProviderConfig(data_server="data"),
+                    resolver=SymbolResolver(cache_root=td_wk),
+                    client_factory=lambda auth_token=None, server=None, _fn=_wk_h: _StrictMockClient(auth_token, server, _fn),
+                )
+                cache_wk = MarketDataCache(td_wk, prov_wk, clock_fn=lambda: now_sun)
+                r1 = cache_wk.get_ohlcv(sym, start_date="2026-12-14", end_date="2026-12-20")
+                self.assertEqual(prov_wk.request_count, 1)
+                self.assertEqual(r1.coverage.decision, "PROCEED")
+                self.assertEqual(len(r1.df), 5)
+                r2 = cache_wk.get_ohlcv(sym, start_date="2026-12-14", end_date="2026-12-20")
+                self.assertEqual(prov_wk.request_count, 1, f"{sym} Sunday-bounded repeat MUST hit cache!")
+                self.assertEqual(r2.provenance.cache_status, "hit")
+                self.assertEqual(len(r2.df), 5)
+
     def test_stale_no_end_unexpected_sessions_unknown_calendar_and_full_coverage_boundaries(self) -> None:
         cal = get_market_calendar("CRYPTO_24_7")
         d1000 = pd.date_range("2022-01-01", periods=1000, freq="D", tz="UTC")

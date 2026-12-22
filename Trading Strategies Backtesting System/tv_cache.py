@@ -2080,9 +2080,12 @@ class MarketDataCache:
                     if end_date and cal is not None:
                         latest_fin = cal.latest_expected_finalized_session(now_utc=now, feed_delay_sec=ident.feed_delay_sec or 0)
                         target_end = min(end_date[:10], latest_fin)
+                        first_sess_e = cal.utc_to_session_date(first_ts)
                         last_sess = cal.utc_to_session_date(last_ts)
-                        exp_end_list = cal.expected_sessions(target_end, target_end) if target_end >= first_ts.strftime("%Y-%m-%d") else []
-                        covers_end = (last_sess >= target_end or cache_only) if not exp_end_list else (last_sess >= exp_end_list[0])
+                        exp_end_list = cal.expected_sessions(target_end, target_end)
+                        if not exp_end_list and target_end >= first_sess_e:
+                            exp_end_list = cal.expected_sessions(first_sess_e, target_end)
+                        covers_end = (last_sess >= exp_end_list[-1]) if exp_end_list else (last_sess >= target_end or cache_only)
                     elif cal is not None:
                         covers_end = cal.is_cache_fresh(last_ts, now_utc=now, feed_delay_sec=ident.feed_delay_sec or 0)
                     else:
