@@ -1094,6 +1094,113 @@ class TestPhase2BaselinesCliAndNotebook(unittest.TestCase):
         tv_pipe.generate_features()
         self.assertEqual(tv_pipe.feature_names, ["ret_5d", "vol_20d", "rsi_14", "sma50_ratio"])
 
+    def test_notebook_chapter6_workflows_legacy_and_tradingview(self):
+        """P2-08A: Executes real unmodified Chapter 6 cells (18, 20, 22, 24, 26, 28) on BOTH legacy & TV data."""
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        import socket
+        import torch
+
+        nb_path = BACKTEST_DIR / "TradingNotebook.ipynb"
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        fix = json.loads(BASELINE_B_PATH.read_text(encoding="utf-8"))
+        bars = fix["bars_utc"]
+        idx = pd.DatetimeIndex(
+            [dt.datetime.fromtimestamp(b["timestamp"], tz=UTC) for b in bars],
+            tz="UTC",
+            name="timestamp_utc",
+        )
+        tv_df = pd.DataFrame(
+            {
+                "Open": [b["open"] for b in bars],
+                "High": [b["high"] for b in bars],
+                "Low": [b["low"] for b in bars],
+                "Close": [b["close"] for b in bars],
+                "Volume": [np.nan if b["volume"] is None else b["volume"] for b in bars],
+            },
+            index=idx,
+        )
+        prov = _StubProvider({"AMEX:SPY": tv_df})
+
+        def _exec_cells(ns_dict, cell_indices):
+            for idx_c in cell_indices:
+                code = "".join(nb["cells"][idx_c]["source"]).replace("display(", "print(")
+                exec(compile(code, f"TradingNotebook.ipynb#cell{idx_c}", "exec"), ns_dict)
+
+        def _block_net(*args, **kwargs):
+            raise RuntimeError("Network forbidden during offline notebook Chapter 6 test")
+
+        with tempfile.TemporaryDirectory(prefix="qb_nb_ch6_") as tmp:
+            cache_root = Path(tmp) / "tv_cache"
+            cache = MarketDataCache(
+                cache_root=cache_root,
+                provider=prov,
+                clock_fn=lambda: dt.datetime(2026, 9, 2, 12, 0, 0, tzinfo=UTC),
+            )
+            cache.get_ohlcv(
+                "AMEX:SPY",
+                interval="1D",
+                start_date=fix["requested_params"]["start_date"],
+                end_date=fix["requested_params"]["end_date"],
+                adjustment="dividends",
+                session_type="regular",
+            )
+            with (
+                patch.dict(os.environ, {"QUANT_TV_CACHE_ROOT": str(cache_root), "RUN_NOTEBOOK_LIVE_TV": "0", "MPLBACKEND": "Agg"}),
+                patch.object(socket, "create_connection", side_effect=_block_net),
+                patch.object(plt, "show", return_value=None),
+            ):
+                old_cwd = os.getcwd()
+                os.chdir(str(REPO_ROOT))
+                try:
+                    # Path A: Full legacy Chapters 1-4 + Chapter 6 (18, 20, 22, 24, 26, 28)
+                    np.random.seed(42)
+                    torch.manual_seed(42)
+                    ns_leg: dict = {"__name__": "__main__", "display": print}
+                    _exec_cells(ns_leg, (1, 3, 4, 6, 7, 9, 10, 11, 13, 14, 15, 18, 20, 22, 24, 26, 28))
+
+                    # Path B: Migrated TradingView Baseline B df_tv_spy through Chapters 2-4 + Chapter 6
+                    np.random.seed(42)
+                    torch.manual_seed(42)
+                    ns_tv: dict = {"__name__": "__main__", "display": print}
+                    _exec_cells(ns_tv, (1, 3, 4))
+                    self.assertEqual(len(ns_tv["df_tv_spy"]), 1254)
+                    tv_naive = ns_tv["df_tv_spy"].copy()
+                    if tv_naive.index.tz is not None:
+                        tv_naive.index = tv_naive.index.tz_convert("America/New_York").tz_localize(None).normalize()
+                    ns_tv["df_spy"] = tv_naive
+                    _exec_cells(ns_tv, (6, 7, 9, 10, 11, 13, 14, 15, 18, 20, 22, 24, 26, 28))
+                finally:
+                    os.chdir(old_cwd)
+                    plt.close("all")
+
+        expected_14f = fix["expected_ml_logreg"]["extended_14f"]["feature_names"]
+        expected_models = {"LogisticRegression (14F)", "MLP", "LSTM", "GRU", "1D-CNN", "Transformer"}
+        for label, ns in (("legacy", ns_leg), ("tradingview", ns_tv)):
+            with self.subTest(data_source=label):
+                self.assertEqual(ns["ext_pipe"].feature_names, expected_14f)
+                self.assertEqual(ns["X_te_3d"].ndim, 3)
+                self.assertEqual(ns["X_te_3d"].shape[1:], (20, 14))
+                self.assertEqual(set(ns["trained_models"].keys()), expected_models)
+                for m_name, mdl in ns["dl_only_models"].items():
+                    self.assertTrue(len(mdl.train_loss_history) > 0, f"{label}/{m_name} empty train loss")
+                    self.assertTrue(all(np.isfinite(mdl.train_loss_history)), f"{label}/{m_name} non-finite loss")
+                cls_df = ns["cls_benchmark_df"]
+                self.assertEqual(len(cls_df), 7)
+                for col in ("Accuracy (%)", "ROC-AUC", "PR-AP"):
+                    self.assertTrue(np.all(np.isfinite(cls_df[col].to_numpy(dtype=float))), f"{label} {col} non-finite")
+                for m_name, p_arr in ns["models_probs_dict"].items():
+                    self.assertTrue(np.all(np.isfinite(p_arr)), f"{label}/{m_name} non-finite probs")
+                self.assertIsNotNone(ns.get("fig_perm_imp"))
+                self.assertIsNotNone(ns.get("fig_attn"))
+                self.assertIsNotNone(ns.get("fig_barcode"))
+                self.assertIsNotNone(ns.get("fig_frontier"))
+                mdt = ns["master_dl_table"]
+                self.assertGreaterEqual(len(mdt), 9)
+                for col in ("Final Portfolio ($)", "Total Return (%)", "Max Drawdown (%)"):
+                    self.assertTrue(np.all(np.isfinite(mdt[col].to_numpy(dtype=float))), f"{label} {col} non-finite")
+
     def test_matched_input_numerical_parity(self):
         """P2-07: Complete matched-input parity across OHLCV, 4F/14F features, target, splits, RSI, LR, MLHybrid."""
         from sklearn.metrics import roc_auc_score
