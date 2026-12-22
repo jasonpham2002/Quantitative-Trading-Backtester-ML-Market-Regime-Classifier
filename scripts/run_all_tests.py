@@ -469,7 +469,7 @@ def classify_regression_delta(ws_results: dict[str, Any]) -> dict[str, Any]:
                     new_regressions.append(f"{ws_key}.existing_unit_and_api.summary.failures: must be list")
                 elif ws_key == "workspace_A":
                     for f in fails:
-                        if isinstance(f, str) and f == phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE:
+                        if isinstance(f, str) and f in phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE_ACCEPTED:
                             known_hits.append(f"workspace_A:{f}")
                         else:
                             new_regressions.append(f"workspace_A unexpected failure: {f!r}")
