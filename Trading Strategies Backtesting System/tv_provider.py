@@ -101,19 +101,43 @@ _BUDGET_CATEGORIES: frozenset[str] = frozenset(
     {"historical", "backfill", "auth", "search", "stream"}
 )
 _SECRET_RE = re.compile(
-    r"(session(?:_signature|_hash)?|auth_token|device_token|token|password)\s*[=:]\s*['\"]?[^'\"\s,;}{]+",
+    r"(session(?:_signature|_hash)?|auth_token|device_token|token|password|authorization|set-cookie|cookie)\s*[=:]\s*['\"]?[^'\"\s,;}{]+",
     re.IGNORECASE,
 )
+_BEARER_RE = re.compile(r"(bearer)\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
 
 
 def redact_secrets(text: str, extra_secrets: Sequence[str | None] = ()) -> str:
-    """Removes credential-like tokens/cookies from any error, log, or diagnostic string."""
+    """Removes credential-like tokens/cookies/headers from any error, log, or diagnostic string."""
     out = str(text or "")
     for sec in extra_secrets:
         if sec and len(sec) >= 4:
             out = out.replace(sec, "[REDACTED]")
+    out = _BEARER_RE.sub(lambda m: f"{m.group(1)} [REDACTED]", out)
     out = _SECRET_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", out)
     return out
+
+
+def _ensure_aware_utc(ts: dt.datetime | None, name: str) -> dt.datetime | None:
+    if ts is None:
+        return None
+    if ts.tzinfo is None:
+        raise ValueError(f"{name} must be timezone-aware UTC datetime, got naive {ts!r}")
+    return ts.astimezone(UTC)
+
+
+def _classify_batch_failure_message(msg: str) -> str:
+    """Conservatively classifies upstream HistoricalBatch.failed error strings (H-09)."""
+    low = str(msg or "").lower()
+    if any(k in low for k in ("symbolnotfound", "symbol not found", "valueerror", "invalid", "unsupportedinterval")):
+        return "permanent"
+    if "authenticationerror" in low or "expired" in low or "unauthorized" in low:
+        return "auth_expired" if ("expired" in low or "session" in low) else "permanent_auth"
+    if any(k in low for k in ("ratelimiterror", "rate limit", "429", "too many requests")):
+        return "transient_rate_limit"
+    if any(k in low for k in ("connectionerror", "timeouterror", "timed out", "connection reset", "connection closed", "websocket")):
+        return "transient_connection"
+    return "uncertain_no_retry"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -299,8 +323,10 @@ class ProviderConfig:
             raise ValueError("burst_capacity must be >= 1")
         if self.request_timeout_sec <= 0:
             raise ValueError("request_timeout_sec must be > 0")
-        if self.max_outer_retries < 0:
-            raise ValueError("max_outer_retries must be >= 0")
+        if not (0 <= int(self.max_outer_retries) <= 1):
+            raise ValueError(
+                f"max_outer_retries must be 0 or 1 (approved bound), got {self.max_outer_retries}"
+            )
 
     @property
     def auth_mode(self) -> str:
@@ -398,14 +424,128 @@ class ConnectionBudget:
         self._peak_total = 0
         self._max_stream_slots = max(1, clamped - 1) if clamped >= 2 else 1
 
-    def _can_grant_locked(self, slots: int, category: str) -> bool:
-        if self._in_use_total + slots > self.max_connections:
-            return False
+    def _grantable_locked(self, category: str) -> int:
+        total_avail = max(0, self.max_connections - self._in_use_total)
         if category == "stream" and self.max_connections >= 2:
-            # Reserve at least 1 slot so long-lived streams cannot starve historical/auth/backfill.
-            if self._in_use_by_cat["stream"] + slots > self._max_stream_slots:
-                return False
-        return True
+            stream_avail = max(0, self._max_stream_slots - self._in_use_by_cat["stream"])
+            return min(total_avail, stream_avail)
+        return total_avail
+
+    def _can_grant_locked(self, slots: int, category: str) -> bool:
+        return self._grantable_locked(category) >= slots
+
+    def _timeout_detail_locked(self, req: int, category: str, timeout: float | None) -> str:
+        if self.max_connections == 1 and self._in_use_by_cat["stream"] >= 1 and category != "stream":
+            return (
+                f"Timed out after {timeout}s waiting for {req} {category} slot(s): "
+                "max_connections=1 is held by an active persistent stream"
+            )
+        return (
+            f"Timed out after {timeout}s waiting for {req} {category} slot(s) "
+            f"(in_use={self._in_use_total}/{self.max_connections})"
+        )
+
+    def acquire_up_to(
+        self,
+        max_slots: int,
+        min_slots: int = 1,
+        *,
+        category: str = "historical",
+        timeout: float | None = 30.0,
+        cancel_event: threading.Event | None = None,
+        _async_state: _AsyncAcquireState | None = None,
+    ) -> SlotLease:
+        """Atomically reserves between ``min_slots`` and ``max_slots`` grantable slots (H-10)."""
+        if category not in _BUDGET_CATEGORIES:
+            raise ValueError(f"Unknown ConnectionBudget category: {category!r}")
+        hi = int(max_slots)
+        lo = int(min_slots)
+        if lo <= 0 or hi < lo:
+            raise ValueError(f"Invalid slot range min_slots={lo}, max_slots={hi}")
+        if lo > self.max_connections:
+            raise ValueError(
+                f"Cannot atomically reserve min_slots={lo} exceeding max_connections={self.max_connections}"
+            )
+        hi = min(hi, self.max_connections)
+        if cancel_event is not None and cancel_event.is_set():
+            raise ProviderCancelledError("Cancelled before acquiring ConnectionBudget slot")
+        if _async_state is not None and _async_state.cancel_event.is_set():
+            raise ProviderCancelledError("Async caller cancelled before slot wait")
+
+        deadline = (self._clock() + timeout) if timeout is not None else None
+        with self._cond:
+            while self._grantable_locked(category) < lo:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ProviderCancelledError("Cancelled while waiting for ConnectionBudget slot")
+                if _async_state is not None and _async_state.cancel_event.is_set():
+                    raise ProviderCancelledError("Async caller cancelled while waiting for slot")
+                wait_for = 0.05
+                if deadline is not None:
+                    rem = deadline - self._clock()
+                    if rem <= 0:
+                        raise ProviderTimeoutError(self._timeout_detail_locked(lo, category, timeout))
+                    wait_for = min(wait_for, rem)
+                self._cond.wait(timeout=wait_for)
+
+            grant = min(hi, self._grantable_locked(category))
+            if cancel_event is not None and cancel_event.is_set():
+                raise ProviderCancelledError("Cancelled immediately before granting slot")
+            if _async_state is not None:
+                with _async_state.lock:
+                    if _async_state.cancelled:
+                        raise ProviderCancelledError("Async caller cancelled at slot grant")
+                    self._in_use_total += grant
+                    self._in_use_by_cat[category] += grant
+                    if self._in_use_total > self._peak_total:
+                        self._peak_total = self._in_use_total
+                    return SlotLease(self, grant, category)
+            self._in_use_total += grant
+            self._in_use_by_cat[category] += grant
+            if self._in_use_total > self._peak_total:
+                self._peak_total = self._in_use_total
+            return SlotLease(self, grant, category)
+
+    async def async_acquire_up_to(
+        self,
+        max_slots: int,
+        min_slots: int = 1,
+        *,
+        category: str = "historical",
+        timeout: float | None = 30.0,
+        cancel_event: threading.Event | None = None,
+    ) -> SlotLease:
+        """Async cancellation-safe elastic reservation preventing stream starvation (H-10)."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise ProviderCancelledError("Cancelled before async ConnectionBudget acquisition")
+        state = _AsyncAcquireState()
+        fut = asyncio.get_running_loop().run_in_executor(
+            None,
+            lambda: self.acquire_up_to(
+                max_slots, min_slots, category=category, timeout=timeout, cancel_event=cancel_event, _async_state=state
+            ),
+        )
+        try:
+            lease = await asyncio.shield(fut)
+        except asyncio.CancelledError:
+            with state.lock:
+                state.cancelled = True
+                state.cancel_event.set()
+            def _release_late(f: Any) -> None:
+                if f.cancelled():
+                    return
+                try:
+                    late_lease = f.result()
+                except BaseException:
+                    return
+                if isinstance(late_lease, SlotLease):
+                    late_lease.release()
+            fut.add_done_callback(_release_late)
+            raise
+        with state.lock:
+            if state.cancelled:
+                lease.release()
+                raise ProviderCancelledError("Slot released due to concurrent cancellation")
+        return lease
 
     def acquire_slots(
         self,
@@ -551,6 +691,61 @@ def reset_process_connection_budget_for_tests(max_connections: int = 4) -> Conne
         return _PROCESS_BUDGET
 
 
+_PROCESS_BUCKET_LOCK = threading.Lock()
+_PROCESS_BUCKET: TokenBucket | None = None
+
+
+def get_process_token_bucket(
+    rate_per_sec: float | None = None,
+    burst: float | None = None,
+) -> TokenBucket:
+    """Returns the shared process-wide ``TokenBucket`` singleton (H-10)."""
+    global _PROCESS_BUCKET
+    with _PROCESS_BUCKET_LOCK:
+        if _PROCESS_BUCKET is None:
+            r = rate_per_sec
+            if r is None:
+                raw = os.environ.get("TV_MAX_REQ_PER_SEC")
+                r = float(raw) if raw and raw.strip() else 2.0
+            b = float(burst) if burst is not None else 4.0
+            _PROCESS_BUCKET = TokenBucket(rate_per_sec=r, burst=b)
+        return _PROCESS_BUCKET
+
+
+def reset_process_token_bucket_for_tests(
+    rate_per_sec: float = 2.0,
+    burst: float = 4.0,
+) -> TokenBucket:
+    global _PROCESS_BUCKET
+    with _PROCESS_BUCKET_LOCK:
+        _PROCESS_BUCKET = TokenBucket(rate_per_sec=rate_per_sec, burst=burst)
+        return _PROCESS_BUCKET
+
+
+async def _run_leased_coro(coro: Coroutine[Any, Any, T], lease: SlotLease, timeout_sec: float) -> T:
+    """Runs an upstream coroutine and releases ``lease`` ONLY after the coroutine actually finishes (H-10)."""
+    op_task = asyncio.ensure_future(coro)
+    deferred_release = False
+    try:
+        return await asyncio.wait_for(asyncio.shield(op_task), timeout=timeout_sec)
+    except BaseException:
+        if not op_task.done():
+            op_task.cancel()
+            deferred_release = True
+            def _release_on_done(t: asyncio.Future[Any]) -> None:
+                try:
+                    if not t.cancelled():
+                        t.exception()
+                except BaseException:
+                    pass
+                lease.release()
+            op_task.add_done_callback(_release_on_done)
+        raise
+    finally:
+        if not deferred_release:
+            lease.release()
+
+
 class TokenBucket:
     """Thread-safe token bucket releasing its lock before sleeping."""
 
@@ -633,7 +828,7 @@ class HistoricalFetchResult:
     effective_adjustment: str
     adjustment_fallback_reason: str | None
     requested_session_type: str
-    effective_session_type: str
+    effective_session_type: str | None
     data_server: str
     pagination_stop: str | None
     pages_fetched: int
@@ -648,6 +843,9 @@ class HistoricalFetchResult:
     raw_symbol_info: dict[str, Any]
     end_filtered_rows: int = 0
     raw_provider_timestamps: list[int] = field(default_factory=list)
+    sent_session_type: str = "regular"
+    session_verification_status: str = "verified_daily_regular_contract"
+    fallback_used: bool = False
 
 
 def normalize_historical_series(
@@ -849,22 +1047,33 @@ class TradingViewProvider:
         sleep_async: Callable[[float], Coroutine[Any, Any, Any]] | None = None,
     ) -> None:
         self.config = config or ProviderConfig.from_env()
-        self.resolver = resolver or SymbolResolver()
         self.budget = budget or get_process_connection_budget(self.config.max_concurrency)
-        self.token_bucket = token_bucket or TokenBucket(
+        self.token_bucket = token_bucket or get_process_token_bucket(
             rate_per_sec=self.config.max_req_per_sec,
             burst=self.config.burst_capacity,
         )
+        self.resolver = resolver or SymbolResolver(budget=self.budget, token_bucket=self.token_bucket)
         self._tv_mod = tv_module
         self._client_factory = client_factory
         self._sleep_async = sleep_async or asyncio.sleep
         self._active_token: str | None = self.config.auth_token
+        self._token_version: int = 0
         self._cookie_client: Any | None = None
-        self._auth_lock = threading.Lock()
+        self._auth_cond = threading.Condition(threading.Lock())
+        self._refresh_in_progress = False
+        self._last_refresh_error: str | None = None
+        self._last_refresh_err_cls: type[ProviderAuthError] | None = None
         self.request_count = 0
+        self.last_batch_diagnostics: dict[str, Any] = {}
 
     def _secrets(self) -> tuple[str | None, ...]:
         return (self.config.auth_token, self.config.cookies_json, self._active_token)
+
+    def _session_provenance(self, req_sess: str) -> tuple[str | None, str]:
+        # Only regular 1D session is empirically verified as the daily contract (H-11).
+        if req_sess == "regular":
+            return "regular", "verified_daily_regular_contract"
+        return None, "unverified_upstream_request_only"
 
     def _make_client(self, server: str, *, token: str | None = None) -> Any:
         mod = _tv_module(self._tv_mod)
@@ -876,9 +1085,42 @@ class TradingViewProvider:
             return mod.TradingViewClient(auth_token=eff_tok, server=srv_enum)
         return mod.TradingViewClient(server=srv_enum)
 
-    async def _refresh_token_from_cookies(self, server: str) -> str:
+    async def _refresh_token_from_cookies(
+        self,
+        server: str,
+        *,
+        failed_token_version: int | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        """Single-flight cookie-to-token renewal preventing concurrent refresh storms (H-09)."""
         if not self.config.cookies_json:
             raise InvalidCredentialsError("Cannot refresh token: no TV_COOKIES_JSON configured")
+
+        def _claim_or_wait() -> tuple[str, str | None]:
+            with self._auth_cond:
+                while True:
+                    if failed_token_version is not None and self._token_version > failed_token_version and self._active_token:
+                        return "reused", self._active_token
+                    if not self._refresh_in_progress:
+                        self._refresh_in_progress = True
+                        self._last_refresh_error = None
+                        self._last_refresh_err_cls = None
+                        return "owner", None
+                    self._auth_cond.wait(timeout=0.1)
+                    if not self._refresh_in_progress:
+                        if self._last_refresh_error is not None:
+                            err_cls = self._last_refresh_err_cls or ExpiredCredentialsError
+                            raise err_cls(self._last_refresh_error)
+                        if self._active_token:
+                            return "reused", self._active_token
+
+        try:
+            role, existing_tok = await asyncio.to_thread(_claim_or_wait)
+        except ProviderAuthError:
+            raise
+        if role == "reused" and existing_tok:
+            return existing_tok
+
         mod = _tv_module(self._tv_mod)
         srv_enum = _server_to_enum(server, mod)
         try:
@@ -886,23 +1128,42 @@ class TradingViewProvider:
                 self._cookie_client = mod.TradingViewClient.from_cookies(
                     self.config.cookies_json, server=srv_enum
                 )
-            lease = await self.budget.async_acquire_slots(
-                1, category="auth", timeout=self.config.request_timeout_sec
+            await self.token_bucket.async_acquire(
+                1.0, timeout=self.config.request_timeout_sec, cancel_event=cancel_event
             )
-            try:
-                new_tok = await asyncio.wait_for(
-                    self._cookie_client.get_tradingview_token(),
-                    timeout=self.config.request_timeout_sec,
-                )
-            finally:
-                lease.release()
+            lease = await self.budget.async_acquire_slots(
+                1, category="auth", timeout=self.config.request_timeout_sec, cancel_event=cancel_event
+            )
+            new_tok = await _run_leased_coro(
+                self._cookie_client.get_tradingview_token(),
+                lease,
+                self.config.request_timeout_sec,
+            )
+            if not new_tok or not isinstance(new_tok, str):
+                raise ExpiredCredentialsError("Cookie refresh returned empty auth token")
+        except ProviderCancelledError:
+            with self._auth_cond:
+                self._refresh_in_progress = False
+                self._auth_cond.notify_all()
+            raise
         except Exception as exc:
-            raise _map_binding_error(exc, mod, self._secrets()) from exc
-        if not new_tok or not isinstance(new_tok, str):
-            raise ExpiredCredentialsError("Cookie refresh returned empty auth token")
-        with self._auth_lock:
-            self._active_token = new_tok
-        return new_tok
+            mapped = _map_binding_error(exc, mod, self._secrets())
+            err_cls = type(mapped) if isinstance(mapped, ProviderAuthError) else ExpiredCredentialsError
+            with self._auth_cond:
+                self._refresh_in_progress = False
+                self._last_refresh_error = redact_secrets(str(mapped), self._secrets())
+                self._last_refresh_err_cls = err_cls
+                self._auth_cond.notify_all()
+            raise mapped from None
+        else:
+            with self._auth_cond:
+                self._active_token = new_tok
+                self._token_version += 1
+                self._refresh_in_progress = False
+                self._last_refresh_error = None
+                self._last_refresh_err_cls = None
+                self._auth_cond.notify_all()
+            return new_tok
 
     def _resolve_effective_adjustment(
         self,
@@ -944,11 +1205,15 @@ class TradingViewProvider:
         allow_partial: bool = False,
         cancel_event: threading.Event | None = None,
         category: str = "historical",
+        _max_outer_retries_override: int | None = None,
     ) -> HistoricalFetchResult:
-        """Fetches daily historical OHLCV for one symbol with budgeting, auth refresh & fallback."""
+        """Fetches daily historical OHLCV for one symbol with unified bounded retry, single-flight auth & fallback."""
+        start_utc = _ensure_aware_utc(start_utc, "start_utc")
+        end_utc = _ensure_aware_utc(end_utc, "end_utc")
         norm_iv = self._validate_phase1_interval(interval)
         req_adj = normalize_adjustment(adjustment)
         req_sess = normalize_session(session_type)
+        eff_sess, sess_status = self._session_provenance(req_sess)
         if cancel_event is not None and cancel_event.is_set():
             raise ProviderCancelledError("Cancelled before symbol resolution")
 
@@ -961,130 +1226,130 @@ class TradingViewProvider:
         adj_enum = _adjustment_to_enum(eff_adj, mod)
         sess_enum = _session_to_enum(req_sess, mod)
 
-        from_ts = int(start_utc.astimezone(UTC).timestamp()) if start_utc is not None else None
-        # Ensure we use pagination when start_utc is given without explicit n_bars
+        from_ts = int(start_utc.timestamp()) if start_utc is not None else None
         eff_max_pages = max_pages
         if from_ts is not None and eff_max_pages is None:
             eff_max_pages = 10
 
         servers = self._server_candidates()
+        max_outer = self.config.max_outer_retries if _max_outer_retries_override is None else max(0, min(1, int(_max_outer_retries_override)))
+        outer_retries_used = 0
         total_attempts = 0
         refreshed_once = False
+        fallback_used = False
+        srv_idx = 0
         last_err: ProviderError | None = None
 
-        for srv_idx, srv_name in enumerate(servers):
-            # Strictly bounded outer retry per server: at most max_outer_retries (default 1)
-            attempts_on_server = 0
-            while attempts_on_server <= self.config.max_outer_retries:
-                if cancel_event is not None and cancel_event.is_set():
-                    raise ProviderCancelledError("Cancelled before upstream dispatch")
-                attempts_on_server += 1
-                total_attempts += 1
-                # If cookie-only auth and no token yet, refresh once before connecting
-                if self.config.cookies_json and not self._active_token and not refreshed_once:
+        while srv_idx < len(servers):
+            srv_name = servers[srv_idx]
+            if cancel_event is not None and cancel_event.is_set():
+                raise ProviderCancelledError("Cancelled before upstream dispatch")
+            if self.config.cookies_json and not self._active_token and not refreshed_once:
+                refreshed_once = True
+                await self._refresh_token_from_cookies(srv_name, cancel_event=cancel_event)
+
+            tok_ver_used = self._token_version
+            client = self._make_client(srv_name)
+            srv_enum = _server_to_enum(srv_name, mod)
+            kwargs: dict[str, Any] = {
+                "interval": iv_enum,
+                "n_bars": n_bars,
+                "as_dataframe": False,
+                "server": srv_enum,
+                "adjustment": adj_enum,
+                "session_type": sess_enum,
+                "allow_partial": bool(allow_partial),
+                "drop_incomplete_last_bar": bool(drop_incomplete_last_bar),
+            }
+            if from_ts is not None:
+                kwargs["from_timestamp"] = from_ts
+            if max_bars is not None:
+                kwargs["max_bars"] = int(max_bars)
+            if eff_max_pages is not None:
+                kwargs["max_pages"] = int(eff_max_pages)
+                kwargs["page_size"] = int(self.config.page_size)
+                kwargs["page_delay"] = float(self.config.page_delay_sec)
+
+            total_attempts += 1
+            try:
+                # Acquire pacing token BEFORE holding a connection slot (H-10)!
+                await self.token_bucket.async_acquire(
+                    1.0, timeout=self.config.request_timeout_sec, cancel_event=cancel_event
+                )
+                lease = await self.budget.async_acquire_slots(
+                    1, category=category, timeout=self.config.request_timeout_sec, cancel_event=cancel_event
+                )
+                self.request_count += 1
+                series = await _run_leased_coro(
+                    client.get_historical(prov_sym, prov_exch, **kwargs),
+                    lease,
+                    self.config.request_timeout_sec,
+                )
+            except ProviderCancelledError:
+                raise
+            except Exception as exc:
+                mapped = _map_binding_error(exc, mod, self._secrets())
+                last_err = mapped
+                if isinstance(mapped, ExpiredCredentialsError) and self.config.cookies_json and not refreshed_once:
                     refreshed_once = True
-                    await self._refresh_token_from_cookies(srv_name)
-
-                client = self._make_client(srv_name)
-                srv_enum = _server_to_enum(srv_name, mod)
-                kwargs: dict[str, Any] = {
-                    "interval": iv_enum,
-                    "n_bars": n_bars,
-                    "as_dataframe": False,
-                    "server": srv_enum,
-                    "adjustment": adj_enum,
-                    "session_type": sess_enum,
-                    "allow_partial": bool(allow_partial),
-                    "drop_incomplete_last_bar": bool(drop_incomplete_last_bar),
-                }
-                if from_ts is not None:
-                    kwargs["from_timestamp"] = from_ts
-                if max_bars is not None:
-                    kwargs["max_bars"] = int(max_bars)
-                if eff_max_pages is not None:
-                    kwargs["max_pages"] = int(eff_max_pages)
-                    kwargs["page_size"] = int(self.config.page_size)
-                    kwargs["page_delay"] = float(self.config.page_delay_sec)
-
-                try:
-                    lease = await self.budget.async_acquire_slots(
-                        1, category=category, timeout=self.config.request_timeout_sec, cancel_event=cancel_event
+                    await self._refresh_token_from_cookies(
+                        srv_name, failed_token_version=tok_ver_used, cancel_event=cancel_event
                     )
-                    try:
-                        await self.token_bucket.async_acquire(
-                            1.0, timeout=self.config.request_timeout_sec, cancel_event=cancel_event
-                        )
-                        self.request_count += 1
-                        series = await asyncio.wait_for(
-                            client.get_historical(prov_sym, prov_exch, **kwargs),
-                            timeout=self.config.request_timeout_sec,
-                        )
-                    finally:
-                        lease.release()
-                except ProviderCancelledError:
-                    raise
-                except Exception as exc:
-                    mapped = _map_binding_error(exc, mod, self._secrets())
-                    last_err = mapped
-                    # Cookie refresh path (never silently downgrades auth to anonymous!)
-                    if isinstance(mapped, ExpiredCredentialsError) and self.config.cookies_json and not refreshed_once:
-                        refreshed_once = True
-                        await self._refresh_token_from_cookies(srv_name)
-                        # Do not amplify retries beyond budget — allow single post-refresh call
-                        if attempts_on_server > self.config.max_outer_retries:
-                            attempts_on_server = self.config.max_outer_retries
-                        continue
-                    if isinstance(mapped, ProviderAuthError):
-                        raise mapped
-                    if isinstance(mapped, (ProviderSymbolNotFoundError, UnsupportedIntervalError)):
-                        raise mapped
-                    if _is_retryable_transient(mapped) and attempts_on_server <= self.config.max_outer_retries:
-                        backoff = min(
-                            self.config.retry_max_backoff_sec,
-                            self.config.retry_base_backoff_sec * (2 ** (attempts_on_server - 1)),
-                        )
-                        await self._sleep_async(backoff + random.uniform(0.0, 0.05))
-                        continue
-                    # Move to fallback server ONLY for connection/timeout errors (preserving auth!)
+                    continue
+                if isinstance(mapped, (ProviderAuthError, ProviderSymbolNotFoundError, UnsupportedIntervalError)):
+                    raise mapped from None
+                # Unified outer retry budget across ALL servers (never reset on fallback, H-09)!
+                if outer_retries_used < max_outer:
                     if srv_idx + 1 < len(servers) and _is_fallback_eligible(mapped):
+                        outer_retries_used += 1
+                        fallback_used = True
+                        srv_idx += 1
                         logger.warning(
                             "TradingView %s failed (%s); falling back to %s (auth_mode=%s)",
-                            srv_name, type(mapped).__name__, servers[srv_idx + 1], self.config.auth_mode,
+                            srv_name, type(mapped).__name__, servers[srv_idx], self.config.auth_mode,
                         )
-                        break
-                    raise mapped
-                else:
-                    df, verified_ident, norm_meta = normalize_historical_series(
-                        series, identity, start_utc=start_utc, end_utc=end_utc
-                    )
-                    si_raw = series.symbol_info.to_dict() if getattr(series, "symbol_info", None) is not None else {}
-                    return HistoricalFetchResult(
-                        df=df,
-                        identity=verified_ident,
-                        interval=norm_iv,
-                        requested_adjustment=req_adj,
-                        effective_adjustment=eff_adj,
-                        adjustment_fallback_reason=adj_reason,
-                        requested_session_type=req_sess,
-                        effective_session_type=req_sess,
-                        data_server=srv_name,
-                        pagination_stop=getattr(series, "pagination_stop", None),
-                        pages_fetched=int(getattr(series, "pages_fetched", 0) or 0),
-                        dropped_rows_upstream=int(getattr(series, "dropped_rows", 0) or 0),
-                        dropped_rows_local=int(norm_meta["dropped_rows_local"]),
-                        duplicates_removed=int(norm_meta["duplicates_removed"]),
-                        is_complete_upstream=getattr(series, "is_complete", None),
-                        last_bar_complete_upstream=getattr(series, "last_bar_complete", None),
-                        feed_delay_sec=verified_ident.feed_delay_sec,
-                        fetched_at_utc=dt.datetime.now(UTC).isoformat(),
-                        retry_attempts=total_attempts,
-                        raw_symbol_info=si_raw,
-                        end_filtered_rows=int(norm_meta["end_filtered_rows"]),
-                        raw_provider_timestamps=norm_meta["raw_provider_timestamps"],
-                    )
+                        continue
+                    if _is_retryable_transient(mapped):
+                        outer_retries_used += 1
+                        backoff = min(self.config.retry_max_backoff_sec, self.config.retry_base_backoff_sec)
+                        await self._sleep_async(backoff + random.uniform(0.0, 0.05))
+                        continue
+                raise mapped from None
+            else:
+                df, verified_ident, norm_meta = normalize_historical_series(
+                    series, identity, start_utc=start_utc, end_utc=end_utc
+                )
+                si_raw = series.symbol_info.to_dict() if getattr(series, "symbol_info", None) is not None else {}
+                return HistoricalFetchResult(
+                    df=df,
+                    identity=verified_ident,
+                    interval=norm_iv,
+                    requested_adjustment=req_adj,
+                    effective_adjustment=eff_adj,
+                    adjustment_fallback_reason=adj_reason,
+                    requested_session_type=req_sess,
+                    effective_session_type=eff_sess,
+                    sent_session_type=req_sess,
+                    session_verification_status=sess_status,
+                    fallback_used=fallback_used,
+                    data_server=srv_name,
+                    pagination_stop=getattr(series, "pagination_stop", None),
+                    pages_fetched=int(getattr(series, "pages_fetched", 0) or 0),
+                    dropped_rows_upstream=int(getattr(series, "dropped_rows", 0) or 0),
+                    dropped_rows_local=int(norm_meta["dropped_rows_local"]),
+                    duplicates_removed=int(norm_meta["duplicates_removed"]),
+                    is_complete_upstream=getattr(series, "is_complete", None),
+                    last_bar_complete_upstream=getattr(series, "last_bar_complete", None),
+                    feed_delay_sec=verified_ident.feed_delay_sec,
+                    fetched_at_utc=dt.datetime.now(UTC).isoformat(),
+                    retry_attempts=total_attempts,
+                    raw_symbol_info=si_raw,
+                    end_filtered_rows=int(norm_meta["end_filtered_rows"]),
+                    raw_provider_timestamps=norm_meta["raw_provider_timestamps"],
+                )
 
         assert last_err is not None
-        raise last_err
+        raise last_err from None
 
     async def async_get_historical_batch(
         self,
@@ -1103,30 +1368,44 @@ class TradingViewProvider:
         allow_partial: bool = False,
         cancel_event: threading.Event | None = None,
     ) -> tuple[dict[str, HistoricalFetchResult], dict[str, str]]:
-        """Fetches multiple symbols in bounded waves respecting ConnectionBudget atomically.
-
-        Never wraps the entire batch in blind retry loops; partial ``.failed`` symbols
-        are surfaced independently (and never discard successful symbols).
-        """
+        """Fetches multiple symbols with elastic anti-starvation waves, auth renewal & bounded partial retry (H-09, H-10)."""
+        start_utc = _ensure_aware_utc(start_utc, "start_utc")
+        end_utc = _ensure_aware_utc(end_utc, "end_utc")
         norm_iv = self._validate_phase1_interval(interval)
         req_adj = normalize_adjustment(adjustment)
         req_sess = normalize_session(session_type)
+        eff_sess, sess_status = self._session_provenance(req_sess)
+        diag: dict[str, Any] = {
+            "wave_dispatches": 0,
+            "symbol_retries": 0,
+            "auth_refreshes": 0,
+            "fallback_used": False,
+            "unknown_returned": [],
+            "missing_returned": [],
+            "duplicates_deduped": 0,
+        }
+        self.last_batch_diagnostics = diag
         if not symbols:
             return {}, {}
 
+        # Resolve & deduplicate canonical instruments
         resolved_pairs: list[tuple[InstrumentIdentity, str, str | None]] = []
+        seen_canons: set[str] = set()
         failed: dict[str, str] = {}
         for raw in symbols:
             if cancel_event is not None and cancel_event.is_set():
                 raise ProviderCancelledError("Cancelled during batch symbol resolution")
             try:
                 ident = await self.resolver.async_resolve(raw)
+                if ident.canonical_symbol in seen_canons:
+                    diag["duplicates_deduped"] += 1
+                    continue
+                seen_canons.add(ident.canonical_symbol)
                 eff_adj, adj_reason = self._resolve_effective_adjustment(ident, req_adj)
                 resolved_pairs.append((ident, eff_adj, adj_reason))
             except Exception as exc:
                 failed[str(raw)] = redact_secrets(f"{type(exc).__name__}: {exc}", self._secrets())
 
-        # Group by effective adjustment so crypto Unadjusted never mixes with equity Dividends
         by_adj: dict[str, list[tuple[InstrumentIdentity, str, str | None]]] = {}
         for item in resolved_pairs:
             by_adj.setdefault(item[1], []).append(item)
@@ -1134,72 +1413,143 @@ class TradingViewProvider:
         mod = _tv_module(self._tv_mod)
         iv_enum = _interval_to_enum(norm_iv, mod)
         sess_enum = _session_to_enum(req_sess, mod)
-        from_ts = int(start_utc.astimezone(UTC).timestamp()) if start_utc is not None else None
+        from_ts = int(start_utc.timestamp()) if start_utc is not None else None
         eff_max_pages = max_pages if (max_pages is not None or from_ts is None) else 10
-        srv_name = self.config.data_server
-        srv_enum = _server_to_enum(srv_name, mod)
+        servers = self._server_candidates()
         results: dict[str, HistoricalFetchResult] = {}
+        retry_queue: list[tuple[str, InstrumentIdentity, str]] = []  # (canon, ident, kind)
 
         for eff_adj, group in by_adj.items():
             adj_enum = _adjustment_to_enum(eff_adj, mod)
-            wave_size = max(1, min(int(max_concurrency), len(group), self.budget.max_connections))
-            for i in range(0, len(group), wave_size):
+            remaining = list(group)
+            while remaining:
                 if cancel_event is not None and cancel_event.is_set():
                     raise ProviderCancelledError("Cancelled between batch waves")
-                wave = group[i:i + wave_size]
-                slots = min(len(wave), wave_size, self.budget.max_connections)
+                req_width = max(1, min(int(max_concurrency), len(remaining), self.budget.max_connections))
+                # Elastic anti-starvation acquisition: proceeds immediately with 3 slots if 1 is held by stream!
+                await self.token_bucket.async_acquire(
+                    1.0, timeout=self.config.request_timeout_sec, cancel_event=cancel_event
+                )
+                lease = await self.budget.async_acquire_up_to(
+                    req_width, 1, category="historical",
+                    timeout=self.config.request_timeout_sec, cancel_event=cancel_event,
+                )
+                wave = remaining[:lease.slots]
+                remaining = remaining[lease.slots:]
                 ident_by_canon = {ident.canonical_symbol: (ident, adj_reason) for ident, _, adj_reason in wave}
                 sym_tuples = [split_canonical_symbol(ident.canonical_symbol) for ident, _, _ in wave]
 
-                if self.config.cookies_json and not self._active_token:
-                    await self._refresh_token_from_cookies(srv_name)
-                client = self._make_client(srv_name)
-                kwargs: dict[str, Any] = {
-                    "interval": iv_enum,
-                    "n_bars": n_bars,
-                    "max_concurrency": slots,
-                    "as_dataframe": False,
-                    "server": srv_enum,
-                    "adjustment": adj_enum,
-                    "session_type": sess_enum,
-                    "allow_partial": bool(allow_partial),
-                    "drop_incomplete_last_bar": bool(drop_incomplete_last_bar),
-                }
-                if from_ts is not None:
-                    kwargs["from_timestamp"] = from_ts
-                if max_bars is not None:
-                    kwargs["max_bars"] = int(max_bars)
-                if eff_max_pages is not None:
-                    kwargs["max_pages"] = int(eff_max_pages)
-                    kwargs["page_size"] = int(self.config.page_size)
-                    kwargs["page_delay"] = float(self.config.page_delay_sec)
+                wave_srv_idx = 0
+                wave_retries_used = 0
+                wave_refreshed = False
+                batch: Any = None
+                wave_err: ProviderError | None = None
+                active_lease: SlotLease | None = lease
 
-                lease = await self.budget.async_acquire_slots(
-                    slots, category="historical", timeout=self.config.request_timeout_sec, cancel_event=cancel_event
-                )
-                try:
-                    await self.token_bucket.async_acquire(
-                        1.0, timeout=self.config.request_timeout_sec, cancel_event=cancel_event
-                    )
+                while wave_srv_idx < len(servers):
+                    srv_name = servers[wave_srv_idx]
+                    if self.config.cookies_json and not self._active_token and not wave_refreshed:
+                        if active_lease is not None:
+                            active_lease.release()
+                            active_lease = None
+                        wave_refreshed = True
+                        diag["auth_refreshes"] += 1
+                        await self._refresh_token_from_cookies(srv_name, cancel_event=cancel_event)
+                    if active_lease is None:
+                        await self.token_bucket.async_acquire(
+                            1.0, timeout=self.config.request_timeout_sec, cancel_event=cancel_event
+                        )
+                        active_lease = await self.budget.async_acquire_up_to(
+                            len(wave), 1, category="historical",
+                            timeout=self.config.request_timeout_sec, cancel_event=cancel_event,
+                        )
+                    tok_ver_used = self._token_version
+                    client = self._make_client(srv_name)
+                    srv_enum = _server_to_enum(srv_name, mod)
+                    kwargs: dict[str, Any] = {
+                        "interval": iv_enum,
+                        "n_bars": n_bars,
+                        "max_concurrency": min(active_lease.slots, len(wave)),
+                        "as_dataframe": False,
+                        "server": srv_enum,
+                        "adjustment": adj_enum,
+                        "session_type": sess_enum,
+                        "allow_partial": bool(allow_partial),
+                        "drop_incomplete_last_bar": bool(drop_incomplete_last_bar),
+                    }
+                    if from_ts is not None:
+                        kwargs["from_timestamp"] = from_ts
+                    if max_bars is not None:
+                        kwargs["max_bars"] = int(max_bars)
+                    if eff_max_pages is not None:
+                        kwargs["max_pages"] = int(eff_max_pages)
+                        kwargs["page_size"] = int(self.config.page_size)
+                        kwargs["page_delay"] = float(self.config.page_delay_sec)
+
                     self.request_count += 1
-                    batch = await asyncio.wait_for(
-                        client.get_historical_batch(sym_tuples, **kwargs),
-                        timeout=self.config.request_timeout_sec * max(1, len(wave)),
-                    )
-                except ProviderCancelledError:
-                    raise
-                except Exception as exc:
-                    mapped = _map_binding_error(exc, mod, self._secrets())
-                    for canon in ident_by_canon:
-                        failed[canon] = str(mapped)
-                    continue
-                finally:
-                    lease.release()
+                    diag["wave_dispatches"] += 1
+                    cur_lease = active_lease
+                    active_lease = None
+                    try:
+                        batch = await _run_leased_coro(
+                            client.get_historical_batch(sym_tuples, **kwargs),
+                            cur_lease,
+                            self.config.request_timeout_sec * max(1, len(wave)),
+                        )
+                        wave_err = None
+                        break
+                    except ProviderCancelledError:
+                        raise
+                    except Exception as exc:
+                        mapped = _map_binding_error(exc, mod, self._secrets())
+                        wave_err = mapped
+                        if isinstance(mapped, ExpiredCredentialsError) and self.config.cookies_json and not wave_refreshed:
+                            wave_refreshed = True
+                            diag["auth_refreshes"] += 1
+                            await self._refresh_token_from_cookies(
+                                srv_name, failed_token_version=tok_ver_used, cancel_event=cancel_event
+                            )
+                            continue
+                        if wave_retries_used < self.config.max_outer_retries:
+                            if wave_srv_idx + 1 < len(servers) and _is_fallback_eligible(mapped):
+                                wave_retries_used += 1
+                                diag["fallback_used"] = True
+                                wave_srv_idx += 1
+                                continue
+                            if _is_retryable_transient(mapped):
+                                wave_retries_used += 1
+                                backoff = min(self.config.retry_max_backoff_sec, self.config.retry_base_backoff_sec)
+                                await self._sleep_async(backoff + random.uniform(0.0, 0.05))
+                                continue
+                        break
 
+                if active_lease is not None:
+                    active_lease.release()
+
+                if wave_err is not None or batch is None:
+                    msg = redact_secrets(str(wave_err), self._secrets())
+                    for canon in ident_by_canon:
+                        failed[canon] = msg
+                    continue
+
+                used_srv = servers[wave_srv_idx]
+                returned_keys: set[str] = set()
                 for canon, err_msg in (getattr(batch, "failed", None) or {}).items():
-                    failed[canon] = redact_secrets(str(err_msg), self._secrets())
-                for canon, series in batch.items():
+                    returned_keys.add(canon)
+                    clean_err = redact_secrets(str(err_msg), self._secrets())
                     if canon not in ident_by_canon:
+                        diag["unknown_returned"].append(canon)
+                        continue
+                    cls_kind = _classify_batch_failure_message(clean_err)
+                    if cls_kind in ("transient_connection", "transient_rate_limit", "auth_expired") and self.config.max_outer_retries >= 1:
+                        retry_queue.append((canon, ident_by_canon[canon][0], cls_kind))
+                    else:
+                        failed[canon] = clean_err
+
+                for canon, series in batch.items():
+                    returned_keys.add(canon)
+                    if canon not in ident_by_canon:
+                        diag["unknown_returned"].append(canon)
                         continue
                     ident, adj_reason = ident_by_canon[canon]
                     try:
@@ -1215,8 +1565,11 @@ class TradingViewProvider:
                             effective_adjustment=eff_adj,
                             adjustment_fallback_reason=adj_reason,
                             requested_session_type=req_sess,
-                            effective_session_type=req_sess,
-                            data_server=srv_name,
+                            effective_session_type=eff_sess,
+                            sent_session_type=req_sess,
+                            session_verification_status=sess_status,
+                            fallback_used=bool(diag["fallback_used"]),
+                            data_server=used_srv,
                             pagination_stop=getattr(series, "pagination_stop", None),
                             pages_fetched=int(getattr(series, "pages_fetched", 0) or 0),
                             dropped_rows_upstream=int(getattr(series, "dropped_rows", 0) or 0),
@@ -1226,13 +1579,57 @@ class TradingViewProvider:
                             last_bar_complete_upstream=getattr(series, "last_bar_complete", None),
                             feed_delay_sec=verified_ident.feed_delay_sec,
                             fetched_at_utc=dt.datetime.now(UTC).isoformat(),
-                            retry_attempts=1,
+                            retry_attempts=1 + wave_retries_used,
                             raw_symbol_info=si_raw,
                             end_filtered_rows=int(norm_meta["end_filtered_rows"]),
                             raw_provider_timestamps=norm_meta["raw_provider_timestamps"],
                         )
                     except Exception as exc:
                         failed[canon] = redact_secrets(f"{type(exc).__name__}: {exc}", self._secrets())
+
+                for canon in ident_by_canon:
+                    if canon not in returned_keys and canon not in results and canon not in failed:
+                        diag["missing_returned"].append(canon)
+                        failed[canon] = "Missing from HistoricalBatch response"
+
+        # Retry ONLY eligible failed symbols individually (NEVER refetch succeeded symbols, max 1 retry!).
+        auth_retried_once = False
+        for canon, _ident, kind in retry_queue:
+            if canon in results:
+                continue
+            if cancel_event is not None and cancel_event.is_set():
+                raise ProviderCancelledError("Cancelled before individual failed-symbol retry")
+            try:
+                if kind == "auth_expired":
+                    if not self.config.cookies_json:
+                        failed[canon] = "ExpiredCredentialsError: no cookie session configured"
+                        continue
+                    if not auth_retried_once:
+                        auth_retried_once = True
+                        diag["auth_refreshes"] += 1
+                        await self._refresh_token_from_cookies(servers[0], cancel_event=cancel_event)
+                diag["symbol_retries"] += 1
+                res_ind = await self.async_get_historical(
+                    canon,
+                    interval=norm_iv,
+                    start_utc=start_utc,
+                    end_utc=end_utc,
+                    n_bars=n_bars,
+                    max_pages=max_pages,
+                    max_bars=max_bars,
+                    adjustment=req_adj,
+                    session_type=req_sess,
+                    drop_incomplete_last_bar=drop_incomplete_last_bar,
+                    allow_partial=allow_partial,
+                    cancel_event=cancel_event,
+                    _max_outer_retries_override=0,  # Already spent the 1 allowed retry!
+                )
+                results[canon] = res_ind
+                failed.pop(canon, None)
+            except ProviderCancelledError:
+                raise
+            except Exception as exc:
+                failed[canon] = redact_secrets(f"{type(exc).__name__}: {exc}", self._secrets())
 
         return results, failed
 
