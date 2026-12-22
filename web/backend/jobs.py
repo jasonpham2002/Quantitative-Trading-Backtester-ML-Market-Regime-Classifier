@@ -86,7 +86,13 @@ class BacktestJob:
 class BacktestJobManager:
     """Thread-pooled persistent task queue with cancellation and global/per-job SSE streaming."""
 
-    def __init__(self, max_workers: int = 3, max_retained: int = 50, history_store: RunHistoryStore | None = None):
+    def __init__(
+        self,
+        max_workers: int = 3,
+        max_retained: int = 50,
+        history_store: RunHistoryStore | None = None,
+        cache: Any = None,
+    ):
         self._executor = ThreadPoolExecutor(max_workers=max_workers)
         self._lock = threading.Lock()
         self._jobs: dict[str, BacktestJob] = {}
@@ -94,6 +100,7 @@ class BacktestJobManager:
         self._subscribers: dict[str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue]]] = {}
         self._global_subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = []
         self.history_store = history_store
+        self.cache = cache
 
     def submit(self, config: dict[str, Any], kind: str = "backtest") -> str:
         run_id = uuid.uuid4().hex[:12]
@@ -247,9 +254,19 @@ class BacktestJobManager:
         try:
             history_id = None
             if kind == "sweep":
-                res_dict = run_parameter_sweep(config, progress_cb=on_progress, cancel_event=cancel_ev)
+                res_dict = run_parameter_sweep(
+                    config,
+                    progress_cb=on_progress,
+                    cancel_event=cancel_ev,
+                    cache=self.cache,
+                )
             elif kind == "wfa":
-                res_dict = run_walk_forward_analysis(config, progress_cb=on_progress, cancel_event=cancel_ev)
+                res_dict = run_walk_forward_analysis(
+                    config,
+                    progress_cb=on_progress,
+                    cancel_event=cancel_ev,
+                    cache=self.cache,
+                )
             elif kind == "monte_carlo":
                 res_dict = run_monte_carlo(config, progress_cb=on_progress, cancel_event=cancel_ev)
             elif kind == "friction":
@@ -265,14 +282,22 @@ class BacktestJobManager:
                     sleeves.append(item)
                 res_dict = run_portfolio_simulation(sleeves, config)
             else:
-                res = run_backtest(config, progress_cb=on_progress, cancel_event=cancel_ev)
+                res = run_backtest(
+                    config,
+                    progress_cb=on_progress,
+                    cancel_event=cancel_ev,
+                    cache=self.cache,
+                )
                 res_dict = res.to_dict()
+                if cancel_ev.is_set():
+                    raise JobCancelledError("Job cancelled by user.")
                 if self.history_store is not None and config.get("save_to_history", True):
                     history_id = self.history_store.save_run(
                         run_id=run_id,
                         config=config,
                         result_dict=res_dict,
                         label=config.get("run_label"),
+                        cache=self.cache,
                     )
 
             with self._lock:

@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import os
 from pathlib import Path
+import re
 import sys
+from urllib.parse import unquote
 
 # Set before importing torch so XGBoost/LightGBM + PyTorch coexist on macOS arm64.
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -24,11 +27,11 @@ for _p in (str(BACKEND_DIR), str(BACKTEST_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, str(_p))
 
-from engine import get_strategy_schemas, list_datasets, run_backtest
-from sweep import get_sweep_schemas
-from history import RunHistoryStore
-from jobs import BacktestJobManager
-from schemas import (
+from engine import get_strategy_schemas, list_datasets, run_backtest  # noqa: E402
+from history import RunHistoryStore  # noqa: E402
+from jobs import BacktestJobManager  # noqa: E402
+from pipeline import get_shared_cache, get_shared_resolver  # noqa: E402
+from schemas import (  # noqa: E402
     BacktestConfigRequest,
     CompareRunsRequest,
     FrictionStressRequest,
@@ -38,9 +41,390 @@ from schemas import (
     UpdateRunLabelRequest,
     WalkForwardRequest,
 )
+from sweep import get_sweep_schemas  # noqa: E402
+from tv_cache import (  # noqa: E402
+    AmbiguousSnapshotError,
+    CacheCorruptionError,
+    CacheMissError,
+    SnapshotIdentityMismatchError,
+    SnapshotNotFoundError,
+)
+from tv_provider import ProviderConfig, ProviderError, redact_secrets  # noqa: E402
+from tv_symbols import InvalidSymbolError, SymbolResolver, SymbolResolutionError  # noqa: E402
 
+_SEARCH_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_SEARCH_HTML_RE = re.compile(r"<[^>]+>")
+
+
+def _get_tv_rs_version() -> str:
+    try:
+        return importlib.metadata.version("tradingview-rs")
+    except Exception:
+        return "unknown"
+
+
+def _is_unsafe_raw_path(raw_path: str) -> bool:
+    """Detects encoded traversal, absolute escapes, backslashes, or null bytes before routing."""
+    cur = raw_path
+    for _ in range(3):
+        low = cur.lower()
+        if "\x00" in cur or "\\" in cur or "%2f" in low or "%5c" in low or "%00" in low:
+            return True
+        if "/../" in cur or cur.endswith("/..") or cur.startswith("../") or cur == "..":
+            return True
+        nxt = unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return False
+
+
+def _resolve_safe_dist_file(dist_root: Path, full_path: str) -> Path | None:
+    """Resolves a requested static asset strictly inside ``dist_root`` (blocks symlinks & traversal)."""
+    if not full_path or "\x00" in full_path or "\\" in full_path:
+        return None
+    if full_path.startswith("/") or full_path.startswith("."):
+        return None
+    parts = Path(full_path).parts
+    if any(p in ("..", ".") for p in parts):
+        return None
+    root_resolved = dist_root.resolve()
+    # Walk path components to reject symlinks escaping dist_root
+    cur = root_resolved
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            try:
+                target = cur.resolve(strict=True)
+            except OSError:
+                return None
+            if not target.is_relative_to(root_resolved):
+                return None
+    try:
+        resolved = (root_resolved / full_path).resolve(strict=False)
+    except OSError:
+        return None
+    if not resolved.is_relative_to(root_resolved):
+        return None
+    if resolved.exists() and resolved.is_file():
+        return resolved
+    return None
+
+
+def _configure_app_routes(
+    fastapi_app: FastAPI,
+    *,
+    get_store,
+    get_jm,
+    get_cache,
+    get_resolver,
+    dist_dir: Path,
+) -> None:
+    @fastapi_app.get("/api/health")
+    def health():
+        device = "mps" if (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()) else "cpu"
+        cfg = ProviderConfig.from_env()
+        auth_mode = cfg.auth_mode
+        feed_note = (
+            "Anonymous TradingView mode may serve delayed exchange quotes (typically 15m for select equities); "
+            "daily settled historical bars are unaffected after session close."
+            if auth_mode == "anonymous"
+            else "Authenticated TradingView session configured via environment variables (entitlements depend on account plan)."
+        )
+        return {
+            "status": "ok",
+            "torch_device": device,
+            "provider": "tradingview-rs",
+            "tradingview_rs_version": _get_tv_rs_version(),
+            "auth_mode": auth_mode,
+            "data_server": cfg.data_server,
+            "feed_delay_note": feed_note,
+        }
+
+    @fastapi_app.get("/api/symbols/search")
+    def api_symbol_search(
+        q: str = Query(..., min_length=1, max_length=64),
+        limit: int = Query(default=15, ge=1, le=50),
+    ):
+        cleaned = q.strip()
+        if (
+            not cleaned
+            or _SEARCH_CONTROL_RE.search(cleaned)
+            or _SEARCH_HTML_RE.search(cleaned)
+            or "/" in cleaned
+            or "\\" in cleaned
+            or ".." in cleaned
+        ):
+            raise HTTPException(status_code=422, detail="Invalid symbol search query.")
+        try:
+            resolver: SymbolResolver = get_resolver()
+            results = resolver.search(cleaned, limit=limit)
+            return {
+                "query": cleaned,
+                "results": [ident.to_dict() for ident in results[:limit]],
+            }
+        except InvalidSymbolError as exc:
+            raise HTTPException(status_code=422, detail=redact_secrets(str(exc))) from exc
+        except (SymbolResolutionError, ProviderError) as exc:
+            raise HTTPException(status_code=503, detail=redact_secrets(str(exc))) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Symbol search unavailable: {redact_secrets(type(exc).__name__)}") from exc
+
+    @fastapi_app.get("/api/datasets")
+    def api_datasets():
+        return {"datasets": list_datasets(cache=get_cache())}
+
+    @fastapi_app.get("/api/strategies")
+    def api_strategies():
+        return {"strategies": get_strategy_schemas()}
+
+    @fastapi_app.post("/api/backtest")
+    def api_backtest(request: BacktestConfigRequest):
+        try:
+            result = run_backtest(request.model_dump(), cache=get_cache())
+            return result.to_dict()
+        except (SnapshotNotFoundError, CacheMissError) as exc:
+            raise HTTPException(status_code=404, detail=redact_secrets(str(exc))) from exc
+        except (SnapshotIdentityMismatchError, AmbiguousSnapshotError, CacheCorruptionError) as exc:
+            raise HTTPException(status_code=409, detail=redact_secrets(str(exc))) from exc
+        except (ValueError, InvalidSymbolError) as exc:
+            raise HTTPException(status_code=422, detail=redact_secrets(str(exc))) from exc
+        except ProviderError as exc:
+            raise HTTPException(status_code=502, detail=redact_secrets(str(exc))) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=redact_secrets(str(exc))) from exc
+
+    @fastapi_app.post("/api/runs")
+    def api_create_run(request: BacktestConfigRequest):
+        run_id = get_jm().submit(request.model_dump(), kind="backtest")
+        return {"run_id": run_id}
+
+    @fastapi_app.get("/api/runs/{run_id}")
+    def api_get_run(run_id: str):
+        job = get_jm().get_job(run_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+        return job
+
+    @fastapi_app.get("/api/runs/{run_id}/events")
+    async def api_stream_run_events(run_id: str):
+        job = get_jm().get_job(run_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+
+        async def event_generator():
+            async for ev_type, payload in get_jm().stream_events(run_id):
+                data_json = json.dumps(payload, allow_nan=False)
+                yield f"event: {ev_type}\ndata: {data_json}\n\n"
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @fastapi_app.get("/api/sweeps/schemas")
+    def api_sweep_schemas():
+        return {"sweeps": get_sweep_schemas()}
+
+    @fastapi_app.post("/api/sweeps")
+    def api_create_sweep(request: ParameterSweepRequest):
+        if request.x_axis.name == request.y_axis.name:
+            raise HTTPException(status_code=422, detail="Axis X and Axis Y must be different parameters.")
+        if request.x_axis.min >= request.x_axis.max or request.y_axis.min >= request.y_axis.max:
+            raise HTTPException(status_code=422, detail="Axis min must be strictly less than max.")
+        run_id = get_jm().submit(request.model_dump(), kind="sweep")
+        return {"run_id": run_id}
+
+    @fastapi_app.get("/api/sweeps/{run_id}")
+    def api_get_sweep(run_id: str):
+        return api_get_run(run_id)
+
+    @fastapi_app.get("/api/sweeps/{run_id}/events")
+    async def api_stream_sweep_events(run_id: str):
+        return await api_stream_run_events(run_id)
+
+    @fastapi_app.get("/api/history")
+    def api_list_history(limit: int = 100):
+        return {"runs": get_store().list_runs(limit=limit)}
+
+    @fastapi_app.get("/api/history/{run_id}")
+    def api_get_history_run(run_id: str):
+        item = get_store().get_run(run_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail=f"Saved run '{run_id}' not found.")
+        return item
+
+    @fastapi_app.post("/api/history/compare")
+    def api_compare_history_runs(request: CompareRunsRequest):
+        try:
+            return get_store().get_runs_for_comparison(request.run_ids)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=f"Saved run '{exc.args[0]}' not found.") from exc
+
+    @fastapi_app.patch("/api/history/{run_id}")
+    def api_update_history_label(run_id: str, request: UpdateRunLabelRequest):
+        try:
+            updated = get_store().update_label(run_id, request.label)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if not updated:
+            raise HTTPException(status_code=404, detail=f"Saved run '{run_id}' not found.")
+        return {"run_id": run_id, "label": request.label.strip()}
+
+    @fastapi_app.delete("/api/history/{run_id}")
+    def api_delete_history_run(run_id: str):
+        deleted = get_store().delete_run(run_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Saved run '{run_id}' not found.")
+        return {"deleted": True, "run_id": run_id}
+
+    @fastapi_app.post("/api/wfa")
+    def api_create_wfa(request: WalkForwardRequest):
+        run_id = get_jm().submit(request.model_dump(), kind="wfa")
+        return {"run_id": run_id}
+
+    @fastapi_app.get("/api/wfa/{job_id}")
+    def api_get_wfa(job_id: str):
+        return api_get_run(job_id)
+
+    @fastapi_app.get("/api/wfa/{job_id}/events")
+    async def api_stream_wfa_events(job_id: str):
+        return await api_stream_run_events(job_id)
+
+    @fastapi_app.post("/api/stress/monte-carlo")
+    def api_create_monte_carlo(request: MonteCarloRequest):
+        if request.method in {"trade_bootstrap", "trade_permutation"} and len(request.trade_returns) == 0:
+            raise HTTPException(status_code=422, detail="No trade returns provided; use Daily Block Bootstrap instead.")
+        run_id = get_jm().submit(request.model_dump(), kind="monte_carlo")
+        return {"run_id": run_id}
+
+    @fastapi_app.post("/api/stress/friction")
+    def api_create_friction_stress(request: FrictionStressRequest):
+        run_id = get_jm().submit(request.model_dump(), kind="friction")
+        return {"run_id": run_id}
+
+    @fastapi_app.post("/api/portfolio/build")
+    def api_create_portfolio(request: PortfolioBuildRequest):
+        if request.weighting == "custom":
+            if not request.custom_weights or len(request.custom_weights) != len(request.run_ids):
+                raise HTTPException(status_code=422, detail="Custom weights length must match selected runs.")
+            if any(w < 0 for w in request.custom_weights) or sum(request.custom_weights) <= 0:
+                raise HTTPException(status_code=422, detail="Custom weights must be non-negative and sum to > 0.")
+        run_id = get_jm().submit(request.model_dump(), kind="portfolio")
+        return {"run_id": run_id}
+
+    @fastapi_app.get("/api/jobs")
+    def api_list_jobs(limit: int = 40):
+        return {"jobs": get_jm().list_jobs(limit=limit)}
+
+    @fastapi_app.get("/api/jobs/events")
+    async def api_stream_all_jobs():
+        async def event_generator():
+            async for ev_type, payload in get_jm().stream_all_jobs():
+                data_json = json.dumps(payload, allow_nan=False)
+                yield f"event: {ev_type}\ndata: {data_json}\n\n"
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @fastapi_app.get("/api/jobs/{job_id}")
+    def api_get_job(job_id: str):
+        return api_get_run(job_id)
+
+    @fastapi_app.get("/api/jobs/{job_id}/events")
+    async def api_stream_job_events(job_id: str):
+        return await api_stream_run_events(job_id)
+
+    @fastapi_app.post("/api/jobs/{job_id}/cancel")
+    def api_cancel_job(job_id: str):
+        summary = get_jm().cancel(job_id)
+        if summary is None:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+        return summary
+
+    if dist_dir.exists() and (dist_dir / "index.html").exists():
+        assets_dir = dist_dir / "assets"
+        if assets_dir.exists():
+            fastapi_app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        @fastapi_app.get("/{full_path:path}")
+        def serve_spa(full_path: str, request: Request):
+            raw_bytes = request.scope.get("raw_path") or b""
+            raw_str = raw_bytes.decode("latin-1", errors="ignore") if raw_bytes else full_path
+            if _is_unsafe_raw_path(raw_str) or _is_unsafe_raw_path(full_path):
+                raise HTTPException(status_code=404, detail="Not found")
+            if full_path.startswith("api/") or full_path == "api":
+                raise HTTPException(status_code=404, detail="API endpoint not found")
+            if full_path:
+                safe_file = _resolve_safe_dist_file(dist_dir, full_path)
+                if safe_file is not None:
+                    return FileResponse(str(safe_file))
+                # Any dotted asset request that didn't resolve safely returns 404 (never index.html)
+                if "." in Path(full_path).name:
+                    raise HTTPException(status_code=404, detail="Not found")
+            return FileResponse(str(dist_dir / "index.html"))
+
+
+def create_app(
+    *,
+    db_path: Path | str | None = None,
+    cache_root: Path | str | None = None,
+    cache=None,
+    resolver: SymbolResolver | None = None,
+    frontend_dist: Path | str | None = None,
+) -> FastAPI:
+    """Factory creating an isolated FastAPI app instance with injectable DB, cache, and resolver."""
+    new_app = FastAPI(title="Quant Backtester API", version="3.0.0")
+    new_app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:8000",
+            "http://127.0.0.1:8000",
+            "http://localhost:8001",
+            "http://127.0.0.1:8001",
+        ],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    local_cache = cache if cache is not None else get_shared_cache(cache_root)
+    local_resolver = resolver if resolver is not None else get_shared_resolver(cache_root)
+    local_store = RunHistoryStore(db_path=db_path)
+    local_jm = BacktestJobManager(history_store=local_store, cache=local_cache)
+    dist_dir = Path(frontend_dist).resolve() if frontend_dist is not None else FRONTEND_DIST
+
+    new_app.state.history_store = local_store
+    new_app.state.job_manager = local_jm
+    new_app.state.tv_cache = local_cache
+    new_app.state.tv_resolver = local_resolver
+
+    _configure_app_routes(
+        new_app,
+        get_store=lambda: local_store,
+        get_jm=lambda: local_jm,
+        get_cache=lambda: local_cache,
+        get_resolver=lambda: local_resolver,
+        dist_dir=dist_dir,
+    )
+    return new_app
+
+
+# Module-level default app (honors QUANT_RUNS_DB_PATH and QUANT_TV_CACHE_ROOT env vars!)
 app = FastAPI(title="Quant Backtester API", version="3.0.0")
-
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -56,242 +440,17 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+tv_cache = get_shared_cache()
+tv_resolver = get_shared_resolver()
 history_store = RunHistoryStore()
-job_manager = BacktestJobManager(history_store=history_store)
-
-
-@app.get("/api/health")
-def health():
-    device = "mps" if (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()) else "cpu"
-    return {"status": "ok", "torch_device": device}
-
-
-@app.get("/api/datasets")
-def api_datasets():
-    return {"datasets": list_datasets()}
-
-
-@app.get("/api/strategies")
-def api_strategies():
-    return {"strategies": get_strategy_schemas()}
-
-
-@app.post("/api/backtest")
-def api_backtest(request: BacktestConfigRequest):
-    try:
-        result = run_backtest(request.model_dump())
-        return result.to_dict()
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-
-@app.post("/api/runs")
-def api_create_run(request: BacktestConfigRequest):
-    run_id = job_manager.submit(request.model_dump(), kind="backtest")
-    return {"run_id": run_id}
-
-
-@app.get("/api/runs/{run_id}")
-def api_get_run(run_id: str):
-    job = job_manager.get_job(run_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
-    return job
-
-
-@app.get("/api/runs/{run_id}/events")
-async def api_stream_run_events(run_id: str):
-    job = job_manager.get_job(run_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
-
-    async def event_generator():
-        async for ev_type, payload in job_manager.stream_events(run_id):
-            data_json = json.dumps(payload, allow_nan=False)
-            yield f"event: {ev_type}\ndata: {data_json}\n\n"
-
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
-
-
-# --- Parameter Sweep Endpoints ---
-
-
-@app.get("/api/sweeps/schemas")
-def api_sweep_schemas():
-    return {"sweeps": get_sweep_schemas()}
-
-
-@app.post("/api/sweeps")
-def api_create_sweep(request: ParameterSweepRequest):
-    if request.x_axis.name == request.y_axis.name:
-        raise HTTPException(status_code=422, detail="Axis X and Axis Y must be different parameters.")
-    if request.x_axis.min >= request.x_axis.max or request.y_axis.min >= request.y_axis.max:
-        raise HTTPException(status_code=422, detail="Axis min must be strictly less than max.")
-    run_id = job_manager.submit(request.model_dump(), kind="sweep")
-    return {"run_id": run_id}
-
-
-@app.get("/api/sweeps/{run_id}")
-def api_get_sweep(run_id: str):
-    return api_get_run(run_id)
-
-
-@app.get("/api/sweeps/{run_id}/events")
-async def api_stream_sweep_events(run_id: str):
-    return await api_stream_run_events(run_id)
-
-
-# --- Run History & Comparison Endpoints ---
-
-
-@app.get("/api/history")
-def api_list_history(limit: int = 100):
-    return {"runs": history_store.list_runs(limit=limit)}
-
-
-@app.get("/api/history/{run_id}")
-def api_get_history_run(run_id: str):
-    item = history_store.get_run(run_id)
-    if item is None:
-        raise HTTPException(status_code=404, detail=f"Saved run '{run_id}' not found.")
-    return item
-
-
-@app.post("/api/history/compare")
-def api_compare_history_runs(request: CompareRunsRequest):
-    try:
-        return history_store.get_runs_for_comparison(request.run_ids)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=f"Saved run '{exc.args[0]}' not found.") from exc
-
-
-@app.patch("/api/history/{run_id}")
-def api_update_history_label(run_id: str, request: UpdateRunLabelRequest):
-    try:
-        updated = history_store.update_label(run_id, request.label)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    if not updated:
-        raise HTTPException(status_code=404, detail=f"Saved run '{run_id}' not found.")
-    return {"run_id": run_id, "label": request.label.strip()}
-
-
-@app.delete("/api/history/{run_id}")
-def api_delete_history_run(run_id: str):
-    deleted = history_store.delete_run(run_id)
-    if not deleted:
-        raise HTTPException(status_code=404, detail=f"Saved run '{run_id}' not found.")
-    return {"deleted": True, "run_id": run_id}
-
-
-# --- Walk-Forward, Stress & Portfolio Endpoints ---
-
-
-@app.post("/api/wfa")
-def api_create_wfa(request: WalkForwardRequest):
-    run_id = job_manager.submit(request.model_dump(), kind="wfa")
-    return {"run_id": run_id}
-
-
-@app.get("/api/wfa/{job_id}")
-def api_get_wfa(job_id: str):
-    return api_get_run(job_id)
-
-
-@app.get("/api/wfa/{job_id}/events")
-async def api_stream_wfa_events(job_id: str):
-    return await api_stream_run_events(job_id)
-
-
-@app.post("/api/stress/monte-carlo")
-def api_create_monte_carlo(request: MonteCarloRequest):
-    if request.method in {"trade_bootstrap", "trade_permutation"} and len(request.trade_returns) == 0:
-        raise HTTPException(status_code=422, detail="No trade returns provided; use Daily Block Bootstrap instead.")
-    run_id = job_manager.submit(request.model_dump(), kind="monte_carlo")
-    return {"run_id": run_id}
-
-
-@app.post("/api/stress/friction")
-def api_create_friction_stress(request: FrictionStressRequest):
-    run_id = job_manager.submit(request.model_dump(), kind="friction")
-    return {"run_id": run_id}
-
-
-@app.post("/api/portfolio/build")
-def api_create_portfolio(request: PortfolioBuildRequest):
-    if request.weighting == "custom":
-        if not request.custom_weights or len(request.custom_weights) != len(request.run_ids):
-            raise HTTPException(status_code=422, detail="Custom weights length must match selected runs.")
-        if any(w < 0 for w in request.custom_weights) or sum(request.custom_weights) <= 0:
-            raise HTTPException(status_code=422, detail="Custom weights must be non-negative and sum to > 0.")
-    run_id = job_manager.submit(request.model_dump(), kind="portfolio")
-    return {"run_id": run_id}
-
-
-# --- Unified Background Job Queue Endpoints ---
-
-
-@app.get("/api/jobs")
-def api_list_jobs(limit: int = 40):
-    return {"jobs": job_manager.list_jobs(limit=limit)}
-
-
-@app.get("/api/jobs/events")
-async def api_stream_all_jobs():
-    async def event_generator():
-        async for ev_type, payload in job_manager.stream_all_jobs():
-            data_json = json.dumps(payload, allow_nan=False)
-            yield f"event: {ev_type}\ndata: {data_json}\n\n"
-
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
-
-
-@app.get("/api/jobs/{job_id}")
-def api_get_job(job_id: str):
-    return api_get_run(job_id)
-
-
-@app.get("/api/jobs/{job_id}/events")
-async def api_stream_job_events(job_id: str):
-    return await api_stream_run_events(job_id)
-
-
-@app.post("/api/jobs/{job_id}/cancel")
-def api_cancel_job(job_id: str):
-    summary = job_manager.cancel(job_id)
-    if summary is None:
-        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
-    return summary
-
-
-if FRONTEND_DIST.exists() and (FRONTEND_DIST / "index.html").exists():
-    assets_dir = FRONTEND_DIST / "assets"
-    if assets_dir.exists():
-        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
-
-    @app.get("/{full_path:path}")
-    def serve_spa(full_path: str):
-        if full_path.startswith("api/"):
-            raise HTTPException(status_code=404, detail="API endpoint not found")
-        candidate = FRONTEND_DIST / full_path
-        if full_path and candidate.exists() and candidate.is_file():
-            return FileResponse(str(candidate))
-        return FileResponse(str(FRONTEND_DIST / "index.html"))
+job_manager = BacktestJobManager(history_store=history_store, cache=tv_cache)
+
+# Use dynamic lookups so existing tests patching app.history_store / app.job_manager continue working.
+_configure_app_routes(
+    app,
+    get_store=lambda: history_store,
+    get_jm=lambda: job_manager,
+    get_cache=lambda: tv_cache,
+    get_resolver=lambda: tv_resolver,
+    dist_dir=FRONTEND_DIST,
+)
