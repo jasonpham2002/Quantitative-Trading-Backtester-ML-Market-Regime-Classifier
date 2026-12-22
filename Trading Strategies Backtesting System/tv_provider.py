@@ -1,0 +1,1245 @@
+"""TradingView historical daily data provider, ConnectionBudget & TokenBucket (Phase 1B).
+
+Design invariants:
+  - Uses pinned ``tradingview-rs 0.4.7`` directly with zero Polars and zero yfinance fallback.
+  - String-keyed internal enum mappings (all 6 PyO3 enums are empirically unhashable).
+  - Blacklists ``Interval.ThreeHours`` (upstream ``ThreeHours -> TwoHours`` bug).
+  - Phase 1 production ingestion enforces ``interval == "1D"`` (intraday/weekly raise
+    ``NotImplementedInPhaseError`` rather than silently substituting daily bars).
+  - Exact upstream signatures: ``(symbol, exchange)`` arg order, ``from_timestamp``,
+    ``as_dataframe=False``, NO ``to_timestamp``, NO ``timeout_secs``; local ``end_utc`` filtering.
+  - Thread-safe, cross-loop ``ConnectionBudget`` (``threading.Lock`` + ``threading.Condition``)
+    counting actual upstream connections with cancellation-safe late-grant release and separate
+    accounting for persistent streams vs historical/backfill/auth/search operations.
+  - Thread-safe ``TokenBucket`` (default 2.0 req/s, burst 4.0) releasing locks before sleeping.
+  - Auth-preserving ``DataServer.ProData -> DataServer.Data`` fallback & cookie-to-token refresh
+    constructing a fresh ``TradingViewClient(auth_token=..., server=...)``.
+  - Secrets are strictly redacted from repr, logs, exceptions, and diagnostics.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+import datetime as dt
+import logging
+import os
+import random
+import re
+import threading
+import time
+from typing import Any, Callable, Coroutine, Sequence, TypeVar
+
+import numpy as np
+import pandas as pd
+
+try:
+    import tradingview as tv  # type: ignore[import-not-found]
+except Exception as _tv_exc:  # pragma: no cover
+    tv = None  # type: ignore[assignment]
+    _TV_IMPORT_ERR: Exception | None = _tv_exc
+else:
+    _TV_IMPORT_ERR = None
+
+from tv_symbols import (
+    InstrumentIdentity,
+    SymbolResolver,
+    is_crypto_identity,
+    split_canonical_symbol,
+    verify_returned_symbol_info,
+)
+
+logger = logging.getLogger(__name__)
+UTC = dt.timezone.utc
+T = TypeVar("T")
+
+ALLOWED_INTERVALS: tuple[str, ...] = ("1m", "5m", "15m", "1h", "4h", "1D", "1W")
+PHASE1_SUPPORTED_INTERVALS: frozenset[str] = frozenset({"1D"})
+BLACKLISTED_INTERVALS: frozenset[str] = frozenset({"3h", "3H", "180", "180m"})
+
+VALID_PAGINATION_STOPS: frozenset[str] = frozenset(
+    {
+        "reached_from",
+        "reached_max_bars",
+        "max_pages",
+        "end_of_history",
+        "bar_limit",
+        "no_more_data",
+        "timeout",
+        "connection_closed",
+    }
+)
+
+_INTERVAL_ALIASES: dict[str, str] = {
+    "1m": "1m", "1min": "1m", "1": "1m",
+    "5m": "5m", "5min": "5m", "5": "5m",
+    "15m": "15m", "15min": "15m", "15": "15m",
+    "1h": "1h", "60m": "1h", "60": "1h",
+    "4h": "4h", "240m": "4h", "240": "4h",
+    "1d": "1D", "1D": "1D", "d": "1D", "D": "1D",
+    "1w": "1W", "1W": "1W", "w": "1W", "W": "1W", "1wk": "1W",
+}
+_ADJUSTMENT_CANON: dict[str, str] = {
+    "dividends": "dividends", "dividend": "dividends",
+    "splits": "splits", "split": "splits",
+    "none": "none", "unadjusted": "none",
+}
+_SESSION_CANON: dict[str, str] = {
+    "regular": "regular", "rth": "regular",
+    "extended": "extended", "ext": "extended",
+    "premarket": "premarket", "pre": "premarket",
+    "postmarket": "postmarket", "post": "postmarket",
+}
+_SERVER_CANON: dict[str, str] = {
+    "prodata": "prodata", "pro": "prodata",
+    "data": "data",
+    "widgetdata": "widgetdata",
+    "mobile-data": "mobile-data", "mobiledata": "mobile-data",
+}
+_BUDGET_CATEGORIES: frozenset[str] = frozenset(
+    {"historical", "backfill", "auth", "search", "stream"}
+)
+_SECRET_RE = re.compile(
+    r"(session(?:_signature|_hash)?|auth_token|device_token|token|password)\s*[=:]\s*['\"]?[^'\"\s,;}{]+",
+    re.IGNORECASE,
+)
+
+
+def redact_secrets(text: str, extra_secrets: Sequence[str | None] = ()) -> str:
+    """Removes credential-like tokens/cookies from any error, log, or diagnostic string."""
+    out = str(text or "")
+    for sec in extra_secrets:
+        if sec and len(sec) >= 4:
+            out = out.replace(sec, "[REDACTED]")
+    out = _SECRET_RE.sub(lambda m: f"{m.group(1)}=[REDACTED]", out)
+    return out
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Error hierarchy
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class ProviderError(RuntimeError):
+    """Base error for TradingViewProvider operations."""
+
+
+class ProviderAuthError(ProviderError):
+    """Authentication or session failure."""
+
+
+class InvalidCredentialsError(ProviderAuthError):
+    """Malformed or rejected credentials/cookies."""
+
+
+class ExpiredCredentialsError(ProviderAuthError):
+    """Expired auth token or cookie session."""
+
+
+class ProviderRateLimitError(ProviderError):
+    """Upstream rate limiting or throttling."""
+
+
+class ProviderConnectionError(ProviderError):
+    """Network/WebSocket connection failure."""
+
+
+class ProviderTimeoutError(ProviderError):
+    """Operation or slot-wait timeout."""
+
+
+class ProviderSymbolNotFoundError(ProviderError):
+    """Requested symbol not found on TradingView."""
+
+
+class UnsupportedIntervalError(ValueError):
+    """Blacklisted or unknown interval (e.g. ``3h``)."""
+
+
+class NotImplementedInPhaseError(NotImplementedError):
+    """Interval/capability scheduled for a later phase (e.g. intraday/weekly in Phase 3)."""
+
+
+class MalformedOHLCVError(ProviderError):
+    """Returned OHLCV data violated integrity invariants."""
+
+
+class EmptyHistoryError(ProviderError):
+    """Provider returned zero bars for the requested instrument/window."""
+
+
+class PartialHistoryRejectedError(ProviderError):
+    """Returned history failed CoverageReport policy."""
+
+
+class ProviderCancelledError(ProviderError):
+    """Cooperative cancellation triggered before dispatch or between waves."""
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Config & runtime helpers
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def normalize_interval(raw: str) -> str:
+    s = str(raw or "").strip()
+    if s in BLACKLISTED_INTERVALS or s.lower() in {"3h", "180m"}:
+        raise UnsupportedIntervalError(
+            f"Interval {raw!r} is blacklisted due to upstream Interval.ThreeHours -> TwoHours mapping bug."
+        )
+    canon = _INTERVAL_ALIASES.get(s) or _INTERVAL_ALIASES.get(s.lower())
+    if canon is None:
+        raise UnsupportedIntervalError(
+            f"Unsupported interval {raw!r}. Allowed: {list(ALLOWED_INTERVALS)}"
+        )
+    return canon
+
+
+def normalize_adjustment(raw: str | None) -> str:
+    if raw is None:
+        return "dividends"
+    key = str(raw).strip().lower()
+    if key not in _ADJUSTMENT_CANON:
+        raise ValueError(f"Unsupported adjustment {raw!r}. Allowed: dividends, splits, none/unadjusted")
+    return _ADJUSTMENT_CANON[key]
+
+
+def normalize_session(raw: str | None) -> str:
+    if raw is None:
+        return "regular"
+    key = str(raw).strip().lower()
+    if key not in _SESSION_CANON:
+        raise ValueError(f"Unsupported session_type {raw!r}. Allowed: regular, extended, premarket, postmarket")
+    return _SESSION_CANON[key]
+
+
+def normalize_server(raw: str | None) -> str:
+    if raw is None:
+        return "prodata"
+    key = str(raw).strip().lower()
+    if key not in _SERVER_CANON:
+        raise ValueError(f"Unsupported data_server {raw!r}. Allowed: prodata, data, widgetdata, mobile-data")
+    return _SERVER_CANON[key]
+
+
+def _tv_module(explicit: Any = None) -> Any:
+    mod = explicit if explicit is not None else tv
+    if mod is None:
+        raise ProviderError(f"tradingview-rs runtime unavailable: {_TV_IMPORT_ERR}")
+    return mod
+
+
+def _interval_to_enum(interval: str, mod: Any) -> Any:
+    mapping = {
+        "1m": mod.Interval.OneMinute,
+        "5m": mod.Interval.FiveMinutes,
+        "15m": mod.Interval.FifteenMinutes,
+        "1h": mod.Interval.OneHour,
+        "4h": mod.Interval.FourHours,
+        "1D": mod.Interval.OneDay,
+        "1W": mod.Interval.OneWeek,
+    }
+    return mapping[interval]
+
+
+def _adjustment_to_enum(adj: str, mod: Any) -> Any:
+    mapping = {
+        "dividends": mod.MarketAdjustment.Dividends,
+        "splits": mod.MarketAdjustment.Splits,
+        "none": mod.MarketAdjustment.Unadjusted,
+    }
+    return mapping[adj]
+
+
+def _session_to_enum(session_type: str, mod: Any) -> Any:
+    mapping = {
+        "regular": mod.SessionType.Regular,
+        "extended": mod.SessionType.Extended,
+        "premarket": mod.SessionType.PreMarket,
+        "postmarket": mod.SessionType.PostMarket,
+    }
+    return mapping[session_type]
+
+
+def _server_to_enum(server: str, mod: Any) -> Any:
+    mapping = {
+        "prodata": mod.DataServer.ProData,
+        "data": mod.DataServer.Data,
+        "widgetdata": mod.DataServer.WidgetData,
+        "mobile-data": mod.DataServer.MobileData,
+    }
+    return mapping[server]
+
+
+@dataclass(frozen=True)
+class ProviderConfig:
+    """Configuration with automatic secret redaction in repr."""
+
+    auth_token: str | None = field(default=None, repr=False)
+    cookies_json: str | None = field(default=None, repr=False)
+    data_server: str = "prodata"
+    max_concurrency: int = 4
+    max_req_per_sec: float = 2.0
+    burst_capacity: float = 4.0
+    request_timeout_sec: float = 30.0
+    max_outer_retries: int = 1
+    retry_base_backoff_sec: float = 0.25
+    retry_max_backoff_sec: float = 2.0
+    page_size: int = 5000
+    page_delay_sec: float = 0.35
+
+    def __post_init__(self) -> None:
+        clamped = max(1, min(4, int(self.max_concurrency)))
+        object.__setattr__(self, "max_concurrency", clamped)
+        object.__setattr__(self, "data_server", normalize_server(self.data_server))
+        if self.max_req_per_sec <= 0:
+            raise ValueError("max_req_per_sec must be > 0")
+        if self.burst_capacity < 1:
+            raise ValueError("burst_capacity must be >= 1")
+        if self.request_timeout_sec <= 0:
+            raise ValueError("request_timeout_sec must be > 0")
+        if self.max_outer_retries < 0:
+            raise ValueError("max_outer_retries must be >= 0")
+
+    @property
+    def auth_mode(self) -> str:
+        if self.auth_token:
+            return "auth_token"
+        if self.cookies_json:
+            return "cookies"
+        return "anonymous"
+
+    @classmethod
+    def from_env(cls, env: dict[str, str] | None = None) -> ProviderConfig:
+        src = env if env is not None else os.environ
+        tok = (src.get("TV_AUTH_TOKEN") or "").strip() or None
+        ck = (src.get("TV_COOKIES_JSON") or "").strip() or None
+        srv = (src.get("TV_DATA_SERVER") or "prodata").strip()
+        mc_raw = src.get("TV_MAX_CONCURRENCY")
+        mc = int(mc_raw) if mc_raw and mc_raw.strip() else 4
+        rps_raw = src.get("TV_MAX_REQ_PER_SEC")
+        rps = float(rps_raw) if rps_raw and rps_raw.strip() else 2.0
+        to_raw = src.get("TV_REQUEST_TIMEOUT_SEC")
+        to_sec = float(to_raw) if to_raw and to_raw.strip() else 30.0
+        return cls(
+            auth_token=tok,
+            cookies_json=ck,
+            data_server=srv,
+            max_concurrency=mc,
+            max_req_per_sec=rps,
+            request_timeout_sec=to_sec,
+        )
+
+
+def _run_sync(coro: Coroutine[Any, Any, T]) -> T:
+    """Runs an async coroutine safely from sync, thread-pool, CLI, or running-loop (Jupyter) contexts."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="tv_sync_bridge") as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Thread-safe, cross-loop, cancellation-safe ConnectionBudget & TokenBucket
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class SlotLease:
+    """Idempotent lease representing reserved slots inside a ``ConnectionBudget``."""
+
+    def __init__(self, budget: ConnectionBudget, slots: int, category: str) -> None:
+        self._budget = budget
+        self.slots = int(slots)
+        self.category = category
+        self._lock = threading.Lock()
+        self._released = False
+
+    def release(self) -> None:
+        with self._lock:
+            if self._released:
+                return
+            self._released = True
+        self._budget._release_slots(self.slots, self.category)
+
+    def __enter__(self) -> SlotLease:
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.release()
+
+
+class _AsyncAcquireState:
+    """Coordinates cancellation vs late background-thread grant with zero leaked slots."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.cancelled = False
+        self.cancel_event = threading.Event()
+
+
+class ConnectionBudget:
+    """Process-wide thread-safe connection budget accounting actual upstream connections."""
+
+    def __init__(
+        self,
+        max_connections: int = 4,
+        *,
+        clock_fn: Callable[[], float] | None = None,
+    ) -> None:
+        clamped = max(1, min(4, int(max_connections)))
+        self.max_connections = clamped
+        self._clock = clock_fn or time.monotonic
+        self._cond = threading.Condition(threading.Lock())
+        self._in_use_total = 0
+        self._in_use_by_cat: dict[str, int] = {c: 0 for c in _BUDGET_CATEGORIES}
+        self._peak_total = 0
+        self._max_stream_slots = max(1, clamped - 1) if clamped >= 2 else 1
+
+    def _can_grant_locked(self, slots: int, category: str) -> bool:
+        if self._in_use_total + slots > self.max_connections:
+            return False
+        if category == "stream" and self.max_connections >= 2:
+            # Reserve at least 1 slot so long-lived streams cannot starve historical/auth/backfill.
+            if self._in_use_by_cat["stream"] + slots > self._max_stream_slots:
+                return False
+        return True
+
+    def acquire_slots(
+        self,
+        slots: int = 1,
+        *,
+        category: str = "historical",
+        timeout: float | None = 30.0,
+        cancel_event: threading.Event | None = None,
+        _async_state: _AsyncAcquireState | None = None,
+    ) -> SlotLease:
+        if category not in _BUDGET_CATEGORIES:
+            raise ValueError(f"Unknown ConnectionBudget category: {category!r}")
+        req = int(slots)
+        if req <= 0:
+            raise ValueError(f"Requested slots must be >= 1, got {req}")
+        if req > self.max_connections:
+            raise ValueError(
+                f"Cannot atomically reserve {req} slots exceeding max_connections={self.max_connections}"
+            )
+        if cancel_event is not None and cancel_event.is_set():
+            raise ProviderCancelledError("Cancelled before acquiring ConnectionBudget slot")
+        if _async_state is not None and _async_state.cancel_event.is_set():
+            raise ProviderCancelledError("Async caller cancelled before slot wait")
+
+        deadline = (self._clock() + timeout) if timeout is not None else None
+        with self._cond:
+            while not self._can_grant_locked(req, category):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ProviderCancelledError("Cancelled while waiting for ConnectionBudget slot")
+                if _async_state is not None and _async_state.cancel_event.is_set():
+                    raise ProviderCancelledError("Async caller cancelled while waiting for slot")
+                wait_for = 0.05
+                if deadline is not None:
+                    rem = deadline - self._clock()
+                    if rem <= 0:
+                        raise ProviderTimeoutError(
+                            f"Timed out after {timeout}s waiting for {req} {category} slot(s) "
+                            f"(in_use={self._in_use_total}/{self.max_connections})"
+                        )
+                    wait_for = min(wait_for, rem)
+                self._cond.wait(timeout=wait_for)
+
+            # Re-check cancellation atomically before committing reservation
+            if cancel_event is not None and cancel_event.is_set():
+                raise ProviderCancelledError("Cancelled immediately before granting slot")
+            if _async_state is not None:
+                with _async_state.lock:
+                    if _async_state.cancelled:
+                        raise ProviderCancelledError("Async caller cancelled at slot grant")
+                    self._in_use_total += req
+                    self._in_use_by_cat[category] += req
+                    if self._in_use_total > self._peak_total:
+                        self._peak_total = self._in_use_total
+                    return SlotLease(self, req, category)
+            self._in_use_total += req
+            self._in_use_by_cat[category] += req
+            if self._in_use_total > self._peak_total:
+                self._peak_total = self._in_use_total
+            return SlotLease(self, req, category)
+
+    def _release_slots(self, slots: int, category: str) -> None:
+        with self._cond:
+            self._in_use_total -= slots
+            self._in_use_by_cat[category] -= slots
+            if self._in_use_total < 0 or self._in_use_by_cat[category] < 0:
+                raise RuntimeError("ConnectionBudget underflow detected")
+            self._cond.notify_all()
+
+    async def async_acquire_slots(
+        self,
+        slots: int = 1,
+        *,
+        category: str = "historical",
+        timeout: float | None = 30.0,
+        cancel_event: threading.Event | None = None,
+    ) -> SlotLease:
+        """Non-blocking async acquisition immune to leaked late background-thread grants."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise ProviderCancelledError("Cancelled before async ConnectionBudget acquisition")
+        state = _AsyncAcquireState()
+        fut = asyncio.get_running_loop().run_in_executor(
+            None,
+            lambda: self.acquire_slots(
+                slots, category=category, timeout=timeout, cancel_event=cancel_event, _async_state=state
+            ),
+        )
+        try:
+            lease = await asyncio.shield(fut)
+        except asyncio.CancelledError:
+            with state.lock:
+                state.cancelled = True
+                state.cancel_event.set()
+            # Ensure late grant (if executor thread already committed) is released immediately!
+            def _release_late(f: Any) -> None:
+                if f.cancelled():
+                    return
+                try:
+                    late_lease = f.result()
+                except BaseException:
+                    return
+                if isinstance(late_lease, SlotLease):
+                    late_lease.release()
+
+            fut.add_done_callback(_release_late)
+            raise
+        with state.lock:
+            if state.cancelled:
+                lease.release()
+                raise ProviderCancelledError("Slot released due to concurrent cancellation")
+        return lease
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._cond:
+            return {
+                "max_connections": self.max_connections,
+                "in_use_total": self._in_use_total,
+                "in_use_by_category": dict(self._in_use_by_cat),
+                "peak_total": self._peak_total,
+            }
+
+
+_PROCESS_BUDGET_LOCK = threading.Lock()
+_PROCESS_BUDGET: ConnectionBudget | None = None
+
+
+def get_process_connection_budget(max_connections: int | None = None) -> ConnectionBudget:
+    """Returns the shared process-wide ``ConnectionBudget`` singleton."""
+    global _PROCESS_BUDGET
+    with _PROCESS_BUDGET_LOCK:
+        if _PROCESS_BUDGET is None:
+            mc = max_connections
+            if mc is None:
+                raw = os.environ.get("TV_MAX_CONCURRENCY")
+                mc = int(raw) if raw and raw.strip() else 4
+            _PROCESS_BUDGET = ConnectionBudget(max_connections=mc)
+        return _PROCESS_BUDGET
+
+
+def reset_process_connection_budget_for_tests(max_connections: int = 4) -> ConnectionBudget:
+    global _PROCESS_BUDGET
+    with _PROCESS_BUDGET_LOCK:
+        _PROCESS_BUDGET = ConnectionBudget(max_connections=max_connections)
+        return _PROCESS_BUDGET
+
+
+class TokenBucket:
+    """Thread-safe token bucket releasing its lock before sleeping."""
+
+    def __init__(
+        self,
+        rate_per_sec: float = 2.0,
+        burst: float = 4.0,
+        *,
+        clock_fn: Callable[[], float] | None = None,
+        sleep_fn: Callable[[float], None] | None = None,
+    ) -> None:
+        if rate_per_sec <= 0:
+            raise ValueError("rate_per_sec must be > 0")
+        if burst < 1:
+            raise ValueError("burst must be >= 1")
+        self.rate_per_sec = float(rate_per_sec)
+        self.burst = float(burst)
+        self._clock = clock_fn or time.monotonic
+        self._sleep = sleep_fn or time.sleep
+        self._lock = threading.Lock()
+        self._tokens = float(burst)
+        self._last_refill = self._clock()
+
+    def acquire(
+        self,
+        tokens: float = 1.0,
+        *,
+        timeout: float | None = 30.0,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        need = float(tokens)
+        if need <= 0:
+            return
+        if need > self.burst:
+            raise ValueError(f"Requested {need} tokens exceeds burst capacity {self.burst}")
+        deadline = (self._clock() + timeout) if timeout is not None else None
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ProviderCancelledError("Cancelled while waiting for TokenBucket")
+            with self._lock:
+                now = self._clock()
+                elapsed = max(0.0, now - self._last_refill)
+                if elapsed > 0:
+                    self._tokens = min(self.burst, self._tokens + elapsed * self.rate_per_sec)
+                    self._last_refill = now
+                if self._tokens >= need:
+                    self._tokens -= need
+                    return
+                wait_sec = (need - self._tokens) / self.rate_per_sec
+            if deadline is not None:
+                rem = deadline - self._clock()
+                if rem <= 0:
+                    raise ProviderTimeoutError(f"TokenBucket timed out after {timeout}s")
+                wait_sec = min(wait_sec, rem)
+            self._sleep(max(0.001, wait_sec))
+
+    async def async_acquire(
+        self,
+        tokens: float = 1.0,
+        *,
+        timeout: float | None = 30.0,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        await asyncio.to_thread(self.acquire, tokens, timeout=timeout, cancel_event=cancel_event)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Result & Normalization
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class HistoricalFetchResult:
+    """Normalized historical response preserving full upstream metadata & provenance fields."""
+
+    df: pd.DataFrame
+    identity: InstrumentIdentity
+    interval: str
+    requested_adjustment: str
+    effective_adjustment: str
+    adjustment_fallback_reason: str | None
+    requested_session_type: str
+    effective_session_type: str
+    data_server: str
+    pagination_stop: str | None
+    pages_fetched: int
+    dropped_rows_upstream: int
+    dropped_rows_local: int
+    duplicates_removed: int
+    is_complete_upstream: bool | None
+    last_bar_complete_upstream: bool | None
+    feed_delay_sec: int | None
+    fetched_at_utc: str
+    retry_attempts: int
+    raw_symbol_info: dict[str, Any]
+    end_filtered_rows: int = 0
+    raw_provider_timestamps: list[int] = field(default_factory=list)
+
+
+def normalize_historical_series(
+    series: Any,
+    identity: InstrumentIdentity,
+    *,
+    end_utc: dt.datetime | None = None,
+    start_utc: dt.datetime | None = None,
+) -> tuple[pd.DataFrame, InstrumentIdentity, dict[str, Any]]:
+    """Normalizes a native ``HistoricalSeries`` via ``to_pandas()`` (zero Polars).
+
+    Enforces:
+      - ``SymbolInfo.id`` matches requested canonical identity.
+      - UTC DatetimeIndex, strictly increasing unique timestamps, float64 OHLCV.
+      - Finite OHLC, ``Open > 0``, ``Close > 0``, ``High >= max(Open, Close)``,
+        ``Low <= min(Open, Close)``, ``High >= Low``, ``Volume >= 0`` when present.
+      - Zero volume and NaN volume preserved verbatim (NEVER forward-filled!).
+      - Identical duplicate finalized timestamps deduplicated deterministically;
+        conflicting duplicate bars raise ``MalformedOHLCVError``.
+    """
+    verified_ident = verify_returned_symbol_info(identity, getattr(series, "symbol_info", None))
+    ps = getattr(series, "pagination_stop", None)
+    if ps is not None and ps not in VALID_PAGINATION_STOPS:
+        raise MalformedOHLCVError(f"Upstream returned unrecognized pagination_stop={ps!r}")
+
+    raw_df = series.to_pandas()
+    if not isinstance(raw_df, pd.DataFrame):
+        raise MalformedOHLCVError(f"Expected pandas.DataFrame from to_pandas(), got {type(raw_df).__name__}")
+    req_cols = {"timestamp", "open", "high", "low", "close", "volume"}
+    if not req_cols.issubset(set(raw_df.columns)):
+        raise MalformedOHLCVError(f"HistoricalSeries missing required columns: {sorted(req_cols - set(raw_df.columns))}")
+
+    if raw_df.empty:
+        empty_idx = pd.DatetimeIndex([], tz="UTC", name="timestamp_utc")
+        empty_df = pd.DataFrame(
+            {"Open": pd.Series(dtype="float64"), "High": pd.Series(dtype="float64"),
+             "Low": pd.Series(dtype="float64"), "Close": pd.Series(dtype="float64"),
+             "Volume": pd.Series(dtype="float64")},
+            index=empty_idx,
+        )
+        return empty_df, verified_ident, {
+            "dropped_rows_local": 0, "duplicates_removed": 0, "end_filtered_rows": 0,
+            "raw_provider_timestamps": [],
+        }
+
+    work = raw_df[["timestamp", "open", "high", "low", "close", "volume"]].copy()
+    work["timestamp"] = pd.to_numeric(work["timestamp"], errors="coerce")
+    for col in ("open", "high", "low", "close", "volume"):
+        work[col] = pd.to_numeric(work[col], errors="coerce").astype("float64")
+
+    if work["timestamp"].isna().any() or not np.isfinite(work["timestamp"].to_numpy()).all():
+        raise MalformedOHLCVError("HistoricalSeries contains invalid/non-finite timestamps")
+    work["timestamp"] = work["timestamp"].astype("int64")
+
+    # Local requested window filtering (binding has no to_timestamp)
+    end_filtered = 0
+    if end_utc is not None:
+        end_ts = int(end_utc.astimezone(UTC).timestamp())
+        before = len(work)
+        work = work[work["timestamp"] <= end_ts]
+        end_filtered += before - len(work)
+    if start_utc is not None:
+        start_ts = int(start_utc.astimezone(UTC).timestamp())
+        work = work[work["timestamp"] >= start_ts]
+
+    if work.empty:
+        empty_idx = pd.DatetimeIndex([], tz="UTC", name="timestamp_utc")
+        empty_df = pd.DataFrame(
+            {"Open": pd.Series(dtype="float64"), "High": pd.Series(dtype="float64"),
+             "Low": pd.Series(dtype="float64"), "Close": pd.Series(dtype="float64"),
+             "Volume": pd.Series(dtype="float64")},
+            index=empty_idx,
+        )
+        return empty_df, verified_ident, {
+            "dropped_rows_local": 0, "duplicates_removed": 0, "end_filtered_rows": end_filtered,
+            "raw_provider_timestamps": [],
+        }
+
+    # Check OHLCV invariants on every bar (reject malformed bars loudly)
+    o = work["open"].to_numpy()
+    h = work["high"].to_numpy()
+    lo = work["low"].to_numpy()
+    c = work["close"].to_numpy()
+    v = work["volume"].to_numpy()
+
+    if not (np.isfinite(o).all() and np.isfinite(h).all() and np.isfinite(lo).all() and np.isfinite(c).all()):
+        raise MalformedOHLCVError(f"{verified_ident.canonical_symbol}: non-finite OHLC values detected")
+    if (o <= 0).any() or (c <= 0).any():
+        raise MalformedOHLCVError(f"{verified_ident.canonical_symbol}: non-positive Open or Close detected")
+    if (h < lo).any():
+        raise MalformedOHLCVError(f"{verified_ident.canonical_symbol}: High < Low invariant violated")
+    if (h < np.maximum(o, c) - 1e-12).any():
+        raise MalformedOHLCVError(f"{verified_ident.canonical_symbol}: High < max(Open, Close) invariant violated")
+    if (lo > np.minimum(o, c) + 1e-12).any():
+        raise MalformedOHLCVError(f"{verified_ident.canonical_symbol}: Low > min(Open, Close) invariant violated")
+    vol_finite = np.isfinite(v)
+    if (v[vol_finite] < 0).any():
+        raise MalformedOHLCVError(f"{verified_ident.canonical_symbol}: negative Volume detected")
+    # Preserve NaN and 0.0; replace +/-inf volume if ever present with NaN? Reject inf explicitly
+    if np.isinf(v).any():
+        raise MalformedOHLCVError(f"{verified_ident.canonical_symbol}: infinite Volume detected")
+
+    # Deterministic duplicate timestamp handling: identical bars deduplicated; conflicting bars rejected!
+    work = work.sort_values("timestamp", kind="mergesort")
+    dups_mask = work["timestamp"].duplicated(keep=False)
+    duplicates_removed = 0
+    if dups_mask.any():
+        for ts_val, grp in work[dups_mask].groupby("timestamp", sort=True):
+            ref = grp.iloc[0]
+            for j in range(1, len(grp)):
+                row = grp.iloc[j]
+                ohlc_same = all(
+                    np.isclose(float(ref[col]), float(row[col]), rtol=1e-12, atol=1e-12)
+                    for col in ("open", "high", "low", "close")
+                )
+                rv, cv = float(ref["volume"]), float(row["volume"])
+                vol_same = (np.isnan(rv) and np.isnan(cv)) or np.isclose(rv, cv, rtol=1e-12, atol=1e-12)
+                if not (ohlc_same and vol_same):
+                    raise MalformedOHLCVError(
+                        f"{verified_ident.canonical_symbol}: conflicting duplicate finalized bars at timestamp={ts_val}"
+                    )
+        before_dup = len(work)
+        work = work.drop_duplicates(subset=["timestamp"], keep="last")
+        duplicates_removed = before_dup - len(work)
+
+    raw_ts = [int(t) for t in work["timestamp"].tolist()]
+    idx = pd.to_datetime(work["timestamp"].to_numpy(), unit="s", utc=True).as_unit("ns")
+    idx.name = "timestamp_utc"
+    df = pd.DataFrame(
+        {
+            "Open": work["open"].to_numpy(dtype="float64"),
+            "High": work["high"].to_numpy(dtype="float64"),
+            "Low": work["low"].to_numpy(dtype="float64"),
+            "Close": work["close"].to_numpy(dtype="float64"),
+            "Volume": work["volume"].to_numpy(dtype="float64"),
+        },
+        index=idx,
+    )
+    return df, verified_ident, {
+        "dropped_rows_local": 0,
+        "duplicates_removed": duplicates_removed,
+        "end_filtered_rows": end_filtered,
+        "raw_provider_timestamps": raw_ts,
+    }
+
+
+def _map_binding_error(exc: Exception, mod: Any, extra_secrets: Sequence[str | None] = ()) -> ProviderError:
+    msg = redact_secrets(str(exc), extra_secrets)
+    if isinstance(exc, ProviderError):
+        return exc
+    if isinstance(exc, asyncio.TimeoutError):
+        return ProviderTimeoutError(f"Request timed out: {msg}")
+    if mod is not None:
+        if isinstance(exc, mod.AuthenticationError):
+            low = msg.lower()
+            if "expired" in low or "session" in low:
+                return ExpiredCredentialsError(f"TradingView authentication expired: {msg}")
+            return InvalidCredentialsError(f"TradingView authentication invalid: {msg}")
+        if isinstance(exc, mod.RateLimitError):
+            return ProviderRateLimitError(f"TradingView rate limit: {msg}")
+        if isinstance(exc, mod.SymbolNotFoundError):
+            return ProviderSymbolNotFoundError(f"TradingView symbol not found: {msg}")
+        if isinstance(exc, mod.TimeoutError):
+            return ProviderTimeoutError(f"TradingView timeout: {msg}")
+        if isinstance(exc, mod.ConnectionError):
+            return ProviderConnectionError(f"TradingView connection failed: {msg}")
+        if isinstance(exc, (mod.ProtocolError, mod.IncompleteHistoryError, mod.TradingViewError)):
+            return ProviderError(f"TradingView error ({type(exc).__name__}): {msg}")
+    if isinstance(exc, ValueError):
+        return InvalidCredentialsError(f"Invalid input/credentials: {msg}")
+    return ProviderError(f"{type(exc).__name__}: {msg}")
+
+
+def _is_retryable_transient(err: ProviderError) -> bool:
+    return isinstance(err, (ProviderRateLimitError, ProviderConnectionError, ProviderTimeoutError))
+
+
+def _is_fallback_eligible(err: ProviderError) -> bool:
+    return isinstance(err, (ProviderConnectionError, ProviderTimeoutError))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# TradingViewProvider
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TradingViewProvider:
+    """Daily TradingView historical data provider with budgeting, fallback & auth refresh."""
+
+    def __init__(
+        self,
+        config: ProviderConfig | None = None,
+        *,
+        resolver: SymbolResolver | None = None,
+        budget: ConnectionBudget | None = None,
+        token_bucket: TokenBucket | None = None,
+        tv_module: Any = None,
+        client_factory: Callable[..., Any] | None = None,
+        sleep_async: Callable[[float], Coroutine[Any, Any, Any]] | None = None,
+    ) -> None:
+        self.config = config or ProviderConfig.from_env()
+        self.resolver = resolver or SymbolResolver()
+        self.budget = budget or get_process_connection_budget(self.config.max_concurrency)
+        self.token_bucket = token_bucket or TokenBucket(
+            rate_per_sec=self.config.max_req_per_sec,
+            burst=self.config.burst_capacity,
+        )
+        self._tv_mod = tv_module
+        self._client_factory = client_factory
+        self._sleep_async = sleep_async or asyncio.sleep
+        self._active_token: str | None = self.config.auth_token
+        self._cookie_client: Any | None = None
+        self._auth_lock = threading.Lock()
+        self.request_count = 0
+
+    def _secrets(self) -> tuple[str | None, ...]:
+        return (self.config.auth_token, self.config.cookies_json, self._active_token)
+
+    def _make_client(self, server: str, *, token: str | None = None) -> Any:
+        mod = _tv_module(self._tv_mod)
+        srv_enum = _server_to_enum(server, mod)
+        eff_tok = token if token is not None else self._active_token
+        if self._client_factory is not None:
+            return self._client_factory(auth_token=eff_tok, server=srv_enum)
+        if eff_tok:
+            return mod.TradingViewClient(auth_token=eff_tok, server=srv_enum)
+        return mod.TradingViewClient(server=srv_enum)
+
+    async def _refresh_token_from_cookies(self, server: str) -> str:
+        if not self.config.cookies_json:
+            raise InvalidCredentialsError("Cannot refresh token: no TV_COOKIES_JSON configured")
+        mod = _tv_module(self._tv_mod)
+        srv_enum = _server_to_enum(server, mod)
+        try:
+            if self._cookie_client is None:
+                self._cookie_client = mod.TradingViewClient.from_cookies(
+                    self.config.cookies_json, server=srv_enum
+                )
+            lease = await self.budget.async_acquire_slots(
+                1, category="auth", timeout=self.config.request_timeout_sec
+            )
+            try:
+                new_tok = await asyncio.wait_for(
+                    self._cookie_client.get_tradingview_token(),
+                    timeout=self.config.request_timeout_sec,
+                )
+            finally:
+                lease.release()
+        except Exception as exc:
+            raise _map_binding_error(exc, mod, self._secrets()) from exc
+        if not new_tok or not isinstance(new_tok, str):
+            raise ExpiredCredentialsError("Cookie refresh returned empty auth token")
+        with self._auth_lock:
+            self._active_token = new_tok
+        return new_tok
+
+    def _resolve_effective_adjustment(
+        self,
+        identity: InstrumentIdentity,
+        requested: str,
+    ) -> tuple[str, str | None]:
+        req = normalize_adjustment(requested)
+        if is_crypto_identity(identity) and req == "dividends":
+            return "none", "crypto_unadjusted"
+        return req, None
+
+    def _validate_phase1_interval(self, interval: str) -> str:
+        norm = normalize_interval(interval)
+        if norm not in PHASE1_SUPPORTED_INTERVALS:
+            raise NotImplementedInPhaseError(
+                f"Interval '{norm}' production ingestion is scheduled for Phase 3 "
+                f"(Phase 1 supports {sorted(PHASE1_SUPPORTED_INTERVALS)} only)."
+            )
+        return norm
+
+    def _server_candidates(self) -> list[str]:
+        if self.config.data_server == "prodata":
+            return ["prodata", "data"]
+        return [self.config.data_server]
+
+    async def async_get_historical(
+        self,
+        symbol: str,
+        *,
+        interval: str = "1D",
+        start_utc: dt.datetime | None = None,
+        end_utc: dt.datetime | None = None,
+        n_bars: int | None = None,
+        max_pages: int | None = None,
+        max_bars: int | None = None,
+        adjustment: str = "dividends",
+        session_type: str = "regular",
+        drop_incomplete_last_bar: bool = True,
+        allow_partial: bool = False,
+        cancel_event: threading.Event | None = None,
+        category: str = "historical",
+    ) -> HistoricalFetchResult:
+        """Fetches daily historical OHLCV for one symbol with budgeting, auth refresh & fallback."""
+        norm_iv = self._validate_phase1_interval(interval)
+        req_adj = normalize_adjustment(adjustment)
+        req_sess = normalize_session(session_type)
+        if cancel_event is not None and cancel_event.is_set():
+            raise ProviderCancelledError("Cancelled before symbol resolution")
+
+        identity = await self.resolver.async_resolve(symbol)
+        eff_adj, adj_reason = self._resolve_effective_adjustment(identity, req_adj)
+        prov_sym, prov_exch = split_canonical_symbol(identity.canonical_symbol)
+
+        mod = _tv_module(self._tv_mod)
+        iv_enum = _interval_to_enum(norm_iv, mod)
+        adj_enum = _adjustment_to_enum(eff_adj, mod)
+        sess_enum = _session_to_enum(req_sess, mod)
+
+        from_ts = int(start_utc.astimezone(UTC).timestamp()) if start_utc is not None else None
+        # Ensure we use pagination when start_utc is given without explicit n_bars
+        eff_max_pages = max_pages
+        if from_ts is not None and eff_max_pages is None:
+            eff_max_pages = 10
+
+        servers = self._server_candidates()
+        total_attempts = 0
+        refreshed_once = False
+        last_err: ProviderError | None = None
+
+        for srv_idx, srv_name in enumerate(servers):
+            # Strictly bounded outer retry per server: at most max_outer_retries (default 1)
+            attempts_on_server = 0
+            while attempts_on_server <= self.config.max_outer_retries:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ProviderCancelledError("Cancelled before upstream dispatch")
+                attempts_on_server += 1
+                total_attempts += 1
+                # If cookie-only auth and no token yet, refresh once before connecting
+                if self.config.cookies_json and not self._active_token and not refreshed_once:
+                    refreshed_once = True
+                    await self._refresh_token_from_cookies(srv_name)
+
+                client = self._make_client(srv_name)
+                srv_enum = _server_to_enum(srv_name, mod)
+                kwargs: dict[str, Any] = {
+                    "interval": iv_enum,
+                    "n_bars": n_bars,
+                    "as_dataframe": False,
+                    "server": srv_enum,
+                    "adjustment": adj_enum,
+                    "session_type": sess_enum,
+                    "allow_partial": bool(allow_partial),
+                    "drop_incomplete_last_bar": bool(drop_incomplete_last_bar),
+                }
+                if from_ts is not None:
+                    kwargs["from_timestamp"] = from_ts
+                if max_bars is not None:
+                    kwargs["max_bars"] = int(max_bars)
+                if eff_max_pages is not None:
+                    kwargs["max_pages"] = int(eff_max_pages)
+                    kwargs["page_size"] = int(self.config.page_size)
+                    kwargs["page_delay"] = float(self.config.page_delay_sec)
+
+                try:
+                    lease = await self.budget.async_acquire_slots(
+                        1, category=category, timeout=self.config.request_timeout_sec, cancel_event=cancel_event
+                    )
+                    try:
+                        await self.token_bucket.async_acquire(
+                            1.0, timeout=self.config.request_timeout_sec, cancel_event=cancel_event
+                        )
+                        self.request_count += 1
+                        series = await asyncio.wait_for(
+                            client.get_historical(prov_sym, prov_exch, **kwargs),
+                            timeout=self.config.request_timeout_sec,
+                        )
+                    finally:
+                        lease.release()
+                except ProviderCancelledError:
+                    raise
+                except Exception as exc:
+                    mapped = _map_binding_error(exc, mod, self._secrets())
+                    last_err = mapped
+                    # Cookie refresh path (never silently downgrades auth to anonymous!)
+                    if isinstance(mapped, ExpiredCredentialsError) and self.config.cookies_json and not refreshed_once:
+                        refreshed_once = True
+                        await self._refresh_token_from_cookies(srv_name)
+                        # Do not amplify retries beyond budget — allow single post-refresh call
+                        if attempts_on_server > self.config.max_outer_retries:
+                            attempts_on_server = self.config.max_outer_retries
+                        continue
+                    if isinstance(mapped, ProviderAuthError):
+                        raise mapped
+                    if isinstance(mapped, (ProviderSymbolNotFoundError, UnsupportedIntervalError)):
+                        raise mapped
+                    if _is_retryable_transient(mapped) and attempts_on_server <= self.config.max_outer_retries:
+                        backoff = min(
+                            self.config.retry_max_backoff_sec,
+                            self.config.retry_base_backoff_sec * (2 ** (attempts_on_server - 1)),
+                        )
+                        await self._sleep_async(backoff + random.uniform(0.0, 0.05))
+                        continue
+                    # Move to fallback server ONLY for connection/timeout errors (preserving auth!)
+                    if srv_idx + 1 < len(servers) and _is_fallback_eligible(mapped):
+                        logger.warning(
+                            "TradingView %s failed (%s); falling back to %s (auth_mode=%s)",
+                            srv_name, type(mapped).__name__, servers[srv_idx + 1], self.config.auth_mode,
+                        )
+                        break
+                    raise mapped
+                else:
+                    df, verified_ident, norm_meta = normalize_historical_series(
+                        series, identity, start_utc=start_utc, end_utc=end_utc
+                    )
+                    si_raw = series.symbol_info.to_dict() if getattr(series, "symbol_info", None) is not None else {}
+                    return HistoricalFetchResult(
+                        df=df,
+                        identity=verified_ident,
+                        interval=norm_iv,
+                        requested_adjustment=req_adj,
+                        effective_adjustment=eff_adj,
+                        adjustment_fallback_reason=adj_reason,
+                        requested_session_type=req_sess,
+                        effective_session_type=req_sess,
+                        data_server=srv_name,
+                        pagination_stop=getattr(series, "pagination_stop", None),
+                        pages_fetched=int(getattr(series, "pages_fetched", 0) or 0),
+                        dropped_rows_upstream=int(getattr(series, "dropped_rows", 0) or 0),
+                        dropped_rows_local=int(norm_meta["dropped_rows_local"]),
+                        duplicates_removed=int(norm_meta["duplicates_removed"]),
+                        is_complete_upstream=getattr(series, "is_complete", None),
+                        last_bar_complete_upstream=getattr(series, "last_bar_complete", None),
+                        feed_delay_sec=verified_ident.feed_delay_sec,
+                        fetched_at_utc=dt.datetime.now(UTC).isoformat(),
+                        retry_attempts=total_attempts,
+                        raw_symbol_info=si_raw,
+                        end_filtered_rows=int(norm_meta["end_filtered_rows"]),
+                        raw_provider_timestamps=norm_meta["raw_provider_timestamps"],
+                    )
+
+        assert last_err is not None
+        raise last_err
+
+    async def async_get_historical_batch(
+        self,
+        symbols: Sequence[str],
+        *,
+        interval: str = "1D",
+        start_utc: dt.datetime | None = None,
+        end_utc: dt.datetime | None = None,
+        n_bars: int | None = None,
+        max_pages: int | None = None,
+        max_bars: int | None = None,
+        max_concurrency: int = 4,
+        adjustment: str = "dividends",
+        session_type: str = "regular",
+        drop_incomplete_last_bar: bool = True,
+        allow_partial: bool = False,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[dict[str, HistoricalFetchResult], dict[str, str]]:
+        """Fetches multiple symbols in bounded waves respecting ConnectionBudget atomically.
+
+        Never wraps the entire batch in blind retry loops; partial ``.failed`` symbols
+        are surfaced independently (and never discard successful symbols).
+        """
+        norm_iv = self._validate_phase1_interval(interval)
+        req_adj = normalize_adjustment(adjustment)
+        req_sess = normalize_session(session_type)
+        if not symbols:
+            return {}, {}
+
+        resolved_pairs: list[tuple[InstrumentIdentity, str, str | None]] = []
+        failed: dict[str, str] = {}
+        for raw in symbols:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ProviderCancelledError("Cancelled during batch symbol resolution")
+            try:
+                ident = await self.resolver.async_resolve(raw)
+                eff_adj, adj_reason = self._resolve_effective_adjustment(ident, req_adj)
+                resolved_pairs.append((ident, eff_adj, adj_reason))
+            except Exception as exc:
+                failed[str(raw)] = redact_secrets(f"{type(exc).__name__}: {exc}", self._secrets())
+
+        # Group by effective adjustment so crypto Unadjusted never mixes with equity Dividends
+        by_adj: dict[str, list[tuple[InstrumentIdentity, str, str | None]]] = {}
+        for item in resolved_pairs:
+            by_adj.setdefault(item[1], []).append(item)
+
+        mod = _tv_module(self._tv_mod)
+        iv_enum = _interval_to_enum(norm_iv, mod)
+        sess_enum = _session_to_enum(req_sess, mod)
+        from_ts = int(start_utc.astimezone(UTC).timestamp()) if start_utc is not None else None
+        eff_max_pages = max_pages if (max_pages is not None or from_ts is None) else 10
+        srv_name = self.config.data_server
+        srv_enum = _server_to_enum(srv_name, mod)
+        results: dict[str, HistoricalFetchResult] = {}
+
+        for eff_adj, group in by_adj.items():
+            adj_enum = _adjustment_to_enum(eff_adj, mod)
+            wave_size = max(1, min(int(max_concurrency), len(group), self.budget.max_connections))
+            for i in range(0, len(group), wave_size):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise ProviderCancelledError("Cancelled between batch waves")
+                wave = group[i:i + wave_size]
+                slots = min(len(wave), wave_size, self.budget.max_connections)
+                ident_by_canon = {ident.canonical_symbol: (ident, adj_reason) for ident, _, adj_reason in wave}
+                sym_tuples = [split_canonical_symbol(ident.canonical_symbol) for ident, _, _ in wave]
+
+                if self.config.cookies_json and not self._active_token:
+                    await self._refresh_token_from_cookies(srv_name)
+                client = self._make_client(srv_name)
+                kwargs: dict[str, Any] = {
+                    "interval": iv_enum,
+                    "n_bars": n_bars,
+                    "max_concurrency": slots,
+                    "as_dataframe": False,
+                    "server": srv_enum,
+                    "adjustment": adj_enum,
+                    "session_type": sess_enum,
+                    "allow_partial": bool(allow_partial),
+                    "drop_incomplete_last_bar": bool(drop_incomplete_last_bar),
+                }
+                if from_ts is not None:
+                    kwargs["from_timestamp"] = from_ts
+                if max_bars is not None:
+                    kwargs["max_bars"] = int(max_bars)
+                if eff_max_pages is not None:
+                    kwargs["max_pages"] = int(eff_max_pages)
+                    kwargs["page_size"] = int(self.config.page_size)
+                    kwargs["page_delay"] = float(self.config.page_delay_sec)
+
+                lease = await self.budget.async_acquire_slots(
+                    slots, category="historical", timeout=self.config.request_timeout_sec, cancel_event=cancel_event
+                )
+                try:
+                    await self.token_bucket.async_acquire(
+                        1.0, timeout=self.config.request_timeout_sec, cancel_event=cancel_event
+                    )
+                    self.request_count += 1
+                    batch = await asyncio.wait_for(
+                        client.get_historical_batch(sym_tuples, **kwargs),
+                        timeout=self.config.request_timeout_sec * max(1, len(wave)),
+                    )
+                except ProviderCancelledError:
+                    raise
+                except Exception as exc:
+                    mapped = _map_binding_error(exc, mod, self._secrets())
+                    for canon in ident_by_canon:
+                        failed[canon] = str(mapped)
+                    continue
+                finally:
+                    lease.release()
+
+                for canon, err_msg in (getattr(batch, "failed", None) or {}).items():
+                    failed[canon] = redact_secrets(str(err_msg), self._secrets())
+                for canon, series in batch.items():
+                    if canon not in ident_by_canon:
+                        continue
+                    ident, adj_reason = ident_by_canon[canon]
+                    try:
+                        df, verified_ident, norm_meta = normalize_historical_series(
+                            series, ident, start_utc=start_utc, end_utc=end_utc
+                        )
+                        si_raw = series.symbol_info.to_dict() if getattr(series, "symbol_info", None) is not None else {}
+                        results[canon] = HistoricalFetchResult(
+                            df=df,
+                            identity=verified_ident,
+                            interval=norm_iv,
+                            requested_adjustment=req_adj,
+                            effective_adjustment=eff_adj,
+                            adjustment_fallback_reason=adj_reason,
+                            requested_session_type=req_sess,
+                            effective_session_type=req_sess,
+                            data_server=srv_name,
+                            pagination_stop=getattr(series, "pagination_stop", None),
+                            pages_fetched=int(getattr(series, "pages_fetched", 0) or 0),
+                            dropped_rows_upstream=int(getattr(series, "dropped_rows", 0) or 0),
+                            dropped_rows_local=int(norm_meta["dropped_rows_local"]),
+                            duplicates_removed=int(norm_meta["duplicates_removed"]),
+                            is_complete_upstream=getattr(series, "is_complete", None),
+                            last_bar_complete_upstream=getattr(series, "last_bar_complete", None),
+                            feed_delay_sec=verified_ident.feed_delay_sec,
+                            fetched_at_utc=dt.datetime.now(UTC).isoformat(),
+                            retry_attempts=1,
+                            raw_symbol_info=si_raw,
+                            end_filtered_rows=int(norm_meta["end_filtered_rows"]),
+                            raw_provider_timestamps=norm_meta["raw_provider_timestamps"],
+                        )
+                    except Exception as exc:
+                        failed[canon] = redact_secrets(f"{type(exc).__name__}: {exc}", self._secrets())
+
+        return results, failed
+
+    def get_historical(self, symbol: str, **kwargs: Any) -> HistoricalFetchResult:
+        return _run_sync(self.async_get_historical(symbol, **kwargs))
+
+    def get_historical_batch(
+        self, symbols: Sequence[str], **kwargs: Any
+    ) -> tuple[dict[str, HistoricalFetchResult], dict[str, str]]:
+        return _run_sync(self.async_get_historical_batch(symbols, **kwargs))
