@@ -84,7 +84,9 @@ _PARQUET_SCHEMA = pa.schema(
 )
 
 _SEVERITY_RANK = {"PROCEED": 0, "WARN": 1, "REJECT_OVERRIDABLE": 2, "REJECT_HARD": 3}
-_DEPTH_ONLY_CODES: frozenset[str] = frozenset({"PAGINATION_DEPTH_TRUNCATED", "START_COVERAGE_SHORTFALL"})
+_DEPTH_ONLY_CODES: frozenset[str] = frozenset(
+    {"PAGINATION_DEPTH_TRUNCATED", "START_COVERAGE_SHORTFALL", "HISTORY_DEPTH_LOSS"}
+)
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _REQUIRED_META_KEYS: frozenset[str] = frozenset(
@@ -708,7 +710,7 @@ def compare_overlap_for_revision(
         pos = (~zero_a) & (~zero_b)
         if pos.any():
             rel_v = np.abs(a[pos] - b[pos]) / np.maximum(np.abs(a[pos]), np.abs(b[pos]))
-            vol_diffs += int((rel_v > VOLUME_RATIO_REVISION_TOL).sum())
+            vol_diffs += int((rel_v > (VOLUME_RATIO_REVISION_TOL + 1e-12)).sum())
 
     revision = bool(price_diffs > 0 or vol_diffs > 0)
     if malformed_half:
@@ -740,13 +742,17 @@ def _is_consistent_depth_truncation(
     cached_df: pd.DataFrame,
     cov: CoverageReport,
     pagination_stop: str | None,
+    depth_info: dict[str, Any] | None = None,
 ) -> bool:
-    """True only when a shorter replacement cleanly hit history depth (no hard/transport/interior errors)."""
+    """True only when a shorter replacement cleanly hit earlier-history depth (no interior/trailing/hard/transport errors)."""
+    if depth_info is not None:
+        if depth_info.get("lost_interior_sessions", 0) > 0 or depth_info.get("lost_trailing_sessions", 0) > 0:
+            return False
     return (
         not fin_df.empty
+        and pagination_stop in ("bar_limit", "max_pages", "no_more_data")
         and fin_df.index[0] > cached_df.index[0]
         and not any(i.severity == "REJECT_HARD" for i in cov.issues)
-        and pagination_stop not in ("timeout", "connection_closed")
         and all(
             i.code in _DEPTH_ONLY_CODES
             for i in cov.issues
@@ -2194,7 +2200,7 @@ class MarketDataCache:
                         drop_incomplete_last_bar=drop_incomplete_last_bar,
                     )
                     if not pub_ok:
-                        if cached_df is not None and existing_meta is not None and force_refresh and _is_consistent_depth_truncation(fin_full, cached_df, cov_full, res.pagination_stop):
+                        if cached_df is not None and existing_meta is not None and force_refresh and _is_consistent_depth_truncation(fin_full, cached_df, cov_full, res.pagination_stop, _depth_info):
                             trunc_loss = int((cached_df.index < fin_full.index[0]).sum())
                             t_sha, t_mid = self._publish_truncated_revision(
                                 meta_path=meta_path, existing_meta=existing_meta,
@@ -2396,7 +2402,7 @@ class MarketDataCache:
                         drop_incomplete_last_bar=drop_incomplete_last_bar,
                     )
                     if not pub_ok:
-                        if _is_consistent_depth_truncation(fin_f, cached_df, cov_f, full_res.pagination_stop):
+                        if _is_consistent_depth_truncation(fin_f, cached_df, cov_f, full_res.pagination_stop, _di):
                             loss = int((cached_df.index < fin_f.index[0]).sum())
                             t_sha, t_mid = self._publish_truncated_revision(
                                 meta_path=meta_path, existing_meta=existing_meta,

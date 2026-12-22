@@ -938,11 +938,11 @@ def main() -> int:
     dataset_source = (args.dataset_source or cwd).resolve()
     tv_rs_root = Path(os.environ.get("TV_RS_ROOT", str(DEFAULT_TV_RS_ROOT)))
 
-    # Standalone --evaluate-phase1-readiness verifies the committed manifests + live repo cleanly
-    # without redundantly triggering mutation-capable suites.
-    eval_p1_standalone = bool(args.evaluate_phase1_readiness and not args.include_live)
+    # --evaluate-phase1-readiness runs Phase 0 + Phase 1 deterministic offline suites fresh
+    # while skipping the ~120s isolated existing regression suites (verified via manifest).
+    eval_p1_standalone = bool(args.evaluate_phase1_readiness)
     run_existing = not args.phase0_only and not args.phase1_only and not eval_p1_standalone
-    run_phase0 = not args.existing_only and not args.phase1_only and not eval_p1_standalone
+    run_phase0 = not args.existing_only and not args.phase1_only
     run_phase1 = args.phase1_only
     live_env_enabled = os.environ.get("LIVE_TV_TESTS") == "1"
     run_live = bool(args.include_live and live_env_enabled)
