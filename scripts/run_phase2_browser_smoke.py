@@ -88,6 +88,43 @@ def _launch_browser(pw):
         return pw.chromium.launch(headless=True, executable_path=fallback_exec)
 
 
+def _seed_legacy_unknown_row(store, *, run_id: str, label: str, config: dict, result_dict: dict) -> None:
+    """Inserts a genuine pre-migration style (provider='legacy_unknown') history row.
+
+    New executions can never be persisted this way (save_run rejects missing provenance), so the
+    historical record is written directly with the 15 original columns only.
+    """
+    meta = result_dict["metadata"]
+    eq = result_dict["equity_curve"]
+    con = sqlite3.connect(str(store.db_path))
+    try:
+        con.execute(
+            "INSERT INTO runs (run_id, created_at, label, ticker, dataset_id, strategy, strategy_label, "
+            "effective_start, effective_end, simulated_days, config_json, metrics_json, metadata_json, "
+            "ml_summary_json, equity_series_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                run_id,
+                time.time(),
+                label,
+                str(meta["ticker"]),
+                str(config["dataset_id"]),
+                str(config["strategy"]),
+                str(meta["strategy_label"]),
+                str(meta["effective_start_date"]),
+                str(meta["effective_end_date"]),
+                int(meta["simulated_days"]),
+                json.dumps(config),
+                json.dumps(result_dict["metrics"]),
+                json.dumps(meta),
+                None,
+                json.dumps(eq),
+            ),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
 def _make_env(td: Path, cal, *, fail_provider: bool = False, prewarm: bool = False, seed_legacy: bool = False):
     from tv_cache import MarketDataCache
     from tv_provider import HistoricalFetchResult, ProviderConnectionError
@@ -206,7 +243,8 @@ def _make_env(td: Path, cal, *, fail_provider: bool = False, prewarm: bool = Fal
     legacy_run_id = "legacy-seed-001"
     if seed_legacy:
         store = fastapi_app.state.history_store
-        store.save_run(
+        _seed_legacy_unknown_row(
+            store,
             run_id=legacy_run_id,
             label="Seeded Legacy Unknown Run",
             config={

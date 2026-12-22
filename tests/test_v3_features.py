@@ -37,6 +37,7 @@ from history import RunHistoryStore
 from jobs import BacktestJobManager
 import app as fastapi_app_mod
 from fastapi.testclient import TestClient
+from tests.tv_stub_support import make_stub_cache, to_session_frame
 
 
 def _make_ohlcv(n_days: int = 240, seed: int = 11) -> pd.DataFrame:
@@ -253,18 +254,20 @@ class TestV3JobsQueueAndFastApi(unittest.TestCase):
     def test_v3_endpoints_and_job_persistence(self):
         df = _make_ohlcv(220)
         with tempfile.TemporaryDirectory() as tmpdir:
+            stub_cache = make_stub_cache(
+                Path(tmpdir) / "tv_cache", {"AMEX:SPY": to_session_frame(df)}
+            )
             iso_app = fastapi_app_mod.create_app(
                 db_path=Path(tmpdir) / "test_v3.db",
-                cache_root=Path(tmpdir) / "tv_cache",
+                cache=stub_cache,
             )
             store = iso_app.state.history_store
 
-            # Seed 2 history runs directly from engine
-            with patch.object(engine, "load_dataset", return_value=("SPY", df)):
-                r1 = engine.run_backtest({"dataset_id": "SPY", "strategy": "MACrossover", "params": {"short_window": 10, "long_window": 30}}).to_dict()
-                r2 = engine.run_backtest({"dataset_id": "SPY", "strategy": "RSIMeanReversion", "params": {"time_window": 14}}).to_dict()
-            store.save_run("r1", {"dataset_id": "SPY", "strategy": "MACrossover"}, r1, label="SPY · MA")
-            store.save_run("r2", {"dataset_id": "SPY", "strategy": "RSIMeanReversion"}, r2, label="SPY · RSI")
+            # Seed 2 genuine TradingView history runs (real snapshot + manifest provenance)
+            r1 = engine.run_backtest({"dataset_id": "AMEX:SPY", "strategy": "MACrossover", "params": {"short_window": 10, "long_window": 30}}, cache=stub_cache).to_dict()
+            r2 = engine.run_backtest({"dataset_id": "AMEX:SPY", "strategy": "RSIMeanReversion", "params": {"time_window": 14}}, cache=stub_cache).to_dict()
+            store.save_run("r1", {"dataset_id": "AMEX:SPY", "strategy": "MACrossover"}, r1, label="SPY · MA", cache=stub_cache)
+            store.save_run("r2", {"dataset_id": "AMEX:SPY", "strategy": "RSIMeanReversion"}, r2, label="SPY · RSI", cache=stub_cache)
 
             try:
                 with patch.object(walk_forward, "load_dataset", return_value=("SPY", df)):

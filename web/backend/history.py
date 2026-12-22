@@ -100,6 +100,53 @@ def _canon_tv_sess(raw: Any) -> str:
     raise PersistenceInvariantError(f"Invalid TradingView session_type for persistence: {raw!r}")
 
 
+_ALLOWED_RUN_PROVIDERS = frozenset({"tradingview", "legacy_csv", "legacy_csv_local"})
+
+
+def _classify_dataset_source(raw: Any) -> tuple[str, str]:
+    """Maps a requested dataset id to (expected provider kind, normalized id)."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise PersistenceInvariantError(f"Invalid dataset identity: {raw!r}")
+    s = raw.strip().upper()
+    if s == "LEGACY:SPY_5Y":
+        return "legacy_csv", s
+    if s.startswith("LEGACY_CSV:"):
+        return "legacy_csv_local", s
+    if s.startswith("LEGACY:"):
+        raise PersistenceInvariantError(f"Unknown legacy dataset identity: {raw!r}")
+    return "tradingview", s
+
+
+def _check_tv_identity_consistency(candidates: list[Any], canon_sym: str, cache: Any) -> None:
+    """Requested / metadata / provenance identities must all resolve to the verified canonical symbol."""
+    for cand in candidates:
+        if cand in (None, ""):
+            continue
+        s = str(cand).strip().upper()
+        if s.startswith("LEGACY"):
+            raise PersistenceInvariantError(f"Legacy identity {cand!r} contradicts TradingView instrument {canon_sym}.")
+        if ":" in s:
+            if s != canon_sym:
+                raise PersistenceInvariantError(
+                    f"Requested/recorded instrument {s} contradicts resolved instrument {canon_sym}."
+                )
+            continue
+        if canon_sym.split(":", 1)[1] == s:
+            continue
+        resolver = getattr(getattr(cache, "provider", None), "resolver", None)
+        resolved = None
+        try:
+            if resolver is not None:
+                fn = getattr(resolver, "resolve_offline", None) or resolver.resolve
+                resolved = getattr(fn(s), "canonical_symbol", None)
+        except Exception:
+            resolved = None
+        if resolved != canon_sym:
+            raise PersistenceInvariantError(
+                f"Bare symbol {s} does not resolve to verified instrument {canon_sym} (resolved={resolved!r})."
+            )
+
+
 def create_wal_safe_backup(db_path: Path, target_ver: int) -> Path:
     """Creates an online WAL-safe SQLite backup and verifies PRAGMA integrity_check == 'ok'."""
     safe_name = _SAFE_DB_NAME_RE.sub("_", db_path.name)
@@ -811,7 +858,38 @@ class RunHistoryStore:
         effective_end = str(meta.get("effective_end_date") or "")
         simulated_days = int(meta.get("simulated_days") or 0)
 
-        is_tv = bool(prov and prov.get("provider") == "tradingview")
+        # P2-03A: authoritative source classification from requested dataset identity, then
+        # cross-checked against provenance. No fallback to 'legacy_unknown' for new executions.
+        id_candidates = [x for x in (config.get("dataset_id"), meta.get("dataset_id")) if x not in (None, "")]
+        if not id_candidates:
+            raise PersistenceInvariantError("Run has no requested dataset identity (config/metadata dataset_id).")
+        classified = [_classify_dataset_source(x) for x in id_candidates]
+        kinds = {k for k, _ in classified}
+        if len(kinds) != 1:
+            raise PersistenceInvariantError(
+                f"Contradictory dataset identities between config and result metadata: {id_candidates!r}"
+            )
+        expected_kind = kinds.pop()
+        if not isinstance(prov, dict) or not prov:
+            raise PersistenceInvariantError("Missing or empty data provenance; refusing to persist run.")
+        prov_provider = prov.get("provider")
+        if prov_provider not in _ALLOWED_RUN_PROVIDERS:
+            raise PersistenceInvariantError(f"Unknown or missing provenance provider: {prov_provider!r}")
+        if prov_provider != expected_kind:
+            raise PersistenceInvariantError(
+                f"Provenance provider {prov_provider!r} contradicts dataset identity {id_candidates!r} "
+                f"(expected {expected_kind!r})."
+            )
+        if expected_kind != "tradingview":
+            if prov.get("canonical_symbol"):
+                raise PersistenceInvariantError("Legacy dataset provenance must not carry a TradingView canonical_symbol.")
+            legacy_ids = {v for _, v in classified}
+            prov_ds = prov.get("dataset_id")
+            if prov_ds is not None and str(prov_ds).strip().upper() not in legacy_ids:
+                raise PersistenceInvariantError(
+                    f"Legacy provenance dataset_id {prov_ds!r} contradicts requested {sorted(legacy_ids)!r}."
+                )
+        is_tv = expected_kind == "tradingview"
         if is_tv:
             if prov.get("cache_status") == "bypass" or prov.get("ephemeral_bypass") is True:
                 raise PersistenceInvariantError(
@@ -842,6 +920,11 @@ class RunHistoryStore:
                 raise PersistenceInvariantError(
                     "Persisting a TradingView run requires a MarketDataCache instance to verify snapshot & manifest integrity."
                 )
+            _check_tv_identity_consistency(
+                [config.get("dataset_id"), meta.get("dataset_id"), prov.get("requested_symbol"), prov.get("dataset_id")],
+                canon_sym.strip().upper(),
+                cache,
+            )
             expected_lk = {
                 "provider": "tradingview",
                 "canonical_symbol": canon_sym.strip().upper(),

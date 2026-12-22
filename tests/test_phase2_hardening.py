@@ -84,7 +84,8 @@ class _StubResolver:
         self._prov = prov
 
     def resolve(self, raw: str, **kwargs):
-        return CURATED_SYMBOLS.get(raw.upper(), CURATED_SYMBOLS["SPY"])
+        key = str(raw).upper()
+        return CURATED_SYMBOLS.get(key) or CURATED_SYMBOLS.get(key.split(":", 1)[-1]) or CURATED_SYMBOLS["SPY"]
 
     def resolve_offline(self, raw: str, **kwargs):
         return self.resolve(raw)
@@ -385,6 +386,149 @@ class TestP202AFactoryLifecycleAndOwnership(unittest.TestCase):
             self.assertIsNot(app.state.job_manager, jm)
             app.state.job_manager._executor.submit(lambda: None).result(timeout=5)
         self._assert_no_ambient()
+
+
+class TestP203AStrictProvenancePersistence(unittest.TestCase):
+    """P2-03A: missing / empty / mislabeled / contradictory provenance never enters durable history."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.td = tempfile.TemporaryDirectory(prefix="qb_p203a_")
+        root = Path(cls.td.name)
+        cls.df = _make_df(70)
+        cls.s_d, cls.e_d = _date_bounds(cls.df)
+        other = _make_df(70, base=300.0)
+        prov = _StubProvider({"AMEX:SPY": cls.df, "NASDAQ:QQQ": other})
+        cls.cache = MarketDataCache(cache_root=root / "tv_cache", provider=prov, clock_fn=_clock_for(cls.df))
+        cls.store = RunHistoryStore(root / "runs.db")
+        cfg = {"dataset_id": "AMEX:SPY", "start_date": cls.s_d, "end_date": cls.e_d, "strategy": "MACrossover",
+               "params": {"short_window": 5, "long_window": 15}}
+        cls.cfg = cfg
+        cls.payload = engine.run_backtest(dict(cfg), cache=cls.cache).to_dict()
+        qcfg = dict(cfg, dataset_id="NASDAQ:QQQ")
+        cls.qqq_payload = engine.run_backtest(qcfg, cache=cls.cache).to_dict()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.store.close()
+        cls.td.cleanup()
+
+    def _rejected(self, rid: str, mutate, *, config=None, cache="default") -> None:
+        bad = copy.deepcopy(self.payload)
+        mutate(bad)
+        before_runs = len(self.store.list_runs())
+        before_refs = len(self.store.list_snapshot_refs())
+        with self.assertRaises((PersistenceInvariantError, SnapshotIdentityMismatchError)):
+            self.store.save_run(rid, config or dict(self.cfg), bad,
+                                cache=self.cache if cache == "default" else cache)
+        self.assertIsNone(self.store.get_run(rid))
+        self.assertEqual(len(self.store.list_runs()), before_runs)
+        self.assertEqual(len(self.store.list_snapshot_refs()), before_refs)
+
+    def test_negative_matrix(self) -> None:
+        P = lambda p: p["metadata"]["data_provenance"]  # noqa: E731
+        cases = {
+            "missing_provenance": lambda p: p["metadata"].pop("data_provenance"),
+            "empty_provenance": lambda p: p["metadata"].__setitem__("data_provenance", {}),
+            "missing_provider": lambda p: P(p).pop("provider"),
+            "unknown_provider": lambda p: P(p).__setitem__("provider", "mystery"),
+            "typo_provider": lambda p: P(p).__setitem__("provider", "tradingview_typo"),
+            "canonical_tv_with_legacy_provider": lambda p: P(p).__setitem__("provider", "legacy_csv"),
+            "legacy_unknown_provider": lambda p: P(p).__setitem__("provider", "legacy_unknown"),
+            "resolved_instrument_contradiction": lambda p: P(p).__setitem__("canonical_symbol", "NASDAQ:QQQ"),
+            "unpinned_bypass": lambda p: P(p).__setitem__("cache_status", "bypass"),
+        }
+        for i, (name, fn) in enumerate(cases.items()):
+            with self.subTest(name):
+                self._rejected(f"neg_{i}", fn)
+        with self.subTest("missing_cache"):
+            self._rejected("neg_nocache", lambda p: None, cache=None)
+
+    def test_bare_symbol_with_legacy_provider_rejected(self) -> None:
+        self._rejected(
+            "neg_bare",
+            lambda p: P_set(p, "provider", "legacy_csv"),
+            config=dict(self.cfg, dataset_id="SPY"),
+        )
+
+    def test_legacy_identity_with_tradingview_provenance_rejected(self) -> None:
+        self._rejected("neg_legacy_tv", lambda p: None, config=dict(self.cfg, dataset_id="LEGACY:SPY_5Y"))
+
+    def test_snapshot_of_another_instrument_and_incompatible_version_rejected(self) -> None:
+        qprov = self.qqq_payload["metadata"]["data_provenance"]
+
+        def other_snapshot(p):
+            pv = p["metadata"]["data_provenance"]
+            pv["snapshot_sha256"] = qprov["snapshot_sha256"]
+            pv["replay_manifest_id"] = qprov["replay_manifest_id"]
+
+        self._rejected("neg_other_inst", other_snapshot)
+        self._rejected("neg_version", lambda p: p["metadata"]["data_provenance"].__setitem__("dataset_version", 99))
+
+    def test_valid_canonical_bare_alias_and_legacy_persist(self) -> None:
+        self.store.save_run("ok_canon", dict(self.cfg), copy.deepcopy(self.payload), cache=self.cache)
+        self.assertEqual(len(self.store.list_snapshot_refs("ok_canon")), 1)
+        # legitimate bare alias verified through the canonical resolver
+        self.store.save_run("ok_bare", dict(self.cfg, dataset_id="SPY"), copy.deepcopy(self.payload), cache=self.cache)
+        self.assertEqual(self.store.get_run("ok_bare")["provider"], "tradingview")
+        leg = engine.run_backtest({"dataset_id": "LEGACY:SPY_5Y", "strategy": "MACrossover"}).to_dict()
+        self.store.save_run("ok_legacy", {"dataset_id": "LEGACY:SPY_5Y"}, leg)
+        row = self.store.get_run("ok_legacy")
+        self.assertEqual(row["provider"], "legacy_csv")
+        self.assertEqual(self.store.list_snapshot_refs("ok_legacy"), [])
+
+    def test_historical_legacy_unknown_still_readable_and_comparable(self) -> None:
+        con = sqlite3.connect(str(self.store.db_path))
+        try:
+            for rid in ("hist_a", "hist_b"):
+                con.execute(
+                    "INSERT INTO runs (run_id, created_at, label, ticker, dataset_id, strategy, strategy_label, "
+                    "effective_start, effective_end, simulated_days, config_json, metrics_json, metadata_json, "
+                    "ml_summary_json, equity_series_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (rid, time.time(), rid, "SPY", "SPY", "MACrossover", "MA", "2024-01-02", "2024-03-01", 2,
+                     json.dumps({"dataset_id": "SPY"}), json.dumps({"total_return": 0.1, "starting_capital": 100.0}),
+                     json.dumps({"params": {}}), None,
+                     json.dumps([{"date": "2024-01-02", "equity": 100.0, "drawdown": 0.0, "benchmark_equity": 100.0}])),
+                )
+            con.commit()
+        finally:
+            con.close()
+        self.assertEqual(self.store.get_run("hist_a")["provider"], "legacy_unknown")
+        cmp = self.store.get_runs_for_comparison(["hist_a", "hist_b"])
+        self.assertEqual(len(cmp["runs"]), 2)
+
+    def test_persistence_rejection_marks_job_failed_without_success_event(self) -> None:
+        jm = BacktestJobManager(max_workers=1, history_store=self.store, cache=self.cache)
+        try:
+            real = engine.run_backtest
+
+            def stripped(config, **kw):
+                res = real(config, **kw)
+                res.metadata.pop("data_provenance", None)
+                return res
+
+            before = len(self.store.list_runs())
+            with patch("jobs.run_backtest", side_effect=stripped):
+                jid = jm.submit(dict(self.cfg, save_to_history=True))
+                for _ in range(200):
+                    st = jm.get_job(jid)
+                    if st["status"] in ("completed", "failed", "cancelled"):
+                        break
+                    time.sleep(0.05)
+            self.assertEqual(st["status"], "failed")
+            self.assertIsNone(self.store.get_run(jid))
+            self.assertEqual(len(self.store.list_runs()), before)
+            self.assertEqual(self.store.list_snapshot_refs(jid), [])
+            with jm._lock:
+                types = [e.get("type") for e in jm._jobs[jid].events]
+            self.assertNotIn("complete", types)
+            self.assertIn("error", types)
+        finally:
+            jm.shutdown(wait=True)
+
+
+def P_set(p, key, value):
+    p["metadata"]["data_provenance"][key] = value
 
 
 # ─────────────────────────────────────────────────────────────────────────────

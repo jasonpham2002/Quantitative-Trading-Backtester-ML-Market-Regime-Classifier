@@ -35,6 +35,7 @@ from history import RunHistoryStore
 from jobs import BacktestJobManager
 import app as fastapi_app_mod
 from fastapi.testclient import TestClient
+from tests.tv_stub_support import make_stub_cache, to_session_frame
 
 
 def _make_ohlcv(n_days: int = 260, seed: int = 19) -> pd.DataFrame:
@@ -170,12 +171,17 @@ class TestPureMLAndEnsembles(unittest.TestCase):
 
     def test_end_to_end_api_pure_ml_ensembles_sweep_wfa_stress_portfolio(self):
         tmp_dir = tempfile.TemporaryDirectory()
+        stub_cache = make_stub_cache(
+            Path(tmp_dir.name) / "tv_cache",
+            {"AMEX:SPY": to_session_frame(self.df), "NASDAQ:QQQ": to_session_frame(self.df * 1.5)},
+        )
         iso_app = fastapi_app_mod.create_app(
             db_path=Path(tmp_dir.name) / "runs_test.db",
-            cache_root=Path(tmp_dir.name) / "tv_cache",
+            cache=stub_cache,
         )
         jm = iso_app.state.job_manager
         store = iso_app.state.history_store
+        orig_engine_load = engine.load_dataset
         mock_loader = lambda dataset_id, **kwargs: (dataset_id.upper(), self.df.copy())
 
         try:
@@ -252,25 +258,27 @@ class TestPureMLAndEnsembles(unittest.TestCase):
                 self.assertGreater(len(v_payload["ml_diagnostics"]["permutation_importance"]), 0)
 
                 # Save a PureMLStrategy run and a MACrossover run via /api/runs and verify Stress + Portfolio integration
-                r1 = client.post("/api/runs", json={
-                    "dataset_id": "SPY",
-                    "strategy": "PureMLStrategy",
-                    "params": {"model_type": "lightgbm", "tree_n_estimators": 30, "entry_threshold": 0.45, "exit_threshold": 0.35},
-                }).json()["run_id"]
-                r2 = client.post("/api/runs", json={
-                    "dataset_id": "QQQ",
-                    "strategy": "MACrossover",
-                    "params": {"short_window": 10, "long_window": 30},
-                }).json()["run_id"]
+                # Persisted runs use the real engine data path against the isolated stub TradingView cache.
+                with patch.object(engine, "load_dataset", orig_engine_load):
+                    r1 = client.post("/api/runs", json={
+                        "dataset_id": "AMEX:SPY",
+                        "strategy": "PureMLStrategy",
+                        "params": {"model_type": "lightgbm", "tree_n_estimators": 30, "entry_threshold": 0.45, "exit_threshold": 0.35},
+                    }).json()["run_id"]
+                    r2 = client.post("/api/runs", json={
+                        "dataset_id": "NASDAQ:QQQ",
+                        "strategy": "MACrossover",
+                        "params": {"short_window": 10, "long_window": 30},
+                    }).json()["run_id"]
 
-                for rid in (r1, r2):
-                    st = {}
-                    for _ in range(80):
-                        st = client.get(f"/api/jobs/{rid}").json()
-                        if st["status"] in {"completed", "failed"}:
-                            break
-                        time.sleep(0.05)
-                    self.assertEqual(st.get("status"), "completed")
+                    for rid in (r1, r2):
+                        st = {}
+                        for _ in range(200):
+                            st = client.get(f"/api/jobs/{rid}").json()
+                            if st["status"] in {"completed", "failed"}:
+                                break
+                            time.sleep(0.05)
+                        self.assertEqual(st.get("status"), "completed", st.get("error"))
 
                 # Parameter Sweep for PureMLStrategy (entry_threshold x exit_threshold)
                 sw = sweep.run_parameter_sweep({
