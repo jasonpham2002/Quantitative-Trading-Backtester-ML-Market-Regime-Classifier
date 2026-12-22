@@ -3161,23 +3161,34 @@ class MarketDataCache:
         *,
         snapshot_sha256: str,
         replay_manifest_id: str,
-        register_fn: Callable[[str, str], Any],
+        register_fn: Callable[[str, str], Any] | None = None,
+        register_with_meta_fn: Callable[[str, str, dict[str, Any]], Any] | None = None,
         logical_key: dict[str, str] | None = None,
+        expected_dataset_version: int | None = None,
     ) -> dict[str, Any]:
         """Atomically validates and registers a durable snapshot+manifest reference against GC races.
 
         Locking contract (deadlock-free):
           - Acquires ONLY Level 2 ``_snapshots_gc.lock (LOCK_SH)`` (never acquires Level 1 per-key locks).
-          - Verifies directory containment, manifest integrity & identity, content SHA-256 & Parquet schema.
-          - Refreshes ``mtime`` on both artifacts (best-effort) before invoking ``register_fn(sha, mid)``
+          - Verifies directory containment, manifest integrity & identity, logical key, dataset version,
+            content SHA-256 & Parquet schema.
+          - Refreshes ``mtime`` on both artifacts (best-effort) before invoking callback
             so a concurrent GC waiting for ``LOCK_EX`` observes the newly registered reference.
-          - If ``register_fn`` raises, the exception propagates cleanly and the shared lock is released.
-          - Phase 2 consumes this by passing its SQLite ``snapshot_refs`` upsert inside ``register_fn``.
+          - If ``register_with_meta_fn`` is provided, passes ``(sha, mid, verified_meta)`` so callers
+            can commit runs + snapshot_refs + logical_key_json + dataset_version in ONE atomic transaction.
+          - Retains ``register_fn(sha, mid)`` for full Phase 1 backward compatibility.
         """
+        if register_fn is None and register_with_meta_fn is None:
+            raise ValueError("Must supply register_fn or register_with_meta_fn")
         if not _is_sha64(snapshot_sha256):
             raise CacheCorruptionError(f"Invalid snapshot_sha256: {snapshot_sha256!r}")
         if not _is_sha64(replay_manifest_id):
             raise CacheCorruptionError(f"Invalid replay_manifest_id: {replay_manifest_id!r}")
+        if expected_dataset_version is not None:
+            if not _is_int(expected_dataset_version) or int(expected_dataset_version) < 1:
+                raise SnapshotIdentityMismatchError(
+                    f"Invalid expected_dataset_version: {expected_dataset_version!r}"
+                )
         self._ensure_safe_dir(self.cache_root / "snapshots")
         self._ensure_safe_dir(self.snapshots_dir)
         self._ensure_safe_dir(self.manifests_dir)
@@ -3192,6 +3203,10 @@ class MarketDataCache:
             if logical_key is not None and body["logical_key"] != logical_key:
                 raise SnapshotIdentityMismatchError(
                     f"Manifest logical_key {body['logical_key']} != requested {logical_key}"
+                )
+            if expected_dataset_version is not None and int(body["dataset_version"]) != int(expected_dataset_version):
+                raise SnapshotIdentityMismatchError(
+                    f"Manifest dataset_version {body['dataset_version']} != expected {expected_dataset_version}"
                 )
             self._read_and_validate_snapshot(
                 snapshot_sha256,
@@ -3209,7 +3224,17 @@ class MarketDataCache:
                     os.utime(fp, (now_ts, now_ts))
                 except OSError:
                     pass
-            reg_result = register_fn(snapshot_sha256, replay_manifest_id)
+            verified_meta: dict[str, Any] = {
+                "snapshot_sha256": snapshot_sha256,
+                "replay_manifest_id": replay_manifest_id,
+                "dataset_version": int(body["dataset_version"]),
+                "logical_key": dict(body["logical_key"]),
+            }
+            if register_with_meta_fn is not None:
+                reg_result = register_with_meta_fn(snapshot_sha256, replay_manifest_id, verified_meta)
+            else:
+                assert register_fn is not None
+                reg_result = register_fn(snapshot_sha256, replay_manifest_id)
             return {
                 "status": "registered",
                 "snapshot_sha256": snapshot_sha256,

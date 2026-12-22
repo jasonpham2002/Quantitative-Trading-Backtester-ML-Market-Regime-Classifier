@@ -63,6 +63,42 @@ def _is_sha64(val: Any) -> bool:
     return isinstance(val, str) and bool(_SHA64_RE.fullmatch(val))
 
 
+def _is_pos_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 1
+
+
+class PersistenceInvariantError(ValueError):
+    """Raised when a TradingView run violates durable replayable persistence invariants (P2-03)."""
+
+
+class PersistenceCancelledError(RuntimeError):
+    """Raised when job cancellation wins the boundary immediately prior to SQLite commit (P2-09)."""
+
+
+def _canon_tv_adj(raw: Any) -> str:
+    s = str(raw or "dividends").strip().lower()
+    if s in ("none", "unadjusted"):
+        return "none"
+    if s in ("split", "splits"):
+        return "splits"
+    if s in ("dividend", "dividends"):
+        return "dividends"
+    raise PersistenceInvariantError(f"Invalid TradingView adjustment for persistence: {raw!r}")
+
+
+def _canon_tv_sess(raw: Any) -> str:
+    s = str(raw or "regular").strip().lower().replace("_", "")
+    if s in ("regular", "rth"):
+        return "regular"
+    if s in ("extended", "ext"):
+        return "extended"
+    if s in ("premarket", "pre"):
+        return "premarket"
+    if s in ("postmarket", "post"):
+        return "postmarket"
+    raise PersistenceInvariantError(f"Invalid TradingView session_type for persistence: {raw!r}")
+
+
 def create_wal_safe_backup(db_path: Path, target_ver: int) -> Path:
     """Creates an online WAL-safe SQLite backup and verifies PRAGMA integrity_check == 'ok'."""
     safe_name = _SAFE_DB_NAME_RE.sub("_", db_path.name)
@@ -447,7 +483,10 @@ class RunHistoryStore:
         ref_snap_sha: str | None,
         ref_manifest_id: str | None,
         logical_key: dict[str, str] | None,
+        verified_dataset_version: int | None = None,
         on_after_run_insert: Callable[[], None] | None = None,
+        on_after_ref_insert: Callable[[], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         provider = str(prov.get("provider") or "legacy_unknown") if prov else "legacy_unknown"
         canonical_symbol = prov.get("canonical_symbol") if prov else None
@@ -463,11 +502,13 @@ class RunHistoryStore:
         ) if prov else None
         snap_sha = prov.get("snapshot_sha256") if prov else None
         manifest_id = prov.get("replay_manifest_id") if prov else None
-        ds_ver = prov.get("dataset_version") if prov else None
+        ds_ver = verified_dataset_version if verified_dataset_version is not None else (prov.get("dataset_version") if prov else None)
         fetched_at = prov.get("fetched_at_utc") if prov else None
         prov_json = json.dumps(prov, allow_nan=False) if prov is not None else None
 
         with self._lock:
+            if cancel_event is not None and cancel_event.is_set():
+                raise PersistenceCancelledError("Cancelled before persistence commit.")
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 self._conn.execute(
@@ -530,6 +571,10 @@ class RunHistoryStore:
                             _utc_now_iso(),
                         ),
                     )
+                    if on_after_ref_insert is not None:
+                        on_after_ref_insert()
+                if cancel_event is not None and cancel_event.is_set():
+                    raise PersistenceCancelledError("Cancelled immediately prior to SQLite COMMIT.")
                 self._conn.execute("COMMIT")
             except Exception:
                 try:
@@ -546,8 +591,13 @@ class RunHistoryStore:
         label: str | None = None,
         *,
         cache: Any = None,
+        cancel_event: threading.Event | None = None,
+        _on_before_metadata_prep: Callable[[], None] | None = None,
         _on_after_run_insert: Callable[[], None] | None = None,
+        _on_after_ref_insert: Callable[[], None] | None = None,
     ) -> str:
+        if _on_before_metadata_prep is not None:
+            _on_before_metadata_prep()
         meta = result_dict.get("metadata") or {}
         metrics = result_dict.get("metrics") or {}
         ml_diag = result_dict.get("ml_diagnostics")
@@ -593,68 +643,107 @@ class RunHistoryStore:
         simulated_days = int(meta.get("simulated_days") or 0)
 
         is_tv = bool(prov and prov.get("provider") == "tradingview")
-        snap_sha = prov.get("snapshot_sha256") if is_tv else None
-        manifest_id = prov.get("replay_manifest_id") if is_tv else None
-        has_tv_ref = is_tv and _is_sha64(snap_sha) and _is_sha64(manifest_id)
+        if is_tv:
+            if prov.get("cache_status") == "bypass" or prov.get("ephemeral_bypass") is True:
+                raise PersistenceInvariantError(
+                    "Unpinned TradingView bypass results are ephemeral and cannot be persisted as durable history. "
+                    "Use save_to_history=False or acquire a full validated snapshot first."
+                )
+            canon_sym = prov.get("canonical_symbol")
+            if not isinstance(canon_sym, str) or ":" not in canon_sym or not canon_sym.strip():
+                raise PersistenceInvariantError(
+                    f"TradingView run missing valid canonical_symbol: {canon_sym!r}"
+                )
+            snap_sha = prov.get("snapshot_sha256")
+            if not _is_sha64(snap_sha):
+                raise PersistenceInvariantError(
+                    f"TradingView run missing valid 64-hex snapshot_sha256: {snap_sha!r}"
+                )
+            manifest_id = prov.get("replay_manifest_id")
+            if not _is_sha64(manifest_id):
+                raise PersistenceInvariantError(
+                    f"TradingView run missing valid 64-hex replay_manifest_id: {manifest_id!r}"
+                )
+            ds_ver = prov.get("dataset_version")
+            if not _is_pos_int(ds_ver):
+                raise PersistenceInvariantError(
+                    f"TradingView run missing valid positive integer dataset_version: {ds_ver!r}"
+                )
+            if cache is None:
+                raise PersistenceInvariantError(
+                    "Persisting a TradingView run requires a MarketDataCache instance to verify snapshot & manifest integrity."
+                )
+            expected_lk = {
+                "provider": "tradingview",
+                "canonical_symbol": canon_sym.strip().upper(),
+                "interval": str(prov.get("interval") or meta.get("interval") or "1D").strip(),
+                "adjustment": _canon_tv_adj(prov.get("effective_adjustment") or prov.get("requested_adjustment")),
+                "session_type": _canon_tv_sess(prov.get("effective_session_type") or prov.get("requested_session_type")),
+            }
 
-        def _do_insert(resolved_lk: dict[str, str] | None = None) -> None:
-            self._insert_run_and_refs_atomic(
-                run_id=run_id,
-                created_at=created_at,
-                auto_label=auto_label,
-                ticker=ticker,
-                dataset_id=dataset_id,
-                strategy=strategy,
-                strat_label=strat_label,
-                effective_start=effective_start,
-                effective_end=effective_end,
-                simulated_days=simulated_days,
-                config=config,
-                metrics=metrics,
-                meta=meta,
-                ml_summary=ml_summary,
-                compact_eq=compact_eq,
-                prov=prov,
-                ref_snap_sha=snap_sha if has_tv_ref else None,
-                ref_manifest_id=manifest_id if has_tv_ref else None,
-                logical_key=resolved_lk,
-                on_after_run_insert=_on_after_run_insert,
-            )
-
-        if has_tv_ref and cache is not None:
-            # Hold Level 2 _snapshots_gc.lock LOCK_SH across validation + atomic SQLite commit
-            reg_holder: dict[str, Any] = {}
-
-            def _reg_cb(verified_sha: str, verified_mid: str) -> str:
-                reg_holder["sha"] = verified_sha
-                reg_holder["mid"] = verified_mid
-                _do_insert(None)
+            def _reg_cb(verified_sha: str, verified_mid: str, verified_meta: dict[str, Any]) -> str:
+                self._insert_run_and_refs_atomic(
+                    run_id=run_id,
+                    created_at=created_at,
+                    auto_label=auto_label,
+                    ticker=ticker,
+                    dataset_id=dataset_id,
+                    strategy=strategy,
+                    strat_label=strat_label,
+                    effective_start=effective_start,
+                    effective_end=effective_end,
+                    simulated_days=simulated_days,
+                    config=config,
+                    metrics=metrics,
+                    meta=meta,
+                    ml_summary=ml_summary,
+                    compact_eq=compact_eq,
+                    prov=prov,
+                    ref_snap_sha=verified_sha,
+                    ref_manifest_id=verified_mid,
+                    logical_key=verified_meta.get("logical_key"),
+                    verified_dataset_version=int(verified_meta["dataset_version"]),
+                    on_after_run_insert=_on_after_run_insert,
+                    on_after_ref_insert=_on_after_ref_insert,
+                    cancel_event=cancel_event,
+                )
                 return run_id
 
-            reg_res = cache.register_snapshot_reference(
+            # Hold Level 2 _snapshots_gc.lock LOCK_SH across validation + SINGLE atomic SQLite transaction
+            cache.register_snapshot_reference(
                 snapshot_sha256=snap_sha,
                 replay_manifest_id=manifest_id,
-                register_fn=_reg_cb,
+                logical_key=expected_lk,
+                expected_dataset_version=int(ds_ver),
+                register_with_meta_fn=_reg_cb,
             )
-            lk = reg_res.get("logical_key")
-            if isinstance(lk, dict):
-                with self._lock:
-                    self._conn.execute("BEGIN IMMEDIATE")
-                    try:
-                        self._conn.execute(
-                            "UPDATE snapshot_refs SET logical_key_json = ? WHERE run_id = ? AND snapshot_sha256 = ?",
-                            (json.dumps(lk, sort_keys=True), run_id, snap_sha),
-                        )
-                        self._conn.execute("COMMIT")
-                    except Exception:
-                        try:
-                            self._conn.execute("ROLLBACK")
-                        except Exception:
-                            pass
-                        raise
-        else:
-            _do_insert(None)
+            return run_id
 
+        # Non-TradingView (explicit legacy CSV or synthetic legacy tests)
+        self._insert_run_and_refs_atomic(
+            run_id=run_id,
+            created_at=created_at,
+            auto_label=auto_label,
+            ticker=ticker,
+            dataset_id=dataset_id,
+            strategy=strategy,
+            strat_label=strat_label,
+            effective_start=effective_start,
+            effective_end=effective_end,
+            simulated_days=simulated_days,
+            config=config,
+            metrics=metrics,
+            meta=meta,
+            ml_summary=ml_summary,
+            compact_eq=compact_eq,
+            prov=prov,
+            ref_snap_sha=None,
+            ref_manifest_id=None,
+            logical_key=None,
+            on_after_run_insert=_on_after_run_insert,
+            on_after_ref_insert=_on_after_ref_insert,
+            cancel_event=cancel_event,
+        )
         return run_id
 
     @staticmethod

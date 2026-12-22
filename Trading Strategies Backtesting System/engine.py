@@ -485,6 +485,10 @@ def _enrich_tv_provenance(prov_dict: dict[str, Any], *, dataset_id: str) -> dict
     out["provider"] = "tradingview"
     out["requested_adjustment_public"] = public_adjustment_label(out.get("requested_adjustment"))
     out["effective_adjustment_public"] = public_adjustment_label(out.get("effective_adjustment"))
+    is_bypass = out.get("cache_status") == "bypass"
+    out["replayable"] = bool(not is_bypass and out.get("snapshot_sha256") and out.get("replay_manifest_id"))
+    if is_bypass:
+        out["ephemeral_bypass"] = True
     return out
 
 
