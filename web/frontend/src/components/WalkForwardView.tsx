@@ -26,6 +26,8 @@ interface WalkForwardViewProps {
   theme: ThemeMode;
   wfaResult: WalkForwardResultPayload | null;
   onWfaResult: (res: WalkForwardResultPayload) => void;
+  unknownSelectionBlocked?: boolean;
+  onConfirmUnknownDataset?: (datasetId: string) => void;
   onLaunchFold: (
     datasetId: string,
     strategy: BacktestConfig["strategy"],
@@ -34,7 +36,13 @@ interface WalkForwardViewProps {
     endDate: string,
     startingCapital: number,
     commissionPct: number,
-    slippageBps: number
+    slippageBps: number,
+    dataSource?: {
+      adjustment?: BacktestConfig["adjustment"];
+      session_type?: BacktestConfig["session_type"];
+      drop_incomplete_last_bar?: boolean;
+      allow_partial_history?: boolean;
+    }
   ) => void;
 }
 
@@ -70,6 +78,8 @@ export function WalkForwardView({
   theme,
   wfaResult,
   onWfaResult,
+  unknownSelectionBlocked = false,
+  onConfirmUnknownDataset,
   onLaunchFold,
 }: WalkForwardViewProps) {
   const [datasetId, setDatasetId] = useState(baseConfig.dataset_id);
@@ -79,6 +89,24 @@ export function WalkForwardView({
   const [startingCapital, setStartingCapital] = useState(baseConfig.starting_capital);
   const [commissionPct, setCommissionPct] = useState(baseConfig.commission_pct);
   const [slippageBps, setSlippageBps] = useState(baseConfig.slippage_bps);
+
+  useEffect(() => {
+    setDatasetId(baseConfig.dataset_id);
+    setStrategy(baseConfig.strategy);
+    setStartDate(baseConfig.start_date || "");
+    setEndDate(baseConfig.end_date || "");
+    setStartingCapital(baseConfig.starting_capital);
+    setCommissionPct(baseConfig.commission_pct);
+    setSlippageBps(baseConfig.slippage_bps);
+  }, [
+    baseConfig.dataset_id,
+    baseConfig.strategy,
+    baseConfig.start_date,
+    baseConfig.end_date,
+    baseConfig.starting_capital,
+    baseConfig.commission_pct,
+    baseConfig.slippage_bps,
+  ]);
 
   const [mode, setMode] = useState<"rolling" | "expanding">("rolling");
   const [nFolds, setNFolds] = useState(5);
@@ -102,6 +130,10 @@ export function WalkForwardView({
   const chartRef = useRef<IChartApi | null>(null);
 
   const handleRun = async () => {
+    if (unknownSelectionBlocked) {
+      setError("Execution blocked: select an explicit dataset for this legacy_unknown run before running walk-forward analysis.");
+      return;
+    }
     setIsRunning(true);
     setError(null);
     setProgress({ stage: "queued", percent: 4, message: "Submitting Walk-Forward Analysis..." });
@@ -232,6 +264,10 @@ export function WalkForwardView({
   }, [wfaResult, theme]);
 
   const handleOpenFold = (f: WalkForwardFold) => {
+    if (unknownSelectionBlocked) {
+      setError("Execution blocked: select an explicit dataset for this legacy_unknown run before launching a fold.");
+      return;
+    }
     if (!wfaResult) return;
     const strat = wfaResult.metadata.strategy as BacktestConfig["strategy"];
     const merged: Record<string, ParamValue> = {};
@@ -246,7 +282,13 @@ export function WalkForwardView({
       f.oos_end,
       wfaResult.metadata.starting_capital,
       wfaResult.metadata.commission_pct,
-      wfaResult.metadata.slippage_bps
+      wfaResult.metadata.slippage_bps,
+      {
+        adjustment: baseConfig.adjustment ?? "dividends",
+        session_type: baseConfig.session_type ?? "regular",
+        drop_incomplete_last_bar: baseConfig.drop_incomplete_last_bar ?? true,
+        allow_partial_history: baseConfig.allow_partial_history ?? false,
+      }
     );
   };
 
@@ -270,9 +312,22 @@ export function WalkForwardView({
             <select
               id="wfa-dataset"
               className="select"
-              value={datasetId}
-              onChange={(e) => setDatasetId(e.target.value)}
+              value={unknownSelectionBlocked ? "" : datasetId}
+              onChange={(e) => {
+                const val = e.target.value;
+                if (!val) return;
+                setDatasetId(val);
+                if (unknownSelectionBlocked) {
+                  onConfirmUnknownDataset?.(val);
+                  setError(null);
+                }
+              }}
             >
+              {unknownSelectionBlocked && (
+                <option value="" disabled>
+                  — Unresolved legacy_unknown (select explicit dataset) —
+                </option>
+              )}
               {datasets.map((d) => (
                 <option key={d.id} value={d.id}>
                   {d.name} {d.cached ? `(Cached)` : `(TradingView)`}
@@ -449,7 +504,7 @@ export function WalkForwardView({
         </div>
 
         <div className="sidebar__footer">
-          <button type="button" className="btn-primary" disabled={isRunning} onClick={() => void handleRun()}>
+          <button type="button" className="btn-primary" disabled={isRunning || unknownSelectionBlocked} onClick={() => void handleRun()}>
             {isRunning ? <Loader2 size={15} className="spin" /> : <Play size={15} />}
             <span>{isRunning ? "Optimizing folds..." : "Run walk-forward"}</span>
           </button>
@@ -461,7 +516,13 @@ export function WalkForwardView({
               <div className="progress-text" style={{ textAlign: "left" }}>{progress.message}</div>
             </div>
           )}
-          {error && <div className="validation-banner">{error}</div>}
+          {(unknownSelectionBlocked || error) && (
+            <div className="validation-banner" role="alert">
+              {unknownSelectionBlocked
+                ? "Execution blocked: select an explicit dataset for this legacy_unknown run before running walk-forward analysis."
+                : error}
+            </div>
+          )}
         </div>
       </aside>
 

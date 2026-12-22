@@ -309,8 +309,12 @@ def _stop_env(server, thread, fastapi_app) -> None:
         server.should_exit = True
         thread.join(timeout=5)
     finally:
-        fastapi_app.state.job_manager.shutdown(wait=True)
-        fastapi_app.state.history_store.close()
+        jm = fastapi_app.state.job_manager
+        if jm is not None:
+            jm.shutdown(wait=True)
+        st = fastapi_app.state.history_store
+        if st is not None:
+            st.close()
 
 
 def _wait_new_terminal_job(page, base_url: str, seen_ids: set[str], max_loops: int = 80) -> dict[str, Any]:
@@ -354,6 +358,11 @@ def main() -> int:
                     page = ctx.new_page()
                     page.on("pageerror", lambda err: page_errors.append(str(err)))
                     page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+                    posted_exec: list[dict[str, Any]] = []
+                    def _record_post(req):
+                        if req.method == "POST" and any(p in req.url for p in ("/api/runs", "/api/sweeps", "/api/wfa", "/api/backtest")):
+                            posted_exec.append({"url": req.url, "body": req.post_data})
+                    page.on("request", _record_post)
 
                     page.goto(url1, wait_until="networkidle")
 
@@ -489,20 +498,53 @@ def main() -> int:
                     assert bad_st["status"] == "failed" and "snapshot" in (bad_st.get("error") or "").lower()
                     scenarios["missing_snapshot_error"] = {"passed": True, "status": bad_st["status"], "error": bad_st["error"]}
 
-                    # 12. legacy_unknown_load_no_silent_execution (Load -> no job, blocked, Cancel stays blocked, Confirm works)
+                    # 12. legacy_unknown_load_no_silent_execution (Load -> no job, blocked, Cancel stays blocked)
                     page.get_by_role("button", name="History").click()
                     leg_card = page.locator(".history-item").filter(has_text="Seeded Legacy Unknown Run").first
                     jobs_before_load = len(page.request.get(f"{url1}/api/jobs").json()["jobs"])
+                    posts_before_block = len(posted_exec)
                     leg_card.get_by_role("button", name="Load").click()
                     page.wait_for_timeout(350)
                     assert len(page.request.get(f"{url1}/api/jobs").json()["jobs"]) == jobs_before_load, "Load silently executed!"
                     assert page.get_by_role("button", name="Run backtest").is_disabled()
                     page.get_by_role("button", name="Cancel").click()
                     assert page.get_by_role("button", name="Run backtest").is_disabled(), "Cancel unblocked unknown run!"
+                    scenarios["legacy_unknown_load_no_silent_execution"] = {"passed": True, "no_auto_exec": True, "cancel_stays_blocked": True}
+
+                    # 16. legacy_unknown_blocks_sweep_and_wfa_views (P2-05A reproduced bypass closed!)
+                    page.get_by_role("button", name="Parameter sweep").click()
+                    assert page.get_by_role("button", name="Run parameter sweep").is_disabled(), "Sweep button MUST be disabled while unresolved!"
+                    assert page.locator("#sweep-dataset").input_value() == "", "Sweep MUST show unresolved placeholder, not bare SPY!"
+                    page.get_by_role("button", name="Walk-forward").click()
+                    assert page.get_by_role("button", name="Run walk-forward").is_disabled(), "Walk-forward button MUST be disabled while unresolved!"
+                    assert page.locator("#wfa-dataset").input_value() == "", "WFA MUST show unresolved placeholder, not bare SPY!"
+                    scenarios["legacy_unknown_blocks_sweep_and_wfa_views"] = {
+                        "passed": True,
+                        "sweep_disabled": True,
+                        "wfa_disabled": True,
+                        "sweep_dataset_value": "",
+                        "wfa_dataset_value": "",
+                    }
+
+                    # 17. view_navigation_preserves_unknown_block_zero_posts
+                    page.get_by_role("button", name="Backtest").click()
+                    assert page.get_by_role("button", name="Run backtest").is_disabled(), "Navigating back unblocked Backtest!"
+                    page.get_by_role("button", name="Parameter sweep").click()
+                    assert page.get_by_role("button", name="Run parameter sweep").is_disabled(), "Navigating back unblocked Sweep!"
+                    page.get_by_role("button", name="Walk-forward").click()
+                    assert page.get_by_role("button", name="Run walk-forward").is_disabled(), "Navigating back unblocked WFA!"
+                    page.get_by_role("button", name="Backtest").click()
+                    forbidden_posts = len(posted_exec) - posts_before_block
+                    assert forbidden_posts == 0, f"Forbidden execution POSTs emitted while blocked: {posted_exec[posts_before_block:]}"
+                    scenarios["view_navigation_preserves_unknown_block_zero_posts"] = {
+                        "passed": True,
+                        "forbidden_post_count": forbidden_posts,
+                        "block_persisted_across_views": True,
+                    }
+
                     # Now explicitly select LEGACY:SPY_5Y via dropdown and confirm execution works
                     page.locator("#dataset-select").select_option("LEGACY:SPY_5Y")
                     assert not page.get_by_role("button", name="Run backtest").is_disabled()
-                    scenarios["legacy_unknown_load_no_silent_execution"] = {"passed": True, "no_auto_exec": True, "cancel_stays_blocked": True}
 
                     # 14. explicit_legacy_spy_5y_and_csv_routing
                     seen = {j["job_id"] for j in page.request.get(f"{url1}/api/jobs").json()["jobs"]}
@@ -530,6 +572,37 @@ def main() -> int:
                     ret_prov = page.request.get(f"{url1}/api/jobs/{ret_job['job_id']}").json()["result"]["metadata"]["data_provenance"]
                     assert ret_prov["provider"] == "tradingview" and ret_prov["canonical_symbol"] == "AMEX:SPY"
                     scenarios["return_from_legacy_to_tradingview"] = {"passed": True, "provider": ret_prov["provider"]}
+
+                    # 18. sweep_and_wfa_preserve_data_source_settings (non-default adjustment='splits' & session='extended')
+                    page.locator("#adjustment-select").select_option("splits")
+                    page.locator("#session-select").select_option("extended")
+                    posts_pre_sw = len(posted_exec)
+                    page.get_by_role("button", name="Parameter sweep").click()
+                    page.locator("#x-steps").fill("2")
+                    page.locator("#y-steps").fill("2")
+                    seen = {j["job_id"] for j in page.request.get(f"{url1}/api/jobs").json()["jobs"]}
+                    page.get_by_role("button", name="Run parameter sweep").click()
+                    sw_job = _wait_new_terminal_job(page, url1, seen)
+                    assert sw_job["status"] == "completed", f"Sweep failed: {sw_job}"
+                    sw_post = json.loads(posted_exec[posts_pre_sw]["body"])
+                    assert sw_post["adjustment"] == "splits" and sw_post["session_type"] == "extended", sw_post
+                    # Click a sweep cell -> verify launched backtest preserves splits + extended!
+                    posts_pre_cell = len(posted_exec)
+                    seen = {j["job_id"] for j in page.request.get(f"{url1}/api/jobs").json()["jobs"]}
+                    page.locator(".sweep-cell:not(:disabled)").first.click()
+                    cell_job = _wait_new_terminal_job(page, url1, seen)
+                    assert cell_job["status"] == "completed", f"Sweep cell launch failed: {cell_job}"
+                    cell_post = json.loads(posted_exec[posts_pre_cell]["body"])
+                    assert cell_post["adjustment"] == "splits" and cell_post["session_type"] == "extended", cell_post
+                    assert not cell_post.get("snapshot_sha256") and not cell_post.get("replay_manifest_id")
+                    scenarios["sweep_and_wfa_preserve_data_source_settings"] = {
+                        "passed": True,
+                        "sweep_adjustment": sw_post["adjustment"],
+                        "sweep_session_type": sw_post["session_type"],
+                        "cell_adjustment": cell_post["adjustment"],
+                        "cell_session_type": cell_post["session_type"],
+                        "replay_pin_cleared": True,
+                    }
 
                     # 11. legacy_unknown_explicit_dataset_prompt (via Re-run on Latest Refreshed Data)
                     runs_pre_leg = len(page.request.get(f"{url1}/api/history").json()["runs"])
@@ -599,10 +672,13 @@ def main() -> int:
                 browser.close()
 
     scenarios_passed = sorted(k for k, v in scenarios.items() if v.get("passed"))
+    all_ok = len(scenarios_passed) == 18 and not page_errors and not console_errors
     out = {
         "candidate_commit": cand_sha,
+        "command": " ".join(sys.argv),
+        "exit_code": 0 if all_ok else 1,
         "browser": "Google Chrome (Playwright channel=chrome, headless)",
-        "passed": len(scenarios_passed) == 15 and not page_errors,
+        "passed": all_ok,
         "scenarios_count": len(scenarios_passed),
         "scenarios_passed": scenarios_passed,
         "scenarios": scenarios,

@@ -15,6 +15,8 @@ interface ParameterSweepViewProps {
   datasets: DatasetInfo[];
   sweepSchemas: SweepSchema[];
   baseConfig: BacktestConfig;
+  unknownSelectionBlocked?: boolean;
+  onConfirmUnknownDataset?: (datasetId: string) => void;
   onLaunchCell: (
     datasetId: string,
     strategy: BacktestConfig["strategy"],
@@ -23,7 +25,13 @@ interface ParameterSweepViewProps {
     endDate: string | null,
     startingCapital: number,
     commissionPct: number,
-    slippageBps: number
+    slippageBps: number,
+    dataSource?: {
+      adjustment?: BacktestConfig["adjustment"];
+      session_type?: BacktestConfig["session_type"];
+      drop_incomplete_last_bar?: boolean;
+      allow_partial_history?: boolean;
+    }
   ) => void;
 }
 
@@ -73,6 +81,8 @@ export function ParameterSweepView({
   datasets,
   sweepSchemas,
   baseConfig,
+  unknownSelectionBlocked = false,
+  onConfirmUnknownDataset,
   onLaunchCell,
 }: ParameterSweepViewProps) {
   const cachedDatasets = useMemo(() => datasets.filter((d) => d.cached), [datasets]);
@@ -83,6 +93,24 @@ export function ParameterSweepView({
   const [startingCapital, setStartingCapital] = useState(baseConfig.starting_capital);
   const [commissionPct, setCommissionPct] = useState(baseConfig.commission_pct);
   const [slippageBps, setSlippageBps] = useState(baseConfig.slippage_bps);
+
+  useEffect(() => {
+    setDatasetId(baseConfig.dataset_id);
+    setStrategy(baseConfig.strategy);
+    setStartDate(baseConfig.start_date);
+    setEndDate(baseConfig.end_date);
+    setStartingCapital(baseConfig.starting_capital);
+    setCommissionPct(baseConfig.commission_pct);
+    setSlippageBps(baseConfig.slippage_bps);
+  }, [
+    baseConfig.dataset_id,
+    baseConfig.strategy,
+    baseConfig.start_date,
+    baseConfig.end_date,
+    baseConfig.starting_capital,
+    baseConfig.commission_pct,
+    baseConfig.slippage_bps,
+  ]);
   const [mlModelType, setMlModelType] = useState("xgboost");
   const [ensembleMembers, setEnsembleMembers] = useState<string[]>([
     "xgboost",
@@ -159,6 +187,10 @@ export function ParameterSweepView({
   }, [xName, yName, xMin, xMax, yMin, yMax, xSteps, ySteps]);
 
   const handleRunSweep = async () => {
+    if (unknownSelectionBlocked) {
+      setErrorMsg("Execution blocked: select an explicit dataset for this legacy_unknown run before running a parameter sweep.");
+      return;
+    }
     if (!xSpec || !ySpec || validationError) return;
     abortRef.current?.abort();
     const ctrl = new AbortController();
@@ -248,6 +280,10 @@ export function ParameterSweepView({
   }, [result, metricKey]);
 
   const handleCellClick = (cell: SweepCell) => {
+    if (unknownSelectionBlocked) {
+      setErrorMsg("Execution blocked: select an explicit dataset for this legacy_unknown run before launching a sweep cell.");
+      return;
+    }
     if (!result || !cell.valid) return;
     const nextParams = {
       ...result.metadata.base_params,
@@ -262,7 +298,13 @@ export function ParameterSweepView({
       endDate,
       startingCapital,
       commissionPct,
-      slippageBps
+      slippageBps,
+      {
+        adjustment: baseConfig.adjustment ?? "dividends",
+        session_type: baseConfig.session_type ?? "regular",
+        drop_incomplete_last_bar: baseConfig.drop_incomplete_last_bar ?? true,
+        allow_partial_history: baseConfig.allow_partial_history ?? false,
+      }
     );
   };
 
@@ -285,15 +327,28 @@ export function ParameterSweepView({
               <select
                 id="sweep-dataset"
                 className="select"
-                value={datasetId}
-                onChange={(e) => setDatasetId(e.target.value)}
+                value={unknownSelectionBlocked ? "" : datasetId}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (!val) return;
+                  setDatasetId(val);
+                  if (unknownSelectionBlocked) {
+                    onConfirmUnknownDataset?.(val);
+                    setErrorMsg(null);
+                  }
+                }}
               >
+                {unknownSelectionBlocked && (
+                  <option value="" disabled>
+                    — Unresolved legacy_unknown (select explicit dataset) —
+                  </option>
+                )}
                 {cachedDatasets.map((ds) => (
                   <option key={ds.id} value={ds.id}>
                     {ds.name}
                   </option>
                 ))}
-                {!cachedDatasets.some((d) => d.id === datasetId) && (
+                {!unknownSelectionBlocked && !cachedDatasets.some((d) => d.id === datasetId) && (
                   <option value={datasetId}>{datasetId} (TradingView)</option>
                 )}
               </select>
@@ -546,15 +601,17 @@ export function ParameterSweepView({
         </div>
 
         <div className="sidebar__footer">
-          {(validationError || errorMsg) && (
+          {(unknownSelectionBlocked || validationError || errorMsg) && (
             <div className="validation-banner" role="alert">
-              {validationError || errorMsg}
+              {unknownSelectionBlocked
+                ? "Execution blocked: select an explicit dataset for this legacy_unknown run before running a parameter sweep."
+                : validationError || errorMsg}
             </div>
           )}
           <button
             type="button"
             className="btn-primary"
-            disabled={isRunning || Boolean(validationError)}
+            disabled={isRunning || unknownSelectionBlocked || Boolean(validationError)}
             onClick={() => void handleRunSweep()}
           >
             {isRunning ? (

@@ -124,6 +124,8 @@ export function App() {
     return unsub;
   }, []);
 
+  const isUnknownBlocked = Boolean(pendingUnknownDatasetRun || unknownSelectionBlocked);
+
   const executeRun = useCallback(
     async (targetConfig: BacktestConfig, saveToHistory = true) => {
       if (abortRef.current) {
@@ -270,8 +272,18 @@ export function App() {
     endDate: string | null,
     startingCapital: number,
     commissionPct: number,
-    slippageBps: number
+    slippageBps: number,
+    dataSource?: {
+      adjustment?: BacktestConfig["adjustment"];
+      session_type?: BacktestConfig["session_type"];
+      drop_incomplete_last_bar?: boolean;
+      allow_partial_history?: boolean;
+    }
   ) => {
+    if (isUnknownBlocked) {
+      setErrorMessage("Select and confirm an explicit dataset before running this legacy_unknown configuration.");
+      return;
+    }
     const schema = strategies.find((s) => s.id === strategy);
     const mergedParams = {
       ...(schema ? buildDefaultParams(schema) : {}),
@@ -285,6 +297,15 @@ export function App() {
       starting_capital: startingCapital,
       commission_pct: commissionPct,
       slippage_bps: slippageBps,
+      adjustment: dataSource?.adjustment ?? config.adjustment ?? "dividends",
+      session_type: dataSource?.session_type ?? config.session_type ?? "regular",
+      drop_incomplete_last_bar: dataSource?.drop_incomplete_last_bar ?? config.drop_incomplete_last_bar ?? true,
+      allow_partial_history: dataSource?.allow_partial_history ?? config.allow_partial_history ?? false,
+      snapshot_sha256: null,
+      replay_manifest_id: null,
+      expected_dataset_version: null,
+      cache_only: false,
+      force_refresh: false,
       params: mergedParams,
     };
     setConfig(nextCfg);
@@ -336,7 +357,7 @@ export function App() {
   };
 
   const handleRunFromSidebar = () => {
-    if (pendingUnknownDatasetRun || unknownSelectionBlocked) {
+    if (isUnknownBlocked) {
       setErrorMessage("Select and confirm an explicit dataset before running this legacy_unknown configuration.");
       return;
     }
@@ -344,6 +365,8 @@ export function App() {
   };
 
   const handleReplaySnapshot = (run: SavedRunSummary) => {
+    setPendingUnknownDatasetRun(null);
+    setUnknownSelectionBlocked(false);
     const prov = run.data_provenance ?? run.metadata?.data_provenance ?? null;
     const sha = run.snapshot_sha256 ?? prov?.snapshot_sha256 ?? null;
     const manifestId = run.replay_manifest_id ?? prov?.replay_manifest_id ?? null;
@@ -363,6 +386,8 @@ export function App() {
   };
 
   const handleRerunLatest = (run: SavedRunSummary, explicitDatasetId?: string) => {
+    setPendingUnknownDatasetRun(null);
+    setUnknownSelectionBlocked(false);
     const targetDataset = explicitDatasetId || run.canonical_symbol || run.config.dataset_id;
     const isLegacyTarget = targetDataset === "LEGACY:SPY_5Y" || targetDataset.startsWith("LEGACY_CSV:");
     const rerunCfg: BacktestConfig = {
@@ -500,6 +525,8 @@ export function App() {
           datasets={datasets}
           sweepSchemas={sweepSchemas}
           baseConfig={config}
+          unknownSelectionBlocked={isUnknownBlocked}
+          onConfirmUnknownDataset={handleConfirmUnknownDataset}
           onLaunchCell={handleLaunchFromParams}
         />
       )}
@@ -511,6 +538,8 @@ export function App() {
           theme={theme}
           wfaResult={wfaResult}
           onWfaResult={setWfaResult}
+          unknownSelectionBlocked={isUnknownBlocked}
+          onConfirmUnknownDataset={handleConfirmUnknownDataset}
           onLaunchFold={handleLaunchFromParams}
         />
       )}
