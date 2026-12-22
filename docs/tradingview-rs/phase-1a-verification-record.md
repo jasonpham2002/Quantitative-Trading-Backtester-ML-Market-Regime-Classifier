@@ -58,3 +58,14 @@ An independent audit of `910a8db2` found nine remaining defects (`F-01`–`F-09`
 - **`A-07`–`A-12`:** unchanged and still satisfied.
 
 Final results on execution candidate `327377ec3dc1664a59ddddc28b7bf8b37e94d884`: Phase 0 offline `65/65`, Phase 1 offline `41/41`, Baseline A `313/313` in both venvs, frozen-vs-candidate `has_new_regression=false`, live `7/7 OK` (on production-identical `6727ac42`), `11/11` protected files unchanged, and `--evaluate-phase1-readiness` **`PASS (27/27 checks)`**. See [phase-1-verification-report.md](phase-1-verification-report.md) (Final Correction Matrix) and [phase-1-evidence.json](phase-1-evidence.json).
+
+
+## 6. Final Targeted Phase 1 Corrections Addendum (`R-01`–`R-05`, 2026-12-22 UTC)
+
+An independent audit of `2073c0d8` identified four remaining implementation/verification gaps (`R-01`–`R-04`) and one full-scale fixture discrepancy (`R-05`). Sections 1–5 above are preserved unaltered. Commits `97c335d` → `d145226` → `96fcbdf` → `4ea7424` → `a0853e9` → `d818bf0` resolved all five:
+
+- **`R-01` (test identity collection & fresh-live readiness):** `_UNIT_LOADER_SNIPPET` now captures fully qualified `TestCase.id()`s *before* `runner.run(suite)` and records executed/outcome IDs via `_TrackingTextTestResult`; `e2e_4tier` captures all `89` IDs via `--list` + verbose stdout; Path B (`LIVE_TV_TESTS=1 --evaluate-phase1-readiness --include-live`) passes `27/27` with `live_integration_smoke="passed"` (`7/7` live IDs captured directly by the common runner).
+- **`R-02` (fail-closed evidence & identity reconciliation):** `_reconcile_unit_summary`, `_evaluate_regression_block`, `frozen_vs_candidate_parity`, and `classify_regression_delta` validate every nested field type before dict/set operations and enforce exact identity parity (`136` unit + `89` E2E IDs). All `18/18` negative mutations fail cleanly with zero uncaught exceptions.
+- **`R-03`–`R-05`:** fail-closed GC registry & pointer/relationship validation, runtime `InstrumentIdentity` validation, immediate post-acquisition batch lease ownership (`_prepare_batch_wave` inside `try/finally`), and the combined full-scale `50,000 → 15,000 → 15,010 → 50,005 (REJECT) → 50,010 (clean v4)` fixture (`2.401s`).
+
+See [phase-1-verification-report.md](phase-1-verification-report.md) (`R-01`–`R-05` Final Targeted Corrections Matrix) and [phase-1-evidence.json](phase-1-evidence.json).
