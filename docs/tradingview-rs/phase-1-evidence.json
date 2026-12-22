@@ -1,77 +1,111 @@
 {
-  "phase": "1A+1B",
-  "generated_at_utc": "2026-12-22T00:01:58.167501+00:00",
+  "phase": "1A+1B+Hardening",
+  "generated_at_utc": "2026-12-22T01:08:52.050097+00:00",
   "evidence_metadata": {
     "schema_version": 4,
     "tradingview_rs_version": "0.4.7",
     "pinned_upstream_commit": "5794fe4a6f0cfc94383d588f59a389b2ab193389",
+    "rust_core_version": "0.5.0",
     "frozen_v3_commit": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
     "checkpoint_0fd45694": "0fd45694b2a2d06c6813d9d698de15e6e9fc03d5",
     "checkpoint_edf7f6f": "edf7f6f0ad1e0802d278bfa073eca8444f3120d1",
     "checkpoint_ed33788a": "ed33788a2bd38ca9dd885ffb09e13d4a6b0b3fdc",
     "phase_1a_commit": "1c2db8f62f333315f6a55fcc09438e8940c99122",
-    "branch": "codex/tradingview-rs-migration",
-    "approved_wheels_manifest": "docs/tradingview-rs/approved_wheels.json"
+    "phase_1b_initial_commit": "d50bce8f1b43726daec1138384a016217363353d",
+    "candidate_execution_commit": "4d71c4ccd32adbb1d4f1f1bbec4e4f533d99b952",
+    "candidate_git_tree_sha": "a8310f439a431e297b1db040061388344a1dee2b",
+    "candidate_snapshot_fingerprint": "34b261519a86d7ec1bcde33e539e7401413d2fc4000944144913047ca9d39361",
+    "execution_source_fingerprint": "05010acd747042ff6e076ed3f25daae4439a98bce63c9135a9d2021273a4def0",
+    "execution_file_count": 124,
+    "excluded_self_referential_docs": [
+      "docs/tradingview-rs/phase-1-evidence.json",
+      "docs/tradingview-rs/phase-1-verification-report.md",
+      "docs/tradingview-rs/phase-1a-verification-record.md",
+      "docs/tradingview-rs/tradingview_rs_migration_plan.md"
+    ],
+    "wheel_filename": "tradingview_rs-0.4.7-cp310-abi3-macosx_11_0_arm64.whl",
+    "wheel_sha256": "c37a21875c9a7be235e905b357581b7b30425b15bd68f9367d20d288d61562ec",
+    "verified_platform": "macOS arm64",
+    "untested_platforms": [
+      "Linux x86_64",
+      "Linux aarch64",
+      "Windows x86_64"
+    ],
+    "evidence_origin_note": "Candidate regression and Phase 0 offline newly executed against 4d71c4c (readiness parser fix only; zero diff to production modules since 1539b05). Phase 1 offline (31/31) and bounded live verification (7/7 + SPY/4 assets/FX weeks) executed against 1539b05. Frozen-v3 regression executed against 5bd22a69. Phase 0 empirical matrix and Phase 1A SEC vintage checks revalidated from preserved records.",
+    "production_modules_last_commit": "1539b057d5f1e27fea14588ba91970f5398c07d8"
   },
-  "protected_files_post_phase1b": {
-    "Trading Strategies Backtesting System/SPY_5_years": {
-      "sha256": "b064ed66db2296ff6d4d8f1751c28d531bf955f110a57da26ea8821352d04237",
-      "size_bytes": 115777,
-      "matches_pre_phase0": true
-    },
-    "data/SPY.csv": {
-      "sha256": "2adb569c1a52751aa43799cd85ca427f2943af88ceb543102e9cf92e849ea248",
-      "size_bytes": 122043,
-      "matches_pre_phase0": true
-    },
-    "data/AAPL.csv": {
-      "sha256": "10944d1fe692f4b1dac6891ec9ef0b18966ccc35ed56060d0bc9c0119cc0e07e",
-      "size_bytes": 118423,
-      "matches_pre_phase0": true
-    },
-    "data/AMZN.csv": {
-      "sha256": "dd0587e17eea41a3f8cc08400348cca1c1a65e7e9c0a1c9a26bc9803d776891e",
-      "size_bytes": 114283,
-      "matches_pre_phase0": true
-    },
-    "data/NVDA.csv": {
-      "sha256": "4038960e12e1f3a89727f7830a9129f9c3573c10235eedbd1bbc8efe0a12e890",
-      "size_bytes": 119382,
-      "matches_pre_phase0": true
-    },
-    "data/GOOGL.csv": {
-      "sha256": "f9db90a66d1a976af33d17996a427e334adf07809f8de0927a0213b10a9fe516",
-      "size_bytes": 521624,
-      "matches_pre_phase0": true
-    },
-    "data/TSLA.csv": {
-      "sha256": "1f92ea3c65381ba8846de4eefbcc49040c50381cf03e4804f501c134fdd0daeb",
-      "size_bytes": 112524,
-      "matches_pre_phase0": true
-    },
-    "data/runs.db": {
-      "sha256": "7f79f4cb495f7ceb30d5b4d1c8342e84e66ff320568014054524317d63f0f380",
-      "size_bytes": 18366464,
-      "matches_pre_phase0": true
-    },
-    "data/runs.db-wal": {
-      "sha256": "dc11718bd8d5e49af25fc957257ddb23aab29677f52c8c37200d601ab42367b9",
-      "size_bytes": 4206552,
-      "matches_pre_phase0": true
-    },
-    "data/runs.db-shm": {
-      "sha256": "1d1022a6f83ad9f64258dd3102587009b9e2fce4753983dc6e12d55028e6e0f8",
-      "size_bytes": 32768,
-      "matches_pre_phase0": true
-    },
-    ".venv/pyvenv.cfg": {
-      "sha256": "408a219bbb15862f688619159bdb67d0a9ab3ed15791e3d99955d16dbd319168",
-      "size_bytes": 517,
-      "matches_pre_phase0": true
+  "environment_and_binding": {
+    "python_version": "3.14.7 (v3.14.7:823f0323ee6, Aug  5 2026, 07:07:01) [Clang 21.0.0 (clang-2100.1.1.101)]",
+    "pandas": "3.0.3",
+    "numpy": "2.5.5",
+    "torch": "2.15.0",
+    "pyarrow": "26.0.1",
+    "exchange_calendars": "4.13.4",
+    "httpx": "0.29.0",
+    "python_dotenv": "1.2.4",
+    "tradingview_rs": "0.4.7",
+    "maturin": "1.16.0",
+    "playwright": "1.66.1",
+    "polars_installed": false
+  },
+  "hardening_commits_since_d50bce8f": [
+    "6257853",
+    "7ae7d02",
+    "a24c875",
+    "1672741",
+    "e2683ee",
+    "4897292",
+    "e0e717b",
+    "1539b05",
+    "4d71c4c"
+  ],
+  "failure_first_evidence": {
+    "baseline_commit": "d50bce8f1b43726daec1138384a016217363353d",
+    "executed_at_utc": "2026-12-22T00:25:56.460754+00:00",
+    "defects": {
+      "H-03_fundamentals56_passed_on_56_errors": {
+        "reproduced": true,
+        "evidence": "phase0_probes.py:1780 returns 'passed' iff len(matrix) == 56 regardless of err_count=56"
+      },
+      "H-04_cross_symbol_replay": {
+        "reproduced": true,
+        "spy_sha": "8524484dbe546cee460003042b26456ffcfb2935f959c34fcbe84790592d254e",
+        "returned_provenance_symbol": "NASDAQ:AAPL",
+        "returned_rows": 5
+      },
+      "H-05_exact_50pct_overlap_and_rejected_tail_publish": {
+        "reproduced_50pct": true,
+        "overlap_10_of_20_reason": "WITHIN_TOLERANCE",
+        "reproduced_rejected_tail_published": true,
+        "tail_decision": "REJECT",
+        "sha_before": "650f6f894eee73f19ab2030083d0d3d35d12378cb920cc994301c6fb8e9618c0",
+        "meta_active_sha_after": "f51344008a4e43527ff3d1bf0d65ed05ff293f763251eeda21e36c024a8e3e36"
+      },
+      "H-06_fx_monday_leak_and_stale_no_end": {
+        "reproduced_fx_mon_leak": true,
+        "fx_monday_only_returned_timestamps": [
+          "2025-11-23T22:00:00+00:00",
+          "2025-11-24T22:00:00+00:00"
+        ],
+        "reproduced_stale_proceed": true,
+        "stale_no_end_decision": "PROCEED"
+      },
+      "H-07_cache_only_hits_network": {
+        "reproduced": true,
+        "search_calls": 1,
+        "error": "RuntimeError: NETWORK_SEARCH_CALLED"
+      },
+      "H-10_stream_starves_full_width_batch": {
+        "reproduced": true,
+        "error": "Timed out after 0.15s waiting for 4 historical slot(s) (in_use=1/4)"
+      },
+      "H-11_traceback_secret_leak": {
+        "reproduced": true,
+        "leaked_marker_present": true,
+        "note": "Chained `raise mapped from exc` retains original unredacted AuthenticationError in traceback"
+      }
     }
   },
-  "protected_files_all_identical": true,
-  "protected_files_mismatches": [],
   "phase_1a_summary": {
     "sec_vintage_independent_corroboration": {
       "status": "passed",
@@ -381,52 +415,59 @@
   },
   "phase_1b_offline_verification": {
     "phase0_offline_contracts": {
-      "per_file_discovered": {
-        "test_tv_contract.py": 31,
-        "test_legacy_regression_baselines.py": 6,
-        "test_runner_safety.py": 14,
-        "test_streaming_failure_paths.py": 11
+      "status": "passed",
+      "summary": {
+        "per_file_discovered": {
+          "test_tv_contract.py": 31,
+          "test_legacy_regression_baselines.py": 6,
+          "test_runner_safety.py": 16,
+          "test_streaming_failure_paths.py": 11
+        },
+        "missing_files": [],
+        "zero_test_files": [],
+        "discovered": 64,
+        "executed": 64,
+        "passed": 64,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "elapsed_sec": 12.248,
+        "failures": [],
+        "failures_detail": [],
+        "errors_list": [],
+        "errors_detail": [],
+        "skipped_list": []
       },
-      "missing_files": [],
-      "zero_test_files": [],
-      "discovered": 62,
-      "executed": 62,
-      "passed": 62,
-      "failed": 0,
-      "errors": 0,
-      "skipped": 0,
-      "elapsed_sec": 11.425,
-      "failures": [],
-      "failures_detail": [],
-      "errors_list": [],
-      "errors_detail": [],
-      "skipped_list": []
-    },
-    "phase0_strict_verdict": {
-      "verdict_scope": "offline_contracts_only",
-      "passed": true,
-      "verdict": "PASS",
-      "reasons": [],
-      "note": "Does NOT evaluate full empirical probe matrix unless --evaluate-readiness --evidence <path> is passed."
+      "strict_phase0_verdict": {
+        "verdict_scope": "offline_contracts_only",
+        "passed": true,
+        "verdict": "PASS",
+        "reasons": [],
+        "note": "Does NOT evaluate full empirical probe matrix unless --evaluate-readiness --evidence <path> is passed."
+      }
     },
     "phase1_offline_contracts": {
-      "per_file_discovered": {
-        "test_tv_provider_and_cache.py": 16
-      },
-      "missing_files": [],
-      "zero_test_files": [],
-      "discovered": 16,
-      "executed": 16,
-      "passed": 16,
-      "failed": 0,
-      "errors": 0,
-      "skipped": 0,
-      "elapsed_sec": 2.074,
-      "failures": [],
-      "failures_detail": [],
-      "errors_list": [],
-      "errors_detail": [],
-      "skipped_list": []
+      "status": "passed",
+      "summary": {
+        "per_file_discovered": {
+          "test_tv_provider_and_cache.py": 16,
+          "test_phase1_hardening.py": 15
+        },
+        "missing_files": [],
+        "zero_test_files": [],
+        "discovered": 31,
+        "executed": 31,
+        "passed": 31,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "elapsed_sec": 9.288,
+        "failures": [],
+        "failures_detail": [],
+        "errors_list": [],
+        "errors_detail": [],
+        "skipped_list": []
+      }
     },
     "baseline_a_dual_venv": {
       "original_venv": {
@@ -438,155 +479,305 @@
         "passed": true,
         "checks": 313,
         "mismatches": 0
+      },
+      "roc_auc_values": {
+        "basic_raw": 0.8564545047064097,
+        "basic_smoothed": 0.8443523083818916,
+        "extended_raw": 0.8759524876736889,
+        "extended_smoothed": 0.8676602420439266
       }
     }
   },
   "phase_1b_live_integration": {
     "unittest_live_tv_integration": {
       "status": "passed",
-      "tests_run": 6,
-      "elapsed_sec": 43.835,
-      "includes_phase1_spy_5y_and_4_assets": true
+      "tests_run": 7,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0,
+      "duration_sec": 48.878,
+      "opt_in_env": "LIVE_TV_TESTS=1"
     },
     "structured_spy_and_representative_assets": {
-      "executed_at_utc": "2026-12-22T00:01:35.294181+00:00",
+      "captured_at_utc": "2026-12-22T01:03:15.089585+00:00",
+      "anonymous_mode": true,
+      "disposable_cache_only": true,
       "spy_5y": {
         "canonical_symbol": "AMEX:SPY",
-        "requested_range": [
-          "2021-12-23",
-          "2026-12-22"
-        ],
-        "effective_first_utc": "2021-12-23T14:30:00+00:00",
-        "effective_last_utc": "2026-12-21T14:30:00+00:00",
-        "rows": 1253,
-        "snapshot_sha256": "28b77e7477b408fcda78c5c17bda587359cd64eb8a05012b195c5a82d230f11f",
-        "disk_sha256_matches": true,
-        "cache_schema_version": 3,
-        "dataset_version_initial": 1,
-        "requests_after_cold_miss": 1,
-        "cache_status_cold": "miss",
-        "requests_after_subwindow_hit": 1,
-        "cache_status_subwindow": "hit",
-        "subwindow_rows": 251,
-        "replay_exact_match": true,
-        "requests_after_bounded_refresh": 2,
-        "coverage_decision_cold": "PROCEED",
-        "expected_sessions_cold": 1253,
-        "missing_interior_cold": 0,
-        "pagination_stop": "reached_from",
-        "data_server": "prodata",
-        "feed_display_exchange": "Cboe One",
-        "feed_delay_sec": 0,
+        "requested_start_date": "2021-12-23",
+        "requested_end_date": "2026-12-20",
+        "rows": 1252,
+        "first_bar_utc": "2021-12-23T14:30:00+00:00",
+        "last_bar_utc": "2026-12-18T14:30:00+00:00",
+        "requested_adjustment": "dividends",
         "effective_adjustment": "dividends",
+        "requested_session_type": "regular",
+        "sent_session_type": "regular",
         "effective_session_type": "regular",
+        "session_verification_status": "verified_daily_regular_contract",
+        "data_server": "prodata",
+        "pagination_stop": "reached_from",
+        "coverage_decision_cold": "PROCEED",
+        "coverage_issues_cold": [],
+        "subwindow_rows": 64,
+        "subwindow_coverage_decision": "PROCEED",
+        "requests_after_cold_miss": 1,
+        "requests_after_subwindow_hit": 1,
+        "requests_after_force_refresh": 2,
+        "snapshot_sha256": "091f6cc7cfe37a48fb8599a7fd31690bd89d0b0db3b206faac664d92b127567f",
+        "replay_manifest_id": "02ee32533231f8858a0607ca3f2ddd505b1dfdd6fac00b2edc7d1a1fea192788",
+        "disk_sha256_matches": true,
+        "replay_exact_match": true,
+        "original_fetched_at_utc": "2026-12-22T01:03:15.880901+00:00",
+        "hit_accessed_at_utc": "2026-12-22T01:03:15.901684+00:00",
+        "replay_accessed_at_utc": "2026-12-22T01:03:15.931684+00:00",
+        "original_provenance_preserved": true,
+        "dataset_version_cold": 1,
+        "dataset_version_after_refresh": 1,
         "refresh_coverage_decision": "PROCEED",
-        "refresh_snapshot_sha256": "28b77e7477b408fcda78c5c17bda587359cd64eb8a05012b195c5a82d230f11f",
-        "refresh_dataset_version": 1,
-        "refresh_revision_status": "clean"
+        "refresh_snapshot_sha256_matches_or_new": true,
+        "cross_identity_replay_rejected": true,
+        "cross_identity_rejection_details": {
+          "cross_symbol_aapl": true,
+          "cross_adjustment_none": true,
+          "cross_session_extended": true,
+          "cross_interval_1W": true
+        }
       },
       "representative_assets": [
         {
-          "requested": "AAPL",
+          "requested_symbol": "NASDAQ:AAPL",
           "canonical_symbol": "NASDAQ:AAPL",
-          "matches_expected": true,
-          "rows": 63,
-          "first_bar_utc": "2026-09-23T13:30:00+00:00",
-          "last_bar_utc": "2026-12-21T14:30:00+00:00",
           "calendar_id": "XNAS",
           "quote_currency": "USD",
           "requested_adjustment": "dividends",
           "effective_adjustment": "dividends",
           "adjustment_fallback_reason": null,
+          "requested_session_type": "regular",
+          "sent_session_type": "regular",
+          "effective_session_type": "regular",
+          "session_verification_status": "verified_daily_regular_contract",
           "data_server": "prodata",
-          "feed_display_exchange": "Cboe One",
-          "feed_delay_sec": 0,
+          "rows": 62,
+          "first_bar_utc": "2026-09-23T13:30:00+00:00",
+          "last_bar_utc": "2026-12-18T14:30:00+00:00",
           "coverage_decision": "PROCEED",
-          "missing_interior_count": 0,
-          "missing_leading_count": 0,
-          "missing_leading_sessions": [],
-          "missing_trailing_count": 0,
-          "snapshot_sha256": "07a55908821cfef0f08baa9bdf90ecb9381beee3d30a2120a41fdc83ed2b0a9c"
+          "coverage_issues": [],
+          "snapshot_sha256": "7621d6840aab19e2b5e98d5cc5914b2212ae776f8ee7e3ab9959bd9420796970",
+          "replay_manifest_id": "dcf91b0b1c1fa09263702b7d961a5015c79f9a2927853500e94e0e856d064bc1",
+          "cache_hit_zero_extra_reqs": true,
+          "replay_exact_match": true,
+          "matches_expected": true
         },
         {
-          "requested": "BTC-USD",
+          "requested_symbol": "COINBASE:BTCUSD",
           "canonical_symbol": "COINBASE:BTCUSD",
-          "matches_expected": true,
-          "rows": 90,
-          "first_bar_utc": "2026-09-23T00:00:00+00:00",
-          "last_bar_utc": "2026-12-21T00:00:00+00:00",
           "calendar_id": "CRYPTO_24_7",
           "quote_currency": "USD",
           "requested_adjustment": "dividends",
           "effective_adjustment": "none",
           "adjustment_fallback_reason": "crypto_unadjusted",
+          "requested_session_type": "regular",
+          "sent_session_type": "regular",
+          "effective_session_type": "regular",
+          "session_verification_status": "verified_daily_regular_contract",
           "data_server": "prodata",
-          "feed_display_exchange": "Coinbase",
-          "feed_delay_sec": 0,
+          "rows": 89,
+          "first_bar_utc": "2026-09-23T00:00:00+00:00",
+          "last_bar_utc": "2026-12-20T00:00:00+00:00",
           "coverage_decision": "PROCEED",
-          "missing_interior_count": 0,
-          "missing_leading_count": 0,
-          "missing_leading_sessions": [],
-          "missing_trailing_count": 0,
-          "snapshot_sha256": "bfa2f9fb68001156f45dd6efae7cb79bf46ae3e146e6b70dc17542b2059d78d0"
+          "coverage_issues": [],
+          "snapshot_sha256": "2f627c0aede65898fb62945d464fecb76021c7308fdb92278d2a1ad4747eb1c9",
+          "replay_manifest_id": "3d8f6a51a994a87852c3756c9768bf665e390aa72b25f59115d4e849c5c67c31",
+          "cache_hit_zero_extra_reqs": true,
+          "replay_exact_match": true,
+          "matches_expected": true
         },
         {
-          "requested": "BINANCE:BTCUSDT",
+          "requested_symbol": "BINANCE:BTCUSDT",
           "canonical_symbol": "BINANCE:BTCUSDT",
-          "matches_expected": true,
-          "rows": 90,
-          "first_bar_utc": "2026-09-23T00:00:00+00:00",
-          "last_bar_utc": "2026-12-21T00:00:00+00:00",
           "calendar_id": "CRYPTO_24_7",
           "quote_currency": "USDT",
           "requested_adjustment": "dividends",
           "effective_adjustment": "none",
           "adjustment_fallback_reason": "crypto_unadjusted",
+          "requested_session_type": "regular",
+          "sent_session_type": "regular",
+          "effective_session_type": "regular",
+          "session_verification_status": "verified_daily_regular_contract",
           "data_server": "prodata",
-          "feed_display_exchange": "Binance",
-          "feed_delay_sec": 0,
+          "rows": 89,
+          "first_bar_utc": "2026-09-23T00:00:00+00:00",
+          "last_bar_utc": "2026-12-20T00:00:00+00:00",
           "coverage_decision": "PROCEED",
-          "missing_interior_count": 0,
-          "missing_leading_count": 0,
-          "missing_leading_sessions": [],
-          "missing_trailing_count": 0,
-          "snapshot_sha256": "a0462e2719b1db091f2444c899c6b50bd9619ebfb6ebc03ebc411c9a75ac402a"
+          "coverage_issues": [],
+          "snapshot_sha256": "6680c5b4c0c79fb63eb086ffb36e902ac4e76dc2cb76427b4e876e2a526bb44b",
+          "replay_manifest_id": "43323b2400d716952a5df3aff995934f5f21b159b2ca94fab0b433e90cedf51d",
+          "cache_hit_zero_extra_reqs": true,
+          "replay_exact_match": true,
+          "matches_expected": true
         },
         {
-          "requested": "FX_IDC:EURUSD",
+          "requested_symbol": "FX_IDC:EURUSD",
           "canonical_symbol": "FX_IDC:EURUSD",
-          "matches_expected": true,
-          "rows": 64,
-          "first_bar_utc": "2026-09-22T22:00:00+00:00",
-          "last_bar_utc": "2026-12-20T22:00:00+00:00",
           "calendar_id": "FX_24_5",
           "quote_currency": "USD",
           "requested_adjustment": "dividends",
           "effective_adjustment": "dividends",
           "adjustment_fallback_reason": null,
+          "requested_session_type": "regular",
+          "sent_session_type": "regular",
+          "effective_session_type": "regular",
+          "session_verification_status": "verified_daily_regular_contract",
           "data_server": "prodata",
-          "feed_display_exchange": "ICE",
-          "feed_delay_sec": 0,
+          "rows": 63,
+          "first_bar_utc": "2026-09-22T22:00:00+00:00",
+          "last_bar_utc": "2026-12-17T22:00:00+00:00",
           "coverage_decision": "PROCEED",
-          "missing_interior_count": 0,
-          "missing_leading_count": 0,
-          "missing_leading_sessions": [],
-          "missing_trailing_count": 0,
-          "snapshot_sha256": "513c22aed8b511d4b67591e206aa441a466e3b8c504bf02b1e8696a630da58b4"
+          "coverage_issues": [],
+          "snapshot_sha256": "090fe636aa9a3b03ba6f6e1ef8cedc4358e09ea98e6fda9db4fd35e59e9d8315",
+          "replay_manifest_id": "d164c30291fa09cd40c81d3d68acad273b272fa2238233390550b35269741c12",
+          "cache_hit_zero_extra_reqs": true,
+          "replay_exact_match": true,
+          "matches_expected": true
         }
       ],
-      "total_meta_files_created": 5,
-      "total_snapshots_created": 5
+      "fx_completed_week_boundaries": {
+        "status": "passed",
+        "winter_passed": true,
+        "summer_passed": true,
+        "seasons": {
+          "winter_2025_01": {
+            "passed": true,
+            "coverage_decision": "PROCEED",
+            "cache_hit_zero_extra_reqs": true,
+            "snapshot_sha256": "0916c4217e5e045072fa29c92754beac7155fd89083f7da72c733be12d959cb9",
+            "replay_manifest_id": "262ee1736cdcef64589742f3df63d0d26f078e6c2dad8c0e24e154296777ff48",
+            "full_week_bars": [
+              {
+                "timestamp_utc": "2025-01-05T22:00:00+00:00",
+                "logical_session_date": "2025-01-06",
+                "close": 1.03887,
+                "volume": 0.0
+              },
+              {
+                "timestamp_utc": "2025-01-06T22:00:00+00:00",
+                "logical_session_date": "2025-01-07",
+                "close": 1.03405,
+                "volume": 0.0
+              },
+              {
+                "timestamp_utc": "2025-01-07T22:00:00+00:00",
+                "logical_session_date": "2025-01-08",
+                "close": 1.03173,
+                "volume": 0.0
+              },
+              {
+                "timestamp_utc": "2025-01-08T22:00:00+00:00",
+                "logical_session_date": "2025-01-09",
+                "close": 1.02994,
+                "volume": 0.0
+              },
+              {
+                "timestamp_utc": "2025-01-09T22:00:00+00:00",
+                "logical_session_date": "2025-01-10",
+                "close": 1.0244,
+                "volume": 0.0
+              }
+            ],
+            "monday_only_sessions": [
+              "2025-01-06"
+            ],
+            "tuesday_only_sessions": [
+              "2025-01-07"
+            ],
+            "mon_thu_sessions": [
+              "2025-01-06",
+              "2025-01-07",
+              "2025-01-08",
+              "2025-01-09"
+            ],
+            "replay_matches": {
+              "mon": true,
+              "tue": true,
+              "mon_thu": true,
+              "full_week": true
+            }
+          },
+          "summer_2025_07": {
+            "passed": true,
+            "coverage_decision": "PROCEED",
+            "cache_hit_zero_extra_reqs": true,
+            "snapshot_sha256": "5fc91dd475ec0b29027792fbaa64c594cb0ee281bf1d4bd0714e01147ea2c2be",
+            "replay_manifest_id": "35793eea499435bc2b22ec71f5114023ee4c303bc359f7a9cf0e3246c8c4df90",
+            "full_week_bars": [
+              {
+                "timestamp_utc": "2025-07-06T22:00:00+00:00",
+                "logical_session_date": "2025-07-07",
+                "close": 1.17063,
+                "volume": 0.0
+              },
+              {
+                "timestamp_utc": "2025-07-07T22:00:00+00:00",
+                "logical_session_date": "2025-07-08",
+                "close": 1.1722,
+                "volume": 0.0
+              },
+              {
+                "timestamp_utc": "2025-07-08T22:00:00+00:00",
+                "logical_session_date": "2025-07-09",
+                "close": 1.17198,
+                "volume": 0.0
+              },
+              {
+                "timestamp_utc": "2025-07-09T22:00:00+00:00",
+                "logical_session_date": "2025-07-10",
+                "close": 1.17029,
+                "volume": 0.0
+              },
+              {
+                "timestamp_utc": "2025-07-10T22:00:00+00:00",
+                "logical_session_date": "2025-07-11",
+                "close": 1.16874,
+                "volume": 0.0
+              }
+            ],
+            "monday_only_sessions": [
+              "2025-07-07"
+            ],
+            "tuesday_only_sessions": [
+              "2025-07-08"
+            ],
+            "mon_thu_sessions": [
+              "2025-07-07",
+              "2025-07-08",
+              "2025-07-09",
+              "2025-07-10"
+            ],
+            "replay_matches": {
+              "mon": true,
+              "tue": true,
+              "mon_thu": true,
+              "full_week": true
+            }
+          }
+        }
+      }
     }
   },
   "phase_1b_regression_comparison": {
     "frozen_v3": {
+      "provenance_stage": "newly_obtained_final_pass",
+      "source_mode": "frozen-v3",
       "resolved_commit_sha": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
+      "git_tree_sha": "e24d3f9e26a67f75e19e16ac1762ce9a6419d35c",
+      "has_pending_modifications": false,
       "regression_delta": {
         "known_preexisting_failures": [
           "workspace_A:test_run_backtest_macrossover_spy_baseline (tests.test_web_engine_and_api.TestEngineFacade.test_run_backtest_macrossover_spy_baseline)",
-          "workspace_A:tests/challenge_m2_harness.py:SyntaxError",
+          "workspace_A:tests/challenge_m2_harness.py:line383_SyntaxError",
           "workspace_A:tests/challenge_m3_harness.py:GRU_ROC_AUC_LT_0.85",
-          "workspace_B:tests/challenge_m2_harness.py:SyntaxError",
+          "workspace_B:tests/challenge_m2_harness.py:line383_SyntaxError",
           "workspace_B:tests/challenge_m3_harness.py:GRU_ROC_AUC_LT_0.85"
         ],
         "new_regressions": [],
@@ -598,150 +789,365 @@
         "workspace_A": {
           "status": "executed",
           "disposable_runs_db_created": true,
-          "cleaned_up": true,
-          "missing_datasets": [],
-          "dataset_hash_mismatches": [],
+          "meta": {
+            "mode": "A",
+            "source_mode": "frozen-v3",
+            "requested_source_ref": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
+            "resolved_commit_sha": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
+            "active_branch": "codex/tradingview-rs-migration",
+            "git_tree_sha": "e24d3f9e26a67f75e19e16ac1762ce9a6419d35c",
+            "candidate_snapshot_fingerprint": "a324c59cc9e019202cdb388eb5e8303a0a966dd480d58f76d5f9cceace4b5b48",
+            "has_pending_modifications": false,
+            "modified_files": {},
+            "added_files": {},
+            "deleted_files": [],
+            "renamed_files": [],
+            "pending_file_hashes": {},
+            "excluded_pending_files": [],
+            "source_provenance": {
+              "source_mode": "frozen-v3",
+              "active_branch": "codex/tradingview-rs-migration",
+              "requested_source_ref": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
+              "resolved_commit_sha": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
+              "git_tree_sha": "e24d3f9e26a67f75e19e16ac1762ce9a6419d35c",
+              "has_pending_modifications": false,
+              "modified_files": {},
+              "added_files": {},
+              "deleted_files": [],
+              "renamed_files": [],
+              "pending_file_hashes": {},
+              "excluded_pending_files": [],
+              "excluded_self_referential_docs": [
+                "docs/tradingview-rs/phase-1-evidence.json",
+                "docs/tradingview-rs/phase-1-verification-report.md",
+                "docs/tradingview-rs/phase-1a-verification-record.md",
+                "docs/tradingview-rs/tradingview_rs_migration_plan.md"
+              ],
+              "candidate_snapshot_fingerprint": "a324c59cc9e019202cdb388eb5e8303a0a966dd480d58f76d5f9cceace4b5b48",
+              "execution_source_fingerprint": "1eab4dc8525eeffc769f1f7ed69d09787462acd9e6dcc28b77f73cba33b6cbd8",
+              "execution_file_count": 101
+            },
+            "isolation_mode": "disposable_git_archive_plus_safe_copy",
+            "workspace_created_at_temp": "/var/folders/xt/g5567_fj75556gwfpq4db9n40000gn/T/qb_iso_ws_frozen-v3_A_89fpakog",
+            "copied_datasets": {
+              "Trading Strategies Backtesting System/SPY_5_years": {
+                "bytes": 115777,
+                "sha256": "b064ed66db2296ff6d4d8f1751c28d531bf955f110a57da26ea8821352d04237",
+                "is_symlink": false,
+                "same_inode_as_source": false,
+                "matches_expected_sha256": true
+              },
+              "data/AAPL.csv": {
+                "bytes": 118423,
+                "sha256": "10944d1fe692f4b1dac6891ec9ef0b18966ccc35ed56060d0bc9c0119cc0e07e",
+                "is_symlink": false,
+                "same_inode_as_source": false,
+                "matches_expected_sha256": true
+              },
+              "data/AMZN.csv": {
+                "bytes": 114283,
+                "sha256": "dd0587e17eea41a3f8cc08400348cca1c1a65e7e9c0a1c9a26bc9803d776891e",
+                "is_symlink": false,
+                "same_inode_as_source": false,
+                "matches_expected_sha256": true
+              },
+              "data/NVDA.csv": {
+                "bytes": 119382,
+                "sha256": "4038960e12e1f3a89727f7830a9129f9c3573c10235eedbd1bbc8efe0a12e890",
+                "is_symlink": false,
+                "same_inode_as_source": false,
+                "matches_expected_sha256": true
+              },
+              "data/GOOGL.csv": {
+                "bytes": 521624,
+                "sha256": "f9db90a66d1a976af33d17996a427e334adf07809f8de0927a0213b10a9fe516",
+                "is_symlink": false,
+                "same_inode_as_source": false,
+                "matches_expected_sha256": true
+              },
+              "data/TSLA.csv": {
+                "bytes": 112524,
+                "sha256": "1f92ea3c65381ba8846de4eefbcc49040c50381cf03e4804f501c134fdd0daeb",
+                "is_symlink": false,
+                "same_inode_as_source": false,
+                "matches_expected_sha256": true
+              },
+              "data/SPY.csv": {
+                "bytes": 122043,
+                "sha256": "2adb569c1a52751aa43799cd85ca427f2943af88ceb543102e9cf92e849ea248",
+                "is_symlink": false,
+                "same_inode_as_source": false,
+                "matches_expected_sha256": true
+              }
+            },
+            "missing_datasets": [],
+            "dataset_hash_mismatches": [],
+            "provisioning_status": "ok",
+            "cleaned_up": true
+          },
           "existing_unit_and_api": {
             "status": "failed",
-            "discovered": 136,
-            "passed": 135,
-            "failed": 1,
-            "errors": 0,
-            "failures": [
-              "test_run_backtest_macrossover_spy_baseline (tests.test_web_engine_and_api.TestEngineFacade.test_run_backtest_macrossover_spy_baseline)"
-            ]
+            "exit_code": 1,
+            "summary": {
+              "per_file_discovered": {
+                "test_adversarial_m2_challenger3.py": 14,
+                "test_adversarial_m2_challenger4.py": 9,
+                "test_adversarial_m3_challenger.py": 11,
+                "test_adversarial_m4_challenger.py": 14,
+                "test_ml_ensembles_and_pure_ml.py": 5,
+                "test_stress_m2_challenger2.py": 29,
+                "test_stress_m3_challenger2.py": 25,
+                "test_v2_features.py": 7,
+                "test_v3_features.py": 9,
+                "test_web_engine_and_api.py": 13
+              },
+              "missing_files": [],
+              "zero_test_files": [],
+              "discovered": 136,
+              "executed": 136,
+              "passed": 135,
+              "failed": 1,
+              "errors": 0,
+              "skipped": 0,
+              "elapsed_sec": 12.819,
+              "failures": [
+                "test_run_backtest_macrossover_spy_baseline (tests.test_web_engine_and_api.TestEngineFacade.test_run_backtest_macrossover_spy_baseline)"
+              ],
+              "failures_detail": [
+                [
+                  "test_run_backtest_macrossover_spy_baseline (tests.test_web_engine_and_api.TestEngineFacade.test_run_backtest_macrossover_spy_baseline)",
+                  "Traceback (most recent call last):\n  File \"/private/var/folders/xt/g5567_fj75556gwfpq4db9n40000gn/T/qb_iso_ws_frozen-v3_A_89fpakog/tests/test_web_engine_and_api.py\", line 123, in test_run_backtest_macrossover_spy_baseline\n    self.assertAlmostEqual(payload[\"metrics\"][\"total_return\"], 0.1854, places=3)\n    ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: 0.14210389160156237 != 0.1854 within 3 places (0.043296108398437644 difference)\n"
+                ]
+              ],
+              "errors_list": [],
+              "errors_detail": [],
+              "skipped_list": []
+            }
           },
           "e2e_4tier": {
             "status": "passed",
-            "exit_code": 0
+            "exit_code": 0,
+            "summary": null
           },
           "standalone_harnesses": {
             "tests/challenge_m1_harness.py": {
               "status": "passed",
               "exit_code": 0,
-              "elapsed_sec": 0.291
+              "duration_sec": null,
+              "stderr_tail": "",
+              "stdout_tail": "s (min, max): 100.00, 100.00\n  - Pure bear drop RSI values (min, max): 0.00, 0.00\n\n[SUITE 7] Exhaustive Temporal Causality Across All 20 Timesteps & 240 Days...\n  - Exhaustive 240x20 window-to-timeline matching errors: 0\n\n[SUITE 8] Backward Compatibility Verification (feature_set='basic')...\n  - Basic feature names (4): ['ret_5d', 'vol_20d', 'rsi_14', 'sma50_ratio']\n  - Basic clean_df shape: (1200, 11)\n  - Basic split shapes: X_tr=(960, 4), X_te=(240, 4)\n  - basic vs extended matching on 'ret_5d': max diff = 0.00e+00\n  - basic vs extended matching on 'vol_20d': max diff = 0.00e+00\n  - basic vs extended matching on 'rsi_14': max diff = 0.00e+00\n  - basic vs extended matching on 'sma50_ratio': max diff = 0.00e+00\n  - Basic and Extended test splits have 100% identical datetime indices.\n\n======================================================================\nPASSED: ALL EMPIRICAL CHALLENGE CHECKS PASSED WITH 0 FAILURES!\n======================================================================\n"
             },
             "tests/challenge_m2_harness.py": {
               "status": "failed",
               "exit_code": 1,
-              "elapsed_sec": 0.026
+              "duration_sec": null,
+              "stderr_tail": "  File \"/private/var/folders/xt/g5567_fj75556gwfpq4db9n40000gn/T/qb_iso_ws_frozen-v3_A_89fpakog/tests/challenge_m2_harness.py\", line 383\n    \"\"\"predict must correctly handle threshold=0.0 (all 1s), threshold=1.0 (all 0s), and smoothing options.\"\"\"\n                                                        ^\nSyntaxError: invalid decimal literal\n",
+              "stdout_tail": ""
             },
             "tests/challenge_m3_harness.py": {
               "status": "failed",
               "exit_code": 1,
-              "elapsed_sec": 11.847
+              "duration_sec": null,
+              "stderr_tail": "/Users/jasonpham/.matplotlib is not a writable directory\nMatplotlib created a temporary cache directory at /var/folders/xt/g5567_fj75556gwfpq4db9n40000gn/T/qb_iso_ws_frozen-v3_A_89fpakog/.iso_tmp/matplotlib-6206s07l because there was an issue with the default path (/Users/jasonpham/.matplotlib); it is highly recommended to set the MPLCONFIGDIR environment variable to a writable directory, in particular to speed up the import of Matplotlib and to better support multiprocessing.\nMatplotlib is building the font cache; this may take a moment.\n...............F...\n======================================================================\nFAIL: test_16_spy_benchmark_metrics_thresholds (__main__.Milestone3RecurrentChallengeHarness.test_16_spy_benchmark_metrics_thresholds)\nValidates out-of-sample benchmark thresholds on the 240-day SPY test set:\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/private/var/folders/xt/g5567_fj75556gwfpq4db9n40000gn/T/qb_iso_ws_frozen-v3_A_89fpakog/tests/challenge_m3_harness.py\", line 445, in test_16_spy_benchmark_metrics_thresholds\n    self.assertGreaterEqual(m[\"ROC-AUC\"], 0.85, f\"{name} ROC-AUC {m['ROC-AUC']:.4f} < 0.85\")\n    ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: 0.8482743164500225 not greater than or equal to 0.85 : GRU ROC-AUC 0.8483 < 0.85\n\n----------------------------------------------------------------------\nRan 19 tests in 2.544s\n\nFAILED (failures=1)\n",
+              "stdout_tail": ""
             },
             "tests/challenge_m4_harness.py": {
               "status": "passed",
               "exit_code": 0,
-              "elapsed_sec": 14.071
+              "duration_sec": null,
+              "stderr_tail": "Matplotlib is building the font cache; this may take a moment.\n........................\n----------------------------------------------------------------------\nRan 24 tests in 4.787s\n\nOK\n",
+              "stdout_tail": ""
             },
             "tests/stress_test_challenger2.py": {
               "status": "passed",
               "exit_code": 0,
-              "elapsed_sec": 0.315
+              "duration_sec": null,
+              "stderr_tail": " ... ok\ntest_4_8_feature_dimension_mismatch_raises (__main__.TestStressCreateSequences.test_4_8_feature_dimension_mismatch_raises)\nContext with different feature count F raises ValueError. ... ok\ntest_4_9_targets_length_mismatch_raises (__main__.TestStressCreateSequences.test_4_9_targets_length_mismatch_raises)\ntargets_1d with length != N raises ValueError. ... ok\ntest_3_1_multiindex_price_level_0_ticker_level_1 (__main__.TestStressMultiIndexFormats.test_3_1_multiindex_price_level_0_ticker_level_1)\nFormat 1: ('Close', 'SPY') where Price is level 0, Ticker is level 1. ... ok\ntest_3_2_multiindex_ticker_level_0_price_level_1 (__main__.TestStressMultiIndexFormats.test_3_2_multiindex_ticker_level_0_price_level_1)\nFormat 2: ('SPY', 'Close') where Ticker is level 0, Price is level 1. ... ok\ntest_3_3_multiindex_multi_ticker_selection (__main__.TestStressMultiIndexFormats.test_3_3_multiindex_multi_ticker_selection)\nMulti-ticker DataFrame: Selecting QQQ isolates QQQ data from SPY. ... ok\ntest_3_4_multiindex_ticker_none_defaults_to_first (__main__.TestStressMultiIndexFormats.test_3_4_multiindex_ticker_none_defaults_to_first)\nWhen ticker=None on MultiIndex, defaults to first detected ticker. ... ok\ntest_3_5_shuffled_datetime_index_auto_sorted (__main__.TestStressMultiIndexFormats.test_3_5_shuffled_datetime_index_auto_sorted)\nShuffled datetime index is automatically sorted, matching sequential output. ... ok\ntest_2_1_extreme_price_crash_99_percent (__main__.TestStressPriceShocksAndOutliers.test_2_1_extreme_price_crash_99_percent)\nSingle-day 99% crash ($500 -> $5) maintains finite features. ... ok\ntest_2_2_extreme_price_jump_1000_percent (__main__.TestStressPriceShocksAndOutliers.test_2_2_extreme_price_jump_1000_percent)\nSingle-day 1000% jump ($10 -> $110) maintains finite features. ... ok\ntest_2_3_extreme_volume_spike_1000x (__main__.TestStressPriceShocksAndOutliers.test_2_3_extreme_volume_spike_1000x)\nVolume spike of 1,000x baseline produces finite volume_ratio. ... ok\ntest_2_4_nan_in_raw_data_interior (__main__.TestStressPriceShocksAndOutliers.test_2_4_nan_in_raw_data_interior)\nInterior NaNs in raw data are dropped by clean_and_prepare without corrupting shapes. ... ok\ntest_5_1_zero_leakage_outlier_isolation (__main__.TestStressSplitAndScalingBoundaries.test_5_1_zero_leakage_outlier_isolation)\nExtreme outlier in test set does not alter train split mean_ or std_. ... ok\n\n----------------------------------------------------------------------\nRan 27 tests in 0.064s\n\nOK\n",
+              "stdout_tail": ""
             }
           }
         },
         "workspace_B": {
           "status": "executed",
           "disposable_runs_db_created": true,
-          "cleaned_up": true,
-          "missing_datasets": [],
-          "dataset_hash_mismatches": [],
+          "meta": {
+            "mode": "B",
+            "source_mode": "frozen-v3",
+            "requested_source_ref": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
+            "resolved_commit_sha": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
+            "active_branch": "codex/tradingview-rs-migration",
+            "git_tree_sha": "e24d3f9e26a67f75e19e16ac1762ce9a6419d35c",
+            "candidate_snapshot_fingerprint": "a324c59cc9e019202cdb388eb5e8303a0a966dd480d58f76d5f9cceace4b5b48",
+            "has_pending_modifications": false,
+            "modified_files": {},
+            "added_files": {},
+            "deleted_files": [],
+            "renamed_files": [],
+            "pending_file_hashes": {},
+            "excluded_pending_files": [],
+            "source_provenance": {
+              "source_mode": "frozen-v3",
+              "active_branch": "codex/tradingview-rs-migration",
+              "requested_source_ref": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
+              "resolved_commit_sha": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
+              "git_tree_sha": "e24d3f9e26a67f75e19e16ac1762ce9a6419d35c",
+              "has_pending_modifications": false,
+              "modified_files": {},
+              "added_files": {},
+              "deleted_files": [],
+              "renamed_files": [],
+              "pending_file_hashes": {},
+              "excluded_pending_files": [],
+              "excluded_self_referential_docs": [
+                "docs/tradingview-rs/phase-1-evidence.json",
+                "docs/tradingview-rs/phase-1-verification-report.md",
+                "docs/tradingview-rs/phase-1a-verification-record.md",
+                "docs/tradingview-rs/tradingview_rs_migration_plan.md"
+              ],
+              "candidate_snapshot_fingerprint": "a324c59cc9e019202cdb388eb5e8303a0a966dd480d58f76d5f9cceace4b5b48",
+              "execution_source_fingerprint": "1eab4dc8525eeffc769f1f7ed69d09787462acd9e6dcc28b77f73cba33b6cbd8",
+              "execution_file_count": 101
+            },
+            "isolation_mode": "disposable_git_archive_plus_safe_copy",
+            "workspace_created_at_temp": "/var/folders/xt/g5567_fj75556gwfpq4db9n40000gn/T/qb_iso_ws_frozen-v3_B__tkqqa6_",
+            "copied_datasets": {
+              "Trading Strategies Backtesting System/SPY_5_years": {
+                "bytes": 115777,
+                "sha256": "b064ed66db2296ff6d4d8f1751c28d531bf955f110a57da26ea8821352d04237",
+                "is_symlink": false,
+                "same_inode_as_source": false,
+                "matches_expected_sha256": true
+              },
+              "data/AAPL.csv": {
+                "bytes": 118423,
+                "sha256": "10944d1fe692f4b1dac6891ec9ef0b18966ccc35ed56060d0bc9c0119cc0e07e",
+                "is_symlink": false,
+                "same_inode_as_source": false,
+                "matches_expected_sha256": true
+              },
+              "data/AMZN.csv": {
+                "bytes": 114283,
+                "sha256": "dd0587e17eea41a3f8cc08400348cca1c1a65e7e9c0a1c9a26bc9803d776891e",
+                "is_symlink": false,
+                "same_inode_as_source": false,
+                "matches_expected_sha256": true
+              },
+              "data/NVDA.csv": {
+                "bytes": 119382,
+                "sha256": "4038960e12e1f3a89727f7830a9129f9c3573c10235eedbd1bbc8efe0a12e890",
+                "is_symlink": false,
+                "same_inode_as_source": false,
+                "matches_expected_sha256": true
+              },
+              "data/GOOGL.csv": {
+                "bytes": 521624,
+                "sha256": "f9db90a66d1a976af33d17996a427e334adf07809f8de0927a0213b10a9fe516",
+                "is_symlink": false,
+                "same_inode_as_source": false,
+                "matches_expected_sha256": true
+              },
+              "data/TSLA.csv": {
+                "bytes": 112524,
+                "sha256": "1f92ea3c65381ba8846de4eefbcc49040c50381cf03e4804f501c134fdd0daeb",
+                "is_symlink": false,
+                "same_inode_as_source": false,
+                "matches_expected_sha256": true
+              }
+            },
+            "missing_datasets": [],
+            "dataset_hash_mismatches": [],
+            "provisioning_status": "ok",
+            "cleaned_up": true
+          },
           "existing_unit_and_api": {
             "status": "passed",
-            "discovered": 136,
-            "passed": 136,
-            "failed": 0,
-            "errors": 0,
-            "failures": []
+            "exit_code": 0,
+            "summary": {
+              "per_file_discovered": {
+                "test_adversarial_m2_challenger3.py": 14,
+                "test_adversarial_m2_challenger4.py": 9,
+                "test_adversarial_m3_challenger.py": 11,
+                "test_adversarial_m4_challenger.py": 14,
+                "test_ml_ensembles_and_pure_ml.py": 5,
+                "test_stress_m2_challenger2.py": 29,
+                "test_stress_m3_challenger2.py": 25,
+                "test_v2_features.py": 7,
+                "test_v3_features.py": 9,
+                "test_web_engine_and_api.py": 13
+              },
+              "missing_files": [],
+              "zero_test_files": [],
+              "discovered": 136,
+              "executed": 136,
+              "passed": 136,
+              "failed": 0,
+              "errors": 0,
+              "skipped": 0,
+              "elapsed_sec": 12.868,
+              "failures": [],
+              "failures_detail": [],
+              "errors_list": [],
+              "errors_detail": [],
+              "skipped_list": []
+            }
           },
           "e2e_4tier": {
             "status": "passed",
-            "exit_code": 0
+            "exit_code": 0,
+            "summary": null
           },
           "standalone_harnesses": {
             "tests/challenge_m1_harness.py": {
               "status": "passed",
               "exit_code": 0,
-              "elapsed_sec": 0.308
+              "duration_sec": null,
+              "stderr_tail": "",
+              "stdout_tail": "s (min, max): 100.00, 100.00\n  - Pure bear drop RSI values (min, max): 0.00, 0.00\n\n[SUITE 7] Exhaustive Temporal Causality Across All 20 Timesteps & 240 Days...\n  - Exhaustive 240x20 window-to-timeline matching errors: 0\n\n[SUITE 8] Backward Compatibility Verification (feature_set='basic')...\n  - Basic feature names (4): ['ret_5d', 'vol_20d', 'rsi_14', 'sma50_ratio']\n  - Basic clean_df shape: (1200, 11)\n  - Basic split shapes: X_tr=(960, 4), X_te=(240, 4)\n  - basic vs extended matching on 'ret_5d': max diff = 0.00e+00\n  - basic vs extended matching on 'vol_20d': max diff = 0.00e+00\n  - basic vs extended matching on 'rsi_14': max diff = 0.00e+00\n  - basic vs extended matching on 'sma50_ratio': max diff = 0.00e+00\n  - Basic and Extended test splits have 100% identical datetime indices.\n\n======================================================================\nPASSED: ALL EMPIRICAL CHALLENGE CHECKS PASSED WITH 0 FAILURES!\n======================================================================\n"
             },
             "tests/challenge_m2_harness.py": {
               "status": "failed",
               "exit_code": 1,
-              "elapsed_sec": 0.027
+              "duration_sec": null,
+              "stderr_tail": "  File \"/private/var/folders/xt/g5567_fj75556gwfpq4db9n40000gn/T/qb_iso_ws_frozen-v3_B__tkqqa6_/tests/challenge_m2_harness.py\", line 383\n    \"\"\"predict must correctly handle threshold=0.0 (all 1s), threshold=1.0 (all 0s), and smoothing options.\"\"\"\n                                                        ^\nSyntaxError: invalid decimal literal\n",
+              "stdout_tail": ""
             },
             "tests/challenge_m3_harness.py": {
               "status": "failed",
               "exit_code": 1,
-              "elapsed_sec": 12.187
+              "duration_sec": null,
+              "stderr_tail": "/Users/jasonpham/.matplotlib is not a writable directory\nMatplotlib created a temporary cache directory at /var/folders/xt/g5567_fj75556gwfpq4db9n40000gn/T/qb_iso_ws_frozen-v3_B__tkqqa6_/.iso_tmp/matplotlib-dlhqfokq because there was an issue with the default path (/Users/jasonpham/.matplotlib); it is highly recommended to set the MPLCONFIGDIR environment variable to a writable directory, in particular to speed up the import of Matplotlib and to better support multiprocessing.\nMatplotlib is building the font cache; this may take a moment.\n...............F...\n======================================================================\nFAIL: test_16_spy_benchmark_metrics_thresholds (__main__.Milestone3RecurrentChallengeHarness.test_16_spy_benchmark_metrics_thresholds)\nValidates out-of-sample benchmark thresholds on the 240-day SPY test set:\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/private/var/folders/xt/g5567_fj75556gwfpq4db9n40000gn/T/qb_iso_ws_frozen-v3_B__tkqqa6_/tests/challenge_m3_harness.py\", line 445, in test_16_spy_benchmark_metrics_thresholds\n    self.assertGreaterEqual(m[\"ROC-AUC\"], 0.85, f\"{name} ROC-AUC {m['ROC-AUC']:.4f} < 0.85\")\n    ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: 0.8482743164500225 not greater than or equal to 0.85 : GRU ROC-AUC 0.8483 < 0.85\n\n----------------------------------------------------------------------\nRan 19 tests in 2.618s\n\nFAILED (failures=1)\n",
+              "stdout_tail": ""
             },
             "tests/challenge_m4_harness.py": {
               "status": "passed",
               "exit_code": 0,
-              "elapsed_sec": 14.183
+              "duration_sec": null,
+              "stderr_tail": "Matplotlib is building the font cache; this may take a moment.\n........................\n----------------------------------------------------------------------\nRan 24 tests in 4.899s\n\nOK\n",
+              "stdout_tail": ""
             },
             "tests/stress_test_challenger2.py": {
               "status": "passed",
               "exit_code": 0,
-              "elapsed_sec": 0.302
+              "duration_sec": null,
+              "stderr_tail": " ... ok\ntest_4_8_feature_dimension_mismatch_raises (__main__.TestStressCreateSequences.test_4_8_feature_dimension_mismatch_raises)\nContext with different feature count F raises ValueError. ... ok\ntest_4_9_targets_length_mismatch_raises (__main__.TestStressCreateSequences.test_4_9_targets_length_mismatch_raises)\ntargets_1d with length != N raises ValueError. ... ok\ntest_3_1_multiindex_price_level_0_ticker_level_1 (__main__.TestStressMultiIndexFormats.test_3_1_multiindex_price_level_0_ticker_level_1)\nFormat 1: ('Close', 'SPY') where Price is level 0, Ticker is level 1. ... ok\ntest_3_2_multiindex_ticker_level_0_price_level_1 (__main__.TestStressMultiIndexFormats.test_3_2_multiindex_ticker_level_0_price_level_1)\nFormat 2: ('SPY', 'Close') where Ticker is level 0, Price is level 1. ... ok\ntest_3_3_multiindex_multi_ticker_selection (__main__.TestStressMultiIndexFormats.test_3_3_multiindex_multi_ticker_selection)\nMulti-ticker DataFrame: Selecting QQQ isolates QQQ data from SPY. ... ok\ntest_3_4_multiindex_ticker_none_defaults_to_first (__main__.TestStressMultiIndexFormats.test_3_4_multiindex_ticker_none_defaults_to_first)\nWhen ticker=None on MultiIndex, defaults to first detected ticker. ... ok\ntest_3_5_shuffled_datetime_index_auto_sorted (__main__.TestStressMultiIndexFormats.test_3_5_shuffled_datetime_index_auto_sorted)\nShuffled datetime index is automatically sorted, matching sequential output. ... ok\ntest_2_1_extreme_price_crash_99_percent (__main__.TestStressPriceShocksAndOutliers.test_2_1_extreme_price_crash_99_percent)\nSingle-day 99% crash ($500 -> $5) maintains finite features. ... ok\ntest_2_2_extreme_price_jump_1000_percent (__main__.TestStressPriceShocksAndOutliers.test_2_2_extreme_price_jump_1000_percent)\nSingle-day 1000% jump ($10 -> $110) maintains finite features. ... ok\ntest_2_3_extreme_volume_spike_1000x (__main__.TestStressPriceShocksAndOutliers.test_2_3_extreme_volume_spike_1000x)\nVolume spike of 1,000x baseline produces finite volume_ratio. ... ok\ntest_2_4_nan_in_raw_data_interior (__main__.TestStressPriceShocksAndOutliers.test_2_4_nan_in_raw_data_interior)\nInterior NaNs in raw data are dropped by clean_and_prepare without corrupting shapes. ... ok\ntest_5_1_zero_leakage_outlier_isolation (__main__.TestStressSplitAndScalingBoundaries.test_5_1_zero_leakage_outlier_isolation)\nExtreme outlier in test set does not alter train split mean_ or std_. ... ok\n\n----------------------------------------------------------------------\nRan 27 tests in 0.062s\n\nOK\n",
+              "stdout_tail": ""
             }
           }
         }
       }
     },
     "candidate": {
-      "source_provenance": {
-        "source_mode": "candidate",
-        "active_branch": "codex/tradingview-rs-migration",
-        "requested_source_ref": "HEAD",
-        "resolved_commit_sha": "1c2db8f62f333315f6a55fcc09438e8940c99122",
-        "git_tree_sha": "faaa5be9fd713971d921cb4e118cb054643d84bf",
-        "has_pending_modifications": true,
-        "modified_files": {
-          ".gitignore": "0b36c1a50ac0813607e098373d23d4b87d8e3b66a3a8df121bc4ef3179eff911",
-          "docs/tradingview-rs/tradingview_rs_migration_plan.md": "301284a3a75da4b6664ec1e048cd31d13e3e536e064f81d8e957d78e1bdb9646",
-          "scripts/run_all_tests.py": "a3da913d91fad66780669945c200d2ac2c752462dda7373f424c7d70c5beaf47",
-          "tests/test_live_tv_integration.py": "749f9a6074a211c43856d5ccbaf532eb1d9edefd5679a31aeefd3cfcc08b821c",
-          "tests/test_runner_safety.py": "69e69214fbf3ae305fd09f8ec6bf5e82f03ee3eb9743c13d14459846bd56f5bc"
-        },
-        "added_files": {
-          ".env.example": "c7287f405cf9761ae66263d9fcd32e6a3d883ff2a83f855823199679eff2a598",
-          "Trading Strategies Backtesting System/market_calendar.py": "3d8d988de6568a988d6f3a80c5bb5d1eededce4bbf1f70870d38879dc85930c3",
-          "Trading Strategies Backtesting System/tv_cache.py": "4f73d70c1d69e9136029c4a97f03232123bccdadc59eb7eea5bc4411b6741ee5",
-          "Trading Strategies Backtesting System/tv_provider.py": "1903a3604f5978e535606686367eb1e32696fd6a05b7e81c0abbc8c063a2699e",
-          "Trading Strategies Backtesting System/tv_symbols.py": "fe4a18ee528e0008562b3e8838d5a0e05991888356722d7b236287cabb6eabfb",
-          "docs/tradingview-rs/phase-1-evidence.json": "09bf4b11791d20163a0efebb81f5c5d4648be5ecad4e99ad1caceba13f755a2a",
-          "docs/tradingview-rs/phase-1-verification-report.md": "abb6ecca602ab2e7519841083c2360a46ce3e7d560d7c596be6f5f6662bcaca2",
-          "tests/test_tv_provider_and_cache.py": "eb590fc3b650a569eb31dc284bddefba007843cdd1a2badfb84631f6f61d7a6f"
-        },
-        "deleted_files": [],
-        "renamed_files": [],
-        "pending_file_hashes": {
-          ".gitignore": "0b36c1a50ac0813607e098373d23d4b87d8e3b66a3a8df121bc4ef3179eff911",
-          "docs/tradingview-rs/tradingview_rs_migration_plan.md": "301284a3a75da4b6664ec1e048cd31d13e3e536e064f81d8e957d78e1bdb9646",
-          "scripts/run_all_tests.py": "a3da913d91fad66780669945c200d2ac2c752462dda7373f424c7d70c5beaf47",
-          "tests/test_live_tv_integration.py": "749f9a6074a211c43856d5ccbaf532eb1d9edefd5679a31aeefd3cfcc08b821c",
-          "tests/test_runner_safety.py": "69e69214fbf3ae305fd09f8ec6bf5e82f03ee3eb9743c13d14459846bd56f5bc",
-          ".env.example": "c7287f405cf9761ae66263d9fcd32e6a3d883ff2a83f855823199679eff2a598",
-          "Trading Strategies Backtesting System/market_calendar.py": "3d8d988de6568a988d6f3a80c5bb5d1eededce4bbf1f70870d38879dc85930c3",
-          "Trading Strategies Backtesting System/tv_cache.py": "4f73d70c1d69e9136029c4a97f03232123bccdadc59eb7eea5bc4411b6741ee5",
-          "Trading Strategies Backtesting System/tv_provider.py": "1903a3604f5978e535606686367eb1e32696fd6a05b7e81c0abbc8c063a2699e",
-          "Trading Strategies Backtesting System/tv_symbols.py": "fe4a18ee528e0008562b3e8838d5a0e05991888356722d7b236287cabb6eabfb",
-          "docs/tradingview-rs/phase-1-evidence.json": "09bf4b11791d20163a0efebb81f5c5d4648be5ecad4e99ad1caceba13f755a2a",
-          "docs/tradingview-rs/phase-1-verification-report.md": "abb6ecca602ab2e7519841083c2360a46ce3e7d560d7c596be6f5f6662bcaca2",
-          "tests/test_tv_provider_and_cache.py": "eb590fc3b650a569eb31dc284bddefba007843cdd1a2badfb84631f6f61d7a6f"
-        },
-        "excluded_pending_files": [],
-        "candidate_snapshot_fingerprint": "e924a8aa0042d16c8540e3c8d50439f2aa481e4b657587c354ce6708ad51727b"
-      },
+      "provenance_stage": "newly_obtained_final_pass",
+      "source_mode": "candidate",
+      "resolved_commit_sha": "4d71c4ccd32adbb1d4f1f1bbec4e4f533d99b952",
+      "git_tree_sha": "a8310f439a431e297b1db040061388344a1dee2b",
+      "has_pending_modifications": true,
       "regression_delta": {
         "known_preexisting_failures": [
           "workspace_A:test_run_backtest_macrossover_spy_baseline (tests.test_web_engine_and_api.TestEngineFacade.test_run_backtest_macrossover_spy_baseline)",
-          "workspace_A:tests/challenge_m2_harness.py:SyntaxError",
+          "workspace_A:tests/challenge_m2_harness.py:line383_SyntaxError",
           "workspace_A:tests/challenge_m3_harness.py:GRU_ROC_AUC_LT_0.85",
-          "workspace_B:tests/challenge_m2_harness.py:SyntaxError",
+          "workspace_B:tests/challenge_m2_harness.py:line383_SyntaxError",
           "workspace_B:tests/challenge_m3_harness.py:GRU_ROC_AUC_LT_0.85"
         ],
         "new_regressions": [],
@@ -753,100 +1159,782 @@
         "workspace_A": {
           "status": "executed",
           "disposable_runs_db_created": true,
-          "cleaned_up": true,
-          "missing_datasets": [],
-          "dataset_hash_mismatches": [],
+          "meta": {
+            "mode": "A",
+            "source_mode": "candidate",
+            "requested_source_ref": "HEAD",
+            "resolved_commit_sha": "4d71c4ccd32adbb1d4f1f1bbec4e4f533d99b952",
+            "active_branch": "codex/tradingview-rs-migration",
+            "git_tree_sha": "a8310f439a431e297b1db040061388344a1dee2b",
+            "candidate_snapshot_fingerprint": "34b261519a86d7ec1bcde33e539e7401413d2fc4000944144913047ca9d39361",
+            "has_pending_modifications": true,
+            "modified_files": {
+              "docs/tradingview-rs/phase-1-evidence.json": "837ec85ee0c15f887183f249090b23e831ec917fe4df0f4e698f562e367032e1"
+            },
+            "added_files": {},
+            "deleted_files": [],
+            "renamed_files": [],
+            "pending_file_hashes": {
+              "docs/tradingview-rs/phase-1-evidence.json": "837ec85ee0c15f887183f249090b23e831ec917fe4df0f4e698f562e367032e1"
+            },
+            "excluded_pending_files": [],
+            "source_provenance": {
+              "source_mode": "candidate",
+              "active_branch": "codex/tradingview-rs-migration",
+              "requested_source_ref": "HEAD",
+              "resolved_commit_sha": "4d71c4ccd32adbb1d4f1f1bbec4e4f533d99b952",
+              "git_tree_sha": "a8310f439a431e297b1db040061388344a1dee2b",
+              "has_pending_modifications": true,
+              "modified_files": {
+                "docs/tradingview-rs/phase-1-evidence.json": "837ec85ee0c15f887183f249090b23e831ec917fe4df0f4e698f562e367032e1"
+              },
+              "added_files": {},
+              "deleted_files": [],
+              "renamed_files": [],
+              "pending_file_hashes": {
+                "docs/tradingview-rs/phase-1-evidence.json": "837ec85ee0c15f887183f249090b23e831ec917fe4df0f4e698f562e367032e1"
+              },
+              "excluded_pending_files": [],
+              "excluded_self_referential_docs": [
+                "docs/tradingview-rs/phase-1-evidence.json",
+                "docs/tradingview-rs/phase-1-verification-report.md",
+                "docs/tradingview-rs/phase-1a-verification-record.md",
+                "docs/tradingview-rs/tradingview_rs_migration_plan.md"
+              ],
+              "candidate_snapshot_fingerprint": "34b261519a86d7ec1bcde33e539e7401413d2fc4000944144913047ca9d39361",
+              "execution_source_fingerprint": "05010acd747042ff6e076ed3f25daae4439a98bce63c9135a9d2021273a4def0",
+              "execution_file_count": 124
+            },
+            "isolation_mode": "disposable_git_archive_plus_safe_copy",
+            "workspace_created_at_temp": "/var/folders/xt/g5567_fj75556gwfpq4db9n40000gn/T/qb_iso_ws_candidate_A_ii839_op",
+            "copied_datasets": {
+              "Trading Strategies Backtesting System/SPY_5_years": {
+                "bytes": 115777,
+                "sha256": "b064ed66db2296ff6d4d8f1751c28d531bf955f110a57da26ea8821352d04237",
+                "is_symlink": false,
+                "same_inode_as_source": false,
+                "matches_expected_sha256": true
+              },
+              "data/AAPL.csv": {
+                "bytes": 118423,
+                "sha256": "10944d1fe692f4b1dac6891ec9ef0b18966ccc35ed56060d0bc9c0119cc0e07e",
+                "is_symlink": false,
+                "same_inode_as_source": false,
+                "matches_expected_sha256": true
+              },
+              "data/AMZN.csv": {
+                "bytes": 114283,
+                "sha256": "dd0587e17eea41a3f8cc08400348cca1c1a65e7e9c0a1c9a26bc9803d776891e",
+                "is_symlink": false,
+                "same_inode_as_source": false,
+                "matches_expected_sha256": true
+              },
+              "data/NVDA.csv": {
+                "bytes": 119382,
+                "sha256": "4038960e12e1f3a89727f7830a9129f9c3573c10235eedbd1bbc8efe0a12e890",
+                "is_symlink": false,
+                "same_inode_as_source": false,
+                "matches_expected_sha256": true
+              },
+              "data/GOOGL.csv": {
+                "bytes": 521624,
+                "sha256": "f9db90a66d1a976af33d17996a427e334adf07809f8de0927a0213b10a9fe516",
+                "is_symlink": false,
+                "same_inode_as_source": false,
+                "matches_expected_sha256": true
+              },
+              "data/TSLA.csv": {
+                "bytes": 112524,
+                "sha256": "1f92ea3c65381ba8846de4eefbcc49040c50381cf03e4804f501c134fdd0daeb",
+                "is_symlink": false,
+                "same_inode_as_source": false,
+                "matches_expected_sha256": true
+              },
+              "data/SPY.csv": {
+                "bytes": 122043,
+                "sha256": "2adb569c1a52751aa43799cd85ca427f2943af88ceb543102e9cf92e849ea248",
+                "is_symlink": false,
+                "same_inode_as_source": false,
+                "matches_expected_sha256": true
+              }
+            },
+            "missing_datasets": [],
+            "dataset_hash_mismatches": [],
+            "provisioning_status": "ok",
+            "cleaned_up": true
+          },
           "existing_unit_and_api": {
             "status": "failed",
-            "discovered": 136,
-            "passed": 135,
-            "failed": 1,
-            "errors": 0,
-            "failures": [
-              "test_run_backtest_macrossover_spy_baseline (tests.test_web_engine_and_api.TestEngineFacade.test_run_backtest_macrossover_spy_baseline)"
-            ]
+            "exit_code": 1,
+            "summary": {
+              "per_file_discovered": {
+                "test_adversarial_m2_challenger3.py": 14,
+                "test_adversarial_m2_challenger4.py": 9,
+                "test_adversarial_m3_challenger.py": 11,
+                "test_adversarial_m4_challenger.py": 14,
+                "test_ml_ensembles_and_pure_ml.py": 5,
+                "test_stress_m2_challenger2.py": 29,
+                "test_stress_m3_challenger2.py": 25,
+                "test_v2_features.py": 7,
+                "test_v3_features.py": 9,
+                "test_web_engine_and_api.py": 13
+              },
+              "missing_files": [],
+              "zero_test_files": [],
+              "discovered": 136,
+              "executed": 136,
+              "passed": 135,
+              "failed": 1,
+              "errors": 0,
+              "skipped": 0,
+              "elapsed_sec": 12.887,
+              "failures": [
+                "test_run_backtest_macrossover_spy_baseline (tests.test_web_engine_and_api.TestEngineFacade.test_run_backtest_macrossover_spy_baseline)"
+              ],
+              "failures_detail": [
+                [
+                  "test_run_backtest_macrossover_spy_baseline (tests.test_web_engine_and_api.TestEngineFacade.test_run_backtest_macrossover_spy_baseline)",
+                  "Traceback (most recent call last):\n  File \"/private/var/folders/xt/g5567_fj75556gwfpq4db9n40000gn/T/qb_iso_ws_candidate_A_ii839_op/tests/test_web_engine_and_api.py\", line 123, in test_run_backtest_macrossover_spy_baseline\n    self.assertAlmostEqual(payload[\"metrics\"][\"total_return\"], 0.1854, places=3)\n    ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: 0.14210389160156237 != 0.1854 within 3 places (0.043296108398437644 difference)\n"
+                ]
+              ],
+              "errors_list": [],
+              "errors_detail": [],
+              "skipped_list": []
+            }
           },
           "e2e_4tier": {
             "status": "passed",
-            "exit_code": 0
+            "exit_code": 0,
+            "summary": null
           },
           "standalone_harnesses": {
             "tests/challenge_m1_harness.py": {
               "status": "passed",
               "exit_code": 0,
-              "elapsed_sec": 0.275
+              "duration_sec": null,
+              "stderr_tail": "",
+              "stdout_tail": "s (min, max): 100.00, 100.00\n  - Pure bear drop RSI values (min, max): 0.00, 0.00\n\n[SUITE 7] Exhaustive Temporal Causality Across All 20 Timesteps & 240 Days...\n  - Exhaustive 240x20 window-to-timeline matching errors: 0\n\n[SUITE 8] Backward Compatibility Verification (feature_set='basic')...\n  - Basic feature names (4): ['ret_5d', 'vol_20d', 'rsi_14', 'sma50_ratio']\n  - Basic clean_df shape: (1200, 11)\n  - Basic split shapes: X_tr=(960, 4), X_te=(240, 4)\n  - basic vs extended matching on 'ret_5d': max diff = 0.00e+00\n  - basic vs extended matching on 'vol_20d': max diff = 0.00e+00\n  - basic vs extended matching on 'rsi_14': max diff = 0.00e+00\n  - basic vs extended matching on 'sma50_ratio': max diff = 0.00e+00\n  - Basic and Extended test splits have 100% identical datetime indices.\n\n======================================================================\nPASSED: ALL EMPIRICAL CHALLENGE CHECKS PASSED WITH 0 FAILURES!\n======================================================================\n"
             },
             "tests/challenge_m2_harness.py": {
               "status": "failed",
               "exit_code": 1,
-              "elapsed_sec": 0.023
+              "duration_sec": null,
+              "stderr_tail": "  File \"/private/var/folders/xt/g5567_fj75556gwfpq4db9n40000gn/T/qb_iso_ws_candidate_A_ii839_op/tests/challenge_m2_harness.py\", line 383\n    \"\"\"predict must correctly handle threshold=0.0 (all 1s), threshold=1.0 (all 0s), and smoothing options.\"\"\"\n                                                        ^\nSyntaxError: invalid decimal literal\n",
+              "stdout_tail": ""
             },
             "tests/challenge_m3_harness.py": {
               "status": "failed",
               "exit_code": 1,
-              "elapsed_sec": 11.118
+              "duration_sec": null,
+              "stderr_tail": "/Users/jasonpham/.matplotlib is not a writable directory\nMatplotlib created a temporary cache directory at /var/folders/xt/g5567_fj75556gwfpq4db9n40000gn/T/qb_iso_ws_candidate_A_ii839_op/.iso_tmp/matplotlib-sil84fs4 because there was an issue with the default path (/Users/jasonpham/.matplotlib); it is highly recommended to set the MPLCONFIGDIR environment variable to a writable directory, in particular to speed up the import of Matplotlib and to better support multiprocessing.\nMatplotlib is building the font cache; this may take a moment.\n...............F...\n======================================================================\nFAIL: test_16_spy_benchmark_metrics_thresholds (__main__.Milestone3RecurrentChallengeHarness.test_16_spy_benchmark_metrics_thresholds)\nValidates out-of-sample benchmark thresholds on the 240-day SPY test set:\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/private/var/folders/xt/g5567_fj75556gwfpq4db9n40000gn/T/qb_iso_ws_candidate_A_ii839_op/tests/challenge_m3_harness.py\", line 445, in test_16_spy_benchmark_metrics_thresholds\n    self.assertGreaterEqual(m[\"ROC-AUC\"], 0.85, f\"{name} ROC-AUC {m['ROC-AUC']:.4f} < 0.85\")\n    ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: 0.8482743164500225 not greater than or equal to 0.85 : GRU ROC-AUC 0.8483 < 0.85\n\n----------------------------------------------------------------------\nRan 19 tests in 2.573s\n\nFAILED (failures=1)\n",
+              "stdout_tail": ""
             },
             "tests/challenge_m4_harness.py": {
               "status": "passed",
               "exit_code": 0,
-              "elapsed_sec": 13.498
+              "duration_sec": null,
+              "stderr_tail": "Matplotlib is building the font cache; this may take a moment.\n........................\n----------------------------------------------------------------------\nRan 24 tests in 4.846s\n\nOK\n",
+              "stdout_tail": ""
             },
             "tests/stress_test_challenger2.py": {
               "status": "passed",
               "exit_code": 0,
-              "elapsed_sec": 0.373
+              "duration_sec": null,
+              "stderr_tail": " ... ok\ntest_4_8_feature_dimension_mismatch_raises (__main__.TestStressCreateSequences.test_4_8_feature_dimension_mismatch_raises)\nContext with different feature count F raises ValueError. ... ok\ntest_4_9_targets_length_mismatch_raises (__main__.TestStressCreateSequences.test_4_9_targets_length_mismatch_raises)\ntargets_1d with length != N raises ValueError. ... ok\ntest_3_1_multiindex_price_level_0_ticker_level_1 (__main__.TestStressMultiIndexFormats.test_3_1_multiindex_price_level_0_ticker_level_1)\nFormat 1: ('Close', 'SPY') where Price is level 0, Ticker is level 1. ... ok\ntest_3_2_multiindex_ticker_level_0_price_level_1 (__main__.TestStressMultiIndexFormats.test_3_2_multiindex_ticker_level_0_price_level_1)\nFormat 2: ('SPY', 'Close') where Ticker is level 0, Price is level 1. ... ok\ntest_3_3_multiindex_multi_ticker_selection (__main__.TestStressMultiIndexFormats.test_3_3_multiindex_multi_ticker_selection)\nMulti-ticker DataFrame: Selecting QQQ isolates QQQ data from SPY. ... ok\ntest_3_4_multiindex_ticker_none_defaults_to_first (__main__.TestStressMultiIndexFormats.test_3_4_multiindex_ticker_none_defaults_to_first)\nWhen ticker=None on MultiIndex, defaults to first detected ticker. ... ok\ntest_3_5_shuffled_datetime_index_auto_sorted (__main__.TestStressMultiIndexFormats.test_3_5_shuffled_datetime_index_auto_sorted)\nShuffled datetime index is automatically sorted, matching sequential output. ... ok\ntest_2_1_extreme_price_crash_99_percent (__main__.TestStressPriceShocksAndOutliers.test_2_1_extreme_price_crash_99_percent)\nSingle-day 99% crash ($500 -> $5) maintains finite features. ... ok\ntest_2_2_extreme_price_jump_1000_percent (__main__.TestStressPriceShocksAndOutliers.test_2_2_extreme_price_jump_1000_percent)\nSingle-day 1000% jump ($10 -> $110) maintains finite features. ... ok\ntest_2_3_extreme_volume_spike_1000x (__main__.TestStressPriceShocksAndOutliers.test_2_3_extreme_volume_spike_1000x)\nVolume spike of 1,000x baseline produces finite volume_ratio. ... ok\ntest_2_4_nan_in_raw_data_interior (__main__.TestStressPriceShocksAndOutliers.test_2_4_nan_in_raw_data_interior)\nInterior NaNs in raw data are dropped by clean_and_prepare without corrupting shapes. ... ok\ntest_5_1_zero_leakage_outlier_isolation (__main__.TestStressSplitAndScalingBoundaries.test_5_1_zero_leakage_outlier_isolation)\nExtreme outlier in test set does not alter train split mean_ or std_. ... ok\n\n----------------------------------------------------------------------\nRan 27 tests in 0.062s\n\nOK\n",
+              "stdout_tail": ""
             }
           }
         },
         "workspace_B": {
           "status": "executed",
           "disposable_runs_db_created": true,
-          "cleaned_up": true,
-          "missing_datasets": [],
-          "dataset_hash_mismatches": [],
+          "meta": {
+            "mode": "B",
+            "source_mode": "candidate",
+            "requested_source_ref": "HEAD",
+            "resolved_commit_sha": "4d71c4ccd32adbb1d4f1f1bbec4e4f533d99b952",
+            "active_branch": "codex/tradingview-rs-migration",
+            "git_tree_sha": "a8310f439a431e297b1db040061388344a1dee2b",
+            "candidate_snapshot_fingerprint": "9be0c2ec145883c424dde640e4e3b1c068506d484676a0602df5d979a860eb03",
+            "has_pending_modifications": true,
+            "modified_files": {
+              "docs/tradingview-rs/phase-1-evidence.json": "837ec85ee0c15f887183f249090b23e831ec917fe4df0f4e698f562e367032e1",
+              "docs/tradingview-rs/phase-1a-verification-record.md": "1d62737d0fc7009371bfc1ad93cbe77a0d95702e973af297261a273fd8ca1ebe",
+              "docs/tradingview-rs/tradingview_rs_migration_plan.md": "c910d65648e8ca918d6687b2067b039494df298cbaf7f02c07b161e159c6666d"
+            },
+            "added_files": {},
+            "deleted_files": [],
+            "renamed_files": [],
+            "pending_file_hashes": {
+              "docs/tradingview-rs/phase-1-evidence.json": "837ec85ee0c15f887183f249090b23e831ec917fe4df0f4e698f562e367032e1",
+              "docs/tradingview-rs/phase-1a-verification-record.md": "1d62737d0fc7009371bfc1ad93cbe77a0d95702e973af297261a273fd8ca1ebe",
+              "docs/tradingview-rs/tradingview_rs_migration_plan.md": "c910d65648e8ca918d6687b2067b039494df298cbaf7f02c07b161e159c6666d"
+            },
+            "excluded_pending_files": [],
+            "source_provenance": {
+              "source_mode": "candidate",
+              "active_branch": "codex/tradingview-rs-migration",
+              "requested_source_ref": "HEAD",
+              "resolved_commit_sha": "4d71c4ccd32adbb1d4f1f1bbec4e4f533d99b952",
+              "git_tree_sha": "a8310f439a431e297b1db040061388344a1dee2b",
+              "has_pending_modifications": true,
+              "modified_files": {
+                "docs/tradingview-rs/phase-1-evidence.json": "837ec85ee0c15f887183f249090b23e831ec917fe4df0f4e698f562e367032e1",
+                "docs/tradingview-rs/phase-1a-verification-record.md": "1d62737d0fc7009371bfc1ad93cbe77a0d95702e973af297261a273fd8ca1ebe",
+                "docs/tradingview-rs/tradingview_rs_migration_plan.md": "c910d65648e8ca918d6687b2067b039494df298cbaf7f02c07b161e159c6666d"
+              },
+              "added_files": {},
+              "deleted_files": [],
+              "renamed_files": [],
+              "pending_file_hashes": {
+                "docs/tradingview-rs/phase-1-evidence.json": "837ec85ee0c15f887183f249090b23e831ec917fe4df0f4e698f562e367032e1",
+                "docs/tradingview-rs/phase-1a-verification-record.md": "1d62737d0fc7009371bfc1ad93cbe77a0d95702e973af297261a273fd8ca1ebe",
+                "docs/tradingview-rs/tradingview_rs_migration_plan.md": "c910d65648e8ca918d6687b2067b039494df298cbaf7f02c07b161e159c6666d"
+              },
+              "excluded_pending_files": [],
+              "excluded_self_referential_docs": [
+                "docs/tradingview-rs/phase-1-evidence.json",
+                "docs/tradingview-rs/phase-1-verification-report.md",
+                "docs/tradingview-rs/phase-1a-verification-record.md",
+                "docs/tradingview-rs/tradingview_rs_migration_plan.md"
+              ],
+              "candidate_snapshot_fingerprint": "9be0c2ec145883c424dde640e4e3b1c068506d484676a0602df5d979a860eb03",
+              "execution_source_fingerprint": "05010acd747042ff6e076ed3f25daae4439a98bce63c9135a9d2021273a4def0",
+              "execution_file_count": 124
+            },
+            "isolation_mode": "disposable_git_archive_plus_safe_copy",
+            "workspace_created_at_temp": "/var/folders/xt/g5567_fj75556gwfpq4db9n40000gn/T/qb_iso_ws_candidate_B_crj2jwtb",
+            "copied_datasets": {
+              "Trading Strategies Backtesting System/SPY_5_years": {
+                "bytes": 115777,
+                "sha256": "b064ed66db2296ff6d4d8f1751c28d531bf955f110a57da26ea8821352d04237",
+                "is_symlink": false,
+                "same_inode_as_source": false,
+                "matches_expected_sha256": true
+              },
+              "data/AAPL.csv": {
+                "bytes": 118423,
+                "sha256": "10944d1fe692f4b1dac6891ec9ef0b18966ccc35ed56060d0bc9c0119cc0e07e",
+                "is_symlink": false,
+                "same_inode_as_source": false,
+                "matches_expected_sha256": true
+              },
+              "data/AMZN.csv": {
+                "bytes": 114283,
+                "sha256": "dd0587e17eea41a3f8cc08400348cca1c1a65e7e9c0a1c9a26bc9803d776891e",
+                "is_symlink": false,
+                "same_inode_as_source": false,
+                "matches_expected_sha256": true
+              },
+              "data/NVDA.csv": {
+                "bytes": 119382,
+                "sha256": "4038960e12e1f3a89727f7830a9129f9c3573c10235eedbd1bbc8efe0a12e890",
+                "is_symlink": false,
+                "same_inode_as_source": false,
+                "matches_expected_sha256": true
+              },
+              "data/GOOGL.csv": {
+                "bytes": 521624,
+                "sha256": "f9db90a66d1a976af33d17996a427e334adf07809f8de0927a0213b10a9fe516",
+                "is_symlink": false,
+                "same_inode_as_source": false,
+                "matches_expected_sha256": true
+              },
+              "data/TSLA.csv": {
+                "bytes": 112524,
+                "sha256": "1f92ea3c65381ba8846de4eefbcc49040c50381cf03e4804f501c134fdd0daeb",
+                "is_symlink": false,
+                "same_inode_as_source": false,
+                "matches_expected_sha256": true
+              }
+            },
+            "missing_datasets": [],
+            "dataset_hash_mismatches": [],
+            "provisioning_status": "ok",
+            "cleaned_up": true
+          },
           "existing_unit_and_api": {
             "status": "passed",
-            "discovered": 136,
-            "passed": 136,
-            "failed": 0,
-            "errors": 0,
-            "failures": []
+            "exit_code": 0,
+            "summary": {
+              "per_file_discovered": {
+                "test_adversarial_m2_challenger3.py": 14,
+                "test_adversarial_m2_challenger4.py": 9,
+                "test_adversarial_m3_challenger.py": 11,
+                "test_adversarial_m4_challenger.py": 14,
+                "test_ml_ensembles_and_pure_ml.py": 5,
+                "test_stress_m2_challenger2.py": 29,
+                "test_stress_m3_challenger2.py": 25,
+                "test_v2_features.py": 7,
+                "test_v3_features.py": 9,
+                "test_web_engine_and_api.py": 13
+              },
+              "missing_files": [],
+              "zero_test_files": [],
+              "discovered": 136,
+              "executed": 136,
+              "passed": 136,
+              "failed": 0,
+              "errors": 0,
+              "skipped": 0,
+              "elapsed_sec": 12.784,
+              "failures": [],
+              "failures_detail": [],
+              "errors_list": [],
+              "errors_detail": [],
+              "skipped_list": []
+            }
           },
           "e2e_4tier": {
             "status": "passed",
-            "exit_code": 0
+            "exit_code": 0,
+            "summary": null
           },
           "standalone_harnesses": {
             "tests/challenge_m1_harness.py": {
               "status": "passed",
               "exit_code": 0,
-              "elapsed_sec": 0.349
+              "duration_sec": null,
+              "stderr_tail": "",
+              "stdout_tail": "s (min, max): 100.00, 100.00\n  - Pure bear drop RSI values (min, max): 0.00, 0.00\n\n[SUITE 7] Exhaustive Temporal Causality Across All 20 Timesteps & 240 Days...\n  - Exhaustive 240x20 window-to-timeline matching errors: 0\n\n[SUITE 8] Backward Compatibility Verification (feature_set='basic')...\n  - Basic feature names (4): ['ret_5d', 'vol_20d', 'rsi_14', 'sma50_ratio']\n  - Basic clean_df shape: (1200, 11)\n  - Basic split shapes: X_tr=(960, 4), X_te=(240, 4)\n  - basic vs extended matching on 'ret_5d': max diff = 0.00e+00\n  - basic vs extended matching on 'vol_20d': max diff = 0.00e+00\n  - basic vs extended matching on 'rsi_14': max diff = 0.00e+00\n  - basic vs extended matching on 'sma50_ratio': max diff = 0.00e+00\n  - Basic and Extended test splits have 100% identical datetime indices.\n\n======================================================================\nPASSED: ALL EMPIRICAL CHALLENGE CHECKS PASSED WITH 0 FAILURES!\n======================================================================\n"
             },
             "tests/challenge_m2_harness.py": {
               "status": "failed",
               "exit_code": 1,
-              "elapsed_sec": 0.027
+              "duration_sec": null,
+              "stderr_tail": "  File \"/private/var/folders/xt/g5567_fj75556gwfpq4db9n40000gn/T/qb_iso_ws_candidate_B_crj2jwtb/tests/challenge_m2_harness.py\", line 383\n    \"\"\"predict must correctly handle threshold=0.0 (all 1s), threshold=1.0 (all 0s), and smoothing options.\"\"\"\n                                                        ^\nSyntaxError: invalid decimal literal\n",
+              "stdout_tail": ""
             },
             "tests/challenge_m3_harness.py": {
               "status": "failed",
               "exit_code": 1,
-              "elapsed_sec": 11.277
+              "duration_sec": null,
+              "stderr_tail": "/Users/jasonpham/.matplotlib is not a writable directory\nMatplotlib created a temporary cache directory at /var/folders/xt/g5567_fj75556gwfpq4db9n40000gn/T/qb_iso_ws_candidate_B_crj2jwtb/.iso_tmp/matplotlib-hvvr2bcf because there was an issue with the default path (/Users/jasonpham/.matplotlib); it is highly recommended to set the MPLCONFIGDIR environment variable to a writable directory, in particular to speed up the import of Matplotlib and to better support multiprocessing.\nMatplotlib is building the font cache; this may take a moment.\n...............F...\n======================================================================\nFAIL: test_16_spy_benchmark_metrics_thresholds (__main__.Milestone3RecurrentChallengeHarness.test_16_spy_benchmark_metrics_thresholds)\nValidates out-of-sample benchmark thresholds on the 240-day SPY test set:\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/private/var/folders/xt/g5567_fj75556gwfpq4db9n40000gn/T/qb_iso_ws_candidate_B_crj2jwtb/tests/challenge_m3_harness.py\", line 445, in test_16_spy_benchmark_metrics_thresholds\n    self.assertGreaterEqual(m[\"ROC-AUC\"], 0.85, f\"{name} ROC-AUC {m['ROC-AUC']:.4f} < 0.85\")\n    ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAssertionError: 0.8482743164500225 not greater than or equal to 0.85 : GRU ROC-AUC 0.8483 < 0.85\n\n----------------------------------------------------------------------\nRan 19 tests in 2.469s\n\nFAILED (failures=1)\n",
+              "stdout_tail": ""
             },
             "tests/challenge_m4_harness.py": {
               "status": "passed",
               "exit_code": 0,
-              "elapsed_sec": 15.072
+              "duration_sec": null,
+              "stderr_tail": "Matplotlib is building the font cache; this may take a moment.\n........................\n----------------------------------------------------------------------\nRan 24 tests in 4.723s\n\nOK\n",
+              "stdout_tail": ""
             },
             "tests/stress_test_challenger2.py": {
               "status": "passed",
               "exit_code": 0,
-              "elapsed_sec": 0.376
+              "duration_sec": null,
+              "stderr_tail": " ... ok\ntest_4_8_feature_dimension_mismatch_raises (__main__.TestStressCreateSequences.test_4_8_feature_dimension_mismatch_raises)\nContext with different feature count F raises ValueError. ... ok\ntest_4_9_targets_length_mismatch_raises (__main__.TestStressCreateSequences.test_4_9_targets_length_mismatch_raises)\ntargets_1d with length != N raises ValueError. ... ok\ntest_3_1_multiindex_price_level_0_ticker_level_1 (__main__.TestStressMultiIndexFormats.test_3_1_multiindex_price_level_0_ticker_level_1)\nFormat 1: ('Close', 'SPY') where Price is level 0, Ticker is level 1. ... ok\ntest_3_2_multiindex_ticker_level_0_price_level_1 (__main__.TestStressMultiIndexFormats.test_3_2_multiindex_ticker_level_0_price_level_1)\nFormat 2: ('SPY', 'Close') where Ticker is level 0, Price is level 1. ... ok\ntest_3_3_multiindex_multi_ticker_selection (__main__.TestStressMultiIndexFormats.test_3_3_multiindex_multi_ticker_selection)\nMulti-ticker DataFrame: Selecting QQQ isolates QQQ data from SPY. ... ok\ntest_3_4_multiindex_ticker_none_defaults_to_first (__main__.TestStressMultiIndexFormats.test_3_4_multiindex_ticker_none_defaults_to_first)\nWhen ticker=None on MultiIndex, defaults to first detected ticker. ... ok\ntest_3_5_shuffled_datetime_index_auto_sorted (__main__.TestStressMultiIndexFormats.test_3_5_shuffled_datetime_index_auto_sorted)\nShuffled datetime index is automatically sorted, matching sequential output. ... ok\ntest_2_1_extreme_price_crash_99_percent (__main__.TestStressPriceShocksAndOutliers.test_2_1_extreme_price_crash_99_percent)\nSingle-day 99% crash ($500 -> $5) maintains finite features. ... ok\ntest_2_2_extreme_price_jump_1000_percent (__main__.TestStressPriceShocksAndOutliers.test_2_2_extreme_price_jump_1000_percent)\nSingle-day 1000% jump ($10 -> $110) maintains finite features. ... ok\ntest_2_3_extreme_volume_spike_1000x (__main__.TestStressPriceShocksAndOutliers.test_2_3_extreme_volume_spike_1000x)\nVolume spike of 1,000x baseline produces finite volume_ratio. ... ok\ntest_2_4_nan_in_raw_data_interior (__main__.TestStressPriceShocksAndOutliers.test_2_4_nan_in_raw_data_interior)\nInterior NaNs in raw data are dropped by clean_and_prepare without corrupting shapes. ... ok\ntest_5_1_zero_leakage_outlier_isolation (__main__.TestStressSplitAndScalingBoundaries.test_5_1_zero_leakage_outlier_isolation)\nExtreme outlier in test set does not alter train split mean_ or std_. ... ok\n\n----------------------------------------------------------------------\nRan 27 tests in 0.065s\n\nOK\n",
+              "stdout_tail": ""
             }
           }
         }
-      }
+      },
+      "source_provenance": {
+        "source_mode": "candidate",
+        "active_branch": "codex/tradingview-rs-migration",
+        "requested_source_ref": "HEAD",
+        "resolved_commit_sha": "4d71c4ccd32adbb1d4f1f1bbec4e4f533d99b952",
+        "git_tree_sha": "a8310f439a431e297b1db040061388344a1dee2b",
+        "has_pending_modifications": true,
+        "modified_files": {
+          "docs/tradingview-rs/phase-1-evidence.json": "837ec85ee0c15f887183f249090b23e831ec917fe4df0f4e698f562e367032e1"
+        },
+        "added_files": {},
+        "deleted_files": [],
+        "renamed_files": [],
+        "pending_file_hashes": {
+          "docs/tradingview-rs/phase-1-evidence.json": "837ec85ee0c15f887183f249090b23e831ec917fe4df0f4e698f562e367032e1"
+        },
+        "excluded_pending_files": [],
+        "excluded_self_referential_docs": [
+          "docs/tradingview-rs/phase-1-evidence.json",
+          "docs/tradingview-rs/phase-1-verification-report.md",
+          "docs/tradingview-rs/phase-1a-verification-record.md",
+          "docs/tradingview-rs/tradingview_rs_migration_plan.md"
+        ],
+        "candidate_snapshot_fingerprint": "34b261519a86d7ec1bcde33e539e7401413d2fc4000944144913047ca9d39361",
+        "execution_source_fingerprint": "05010acd747042ff6e076ed3f25daae4439a98bce63c9135a9d2021273a4def0",
+        "execution_file_count": 124
+      },
+      "candidate_snapshot_fingerprint": "34b261519a86d7ec1bcde33e539e7401413d2fc4000944144913047ca9d39361"
     }
   },
+  "hardening_verification_measurements": {
+    "h04_immutable_manifest_replay": "verified_offline_and_live (4/4 cross-identity live rejections + 5/5 offline dimensions + shared-bytes distinct logical keys)",
+    "h05_publication_and_50k_to_15k": "verified_offline_failure_injection (10/20 overlap triggers refresh, vol ratio 0.99%/1.00%/1.01%, rejected tail preserves active SHA, true synthetic 50,000 -> 15,000 depth truncation + tail persistence + full recovery, crash-before-meta preserves prior pointer)",
+    "h06_fx_and_window_filtering": "verified_offline_and_live (Mon/Tue/Fri/Mon-Thu/one-sided/weekend/DST/naive/inverted + live winter 2025-01 & summer 2025-07 completed weeks; empirical note: TV FX_IDC:EURUSD daily bars emit 22:00:00Z in both winter and summer)",
+    "h07_cache_only_zero_network": "verified_offline (resolve_offline before any HTTP/provider access + contradictory flags rejected)",
+    "h08_gc_and_concurrency": "verified_offline (Level 1 per-key LOCK_EX -> Level 2 _snapshots_gc.lock LOCK_SH; GC only Level 2 LOCK_EX; barrier 3-thread race + 4-process spawn stress + manifest-only pinning + error/corrupt aborts)",
+    "h09_batch_auth_and_retries": "verified_offline (max_outer_retries in [0,1], unified cross-server cap=2 not 4, concurrent single-flight auth refresh_calls=1, partial transient retry without refetching successes, dedup/unknown/missing diagnostics)",
+    "h10_starvation_pacing_and_cancel": "verified_offline (stream=1 + 4-wide batch completes at width<=3 on cap=4, max_connections=1 diagnostic timeout, shared multi-provider TokenBucket 5 reqs at 12/s burst=2 >=0.18s, post-grant cancel keeps lease until task exit, cross-loop SymbolResolver uses fresh client in loop 2)",
+    "h11_provenance_and_redaction": "verified_offline_and_live (original fetched_at_utc/dataset_version preserved on hit & replay distinct from accessed_at_utc, honest unverified_upstream_request_only session provenance, full traceback/log/chained-exception secret redaction)",
+    "h12_corruption_collision_and_fs": "verified_offline (strict COMPATIBLE_CACHE_PROVIDER_REVISIONS, non-shadowing __cN corruption recovery, symlink escape rejection, _fsync_dir after os.replace)",
+    "h13_coverage_and_boundaries": "verified_offline (gaps 0..6, ratios around 0.01/0.05, dropped 0..6, dropped ratios around 0.005/0.02, all 8 PaginationStop + None, REJECT_HARD > REJECT_OVERRIDABLE > WARN > PROCEED)",
+    "live_bugs_caught_and_fixed_during_pass": [
+      "e0e717b: bound tail and corporate-action revision refreshes to tail_fetch_end_dt to prevent false UNEXPECTED_SESSIONS rejection when extending an earlier cached FX week to a later bounded week",
+      "1539b05: resolve weekend/holiday end_date cache hits symmetrically to prior expected session so repeated Sunday-bounded XNAS and FX_24_5 queries hit cache with 0 extra requests"
+    ]
+  },
+  "protected_files_pre_phase1b_original": {
+    "Trading Strategies Backtesting System/SPY_5_years": {
+      "sha256": "b064ed66db2296ff6d4d8f1751c28d531bf955f110a57da26ea8821352d04237",
+      "size_bytes": 115777,
+      "matches_pre_phase0": true
+    },
+    "data/SPY.csv": {
+      "sha256": "2adb569c1a52751aa43799cd85ca427f2943af88ceb543102e9cf92e849ea248",
+      "size_bytes": 122043,
+      "matches_pre_phase0": true
+    },
+    "data/AAPL.csv": {
+      "sha256": "10944d1fe692f4b1dac6891ec9ef0b18966ccc35ed56060d0bc9c0119cc0e07e",
+      "size_bytes": 118423,
+      "matches_pre_phase0": true
+    },
+    "data/AMZN.csv": {
+      "sha256": "dd0587e17eea41a3f8cc08400348cca1c1a65e7e9c0a1c9a26bc9803d776891e",
+      "size_bytes": 114283,
+      "matches_pre_phase0": true
+    },
+    "data/NVDA.csv": {
+      "sha256": "4038960e12e1f3a89727f7830a9129f9c3573c10235eedbd1bbc8efe0a12e890",
+      "size_bytes": 119382,
+      "matches_pre_phase0": true
+    },
+    "data/GOOGL.csv": {
+      "sha256": "f9db90a66d1a976af33d17996a427e334adf07809f8de0927a0213b10a9fe516",
+      "size_bytes": 521624,
+      "matches_pre_phase0": true
+    },
+    "data/TSLA.csv": {
+      "sha256": "1f92ea3c65381ba8846de4eefbcc49040c50381cf03e4804f501c134fdd0daeb",
+      "size_bytes": 112524,
+      "matches_pre_phase0": true
+    },
+    "data/runs.db": {
+      "sha256": "7f79f4cb495f7ceb30d5b4d1c8342e84e66ff320568014054524317d63f0f380",
+      "size_bytes": 18366464,
+      "matches_pre_phase0": true
+    },
+    "data/runs.db-wal": {
+      "sha256": "dc11718bd8d5e49af25fc957257ddb23aab29677f52c8c37200d601ab42367b9",
+      "size_bytes": 4206552,
+      "matches_pre_phase0": true
+    },
+    "data/runs.db-shm": {
+      "sha256": "1d1022a6f83ad9f64258dd3102587009b9e2fce4753983dc6e12d55028e6e0f8",
+      "size_bytes": 32768,
+      "matches_pre_phase0": true
+    },
+    ".venv/pyvenv.cfg": {
+      "sha256": "408a219bbb15862f688619159bdb67d0a9ab3ed15791e3d99955d16dbd319168",
+      "size_bytes": 517,
+      "matches_pre_phase0": true
+    }
+  },
+  "protected_files_post_phase1b": {
+    "Trading Strategies Backtesting System/SPY_5_years": {
+      "sha256": "b064ed66db2296ff6d4d8f1751c28d531bf955f110a57da26ea8821352d04237",
+      "size_bytes": 115777,
+      "matches_pre_phase0": true
+    },
+    "data/SPY.csv": {
+      "sha256": "2adb569c1a52751aa43799cd85ca427f2943af88ceb543102e9cf92e849ea248",
+      "size_bytes": 122043,
+      "matches_pre_phase0": true
+    },
+    "data/AAPL.csv": {
+      "sha256": "10944d1fe692f4b1dac6891ec9ef0b18966ccc35ed56060d0bc9c0119cc0e07e",
+      "size_bytes": 118423,
+      "matches_pre_phase0": true
+    },
+    "data/AMZN.csv": {
+      "sha256": "dd0587e17eea41a3f8cc08400348cca1c1a65e7e9c0a1c9a26bc9803d776891e",
+      "size_bytes": 114283,
+      "matches_pre_phase0": true
+    },
+    "data/NVDA.csv": {
+      "sha256": "4038960e12e1f3a89727f7830a9129f9c3573c10235eedbd1bbc8efe0a12e890",
+      "size_bytes": 119382,
+      "matches_pre_phase0": true
+    },
+    "data/GOOGL.csv": {
+      "sha256": "f9db90a66d1a976af33d17996a427e334adf07809f8de0927a0213b10a9fe516",
+      "size_bytes": 521624,
+      "matches_pre_phase0": true
+    },
+    "data/TSLA.csv": {
+      "sha256": "1f92ea3c65381ba8846de4eefbcc49040c50381cf03e4804f501c134fdd0daeb",
+      "size_bytes": 112524,
+      "matches_pre_phase0": true
+    },
+    "data/runs.db": {
+      "sha256": "7f79f4cb495f7ceb30d5b4d1c8342e84e66ff320568014054524317d63f0f380",
+      "size_bytes": 18366464,
+      "matches_pre_phase0": true
+    },
+    "data/runs.db-wal": {
+      "sha256": "dc11718bd8d5e49af25fc957257ddb23aab29677f52c8c37200d601ab42367b9",
+      "size_bytes": 4206552,
+      "matches_pre_phase0": true
+    },
+    "data/runs.db-shm": {
+      "sha256": "1d1022a6f83ad9f64258dd3102587009b9e2fce4753983dc6e12d55028e6e0f8",
+      "size_bytes": 32768,
+      "matches_pre_phase0": true
+    },
+    ".venv/pyvenv.cfg": {
+      "sha256": "408a219bbb15862f688619159bdb67d0a9ab3ed15791e3d99955d16dbd319168",
+      "size_bytes": 517,
+      "matches_pre_phase0": true
+    }
+  },
+  "protected_files_all_identical": true,
+  "protected_files_mismatches": [],
   "readiness_recommendation": "GO FOR PHASE 2 REVIEW",
-  "phase2_started": false
+  "phase2_started": false,
+  "full_phase1_readiness": {
+    "verdict_scope": "full_phase1_readiness",
+    "passed": true,
+    "verdict": "PASS",
+    "categories": {
+      "frozen_v3_regression": "passed",
+      "candidate_regression": "passed",
+      "phase0_offline_contracts": "passed",
+      "phase1_offline_contracts": "passed",
+      "live_integration_smoke": "historical_evidence_revalidated",
+      "phase0_empirical_matrix_revalidated": "historical_evidence_revalidated",
+      "phase1_live_and_baseline_verification": "historical_evidence_revalidated",
+      "protected_files_and_provenance": "passed"
+    },
+    "checks_total": 26,
+    "checks_passed": 26,
+    "checks_failed": 0,
+    "blocking_failures": [],
+    "verified_upstream_limitations_count": 12,
+    "verified_upstream_limitations": [
+      "NASDAQ:AAPL:return_on_equity:TTM:2000 -> TradingViewError (not found in registry)",
+      "NASDAQ:AAPL:return_on_equity:TTM:5000 -> TradingViewError (not found in registry)",
+      "NASDAQ:AAPL:total_debt:TTM:2000 -> TradingViewError (not found in registry)",
+      "NASDAQ:AAPL:total_debt:TTM:5000 -> TradingViewError (not found in registry)",
+      "NASDAQ:AAPL:total_equity:TTM:2000 -> TradingViewError (not found in registry)",
+      "NASDAQ:AAPL:total_equity:TTM:5000 -> TradingViewError (not found in registry)",
+      "NYSE:JPM:return_on_equity:TTM:2000 -> TradingViewError (not found in registry)",
+      "NYSE:JPM:return_on_equity:TTM:5000 -> TradingViewError (not found in registry)",
+      "NYSE:JPM:total_debt:TTM:2000 -> TradingViewError (not found in registry)",
+      "NYSE:JPM:total_debt:TTM:5000 -> TradingViewError (not found in registry)",
+      "NYSE:JPM:total_equity:TTM:2000 -> TradingViewError (not found in registry)",
+      "NYSE:JPM:total_equity:TTM:5000 -> TradingViewError (not found in registry)"
+    ],
+    "checks": [
+      {
+        "requirement_id": "preflight_tradingview_binding",
+        "category": "protected_files_and_provenance",
+        "status": "passed",
+        "passed": true,
+        "detail": "status='installed_ok' version='0.4.7'",
+        "provenance_stage": null
+      },
+      {
+        "requirement_id": "preflight_no_polars",
+        "category": "protected_files_and_provenance",
+        "status": "passed",
+        "passed": true,
+        "detail": "polars_installed=False",
+        "provenance_stage": null
+      },
+      {
+        "requirement_id": "preflight_upstream_pin",
+        "category": "protected_files_and_provenance",
+        "status": "passed",
+        "passed": true,
+        "detail": "exists=True head=5794fe4a6f0cfc94383d588f59a389b2ab193389",
+        "provenance_stage": null
+      },
+      {
+        "requirement_id": "phase1_evidence_schema_and_pins",
+        "category": "protected_files_and_provenance",
+        "status": "passed",
+        "passed": true,
+        "detail": "schema=4 tv='0.4.7' pin='5794fe4a6f0cfc94383d588f59a389b2ab193389'",
+        "provenance_stage": null
+      },
+      {
+        "requirement_id": "protected_files_11_integrity",
+        "category": "protected_files_and_provenance",
+        "status": "passed",
+        "passed": true,
+        "detail": "11/11 protected files verified identical on disk",
+        "provenance_stage": null
+      },
+      {
+        "requirement_id": "approved_wheel_manifest_pin",
+        "category": "protected_files_and_provenance",
+        "status": "passed",
+        "passed": true,
+        "detail": "wheel=tradingview_rs-0.4.7-cp310-abi3-macosx_11_0_arm64.whl sha256=c37a21875c9a...",
+        "provenance_stage": null
+      },
+      {
+        "requirement_id": "phase0_evidence_schema_and_pins",
+        "category": "phase0_empirical_matrix_revalidated",
+        "status": "historical_evidence_revalidated",
+        "passed": true,
+        "detail": "schema=3 pin='5794fe4a6f0cfc94383d588f59a389b2ab193389'",
+        "provenance_stage": "historical_evidence_revalidated"
+      },
+      {
+        "requirement_id": "probe_3_fundamentals_56",
+        "category": "phase0_empirical_matrix_revalidated",
+        "status": "completed_with_verified_upstream_limitation",
+        "passed": true,
+        "detail": "56 unique combos verified: 44/56 ok + 12/56 verified unsupported TTM registry combinations",
+        "provenance_stage": "reused_validated_from_edf7f6f"
+      },
+      {
+        "requirement_id": "probe_5a_depth_matrix_28",
+        "category": "phase0_empirical_matrix_revalidated",
+        "status": "historical_evidence_revalidated",
+        "passed": true,
+        "detail": "28 unique (server, symbol, interval) rows validated",
+        "provenance_stage": "reused_validated_from_edf7f6f"
+      },
+      {
+        "requirement_id": "probe_5a_adj_sessions_early_drop_poll",
+        "category": "phase0_empirical_matrix_revalidated",
+        "status": "historical_evidence_revalidated",
+        "passed": true,
+        "detail": "adjustments, 4 sessions, early-close, drop_incomplete, and extended polling validated",
+        "provenance_stage": "reused_validated_from_edf7f6f"
+      },
+      {
+        "requirement_id": "probe_5a_candidate_roundtrips_5",
+        "category": "phase0_empirical_matrix_revalidated",
+        "status": "historical_evidence_revalidated",
+        "passed": true,
+        "detail": "5 unique canonical round trips + FXCM prefix/source_id proof validated",
+        "provenance_stage": "newly_obtained_final_pass"
+      },
+      {
+        "requirement_id": "probe_5b_live_streaming",
+        "category": "phase0_empirical_matrix_revalidated",
+        "status": "historical_evidence_revalidated",
+        "passed": true,
+        "detail": "streaming callbacks, iterators, independent teardown, callback exception recovery & 0 leaks validated",
+        "provenance_stage": "newly_obtained_final_pass"
+      },
+      {
+        "requirement_id": "probe_4_calendar_2025_revalidated",
+        "category": "phase0_empirical_matrix_revalidated",
+        "status": "historical_evidence_revalidated",
+        "passed": true,
+        "detail": "unique_2025=2277 all_12=True",
+        "provenance_stage": "newly_obtained_final_pass"
+      },
+      {
+        "requirement_id": "git_ancestry_checkpoint_edf7f6f",
+        "category": "phase0_empirical_matrix_revalidated",
+        "status": "historical_evidence_revalidated",
+        "passed": true,
+        "detail": "edf7f6f0 ancestor of HEAD: True",
+        "provenance_stage": null
+      },
+      {
+        "requirement_id": "git_ancestry_checkpoint_ed33788a",
+        "category": "phase0_empirical_matrix_revalidated",
+        "status": "historical_evidence_revalidated",
+        "passed": true,
+        "detail": "ed33788a ancestor of HEAD: True",
+        "provenance_stage": null
+      },
+      {
+        "requirement_id": "git_ancestry_phase_1a_commit",
+        "category": "phase0_empirical_matrix_revalidated",
+        "status": "historical_evidence_revalidated",
+        "passed": true,
+        "detail": "1c2db8f6 ancestor of HEAD: True",
+        "provenance_stage": null
+      },
+      {
+        "requirement_id": "phase0_offline_suite",
+        "category": "phase0_offline_contracts",
+        "status": "passed",
+        "passed": true,
+        "detail": "status='passed' pass=64/64 skip=0 missing=[] zero=[] absent_mand=[]",
+        "provenance_stage": "newly_obtained_final_pass"
+      },
+      {
+        "requirement_id": "phase1_offline_suite",
+        "category": "phase1_offline_contracts",
+        "status": "passed",
+        "passed": true,
+        "detail": "status='passed' pass=31/31 skip=0 missing=[] zero=[] absent_mand=[]",
+        "provenance_stage": "newly_obtained_final_pass"
+      },
+      {
+        "requirement_id": "live_integration_smoke",
+        "category": "live_integration_smoke",
+        "status": "historical_evidence_revalidated",
+        "passed": true,
+        "detail": "revalidated live manifest: status='passed' tests_run=7",
+        "provenance_stage": "historical_evidence_revalidated"
+      },
+      {
+        "requirement_id": "phase1a_sec_vintage_independent",
+        "category": "phase1_live_and_baseline_verification",
+        "status": "historical_evidence_revalidated",
+        "passed": true,
+        "detail": "status='passed' orig=34 latest=34",
+        "provenance_stage": "historical_evidence_revalidated"
+      },
+      {
+        "requirement_id": "baseline_a_dual_venv_313",
+        "category": "phase1_live_and_baseline_verification",
+        "status": "passed",
+        "passed": true,
+        "detail": "orig=True(313) mig=True(313) auc_ok=True",
+        "provenance_stage": "newly_obtained_final_pass"
+      },
+      {
+        "requirement_id": "phase1b_live_spy_5y_and_replay_isolation",
+        "category": "phase1_live_and_baseline_verification",
+        "status": "passed",
+        "passed": true,
+        "detail": "rows=1252 cold=PROCEED hit_reqs=1 replay=True cross_id_rejected=True",
+        "provenance_stage": "newly_obtained_final_pass"
+      },
+      {
+        "requirement_id": "phase1b_live_4_representative_assets",
+        "category": "phase1_live_and_baseline_verification",
+        "status": "passed",
+        "passed": true,
+        "detail": "verified_proceed=['BINANCE:BTCUSDT', 'COINBASE:BTCUSD', 'FX_IDC:EURUSD', 'NASDAQ:AAPL'] expected=['BINANCE:BTCUSDT', 'COINBASE:BTCUSD', 'FX_IDC:EURUSD', 'NASDAQ:AAPL']",
+        "provenance_stage": "newly_obtained_final_pass"
+      },
+      {
+        "requirement_id": "phase1b_live_fx_completed_weeks",
+        "category": "phase1_live_and_baseline_verification",
+        "status": "passed",
+        "passed": true,
+        "detail": "status='passed' winter=True summer=True",
+        "provenance_stage": "newly_obtained_final_pass"
+      },
+      {
+        "requirement_id": "frozen_v3_regression_full",
+        "category": "frozen_v3_regression",
+        "status": "passed",
+        "passed": true,
+        "detail": "commit=5bd22a699ab1e949c88b849160f8eb82bbf6f612 WS-A/B unit+E2E+5 harnesses verified (WS-B 136/136)",
+        "provenance_stage": "newly_obtained_final_pass"
+      },
+      {
+        "requirement_id": "candidate_regression_full",
+        "category": "candidate_regression",
+        "status": "passed",
+        "passed": true,
+        "detail": "commit=4d71c4ccd32adbb1d4f1f1bbec4e4f533d99b952 WS-A/B unit+E2E+5 harnesses verified (WS-B 136/136)",
+        "provenance_stage": "newly_obtained_final_pass"
+      }
+    ]
+  }
 }

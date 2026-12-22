@@ -362,9 +362,11 @@ sequenceDiagram
   - Pointer stem: `{safe_slug}__{sha256(canonical_logical_key_json)[:16]}` (e.g., `AMEX_SPY__1D__dividends__regular__a4f9c210e8b17c03.meta.json`).
   - **No false "mathematically collision-free" claim on a truncated hash:** Every `.meta.json` stores the full `logical_key: {provider, canonical_symbol, interval, adjustment, session_type}`. On every read/write, `tv_cache.py` verifies exact `meta["logical_key"] == requested_logical_key`; if a truncated hash collision ever occurred, it resolves cleanly via deterministic suffix probing (`__c1`, `__c2`)!
 
-### 6.2 Immutable Content-Addressed Snapshots & Metadata Contracts `[PROPOSED]`
+### 6.2 Immutable Content-Addressed Snapshots & Metadata Contracts `[IMPLEMENTED — PHASE 1 HARDENED]`
 
-#### A. Immutable OHLCV Snapshot (`data/snapshots/ohlcv/<content_sha256>.parquet`) + Pointer (`data/ohlcv/<key>.meta.json`)
+#### A. Immutable OHLCV Snapshot (`data/snapshots/ohlcv/<content_sha256>.parquet`), Replay Manifest (`data/snapshots/manifests/<manifest_id>.json`) & Pointer (`data/ohlcv/<key>.meta.json`)
+- **Dataset-Identity Decoupling (`H-04`, `H-11`):** Content-addressed Parquet files store raw OHLCV bytes keyed strictly by `content_sha256`. Every published dataset version ALSO writes an immutable, self-hashed JSON manifest at `data/snapshots/manifests/<manifest_id>.json` binding `content_sha256` to `logical_key`, `instrument`, `effective_adjustment`, `requested_session_type`, `sent_session_type`, `effective_session_type`, `session_verification_status`, `dataset_version`, `fetched_at_utc`, `pagination_stop`, and `coverage_report`. Replay (`replay_snapshot(...)` or `get_ohlcv(..., snapshot_sha256=..., replay_manifest_id=...)`) verifies manifest identity and rejects cross-symbol, cross-adjustment, cross-session, cross-interval, or cross-version mismatches with `SnapshotIdentityMismatchError`, even when two distinct logical keys share identical Parquet bytes.
+- **Session Provenance Honesty (`H-11`):** `sent_session_type` records the request sent upstream; `effective_session_type` is populated only when verified by contract (`"verified_daily_regular_contract"`) and remains `None` with `session_verification_status="unverified_upstream_request_only"` otherwise. Cache hits and replays strictly preserve original `fetched_at_utc` and `dataset_version`, distinct from `accessed_at_utc`.
 - **Parquet Columns:** `timestamp_utc` (`timestamp[ns, tz=UTC]`, strictly increasing, unique), `Open`, `High`, `Low`, `Close` (`float64`, finite, `High >= max(Open, Close)`, `Low <= min(Open, Close)`, `Close > 0`), `Volume` (`float64`, `>= 0`, `NaN` preserved — **NEVER forward-filled**), `is_finalized` (`bool`, always `True` in persisted snapshots; provisional/unknown final bars are NEVER written into finalized snapshots).
 - **Pointer Metadata (`data/ohlcv/<key>.meta.json`):**
 ```json
@@ -1086,16 +1088,25 @@ Because `data/runs.db` operates in `PRAGMA journal_mode=WAL` (`[history.py:L24](
   data/
   ├── snapshots/
   │   ├── ohlcv/<content_sha256>.parquet          # Write-once immutable snapshots (gitignored)
+  │   ├── manifests/<manifest_id>.json            # Write-once dataset-identity replay manifests (H-04, gitignored)
   │   ├── fundamentals/<content_sha256>.parquet   # Write-once immutable snapshots (gitignored)
   │   └── calendar/<content_sha256>.parquet       # Write-once immutable snapshots (gitignored)
   ├── ohlcv/<slug>__<hash16>.meta.json            # Logical-key-verified latest pointer (gitignored)
   ├── fundamentals/<slug>__<hash16>.meta.json     # Logical-key-verified latest pointer (gitignored)
   ├── calendar/econ_<country>_<year>.meta.json    # Latest calendar pointer (gitignored)
   ├── paper_models/<session_id>/                  # Write-once immutable weights + manifest.json (gitignored)
-  ├── locks/                                      # <key>.lock, db_migration.lock, live_owner.lock (gitignored)
+  ├── locks/                                      # <key>.lock, _snapshots_gc.lock, db_migration.lock, live_owner.lock (gitignored)
   ├── symbol_cache.json                           # TTL-cached symbol_search/v3 results (gitignored)
   └── runs.db (+ -wal/-shm, gitignored)
   ```
+- **Hardened Phase 1 Concurrency, Cache-Only, Session, Retry & Readiness Contracts (`H-01`–`H-13`):**
+  - **Two-Level Deadlock-Free GC Locking (`H-08`):** Writers and snapshot readers acquire `Level 1 per-key <key>.lock (LOCK_EX)` -> `Level 2 _snapshots_gc.lock (LOCK_SH)`. `prune_unreferenced_snapshots` acquires ONLY `Level 2 _snapshots_gc.lock (LOCK_EX)` (never Level 1), protecting both Parquet snapshots AND manifests referenced by pinned manifest IDs or active/prior/truncated meta pointers, and aborting safely on missing/failing reference registries, unreadable metas, or unreadable manifests.
+  - **Strict Publication Validation & Depth Protection (`H-05`):** Centralized `_validate_candidate_publication` gates cold misses, tail appends, backfills, and full refreshes. Rejected refreshes leave active pointers untouched and return an empty `df` with `snapshot_sha256=None`. Depth checks detect equal- and greater-row-count earlier-history loss; overlap comparison enforces exact `>= 50%` missing-overlap refresh triggers and `max(|v_c|, |v_f|)` volume ratio tolerance (`0.01`).
+  - **Half-Open FX Session Bounds & Weekend/Holiday `end_date` Symmetry (`H-06`):** `date_range_to_utc_half_open_bounds` and `filter_df_by_session_dates` enforce DST-aware logical session filtering across `XNYS`, `XNAS`, `CRYPTO_24_7`, and `FX_24_5` (naive datetimes rejected). Open-ended queries without `end_date` enforce freshness (`expect_latest_history=True`). Tail and corporate-action refreshes bound `end_utc` to `end_date` when specified (preventing false `UNEXPECTED_SESSIONS` rejections), and weekend/holiday `end_date` cache lookups resolve symmetrically to the prior expected session. Live verification confirmed TradingView `FX_IDC:EURUSD` daily bars emit `22:00:00Z` in both winter (`2025-01`) and summer (`2025-07`).
+  - **Strict Zero-Network `cache_only=True` (`H-07`):** Validated before I/O; resolves symbols strictly via `SymbolResolver.resolve_offline` (never HTTP or upstream provider) and rejects contradictory flags (`cache_only+force_refresh`, `replay+force_refresh`).
+  - **Unified Retry, Single-Flight Auth, Elastic Budgeting & Shared Pacing (`H-09`, `H-10`):** `0 <= max_outer_retries <= 1` with a unified cross-server dispatch budget (no per-server reset), single-flight cookie refresh, conservative partial transient batch retries (without refetching successes), elastic `acquire_up_to` so persistent streams never starve historical batches, process-wide shared `TokenBucket` acquired before connection slots, post-completion lease release on cancellation, and loop-safe `httpx.AsyncClient` binding.
+  - **Reproducible Non-Circular Readiness Gate (`H-01`, `H-02`, `H-03`):** `scripts/run_all_tests.py --evaluate-phase1-readiness` composes preserved `phase-0-evidence.json`, `phase-1-evidence.json`, fresh Phase 0/1 offline suites, exact M2/M3/WS-A regression signatures, and independently recomputed `candidate_snapshot_fingerprint` + `execution_source_fingerprint` (excluding only the 4 self-referential report/evidence/plan docs).
+  - **Filesystem & Secret Safety (`H-11`, `H-12`):** Strict `COMPATIBLE_CACHE_PROVIDER_REVISIONS`, non-shadowing `__cN` collision probing, symlink escape rejection, `_fsync_dir` after `os.replace`, and full traceback/log/chained-exception secret redaction (`raise ... from None`).
 - **Atomic Snapshot + Pointer Commit Protocol (under per-key `fcntl.flock`):**
   1. Write Parquet to `data/snapshots/<kind>/.tmp.<pid>.<tid>.parquet`, `fsync()`, compute `sha256`.
   2. If `data/snapshots/<kind>/<sha256>.parquet` already exists (content deduplication!), verify its checksum and discard `.tmp`; else `os.replace(tmp, <sha256>.parquet)`.
