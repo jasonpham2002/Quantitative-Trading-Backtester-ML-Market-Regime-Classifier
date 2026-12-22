@@ -1,0 +1,852 @@
+{
+  "phase": "1A+1B",
+  "generated_at_utc": "2026-12-22T00:01:58.167501+00:00",
+  "evidence_metadata": {
+    "schema_version": 4,
+    "tradingview_rs_version": "0.4.7",
+    "pinned_upstream_commit": "5794fe4a6f0cfc94383d588f59a389b2ab193389",
+    "frozen_v3_commit": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
+    "checkpoint_0fd45694": "0fd45694b2a2d06c6813d9d698de15e6e9fc03d5",
+    "checkpoint_edf7f6f": "edf7f6f0ad1e0802d278bfa073eca8444f3120d1",
+    "checkpoint_ed33788a": "ed33788a2bd38ca9dd885ffb09e13d4a6b0b3fdc",
+    "phase_1a_commit": "1c2db8f62f333315f6a55fcc09438e8940c99122",
+    "branch": "codex/tradingview-rs-migration",
+    "approved_wheels_manifest": "docs/tradingview-rs/approved_wheels.json"
+  },
+  "protected_files_post_phase1b": {
+    "Trading Strategies Backtesting System/SPY_5_years": {
+      "sha256": "b064ed66db2296ff6d4d8f1751c28d531bf955f110a57da26ea8821352d04237",
+      "size_bytes": 115777,
+      "matches_pre_phase0": true
+    },
+    "data/SPY.csv": {
+      "sha256": "2adb569c1a52751aa43799cd85ca427f2943af88ceb543102e9cf92e849ea248",
+      "size_bytes": 122043,
+      "matches_pre_phase0": true
+    },
+    "data/AAPL.csv": {
+      "sha256": "10944d1fe692f4b1dac6891ec9ef0b18966ccc35ed56060d0bc9c0119cc0e07e",
+      "size_bytes": 118423,
+      "matches_pre_phase0": true
+    },
+    "data/AMZN.csv": {
+      "sha256": "dd0587e17eea41a3f8cc08400348cca1c1a65e7e9c0a1c9a26bc9803d776891e",
+      "size_bytes": 114283,
+      "matches_pre_phase0": true
+    },
+    "data/NVDA.csv": {
+      "sha256": "4038960e12e1f3a89727f7830a9129f9c3573c10235eedbd1bbc8efe0a12e890",
+      "size_bytes": 119382,
+      "matches_pre_phase0": true
+    },
+    "data/GOOGL.csv": {
+      "sha256": "f9db90a66d1a976af33d17996a427e334adf07809f8de0927a0213b10a9fe516",
+      "size_bytes": 521624,
+      "matches_pre_phase0": true
+    },
+    "data/TSLA.csv": {
+      "sha256": "1f92ea3c65381ba8846de4eefbcc49040c50381cf03e4804f501c134fdd0daeb",
+      "size_bytes": 112524,
+      "matches_pre_phase0": true
+    },
+    "data/runs.db": {
+      "sha256": "7f79f4cb495f7ceb30d5b4d1c8342e84e66ff320568014054524317d63f0f380",
+      "size_bytes": 18366464,
+      "matches_pre_phase0": true
+    },
+    "data/runs.db-wal": {
+      "sha256": "dc11718bd8d5e49af25fc957257ddb23aab29677f52c8c37200d601ab42367b9",
+      "size_bytes": 4206552,
+      "matches_pre_phase0": true
+    },
+    "data/runs.db-shm": {
+      "sha256": "1d1022a6f83ad9f64258dd3102587009b9e2fce4753983dc6e12d55028e6e0f8",
+      "size_bytes": 32768,
+      "matches_pre_phase0": true
+    },
+    ".venv/pyvenv.cfg": {
+      "sha256": "408a219bbb15862f688619159bdb67d0a9ab3ed15791e3d99955d16dbd319168",
+      "size_bytes": 517,
+      "matches_pre_phase0": true
+    }
+  },
+  "protected_files_all_identical": true,
+  "protected_files_mismatches": [],
+  "phase_1a_summary": {
+    "sec_vintage_independent_corroboration": {
+      "status": "passed",
+      "selection_policy": "fiscal_period_and_earliest_filing_independent_of_value",
+      "total_original_corroborated": 34,
+      "total_latest_corroborated": 34,
+      "instruments_summary": {
+        "NASDAQ:AAPL": {
+          "total_revenue": {
+            "tv_points": 8,
+            "orig_corroborated_within_0_5pct": 6,
+            "latest_corroborated_within_0_5pct": 6,
+            "restated_observed": 3,
+            "sample_confidence": "corroborated_original_filing"
+          },
+          "earnings_per_share_diluted": {
+            "tv_points": 8,
+            "orig_corroborated_within_0_5pct": 6,
+            "latest_corroborated_within_0_5pct": 6,
+            "restated_observed": 3,
+            "sample_confidence": "corroborated_original_filing"
+          },
+          "total_equity": {
+            "tv_points": 8,
+            "orig_corroborated_within_0_5pct": 8,
+            "latest_corroborated_within_0_5pct": 8,
+            "restated_observed": 6,
+            "sample_confidence": "corroborated_original_filing"
+          }
+        },
+        "NYSE:JPM": {
+          "total_revenue": {
+            "tv_points": 8,
+            "orig_corroborated_within_0_5pct": 0,
+            "latest_corroborated_within_0_5pct": 0,
+            "restated_observed": 0,
+            "sample_confidence": "unresolved_revenue_definition"
+          },
+          "earnings_per_share_diluted": {
+            "tv_points": 8,
+            "orig_corroborated_within_0_5pct": 6,
+            "latest_corroborated_within_0_5pct": 6,
+            "restated_observed": 3,
+            "sample_confidence": "uncorroborated_missing_in_sec_flow_query"
+          },
+          "total_equity": {
+            "tv_points": 8,
+            "orig_corroborated_within_0_5pct": 8,
+            "latest_corroborated_within_0_5pct": 8,
+            "restated_observed": 5,
+            "sample_confidence": "corroborated_original_filing"
+          }
+        }
+      },
+      "fixed_45d_lag_note": "Fixed 45-calendar-day lag is a configurable research heuristic only; actual SEC filing dates may be earlier or later (e.g. 10-K up to ~60d), and retrospective SEC agreement does NOT guarantee point-in-time historical data."
+    },
+    "frozen_v3_regression": {
+      "resolved_commit_sha": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
+      "regression_delta": {
+        "known_preexisting_failures": [
+          "workspace_A:test_run_backtest_macrossover_spy_baseline (tests.test_web_engine_and_api.TestEngineFacade.test_run_backtest_macrossover_spy_baseline)",
+          "workspace_A:tests/challenge_m2_harness.py:SyntaxError",
+          "workspace_A:tests/challenge_m3_harness.py:GRU_ROC_AUC_LT_0.85",
+          "workspace_B:tests/challenge_m2_harness.py:SyntaxError",
+          "workspace_B:tests/challenge_m3_harness.py:GRU_ROC_AUC_LT_0.85"
+        ],
+        "new_regressions": [],
+        "changed_signatures": [],
+        "reduced_discovery": [],
+        "has_new_regression": false
+      },
+      "isolated_workspaces": {
+        "workspace_A": {
+          "status": "executed",
+          "disposable_runs_db_created": true,
+          "cleaned_up": true,
+          "missing_datasets": [],
+          "dataset_hash_mismatches": [],
+          "existing_unit_and_api": {
+            "status": "failed",
+            "discovered": 136,
+            "passed": 135,
+            "failed": 1,
+            "errors": 0,
+            "failures": [
+              "test_run_backtest_macrossover_spy_baseline (tests.test_web_engine_and_api.TestEngineFacade.test_run_backtest_macrossover_spy_baseline)"
+            ]
+          },
+          "e2e_4tier": {
+            "status": "passed",
+            "exit_code": 0
+          },
+          "standalone_harnesses": {
+            "tests/challenge_m1_harness.py": {
+              "status": "passed",
+              "exit_code": 0,
+              "elapsed_sec": 0.292
+            },
+            "tests/challenge_m2_harness.py": {
+              "status": "failed",
+              "exit_code": 1,
+              "elapsed_sec": 0.024
+            },
+            "tests/challenge_m3_harness.py": {
+              "status": "failed",
+              "exit_code": 1,
+              "elapsed_sec": 11.609
+            },
+            "tests/challenge_m4_harness.py": {
+              "status": "passed",
+              "exit_code": 0,
+              "elapsed_sec": 13.935
+            },
+            "tests/stress_test_challenger2.py": {
+              "status": "passed",
+              "exit_code": 0,
+              "elapsed_sec": 0.296
+            }
+          }
+        },
+        "workspace_B": {
+          "status": "executed",
+          "disposable_runs_db_created": true,
+          "cleaned_up": true,
+          "missing_datasets": [],
+          "dataset_hash_mismatches": [],
+          "existing_unit_and_api": {
+            "status": "passed",
+            "discovered": 136,
+            "passed": 136,
+            "failed": 0,
+            "errors": 0,
+            "failures": []
+          },
+          "e2e_4tier": {
+            "status": "passed",
+            "exit_code": 0
+          },
+          "standalone_harnesses": {
+            "tests/challenge_m1_harness.py": {
+              "status": "passed",
+              "exit_code": 0,
+              "elapsed_sec": 0.372
+            },
+            "tests/challenge_m2_harness.py": {
+              "status": "failed",
+              "exit_code": 1,
+              "elapsed_sec": 0.029
+            },
+            "tests/challenge_m3_harness.py": {
+              "status": "failed",
+              "exit_code": 1,
+              "elapsed_sec": 11.012
+            },
+            "tests/challenge_m4_harness.py": {
+              "status": "passed",
+              "exit_code": 0,
+              "elapsed_sec": 13.855
+            },
+            "tests/stress_test_challenger2.py": {
+              "status": "passed",
+              "exit_code": 0,
+              "elapsed_sec": 0.311
+            }
+          }
+        }
+      }
+    },
+    "candidate_regression": {
+      "source_provenance": {
+        "source_mode": "candidate",
+        "active_branch": "codex/tradingview-rs-migration",
+        "requested_source_ref": "HEAD",
+        "resolved_commit_sha": "ed33788a2bd38ca9dd885ffb09e13d4a6b0b3fdc",
+        "git_tree_sha": "36cf77a82b16dc61bda04131f23af29f6efc708a",
+        "has_pending_modifications": true,
+        "modified_files": {
+          "docs/tradingview-rs/tradingview_rs_migration_plan.md": "0a6e5989aa344f0cd0a4a567ef480098abf3e1678919fc0326025bba4354be4e",
+          "scripts/phase0_probes.py": "856b862250ad8667e32926c41c2a8bc3a665cf89d5c25118b7573abafc37e7c0",
+          "scripts/phase0_readiness.py": "6467fa222a89d31f64d1fd936a7db0e0944e6ca0445665e42a3c0319006dab13",
+          "scripts/run_all_tests.py": "8d1962d7a1d84a8a2c92703f673b6745f13d19b8b13beb9e426da8dcc7d30121",
+          "tests/test_runner_safety.py": "6bc139888ad4e7ed742ded5b687447e9ec8f17c8513b966f9589baf2ee722d82"
+        },
+        "added_files": {},
+        "deleted_files": [],
+        "renamed_files": [],
+        "pending_file_hashes": {
+          "docs/tradingview-rs/tradingview_rs_migration_plan.md": "0a6e5989aa344f0cd0a4a567ef480098abf3e1678919fc0326025bba4354be4e",
+          "scripts/phase0_probes.py": "856b862250ad8667e32926c41c2a8bc3a665cf89d5c25118b7573abafc37e7c0",
+          "scripts/phase0_readiness.py": "6467fa222a89d31f64d1fd936a7db0e0944e6ca0445665e42a3c0319006dab13",
+          "scripts/run_all_tests.py": "8d1962d7a1d84a8a2c92703f673b6745f13d19b8b13beb9e426da8dcc7d30121",
+          "tests/test_runner_safety.py": "6bc139888ad4e7ed742ded5b687447e9ec8f17c8513b966f9589baf2ee722d82"
+        },
+        "excluded_pending_files": [],
+        "candidate_snapshot_fingerprint": "5efb5ecfb51eb0bb95b4aa6caa2c9d4547916e63b0fa6be059da90549cb731eb"
+      },
+      "regression_delta": {
+        "known_preexisting_failures": [
+          "workspace_A:test_run_backtest_macrossover_spy_baseline (tests.test_web_engine_and_api.TestEngineFacade.test_run_backtest_macrossover_spy_baseline)",
+          "workspace_A:tests/challenge_m2_harness.py:SyntaxError",
+          "workspace_A:tests/challenge_m3_harness.py:GRU_ROC_AUC_LT_0.85",
+          "workspace_B:tests/challenge_m2_harness.py:SyntaxError",
+          "workspace_B:tests/challenge_m3_harness.py:GRU_ROC_AUC_LT_0.85"
+        ],
+        "new_regressions": [],
+        "changed_signatures": [],
+        "reduced_discovery": [],
+        "has_new_regression": false
+      },
+      "isolated_workspaces": {
+        "workspace_A": {
+          "status": "executed",
+          "disposable_runs_db_created": true,
+          "cleaned_up": true,
+          "missing_datasets": [],
+          "dataset_hash_mismatches": [],
+          "existing_unit_and_api": {
+            "status": "failed",
+            "discovered": 136,
+            "passed": 135,
+            "failed": 1,
+            "errors": 0,
+            "failures": [
+              "test_run_backtest_macrossover_spy_baseline (tests.test_web_engine_and_api.TestEngineFacade.test_run_backtest_macrossover_spy_baseline)"
+            ]
+          },
+          "e2e_4tier": {
+            "status": "passed",
+            "exit_code": 0
+          },
+          "standalone_harnesses": {
+            "tests/challenge_m1_harness.py": {
+              "status": "passed",
+              "exit_code": 0,
+              "elapsed_sec": 0.397
+            },
+            "tests/challenge_m2_harness.py": {
+              "status": "failed",
+              "exit_code": 1,
+              "elapsed_sec": 0.029
+            },
+            "tests/challenge_m3_harness.py": {
+              "status": "failed",
+              "exit_code": 1,
+              "elapsed_sec": 11.735
+            },
+            "tests/challenge_m4_harness.py": {
+              "status": "passed",
+              "exit_code": 0,
+              "elapsed_sec": 13.599
+            },
+            "tests/stress_test_challenger2.py": {
+              "status": "passed",
+              "exit_code": 0,
+              "elapsed_sec": 0.397
+            }
+          }
+        },
+        "workspace_B": {
+          "status": "executed",
+          "disposable_runs_db_created": true,
+          "cleaned_up": true,
+          "missing_datasets": [],
+          "dataset_hash_mismatches": [],
+          "existing_unit_and_api": {
+            "status": "passed",
+            "discovered": 136,
+            "passed": 136,
+            "failed": 0,
+            "errors": 0,
+            "failures": []
+          },
+          "e2e_4tier": {
+            "status": "passed",
+            "exit_code": 0
+          },
+          "standalone_harnesses": {
+            "tests/challenge_m1_harness.py": {
+              "status": "passed",
+              "exit_code": 0,
+              "elapsed_sec": 0.322
+            },
+            "tests/challenge_m2_harness.py": {
+              "status": "failed",
+              "exit_code": 1,
+              "elapsed_sec": 0.03
+            },
+            "tests/challenge_m3_harness.py": {
+              "status": "failed",
+              "exit_code": 1,
+              "elapsed_sec": 11.6
+            },
+            "tests/challenge_m4_harness.py": {
+              "status": "passed",
+              "exit_code": 0,
+              "elapsed_sec": 13.893
+            },
+            "tests/stress_test_challenger2.py": {
+              "status": "passed",
+              "exit_code": 0,
+              "elapsed_sec": 0.365
+            }
+          }
+        }
+      }
+    }
+  },
+  "phase_1b_offline_verification": {
+    "phase0_offline_contracts": {
+      "per_file_discovered": {
+        "test_tv_contract.py": 31,
+        "test_legacy_regression_baselines.py": 6,
+        "test_runner_safety.py": 14,
+        "test_streaming_failure_paths.py": 11
+      },
+      "missing_files": [],
+      "zero_test_files": [],
+      "discovered": 62,
+      "executed": 62,
+      "passed": 62,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0,
+      "elapsed_sec": 11.425,
+      "failures": [],
+      "failures_detail": [],
+      "errors_list": [],
+      "errors_detail": [],
+      "skipped_list": []
+    },
+    "phase0_strict_verdict": {
+      "verdict_scope": "offline_contracts_only",
+      "passed": true,
+      "verdict": "PASS",
+      "reasons": [],
+      "note": "Does NOT evaluate full empirical probe matrix unless --evaluate-readiness --evidence <path> is passed."
+    },
+    "phase1_offline_contracts": {
+      "per_file_discovered": {
+        "test_tv_provider_and_cache.py": 16
+      },
+      "missing_files": [],
+      "zero_test_files": [],
+      "discovered": 16,
+      "executed": 16,
+      "passed": 16,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0,
+      "elapsed_sec": 2.074,
+      "failures": [],
+      "failures_detail": [],
+      "errors_list": [],
+      "errors_detail": [],
+      "skipped_list": []
+    },
+    "baseline_a_dual_venv": {
+      "original_venv": {
+        "passed": true,
+        "checks": 313,
+        "mismatches": 0
+      },
+      "migration_venv": {
+        "passed": true,
+        "checks": 313,
+        "mismatches": 0
+      }
+    }
+  },
+  "phase_1b_live_integration": {
+    "unittest_live_tv_integration": {
+      "status": "passed",
+      "tests_run": 6,
+      "elapsed_sec": 43.835,
+      "includes_phase1_spy_5y_and_4_assets": true
+    },
+    "structured_spy_and_representative_assets": {
+      "executed_at_utc": "2026-12-22T00:01:35.294181+00:00",
+      "spy_5y": {
+        "canonical_symbol": "AMEX:SPY",
+        "requested_range": [
+          "2021-12-23",
+          "2026-12-22"
+        ],
+        "effective_first_utc": "2021-12-23T14:30:00+00:00",
+        "effective_last_utc": "2026-12-21T14:30:00+00:00",
+        "rows": 1253,
+        "snapshot_sha256": "28b77e7477b408fcda78c5c17bda587359cd64eb8a05012b195c5a82d230f11f",
+        "disk_sha256_matches": true,
+        "cache_schema_version": 3,
+        "dataset_version_initial": 1,
+        "requests_after_cold_miss": 1,
+        "cache_status_cold": "miss",
+        "requests_after_subwindow_hit": 1,
+        "cache_status_subwindow": "hit",
+        "subwindow_rows": 251,
+        "replay_exact_match": true,
+        "requests_after_bounded_refresh": 2,
+        "coverage_decision_cold": "PROCEED",
+        "expected_sessions_cold": 1253,
+        "missing_interior_cold": 0,
+        "pagination_stop": "reached_from",
+        "data_server": "prodata",
+        "feed_display_exchange": "Cboe One",
+        "feed_delay_sec": 0,
+        "effective_adjustment": "dividends",
+        "effective_session_type": "regular",
+        "refresh_coverage_decision": "PROCEED",
+        "refresh_snapshot_sha256": "28b77e7477b408fcda78c5c17bda587359cd64eb8a05012b195c5a82d230f11f",
+        "refresh_dataset_version": 1,
+        "refresh_revision_status": "clean"
+      },
+      "representative_assets": [
+        {
+          "requested": "AAPL",
+          "canonical_symbol": "NASDAQ:AAPL",
+          "matches_expected": true,
+          "rows": 63,
+          "first_bar_utc": "2026-09-23T13:30:00+00:00",
+          "last_bar_utc": "2026-12-21T14:30:00+00:00",
+          "calendar_id": "XNAS",
+          "quote_currency": "USD",
+          "requested_adjustment": "dividends",
+          "effective_adjustment": "dividends",
+          "adjustment_fallback_reason": null,
+          "data_server": "prodata",
+          "feed_display_exchange": "Cboe One",
+          "feed_delay_sec": 0,
+          "coverage_decision": "PROCEED",
+          "missing_interior_count": 0,
+          "missing_leading_count": 0,
+          "missing_leading_sessions": [],
+          "missing_trailing_count": 0,
+          "snapshot_sha256": "07a55908821cfef0f08baa9bdf90ecb9381beee3d30a2120a41fdc83ed2b0a9c"
+        },
+        {
+          "requested": "BTC-USD",
+          "canonical_symbol": "COINBASE:BTCUSD",
+          "matches_expected": true,
+          "rows": 90,
+          "first_bar_utc": "2026-09-23T00:00:00+00:00",
+          "last_bar_utc": "2026-12-21T00:00:00+00:00",
+          "calendar_id": "CRYPTO_24_7",
+          "quote_currency": "USD",
+          "requested_adjustment": "dividends",
+          "effective_adjustment": "none",
+          "adjustment_fallback_reason": "crypto_unadjusted",
+          "data_server": "prodata",
+          "feed_display_exchange": "Coinbase",
+          "feed_delay_sec": 0,
+          "coverage_decision": "PROCEED",
+          "missing_interior_count": 0,
+          "missing_leading_count": 0,
+          "missing_leading_sessions": [],
+          "missing_trailing_count": 0,
+          "snapshot_sha256": "bfa2f9fb68001156f45dd6efae7cb79bf46ae3e146e6b70dc17542b2059d78d0"
+        },
+        {
+          "requested": "BINANCE:BTCUSDT",
+          "canonical_symbol": "BINANCE:BTCUSDT",
+          "matches_expected": true,
+          "rows": 90,
+          "first_bar_utc": "2026-09-23T00:00:00+00:00",
+          "last_bar_utc": "2026-12-21T00:00:00+00:00",
+          "calendar_id": "CRYPTO_24_7",
+          "quote_currency": "USDT",
+          "requested_adjustment": "dividends",
+          "effective_adjustment": "none",
+          "adjustment_fallback_reason": "crypto_unadjusted",
+          "data_server": "prodata",
+          "feed_display_exchange": "Binance",
+          "feed_delay_sec": 0,
+          "coverage_decision": "PROCEED",
+          "missing_interior_count": 0,
+          "missing_leading_count": 0,
+          "missing_leading_sessions": [],
+          "missing_trailing_count": 0,
+          "snapshot_sha256": "a0462e2719b1db091f2444c899c6b50bd9619ebfb6ebc03ebc411c9a75ac402a"
+        },
+        {
+          "requested": "FX_IDC:EURUSD",
+          "canonical_symbol": "FX_IDC:EURUSD",
+          "matches_expected": true,
+          "rows": 64,
+          "first_bar_utc": "2026-09-22T22:00:00+00:00",
+          "last_bar_utc": "2026-12-20T22:00:00+00:00",
+          "calendar_id": "FX_24_5",
+          "quote_currency": "USD",
+          "requested_adjustment": "dividends",
+          "effective_adjustment": "dividends",
+          "adjustment_fallback_reason": null,
+          "data_server": "prodata",
+          "feed_display_exchange": "ICE",
+          "feed_delay_sec": 0,
+          "coverage_decision": "PROCEED",
+          "missing_interior_count": 0,
+          "missing_leading_count": 0,
+          "missing_leading_sessions": [],
+          "missing_trailing_count": 0,
+          "snapshot_sha256": "513c22aed8b511d4b67591e206aa441a466e3b8c504bf02b1e8696a630da58b4"
+        }
+      ],
+      "total_meta_files_created": 5,
+      "total_snapshots_created": 5
+    }
+  },
+  "phase_1b_regression_comparison": {
+    "frozen_v3": {
+      "resolved_commit_sha": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
+      "regression_delta": {
+        "known_preexisting_failures": [
+          "workspace_A:test_run_backtest_macrossover_spy_baseline (tests.test_web_engine_and_api.TestEngineFacade.test_run_backtest_macrossover_spy_baseline)",
+          "workspace_A:tests/challenge_m2_harness.py:SyntaxError",
+          "workspace_A:tests/challenge_m3_harness.py:GRU_ROC_AUC_LT_0.85",
+          "workspace_B:tests/challenge_m2_harness.py:SyntaxError",
+          "workspace_B:tests/challenge_m3_harness.py:GRU_ROC_AUC_LT_0.85"
+        ],
+        "new_regressions": [],
+        "changed_signatures": [],
+        "reduced_discovery": [],
+        "has_new_regression": false
+      },
+      "isolated_workspaces": {
+        "workspace_A": {
+          "status": "executed",
+          "disposable_runs_db_created": true,
+          "cleaned_up": true,
+          "missing_datasets": [],
+          "dataset_hash_mismatches": [],
+          "existing_unit_and_api": {
+            "status": "failed",
+            "discovered": 136,
+            "passed": 135,
+            "failed": 1,
+            "errors": 0,
+            "failures": [
+              "test_run_backtest_macrossover_spy_baseline (tests.test_web_engine_and_api.TestEngineFacade.test_run_backtest_macrossover_spy_baseline)"
+            ]
+          },
+          "e2e_4tier": {
+            "status": "passed",
+            "exit_code": 0
+          },
+          "standalone_harnesses": {
+            "tests/challenge_m1_harness.py": {
+              "status": "passed",
+              "exit_code": 0,
+              "elapsed_sec": 0.291
+            },
+            "tests/challenge_m2_harness.py": {
+              "status": "failed",
+              "exit_code": 1,
+              "elapsed_sec": 0.026
+            },
+            "tests/challenge_m3_harness.py": {
+              "status": "failed",
+              "exit_code": 1,
+              "elapsed_sec": 11.847
+            },
+            "tests/challenge_m4_harness.py": {
+              "status": "passed",
+              "exit_code": 0,
+              "elapsed_sec": 14.071
+            },
+            "tests/stress_test_challenger2.py": {
+              "status": "passed",
+              "exit_code": 0,
+              "elapsed_sec": 0.315
+            }
+          }
+        },
+        "workspace_B": {
+          "status": "executed",
+          "disposable_runs_db_created": true,
+          "cleaned_up": true,
+          "missing_datasets": [],
+          "dataset_hash_mismatches": [],
+          "existing_unit_and_api": {
+            "status": "passed",
+            "discovered": 136,
+            "passed": 136,
+            "failed": 0,
+            "errors": 0,
+            "failures": []
+          },
+          "e2e_4tier": {
+            "status": "passed",
+            "exit_code": 0
+          },
+          "standalone_harnesses": {
+            "tests/challenge_m1_harness.py": {
+              "status": "passed",
+              "exit_code": 0,
+              "elapsed_sec": 0.308
+            },
+            "tests/challenge_m2_harness.py": {
+              "status": "failed",
+              "exit_code": 1,
+              "elapsed_sec": 0.027
+            },
+            "tests/challenge_m3_harness.py": {
+              "status": "failed",
+              "exit_code": 1,
+              "elapsed_sec": 12.187
+            },
+            "tests/challenge_m4_harness.py": {
+              "status": "passed",
+              "exit_code": 0,
+              "elapsed_sec": 14.183
+            },
+            "tests/stress_test_challenger2.py": {
+              "status": "passed",
+              "exit_code": 0,
+              "elapsed_sec": 0.302
+            }
+          }
+        }
+      }
+    },
+    "candidate": {
+      "source_provenance": {
+        "source_mode": "candidate",
+        "active_branch": "codex/tradingview-rs-migration",
+        "requested_source_ref": "HEAD",
+        "resolved_commit_sha": "1c2db8f62f333315f6a55fcc09438e8940c99122",
+        "git_tree_sha": "faaa5be9fd713971d921cb4e118cb054643d84bf",
+        "has_pending_modifications": true,
+        "modified_files": {
+          ".gitignore": "0b36c1a50ac0813607e098373d23d4b87d8e3b66a3a8df121bc4ef3179eff911",
+          "docs/tradingview-rs/tradingview_rs_migration_plan.md": "301284a3a75da4b6664ec1e048cd31d13e3e536e064f81d8e957d78e1bdb9646",
+          "scripts/run_all_tests.py": "a3da913d91fad66780669945c200d2ac2c752462dda7373f424c7d70c5beaf47",
+          "tests/test_live_tv_integration.py": "749f9a6074a211c43856d5ccbaf532eb1d9edefd5679a31aeefd3cfcc08b821c",
+          "tests/test_runner_safety.py": "69e69214fbf3ae305fd09f8ec6bf5e82f03ee3eb9743c13d14459846bd56f5bc"
+        },
+        "added_files": {
+          ".env.example": "c7287f405cf9761ae66263d9fcd32e6a3d883ff2a83f855823199679eff2a598",
+          "Trading Strategies Backtesting System/market_calendar.py": "3d8d988de6568a988d6f3a80c5bb5d1eededce4bbf1f70870d38879dc85930c3",
+          "Trading Strategies Backtesting System/tv_cache.py": "4f73d70c1d69e9136029c4a97f03232123bccdadc59eb7eea5bc4411b6741ee5",
+          "Trading Strategies Backtesting System/tv_provider.py": "1903a3604f5978e535606686367eb1e32696fd6a05b7e81c0abbc8c063a2699e",
+          "Trading Strategies Backtesting System/tv_symbols.py": "fe4a18ee528e0008562b3e8838d5a0e05991888356722d7b236287cabb6eabfb",
+          "docs/tradingview-rs/phase-1-evidence.json": "09bf4b11791d20163a0efebb81f5c5d4648be5ecad4e99ad1caceba13f755a2a",
+          "docs/tradingview-rs/phase-1-verification-report.md": "abb6ecca602ab2e7519841083c2360a46ce3e7d560d7c596be6f5f6662bcaca2",
+          "tests/test_tv_provider_and_cache.py": "eb590fc3b650a569eb31dc284bddefba007843cdd1a2badfb84631f6f61d7a6f"
+        },
+        "deleted_files": [],
+        "renamed_files": [],
+        "pending_file_hashes": {
+          ".gitignore": "0b36c1a50ac0813607e098373d23d4b87d8e3b66a3a8df121bc4ef3179eff911",
+          "docs/tradingview-rs/tradingview_rs_migration_plan.md": "301284a3a75da4b6664ec1e048cd31d13e3e536e064f81d8e957d78e1bdb9646",
+          "scripts/run_all_tests.py": "a3da913d91fad66780669945c200d2ac2c752462dda7373f424c7d70c5beaf47",
+          "tests/test_live_tv_integration.py": "749f9a6074a211c43856d5ccbaf532eb1d9edefd5679a31aeefd3cfcc08b821c",
+          "tests/test_runner_safety.py": "69e69214fbf3ae305fd09f8ec6bf5e82f03ee3eb9743c13d14459846bd56f5bc",
+          ".env.example": "c7287f405cf9761ae66263d9fcd32e6a3d883ff2a83f855823199679eff2a598",
+          "Trading Strategies Backtesting System/market_calendar.py": "3d8d988de6568a988d6f3a80c5bb5d1eededce4bbf1f70870d38879dc85930c3",
+          "Trading Strategies Backtesting System/tv_cache.py": "4f73d70c1d69e9136029c4a97f03232123bccdadc59eb7eea5bc4411b6741ee5",
+          "Trading Strategies Backtesting System/tv_provider.py": "1903a3604f5978e535606686367eb1e32696fd6a05b7e81c0abbc8c063a2699e",
+          "Trading Strategies Backtesting System/tv_symbols.py": "fe4a18ee528e0008562b3e8838d5a0e05991888356722d7b236287cabb6eabfb",
+          "docs/tradingview-rs/phase-1-evidence.json": "09bf4b11791d20163a0efebb81f5c5d4648be5ecad4e99ad1caceba13f755a2a",
+          "docs/tradingview-rs/phase-1-verification-report.md": "abb6ecca602ab2e7519841083c2360a46ce3e7d560d7c596be6f5f6662bcaca2",
+          "tests/test_tv_provider_and_cache.py": "eb590fc3b650a569eb31dc284bddefba007843cdd1a2badfb84631f6f61d7a6f"
+        },
+        "excluded_pending_files": [],
+        "candidate_snapshot_fingerprint": "e924a8aa0042d16c8540e3c8d50439f2aa481e4b657587c354ce6708ad51727b"
+      },
+      "regression_delta": {
+        "known_preexisting_failures": [
+          "workspace_A:test_run_backtest_macrossover_spy_baseline (tests.test_web_engine_and_api.TestEngineFacade.test_run_backtest_macrossover_spy_baseline)",
+          "workspace_A:tests/challenge_m2_harness.py:SyntaxError",
+          "workspace_A:tests/challenge_m3_harness.py:GRU_ROC_AUC_LT_0.85",
+          "workspace_B:tests/challenge_m2_harness.py:SyntaxError",
+          "workspace_B:tests/challenge_m3_harness.py:GRU_ROC_AUC_LT_0.85"
+        ],
+        "new_regressions": [],
+        "changed_signatures": [],
+        "reduced_discovery": [],
+        "has_new_regression": false
+      },
+      "isolated_workspaces": {
+        "workspace_A": {
+          "status": "executed",
+          "disposable_runs_db_created": true,
+          "cleaned_up": true,
+          "missing_datasets": [],
+          "dataset_hash_mismatches": [],
+          "existing_unit_and_api": {
+            "status": "failed",
+            "discovered": 136,
+            "passed": 135,
+            "failed": 1,
+            "errors": 0,
+            "failures": [
+              "test_run_backtest_macrossover_spy_baseline (tests.test_web_engine_and_api.TestEngineFacade.test_run_backtest_macrossover_spy_baseline)"
+            ]
+          },
+          "e2e_4tier": {
+            "status": "passed",
+            "exit_code": 0
+          },
+          "standalone_harnesses": {
+            "tests/challenge_m1_harness.py": {
+              "status": "passed",
+              "exit_code": 0,
+              "elapsed_sec": 0.275
+            },
+            "tests/challenge_m2_harness.py": {
+              "status": "failed",
+              "exit_code": 1,
+              "elapsed_sec": 0.023
+            },
+            "tests/challenge_m3_harness.py": {
+              "status": "failed",
+              "exit_code": 1,
+              "elapsed_sec": 11.118
+            },
+            "tests/challenge_m4_harness.py": {
+              "status": "passed",
+              "exit_code": 0,
+              "elapsed_sec": 13.498
+            },
+            "tests/stress_test_challenger2.py": {
+              "status": "passed",
+              "exit_code": 0,
+              "elapsed_sec": 0.373
+            }
+          }
+        },
+        "workspace_B": {
+          "status": "executed",
+          "disposable_runs_db_created": true,
+          "cleaned_up": true,
+          "missing_datasets": [],
+          "dataset_hash_mismatches": [],
+          "existing_unit_and_api": {
+            "status": "passed",
+            "discovered": 136,
+            "passed": 136,
+            "failed": 0,
+            "errors": 0,
+            "failures": []
+          },
+          "e2e_4tier": {
+            "status": "passed",
+            "exit_code": 0
+          },
+          "standalone_harnesses": {
+            "tests/challenge_m1_harness.py": {
+              "status": "passed",
+              "exit_code": 0,
+              "elapsed_sec": 0.349
+            },
+            "tests/challenge_m2_harness.py": {
+              "status": "failed",
+              "exit_code": 1,
+              "elapsed_sec": 0.027
+            },
+            "tests/challenge_m3_harness.py": {
+              "status": "failed",
+              "exit_code": 1,
+              "elapsed_sec": 11.277
+            },
+            "tests/challenge_m4_harness.py": {
+              "status": "passed",
+              "exit_code": 0,
+              "elapsed_sec": 15.072
+            },
+            "tests/stress_test_challenger2.py": {
+              "status": "passed",
+              "exit_code": 0,
+              "elapsed_sec": 0.376
+            }
+          }
+        }
+      }
+    }
+  },
+  "readiness_recommendation": "GO FOR PHASE 2 REVIEW",
+  "phase2_started": false
+}
