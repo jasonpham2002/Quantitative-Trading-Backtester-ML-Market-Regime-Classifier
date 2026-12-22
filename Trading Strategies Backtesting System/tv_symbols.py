@@ -19,6 +19,7 @@ import asyncio
 from dataclasses import asdict, dataclass
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -100,6 +101,184 @@ class SymbolIdentityMismatchError(SymbolResolutionError):
         )
 
 
+def validate_symbol_input(raw: Any) -> str:
+    """Validates and normalizes a raw ticker or EXCHANGE:SYMBOL string before any network/path use."""
+    if not isinstance(raw, str):
+        raise InvalidSymbolError(f"Symbol must be a string, got {type(raw).__name__}")
+    if _CONTROL_RE.search(raw):
+        raise InvalidSymbolError(f"Symbol contains control characters: {raw!r}")
+    if _HTML_TAG_RE.search(raw):
+        raise InvalidSymbolError(f"Symbol contains HTML markup: {raw!r}")
+    if "/" in raw or "\\" in raw:
+        raise InvalidSymbolError(f"Symbol contains illegal slash character: {raw!r}")
+    if any(ch.isspace() for ch in raw.strip()):
+        raise InvalidSymbolError(f"Symbol contains whitespace: {raw!r}")
+    if ".." in raw:
+        raise InvalidSymbolError(f"Symbol contains path traversal sequence '..': {raw!r}")
+    cleaned = raw.strip().upper()
+    if not cleaned:
+        raise InvalidSymbolError("Symbol cannot be empty")
+    if cleaned.count(":") > 1:
+        raise InvalidSymbolError(f"Symbol contains multiple ':' separators: {raw!r}")
+    if cleaned.startswith(":") or cleaned.endswith(":"):
+        raise InvalidSymbolError(f"Symbol has empty exchange or symbol component: {raw!r}")
+    if not CANONICAL_SYMBOL_RE.match(cleaned):
+        raise InvalidSymbolError(
+            f"Symbol {raw!r} does not match canonical pattern {CANONICAL_SYMBOL_RE.pattern}"
+        )
+    return cleaned
+
+
+def split_canonical_symbol(canonical: str) -> tuple[str, str]:
+    """Splits ``EXCHANGE:SYMBOL`` into ``(provider_symbol, provider_exchange)`` for tradingview-rs calls."""
+    norm = validate_symbol_input(canonical)
+    if ":" not in norm:
+        raise InvalidSymbolError(f"Expected canonical EXCHANGE:SYMBOL, got {canonical!r}")
+    exch, sym = norm.split(":", 1)
+    return sym, exch
+
+
+SUPPORTED_ASSET_CLASSES: frozenset[str] = frozenset(
+    {"equity", "etf", "crypto", "fx", "index", "futures", "commodity", "bond", "unknown"}
+)
+_OPTIONAL_STR_IDENTITY_FIELDS: tuple[str, ...] = (
+    "display_exchange",
+    "instrument_type",
+    "quote_currency",
+    "exchange_timezone",
+    "calendar_id",
+    "session",
+    "resolution_diagnostics",
+    "source_id",
+    "prefix",
+)
+
+
+def _validate_identity_fields(
+    *,
+    canonical_symbol: Any,
+    provider_symbol: Any,
+    provider_exchange: Any,
+    display_exchange: Any = None,
+    asset_class: Any = "equity",
+    instrument_type: Any = None,
+    quote_currency: Any = None,
+    exchange_timezone: Any = None,
+    calendar_id: Any = None,
+    session: Any = None,
+    tick_size: Any = None,
+    feed_delay_sec: Any = None,
+    resolution_source: Any = "explicit",
+    resolution_diagnostics: Any = None,
+    source_id: Any = None,
+    prefix: Any = None,
+    expected_canonical: str | None = None,
+    label: str = "InstrumentIdentity",
+) -> None:
+    """Shared runtime validator for InstrumentIdentity (R-03.3)."""
+    if not isinstance(canonical_symbol, str) or not canonical_symbol.strip():
+        raise InvalidSymbolError(f"{label}: canonical_symbol must be non-empty str")
+    norm_canon = validate_symbol_input(canonical_symbol)
+    if canonical_symbol != norm_canon:
+        raise InvalidSymbolError(f"{label}: canonical_symbol {canonical_symbol!r} not normalized (expected {norm_canon!r})")
+    canon_sym, canon_exch = split_canonical_symbol(norm_canon)
+    if expected_canonical is not None and norm_canon != expected_canonical:
+        raise InvalidSymbolError(f"{label}: canonical_symbol {norm_canon!r} != expected {expected_canonical!r}")
+
+    if not isinstance(provider_exchange, str) or not provider_exchange.strip():
+        raise InvalidSymbolError(f"{label}: provider_exchange must be non-empty str")
+    norm_exch = validate_symbol_input(provider_exchange)
+    if ":" in norm_exch or provider_exchange != norm_exch or norm_exch != canon_exch:
+        raise InvalidSymbolError(
+            f"{label}: provider_exchange {provider_exchange!r} contradicts canonical exchange {canon_exch!r}"
+        )
+
+    if not isinstance(provider_symbol, str) or not provider_symbol.strip():
+        raise InvalidSymbolError(f"{label}: provider_symbol must be non-empty str")
+    norm_sym = validate_symbol_input(provider_symbol)
+    if ":" in norm_sym or provider_symbol != norm_sym or norm_sym != canon_sym:
+        raise InvalidSymbolError(
+            f"{label}: provider_symbol {provider_symbol!r} contradicts canonical symbol {canon_sym!r}"
+        )
+
+    if not isinstance(asset_class, str) or asset_class not in SUPPORTED_ASSET_CLASSES:
+        raise InvalidSymbolError(f"{label}: unsupported asset_class {asset_class!r}")
+
+    if not isinstance(resolution_source, str) or not resolution_source.strip() or _CONTROL_RE.search(resolution_source):
+        raise InvalidSymbolError(f"{label}: invalid resolution_source {resolution_source!r}")
+
+    opt_vals = {
+        "display_exchange": display_exchange,
+        "instrument_type": instrument_type,
+        "quote_currency": quote_currency,
+        "exchange_timezone": exchange_timezone,
+        "calendar_id": calendar_id,
+        "session": session,
+        "resolution_diagnostics": resolution_diagnostics,
+        "source_id": source_id,
+        "prefix": prefix,
+    }
+    for fname, fval in opt_vals.items():
+        if fval is not None:
+            if not isinstance(fval, str) or _CONTROL_RE.search(fval):
+                raise InvalidSymbolError(f"{label}: {fname} must be str or None, got {fval!r}")
+    if quote_currency is not None:
+        if not quote_currency.strip() or any(ch.isspace() for ch in quote_currency):
+            raise InvalidSymbolError(f"{label}: invalid quote_currency {quote_currency!r}")
+
+    if tick_size is not None:
+        if (
+            isinstance(tick_size, bool)
+            or not isinstance(tick_size, (int, float))
+            or not math.isfinite(float(tick_size))
+            or float(tick_size) <= 0.0
+        ):
+            raise InvalidSymbolError(f"{label}: tick_size must be finite positive number or None, got {tick_size!r}")
+
+    if feed_delay_sec is not None:
+        if isinstance(feed_delay_sec, bool) or not isinstance(feed_delay_sec, int) or feed_delay_sec < 0:
+            raise InvalidSymbolError(f"{label}: feed_delay_sec must be non-negative int or None, got {feed_delay_sec!r}")
+
+
+def validate_instrument_identity_dict(
+    data: Any,
+    *,
+    expected_canonical: str | None = None,
+    label: str = "InstrumentIdentity",
+) -> InstrumentIdentity:
+    """Validates a serialized InstrumentIdentity dict at runtime and constructs it safely (R-03.3)."""
+    if not isinstance(data, dict):
+        raise InvalidSymbolError(f"{label}: instrument metadata must be dict, got {type(data).__name__}")
+    if not all(isinstance(k, str) for k in data.keys()):
+        raise InvalidSymbolError(f"{label}: instrument metadata keys must be strings")
+    req_keys = ("canonical_symbol", "provider_symbol", "provider_exchange")
+    missing = [k for k in req_keys if k not in data]
+    if missing:
+        raise InvalidSymbolError(f"{label}: missing required instrument fields: {missing}")
+    kwargs = {k: data[k] for k in InstrumentIdentity.__dataclass_fields__ if k in data}
+    _validate_identity_fields(
+        canonical_symbol=kwargs.get("canonical_symbol"),
+        provider_symbol=kwargs.get("provider_symbol"),
+        provider_exchange=kwargs.get("provider_exchange"),
+        display_exchange=kwargs.get("display_exchange"),
+        asset_class=kwargs.get("asset_class", "equity"),
+        instrument_type=kwargs.get("instrument_type"),
+        quote_currency=kwargs.get("quote_currency"),
+        exchange_timezone=kwargs.get("exchange_timezone"),
+        calendar_id=kwargs.get("calendar_id"),
+        session=kwargs.get("session"),
+        tick_size=kwargs.get("tick_size"),
+        feed_delay_sec=kwargs.get("feed_delay_sec"),
+        resolution_source=kwargs.get("resolution_source", "explicit"),
+        resolution_diagnostics=kwargs.get("resolution_diagnostics"),
+        source_id=kwargs.get("source_id"),
+        prefix=kwargs.get("prefix"),
+        expected_canonical=expected_canonical,
+        label=label,
+    )
+    return InstrumentIdentity(**kwargs)
+
+
 @dataclass(frozen=True)
 class InstrumentIdentity:
     """Canonical instrument metadata separating unavailable fields (None) from known zeros."""
@@ -121,12 +300,32 @@ class InstrumentIdentity:
     source_id: str | None = None
     prefix: str | None = None
 
+    def __post_init__(self) -> None:
+        _validate_identity_fields(
+            canonical_symbol=self.canonical_symbol,
+            provider_symbol=self.provider_symbol,
+            provider_exchange=self.provider_exchange,
+            display_exchange=self.display_exchange,
+            asset_class=self.asset_class,
+            instrument_type=self.instrument_type,
+            quote_currency=self.quote_currency,
+            exchange_timezone=self.exchange_timezone,
+            calendar_id=self.calendar_id,
+            session=self.session,
+            tick_size=self.tick_size,
+            feed_delay_sec=self.feed_delay_sec,
+            resolution_source=self.resolution_source,
+            resolution_diagnostics=self.resolution_diagnostics,
+            source_id=self.source_id,
+            prefix=self.prefix,
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> InstrumentIdentity:
-        return cls(**{k: data[k] for k in cls.__dataclass_fields__ if k in data})
+        return validate_instrument_identity_dict(data)
 
 
 def _make_curated_entry(
@@ -180,43 +379,6 @@ CURATED_SYMBOLS: dict[str, InstrumentIdentity] = {
     "EURUSD": _make_curated_entry("FX_IDC:EURUSD", asset_class="fx", instrument_type="forex", quote_currency="USD", tz="America/New_York", calendar_id="FX_24_5", session="1700-1700"),
     "EUR-USD": _make_curated_entry("FX_IDC:EURUSD", asset_class="fx", instrument_type="forex", quote_currency="USD", tz="America/New_York", calendar_id="FX_24_5", session="1700-1700"),
 }
-
-
-def validate_symbol_input(raw: Any) -> str:
-    """Validates and normalizes a raw ticker or EXCHANGE:SYMBOL string before any network/path use."""
-    if not isinstance(raw, str):
-        raise InvalidSymbolError(f"Symbol must be a string, got {type(raw).__name__}")
-    if _CONTROL_RE.search(raw):
-        raise InvalidSymbolError(f"Symbol contains control characters: {raw!r}")
-    if _HTML_TAG_RE.search(raw):
-        raise InvalidSymbolError(f"Symbol contains HTML markup: {raw!r}")
-    if "/" in raw or "\\" in raw:
-        raise InvalidSymbolError(f"Symbol contains illegal slash character: {raw!r}")
-    if any(ch.isspace() for ch in raw.strip()):
-        raise InvalidSymbolError(f"Symbol contains whitespace: {raw!r}")
-    if ".." in raw:
-        raise InvalidSymbolError(f"Symbol contains path traversal sequence '..': {raw!r}")
-    cleaned = raw.strip().upper()
-    if not cleaned:
-        raise InvalidSymbolError("Symbol cannot be empty")
-    if cleaned.count(":") > 1:
-        raise InvalidSymbolError(f"Symbol contains multiple ':' separators: {raw!r}")
-    if cleaned.startswith(":") or cleaned.endswith(":"):
-        raise InvalidSymbolError(f"Symbol has empty exchange or symbol component: {raw!r}")
-    if not CANONICAL_SYMBOL_RE.match(cleaned):
-        raise InvalidSymbolError(
-            f"Symbol {raw!r} does not match canonical pattern {CANONICAL_SYMBOL_RE.pattern}"
-        )
-    return cleaned
-
-
-def split_canonical_symbol(canonical: str) -> tuple[str, str]:
-    """Splits ``EXCHANGE:SYMBOL`` into ``(provider_symbol, provider_exchange)`` for tradingview-rs calls."""
-    norm = validate_symbol_input(canonical)
-    if ":" not in norm:
-        raise InvalidSymbolError(f"Expected canonical EXCHANGE:SYMBOL, got {canonical!r}")
-    exch, sym = norm.split(":", 1)
-    return sym, exch
 
 
 def is_crypto_identity(identity: InstrumentIdentity) -> bool:

@@ -55,7 +55,13 @@ from tv_provider import (
     normalize_session,
     redact_secrets,
 )
-from tv_symbols import InstrumentIdentity, SymbolResolver, is_crypto_identity, validate_symbol_input
+from tv_symbols import (
+    InstrumentIdentity,
+    SymbolResolver,
+    is_crypto_identity,
+    validate_instrument_identity_dict,
+    validate_symbol_input,
+)
 
 UTC = dt.timezone.utc
 CACHE_SCHEMA_VERSION = 3
@@ -678,18 +684,37 @@ def _parse_iso_utc_strict(val: Any, label: str) -> dt.datetime:
     return parsed.astimezone(UTC)
 
 
-def _validate_instrument_dict(inst: Any, canonical_symbol: str, label: str) -> InstrumentIdentity:
-    if not isinstance(inst, dict):
-        raise CacheCorruptionError(f"{label} instrument must be dict")
-    if inst.get("canonical_symbol") != canonical_symbol:
-        raise CacheCorruptionError(f"{label} instrument canonical_symbol mismatch")
+class _InvalidReferenceRegistryError(ValueError):
+    """Raised when a SnapshotReferenceProvider returns a malformed reference collection (R-03.1)."""
+
+
+def _validate_reference_registry_response(raw: Any) -> set[str]:
+    """Strictly validates the complete reference-registry response before destructive GC (R-03.1)."""
+    if raw is None or isinstance(raw, (str, bytes, bytearray, dict, int, float, bool)):
+        raise _InvalidReferenceRegistryError(
+            f"reference registry returned invalid collection type {type(raw).__name__}"
+        )
     try:
-        parsed = InstrumentIdentity.from_dict(inst)
+        iterator = iter(raw)
+    except TypeError as exc:
+        raise _InvalidReferenceRegistryError(
+            f"reference registry response is not iterable: {exc}"
+        ) from None
+    out: set[str] = set()
+    for idx, item in enumerate(iterator):
+        if not isinstance(item, str) or not _SHA256_RE.match(item):
+            raise _InvalidReferenceRegistryError(
+                f"reference registry entry[{idx}] is not a valid 64-char hex SHA-256: {item!r}"
+            )
+        out.add(item)
+    return out
+
+
+def _validate_instrument_dict(inst: Any, canonical_symbol: str, label: str) -> InstrumentIdentity:
+    try:
+        return validate_instrument_identity_dict(inst, expected_canonical=canonical_symbol, label=label)
     except Exception as exc:
         raise CacheCorruptionError(f"{label} invalid instrument metadata: {exc}") from None
-    if parsed.canonical_symbol != canonical_symbol:
-        raise CacheCorruptionError(f"{label} parsed instrument canonical mismatch")
-    return parsed
 
 
 def _is_valid_logical_key(val: Any) -> bool:
@@ -1502,10 +1527,10 @@ class MarketDataCache:
                     raise CacheCorruptionError(f"previous_snapshots[{idx}] invalid dataset_version")
                 if not _is_nonneg_int(p.get("row_count", 0)):
                     raise CacheCorruptionError(f"previous_snapshots[{idx}] invalid row_count")
-                if p.get("first_bar_utc") is not None:
-                    _parse_iso_utc_strict(p["first_bar_utc"], f"previous_snapshots[{idx}].first_bar_utc")
-                if p.get("last_finalized_bar_utc") is not None:
-                    _parse_iso_utc_strict(p["last_finalized_bar_utc"], f"previous_snapshots[{idx}].last_finalized_bar_utc")
+                p_first = _parse_iso_utc_strict(p["first_bar_utc"], f"previous_snapshots[{idx}].first_bar_utc") if p.get("first_bar_utc") is not None else None
+                p_last = _parse_iso_utc_strict(p["last_finalized_bar_utc"], f"previous_snapshots[{idx}].last_finalized_bar_utc") if p.get("last_finalized_bar_utc") is not None else None
+                if p_first is not None and p_last is not None and p_first > p_last:
+                    raise CacheCorruptionError(f"previous_snapshots[{idx}] first_bar_utc > last_finalized_bar_utc")
 
     def _load_verified_generation(
         self,
@@ -3245,7 +3270,15 @@ class MarketDataCache:
                 }
 
             try:
-                pinned_raw = set(ref_provider.get_referenced_snapshot_shas("ohlcv"))
+                raw_refs = ref_provider.get_referenced_snapshot_shas("ohlcv")
+                pinned_raw = _validate_reference_registry_response(raw_refs)
+            except _InvalidReferenceRegistryError as exc:
+                return {
+                    "status": "aborted_reference_registry_invalid",
+                    "deleted": [],
+                    "deleted_manifests": [],
+                    "error": redact_secrets(str(exc)),
+                }
             except Exception as exc:
                 return {
                     "status": "aborted_reference_registry_error",
@@ -3254,8 +3287,8 @@ class MarketDataCache:
                     "error": redact_secrets(f"{type(exc).__name__}: {exc}"),
                 }
 
-            protected_snaps: set[str] = {s for s in pinned_raw if _is_sha64(s)}
-            protected_manifests: set[str] = {m for m in pinned_raw if _is_sha64(m)}
+            protected_snaps: set[str] = set(pinned_raw)
+            protected_manifests: set[str] = set(pinned_raw)
             manifest_bodies: dict[str, dict[str, Any]] = {}
 
             if self.manifests_dir.exists():
@@ -3278,6 +3311,89 @@ class MarketDataCache:
                             raise ValueError("meta root not dict")
                     except Exception:
                         return {"status": "aborted_unreadable_meta", "deleted": [], "deleted_manifests": [], "meta_file": mf.name}
+                    # R-03.2: Strictly validate full pointer schema & instrument metadata BEFORE any deletion
+                    # (never quarantines or rewrites pointer metadata during GC!)
+                    lkey = meta.get("logical_key")
+                    if not _is_valid_logical_key(lkey):
+                        return {
+                            "status": "aborted_invalid_meta",
+                            "deleted": [],
+                            "deleted_manifests": [],
+                            "meta_file": mf.name,
+                            "error": "invalid or missing logical_key",
+                        }
+                    try:
+                        self._validate_meta(meta, lkey)
+                    except Exception as exc:
+                        return {
+                            "status": "aborted_invalid_meta",
+                            "deleted": [],
+                            "deleted_manifests": [],
+                            "meta_file": mf.name,
+                            "error": redact_secrets(str(exc)),
+                        }
+
+                    # Cross-verify active manifest & snapshot relationship
+                    active_mid = meta["active_manifest_id"]
+                    active_sha = meta["active_snapshot_sha256"]
+                    act_body = manifest_bodies.get(active_mid)
+                    act_snap_path = self.snapshots_dir / f"{active_sha}.parquet"
+                    if (
+                        act_body is None
+                        or act_body["content_sha256"] != active_sha
+                        or act_body["logical_key"] != lkey
+                        or act_body["dataset_version"] != meta["dataset_version"]
+                        or act_body["row_count"] != meta["row_count"]
+                        or act_body["first_bar_utc"] != meta["first_bar_utc"]
+                        or act_body["last_finalized_bar_utc"] != meta["last_finalized_bar_utc"]
+                        or act_snap_path.is_symlink()
+                        or not act_snap_path.is_file()
+                    ):
+                        return {
+                            "status": "aborted_invalid_meta_relationship",
+                            "deleted": [],
+                            "deleted_manifests": [],
+                            "meta_file": mf.name,
+                            "error": "active manifest/snapshot ownership or integrity mismatch",
+                        }
+
+                    # Cross-verify truncated generation relationship when in truncated state
+                    if meta.get("revision_status") == "full_refresh_depth_truncated":
+                        trunc_mid = meta["truncated_manifest_id"]
+                        trunc_sha = meta["truncated_snapshot_sha256"]
+                        tr_body = manifest_bodies.get(trunc_mid)
+                        tr_snap_path = self.snapshots_dir / f"{trunc_sha}.parquet"
+                        tr_ver = meta.get("truncated_dataset_version")
+                        if (
+                            tr_body is None
+                            or tr_body["content_sha256"] != trunc_sha
+                            or tr_body["logical_key"] != lkey
+                            or (tr_ver is not None and tr_body["dataset_version"] != tr_ver)
+                            or tr_snap_path.is_symlink()
+                            or not tr_snap_path.is_file()
+                        ):
+                            return {
+                                "status": "aborted_invalid_meta_relationship",
+                                "deleted": [],
+                                "deleted_manifests": [],
+                                "meta_file": mf.name,
+                                "error": "truncated manifest/snapshot ownership or integrity mismatch",
+                            }
+
+                    # Verify prior_unrevised_manifest_id if still physically present on disk
+                    prior_mid = meta.get("prior_unrevised_manifest_id")
+                    prior_sha = meta.get("prior_unrevised_snapshot_sha256")
+                    if prior_mid is not None and prior_mid in manifest_bodies:
+                        pb = manifest_bodies[prior_mid]
+                        if pb["logical_key"] != lkey or (prior_sha is not None and pb["content_sha256"] != prior_sha):
+                            return {
+                                "status": "aborted_invalid_meta_relationship",
+                                "deleted": [],
+                                "deleted_manifests": [],
+                                "meta_file": mf.name,
+                                "error": "prior_unrevised manifest relationship mismatch",
+                            }
+
                     for sk in ("active_snapshot_sha256", "prior_unrevised_snapshot_sha256", "truncated_snapshot_sha256"):
                         if _is_sha64(meta.get(sk)):
                             protected_snaps.add(meta[sk])
@@ -3285,8 +3401,20 @@ class MarketDataCache:
                         if _is_sha64(meta.get(mk)):
                             protected_manifests.add(meta[mk])
                     prevs = meta.get("previous_snapshots") or []
-                    if not isinstance(prevs, list):
-                        return {"status": "aborted_unreadable_meta", "deleted": [], "deleted_manifests": [], "meta_file": mf.name}
+                    # Verify any still-present historical manifest matches its pointer entry
+                    # (do NOT require already-pruned historical files to exist on disk!)
+                    for idx_p, p in enumerate(prevs):
+                        p_mid = p.get("manifest_id")
+                        if p_mid is not None and p_mid in manifest_bodies:
+                            pm_body = manifest_bodies[p_mid]
+                            if pm_body["logical_key"] != lkey or pm_body["content_sha256"] != p["snapshot_sha256"]:
+                                return {
+                                    "status": "aborted_invalid_meta_relationship",
+                                    "deleted": [],
+                                    "deleted_manifests": [],
+                                    "meta_file": mf.name,
+                                    "error": f"previous_snapshots[{idx_p}] manifest relationship mismatch",
+                                }
                     # C-04.1: Fix prevs[-0:] bug! keep_n == 0 retains ZERO previous snapshots via retention policy.
                     kept_prevs = prevs[-keep_n:] if keep_n > 0 else []
                     for p in kept_prevs:
