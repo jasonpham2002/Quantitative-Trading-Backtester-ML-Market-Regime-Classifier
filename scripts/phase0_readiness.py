@@ -16,8 +16,10 @@ from aggregate counts or subprocess exit codes alone.
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -39,6 +41,43 @@ EXPECTED_BASELINE_A_AUC: dict[str, float] = {
     "extended_raw": 0.8759524876736889,
     "extended_smoothed": 0.8676602420439266,
 }
+
+FROZEN_PROTECTED_FILES_11: frozenset[str] = frozenset(
+    {
+        "Trading Strategies Backtesting System/SPY_5_years",
+        "data/SPY.csv",
+        "data/AAPL.csv",
+        "data/AMZN.csv",
+        "data/NVDA.csv",
+        "data/GOOGL.csv",
+        "data/TSLA.csv",
+        "data/runs.db",
+        "data/runs.db-wal",
+        "data/runs.db-shm",
+        ".venv/pyvenv.cfg",
+    }
+)
+PRODUCTION_LIVE_FP_FILES: tuple[str, ...] = (
+    "Trading Strategies Backtesting System/market_calendar.py",
+    "Trading Strategies Backtesting System/tv_symbols.py",
+    "Trading Strategies Backtesting System/tv_provider.py",
+    "Trading Strategies Backtesting System/tv_cache.py",
+    "tests/test_live_tv_integration.py",
+)
+EXPECTED_LIVE_TEST_MIN = 7
+MANDATORY_LIVE_TEST_NAMES: frozenset[str] = frozenset(
+    {
+        "test_live_fx_completed_week_boundaries",
+        "test_live_phase1_spy_5y_and_representative_assets",
+        "test_symbol_search_v3_hl0_clean_vs_hl1_markup",
+        "test_probe_3_fundamentals_all_7_ids_aapl_and_jpm",
+        "test_probe_4_economic_calendar_us_non_empty_1y",
+        "test_probe_5a_historical_tiers_adjustments_sessions_and_polling",
+        "test_probe_5b_subscribe_quotes_and_bars_with_companion_iterators",
+    }
+)
+EXPECTED_M3_REFERENCE_AUC = 0.8482743164500225
+EXPECTED_E2E_MIN_TESTS = 89
 
 SELF_REFERENTIAL_DOC_EXCLUSIONS: frozenset[str] = frozenset(
     {
@@ -171,6 +210,164 @@ def _is_str_list(val: Any) -> bool:
 _M3_RAN_RE = re.compile(r"Ran\s+(\d+)\s+tests?")
 _M3_FAILED_RE = re.compile(r"FAILED\s+\(([^)]+)\)")
 _M3_AUC_RE = re.compile(r"GRU ROC-AUC\s+([0-9]+\.[0-9]+)\s*<\s*0\.85")
+_M3_ASSERT_FLOAT_RE = re.compile(r"AssertionError:\s*([0-9]+\.[0-9]+)\s+not greater than or equal to\s+0\.85")
+
+
+def _parse_iso_utc(val: Any) -> dt.datetime | None:
+    if not isinstance(val, str) or not val.strip():
+        return None
+    try:
+        s = val.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        parsed = dt.datetime.fromisoformat(s)
+        if parsed.tzinfo is None:
+            return None
+        return parsed.astimezone(dt.timezone.utc)
+    except Exception:
+        return None
+
+
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def compute_live_verified_production_fingerprint(repo_root: Path) -> dict[str, Any]:
+    """Hashes the 4 Phase 1 production modules + live test file + pinned binding/commit (C-01.2)."""
+    entries: dict[str, str] = {
+        "tradingview_rs_version": EXPECTED_TV_RS_VERSION,
+        "pinned_upstream_commit": EXPECTED_TV_RS_COMMIT,
+    }
+    missing: list[str] = []
+    for rel in PRODUCTION_LIVE_FP_FILES:
+        fp = repo_root / rel
+        if not fp.is_file() or fp.is_symlink():
+            missing.append(rel)
+            continue
+        entries[rel] = hashlib.sha256(fp.read_bytes()).hexdigest()
+    if missing:
+        return {"ok": False, "error": f"missing production live-fp file(s): {missing}", "live_verified_production_fingerprint": None}
+    digest = hashlib.sha256(json.dumps(entries, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    return {"ok": True, "live_verified_production_fingerprint": digest, "files": list(PRODUCTION_LIVE_FP_FILES)}
+
+
+def _parse_git_status_porcelain_z(repo_root: Path) -> tuple[bool, list[dict[str, Any]], str | None]:
+    """Parses `git status --porcelain=v1 -z --untracked-files=all` accurately (spaces, renames, deletes, untracked)."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            capture_output=True, check=False, timeout=15,
+        )
+    except Exception as exc:
+        return False, [], f"git status failed: {type(exc).__name__}: {exc}"
+    if proc.returncode != 0:
+        return False, [], f"git status exit={proc.returncode}: {proc.stderr.decode('utf-8', errors='replace')[:200]}"
+    tokens = [t.decode("utf-8", errors="replace") for t in proc.stdout.split(b"\0") if t]
+    items: list[dict[str, Any]] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if len(tok) < 4:
+            i += 1
+            continue
+        xy = tok[:2]
+        path1 = tok[3:]
+        if ("R" in xy or "C" in xy) and i + 1 < len(tokens):
+            path2 = tokens[i + 1]
+            # In porcelain v1 -z, renamed entry is: XY <new_path>\0<old_path>\0
+            items.append({"xy": xy, "path": path1, "orig_path": path2})
+            i += 2
+        else:
+            items.append({"xy": xy, "path": path1, "orig_path": None})
+            i += 1
+    return True, items, None
+
+
+def _git_hash_object(repo_root: Path, rel: str) -> str | None:
+    fp = repo_root / rel
+    if not fp.is_file() or fp.is_symlink():
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "hash-object", "--", rel],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+        if proc.returncode == 0 and _is_hex40(proc.stdout.strip()):
+            return proc.stdout.strip()
+    except Exception:
+        return None
+    return None
+
+
+def _git_ls_tree_entries(repo_root: Path, resolved_sha: str) -> tuple[bool, dict[str, str], str | None]:
+    """Reads `git ls-tree -r -z --full-tree` safely so paths with spaces/quotes are never mangled."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "ls-tree", "-r", "-z", "--full-tree", resolved_sha],
+            capture_output=True, check=False, timeout=15,
+        )
+    except Exception as exc:
+        return False, {}, f"git ls-tree failed for {resolved_sha}: {type(exc).__name__}: {exc}"
+    if proc.returncode != 0:
+        return False, {}, f"git ls-tree failed for {resolved_sha}"
+    entries: dict[str, str] = {}
+    for raw_rec in proc.stdout.split(b"\0"):
+        if not raw_rec or b"\t" not in raw_rec:
+            continue
+        meta_b, path_b = raw_rec.split(b"\t", 1)
+        parts = meta_b.decode("utf-8", errors="replace").split()
+        if len(parts) < 3 or parts[1] != "blob":
+            continue
+        path_part = path_b.decode("utf-8", errors="replace")
+        if path_part in SELF_REFERENTIAL_DOC_EXCLUSIONS:
+            continue
+        entries[path_part] = f"blob:{parts[2]}"
+    return True, entries, None
+
+
+def compute_live_working_tree_execution_fingerprint(repo_root: Path) -> dict[str, Any]:
+    """Reconstructs actual LIVE working-tree execution-source fingerprint (staged, unstaged, untracked, deletions, renames)."""
+    rc_h, head_sha = _git_output(repo_root, ["rev-parse", "HEAD"])
+    if rc_h != 0 or not _is_hex40(head_sha):
+        return {"ok": False, "error": f"git rev-parse HEAD failed in {repo_root}", "execution_source_fingerprint": None}
+    ok_lt, entries, lt_err = _git_ls_tree_entries(repo_root, head_sha)
+    if not ok_lt:
+        return {"ok": False, "error": lt_err or f"git ls-tree failed for {head_sha}", "execution_source_fingerprint": None}
+
+    ok_st, status_items, st_err = _parse_git_status_porcelain_z(repo_root)
+    if not ok_st:
+        return {"ok": False, "error": st_err or "git status failed", "execution_source_fingerprint": None}
+
+    dirty_exec_paths: list[str] = []
+    for item in status_items:
+        xy = item["xy"]
+        rel = item["path"]
+        orig = item["orig_path"]
+        if orig and orig not in SELF_REFERENTIAL_DOC_EXCLUSIONS:
+            entries.pop(orig, None)
+            dirty_exec_paths.append(orig)
+        if rel in SELF_REFERENTIAL_DOC_EXCLUSIONS:
+            continue
+        dirty_exec_paths.append(rel)
+        # Deleted in working tree (or deleted in index and absent on disk)
+        fp = repo_root / rel
+        if ("D" in xy and not fp.exists()) or not fp.exists():
+            entries.pop(rel, None)
+            continue
+        blob = _git_hash_object(repo_root, rel)
+        if blob is None:
+            return {"ok": False, "error": f"git hash-object failed for {rel}", "execution_source_fingerprint": None}
+        entries[rel] = f"blob:{blob}"
+
+    canonical = json.dumps(entries, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return {
+        "ok": True,
+        "execution_source_fingerprint": hashlib.sha256(canonical).hexdigest(),
+        "execution_file_count": len(entries),
+        "dirty_execution_paths": sorted(set(dirty_exec_paths)),
+        "excluded_self_referential_docs": sorted(SELF_REFERENTIAL_DOC_EXCLUSIONS),
+        "file_keys_present": set(entries.keys()),
+    }
 
 
 def match_known_m2_signature(stderr_tail: str, stdout_tail: str = "") -> tuple[bool, str]:
@@ -215,9 +412,15 @@ def match_known_m3_signature(stderr_tail: str, stdout_tail: str = "") -> tuple[b
     if not auc_m:
         return False, "m3 missing 'GRU ROC-AUC <val> < 0.85' failure text"
     val = float(auc_m.group(1))
-    if not (0.840 <= val < 0.850):
-        return False, f"m3 GRU ROC-AUC={val} outside expected historical range [0.840, 0.850)"
-    return True, f"matched_known_m3_gru_auc_{val:.4f}_lt_0.85"
+    # C-01.6: Tighten M3 AUC matching to frozen reference 0.8482743164500225 (never arbitrary [0.840, 0.850)!)
+    if abs(val - EXPECTED_M3_REFERENCE_AUC) > 0.0005:
+        return False, f"m3 GRU ROC-AUC={val} deviates from frozen reference {EXPECTED_M3_REFERENCE_AUC:.7f} (>0.0005)"
+    full_m = _M3_ASSERT_FLOAT_RE.search(combined)
+    if full_m:
+        full_val = float(full_m.group(1))
+        if abs(full_val - EXPECTED_M3_REFERENCE_AUC) > 1e-4:
+            return False, f"m3 AssertionError float {full_val} deviates from frozen reference {EXPECTED_M3_REFERENCE_AUC:.7f} (>1e-4)"
+    return True, f"matched_known_m3_gru_auc_{val:.4f}_ref_{EXPECTED_M3_REFERENCE_AUC:.7f}"
 
 
 def _git_output(repo_root: Path, args: list[str]) -> tuple[int, str]:
@@ -245,29 +448,20 @@ def compute_execution_source_fingerprint_for_repo(
     Excludes ONLY the four explicitly documented self-referential report/evidence/plan docs so
     a final documentation-only commit never invalidates verified execution provenance.
     """
-    rc, raw = _git_output(repo_root, ["ls-tree", "-r", "--full-tree", resolved_sha])
-    if rc != 0:
-        return {"ok": False, "error": f"git ls-tree failed for {resolved_sha}", "execution_source_fingerprint": None, "execution_file_count": 0, "file_hashes": {}}
+    ok_lt, entries, lt_err = _git_ls_tree_entries(repo_root, resolved_sha)
+    if not ok_lt:
+        return {"ok": False, "error": lt_err or f"git ls-tree failed for {resolved_sha}", "execution_source_fingerprint": None, "execution_file_count": 0, "file_hashes": {}}
 
-    entries: dict[str, str] = {}
-    for line in raw.splitlines():
-        if "\t" not in line:
-            continue
-        meta_part, path_part = line.split("\t", 1)
-        parts = meta_part.split()
-        if len(parts) < 3 or parts[1] != "blob":
-            continue
-        if path_part in SELF_REFERENTIAL_DOC_EXCLUSIONS:
-            continue
-        entries[path_part] = f"blob:{parts[2]}"
-
-    # Apply pending overlay changes with actual SHA-256 file hashes
+    # Apply pending overlay changes (use exact git blob hash when repo_root has the file so
+    # clean-commit & dirty-working-tree fingerprints match identically for equal execution bytes!)
     for rel, sha in (modified_files or {}).items():
         if rel not in SELF_REFERENTIAL_DOC_EXCLUSIONS:
-            entries[rel] = f"sha256:{sha}"
+            blob = _git_hash_object(repo_root, rel) if (repo_root / rel).is_file() else None
+            entries[rel] = f"blob:{blob}" if blob else f"sha256:{sha}"
     for rel, sha in (added_files or {}).items():
         if rel not in SELF_REFERENTIAL_DOC_EXCLUSIONS:
-            entries[rel] = f"sha256:{sha}"
+            blob = _git_hash_object(repo_root, rel) if (repo_root / rel).is_file() else None
+            entries[rel] = f"blob:{blob}" if blob else f"sha256:{sha}"
     for rel in (deleted_files or []):
         entries.pop(rel, None)
     for rn in (renamed_files or []):
@@ -277,7 +471,8 @@ def compute_execution_source_fingerprint_for_repo(
             if isinstance(old_p, str):
                 entries.pop(old_p, None)
             if isinstance(new_p, str) and new_p not in SELF_REFERENTIAL_DOC_EXCLUSIONS:
-                entries[new_p] = f"sha256:{rn.get('sha256', '')}"
+                blob = _git_hash_object(repo_root, new_p) if (repo_root / new_p).is_file() else None
+                entries[new_p] = f"blob:{blob}" if blob else f"sha256:{rn.get('sha256', '')}"
 
     # When computing for a clean committed repo snapshot directly, store blob IDs cleanly so
     # git ls-tree matches identically before and after a documentation-only commit!
@@ -350,6 +545,9 @@ def verify_candidate_source_provenance(
             f"candidate_snapshot_fingerprint mismatch: recorded={recorded_snap_fp[:12]} recomputed={recomputed_snap_fp[:12]}"
         )
 
+    if not _is_hex64(recorded_exec_fp):
+        problems.append("missing or invalid 64-hex execution_source_fingerprint")
+
     if repo_root is not None and _is_hex40(sha):
         rc_cat, _ = _git_output(repo_root, ["cat-file", "-t", f"{sha}^{{commit}}"])
         if rc_cat != 0:
@@ -362,55 +560,46 @@ def verify_candidate_source_provenance(
             if rc_anc != 0:
                 problems.append(f"candidate commit {sha[:8]} is not an ancestor of current HEAD")
             else:
-                # Verify any commits between tested candidate SHA and HEAD touch ONLY self-referential docs!
+                # Verify any commits between tested candidate SHA and HEAD touch ONLY exact 4 self-referential docs!
                 rc_d, diff_names = _git_output(repo_root, ["diff", "--name-only", f"{sha}..HEAD"])
-                if rc_d == 0 and diff_names.strip():
+                if rc_d != 0:
+                    problems.append(f"git diff failed for {sha[:8]}..HEAD")
+                elif diff_names.strip():
                     changed_after = [ln.strip() for ln in diff_names.splitlines() if ln.strip()]
                     non_doc = [p for p in changed_after if p not in SELF_REFERENTIAL_DOC_EXCLUSIONS]
                     if non_doc:
                         problems.append(f"execution-affecting file(s) changed after tested candidate {sha[:8]}: {non_doc[:5]}")
 
-            # Check live working-tree execution files have no uncommitted drift vs tested candidate
-            st_proc = subprocess.run(
-                ["git", "-C", str(repo_root), "status", "--porcelain=v1", "-z"],
-                capture_output=True, check=False, timeout=15,
-            )
-            if st_proc.returncode == 0 and st_proc.stdout and sp.get("has_pending_modifications") is not True:
-                tokens = [t.decode("utf-8", errors="replace") for t in st_proc.stdout.split(b"\0") if t]
-                dirty_exec: list[str] = []
-                i_tok = 0
-                while i_tok < len(tokens):
-                    tok = tokens[i_tok]
-                    xy = tok[:2]
-                    rel_p = tok[3:]
-                    if ("R" in xy or "C" in xy) and i_tok + 1 < len(tokens):
-                        rel_p = tokens[i_tok + 1]
-                        i_tok += 2
-                    else:
-                        i_tok += 1
-                    if rel_p and rel_p not in SELF_REFERENTIAL_DOC_EXCLUSIONS:
-                        dirty_exec.append(rel_p)
-                if dirty_exec:
-                    problems.append(f"uncommitted execution-affecting changes after clean candidate run: {dirty_exec[:5]}")
-
-            # Recompute execution_source_fingerprint from repo!
-            live_exec = compute_execution_source_fingerprint_for_repo(
-                repo_root, sha,
-                modified_files=mod_map, added_files=add_map,
-                deleted_files=del_list, renamed_files=ren_list,
-            )
-            if not live_exec["ok"]:
-                problems.append(live_exec.get("error", "failed to compute live execution_source_fingerprint"))
+            # C-01.5: ALWAYS reconstruct actual LIVE working-tree execution-source fingerprint —
+            # NEVER let has_pending_modifications=True suppress working-tree verification!
+            live_wt = compute_live_working_tree_execution_fingerprint(repo_root)
+            if not live_wt["ok"]:
+                problems.append(live_wt.get("error", "failed to reconstruct live working-tree execution_source_fingerprint"))
             else:
-                details["recomputed_execution_source_fingerprint"] = live_exec["execution_source_fingerprint"]
-                details["execution_file_count"] = live_exec["execution_file_count"]
-                if recorded_exec_fp is not None:
-                    if not _is_hex64(recorded_exec_fp) or recorded_exec_fp != live_exec["execution_source_fingerprint"]:
-                        problems.append(
-                            f"execution_source_fingerprint mismatch: recorded={str(recorded_exec_fp)[:12]} "
-                            f"recomputed={live_exec['execution_source_fingerprint'][:12]}"
-                        )
-                present_keys: set[str] = live_exec["file_keys_present"]
+                details["recomputed_execution_source_fingerprint"] = live_wt["execution_source_fingerprint"]
+                details["execution_file_count"] = live_wt["execution_file_count"]
+                # Verify recorded pending overlays against actual disk bytes when sha == HEAD and still dirty
+                rc_cur_h, cur_head_sha = _git_output(repo_root, ["rev-parse", "HEAD"])
+                if sp.get("has_pending_modifications") is True and rc_cur_h == 0 and cur_head_sha == sha:
+                    dirty_set = set(live_wt.get("dirty_execution_paths") or [])
+                    for overlay_map in (mod_map, add_map):
+                        for rel, rec_sha in overlay_map.items():
+                            if rel in SELF_REFERENTIAL_DOC_EXCLUSIONS or rel not in dirty_set:
+                                continue
+                            fp_o = repo_root / rel
+                            if not fp_o.is_file() or fp_o.is_symlink():
+                                problems.append(f"recorded pending overlay missing/symlink on disk: {rel}")
+                            else:
+                                act_sha = hashlib.sha256(fp_o.read_bytes()).hexdigest()
+                                if act_sha != rec_sha:
+                                    problems.append(f"recorded pending overlay SHA-256 mismatch for {rel}: recorded={str(rec_sha)[:12]} disk={act_sha[:12]}")
+                if _is_hex64(recorded_exec_fp) and recorded_exec_fp != live_wt["execution_source_fingerprint"]:
+                    problems.append(
+                        f"execution_source_fingerprint mismatch (live working tree drifted): "
+                        f"recorded={recorded_exec_fp[:12]} live={live_wt['execution_source_fingerprint'][:12]} "
+                        f"dirty_exec={live_wt.get('dirty_execution_paths', [])[:5]}"
+                    )
+                present_keys: set[str] = live_wt["file_keys_present"]
                 missing_mand = [mf for mf in MANDATORY_PHASE1_FILES if mf not in present_keys]
                 if missing_mand:
                     problems.append(f"mandatory Phase 1 file(s) missing from fingerprinted source: {missing_mand}")
@@ -655,17 +844,21 @@ def _evaluate_probe_5a_depth_28(ev: dict[str, Any]) -> dict[str, Any]:
         bars = row.get("bars")
         if not (_is_int(bars) and bars > 0):
             problems.append(f"{key} invalid bars={bars!r}")
-        if not (isinstance(row.get("first_utc"), str) and row.get("first_utc")):
-            problems.append(f"{key} missing first_utc")
-        if not (isinstance(row.get("last_utc"), str) and row.get("last_utc")):
-            problems.append(f"{key} missing last_utc")
+        first_dt = _parse_iso_utc(row.get("first_utc"))
+        last_dt = _parse_iso_utc(row.get("last_utc"))
+        if first_dt is None:
+            problems.append(f"{key} invalid/missing UTC first_utc={row.get('first_utc')!r}")
+        if last_dt is None:
+            problems.append(f"{key} invalid/missing UTC last_utc={row.get('last_utc')!r}")
+        if first_dt is not None and last_dt is not None and first_dt > last_dt:
+            problems.append(f"{key} chronological violation first_utc > last_utc")
         ps = row.get("pagination_stop")
-        if ps is not None and ps not in EXPECTED_PAGINATION_STOPS:
+        if ps is not None and (not isinstance(ps, str) or ps not in EXPECTED_PAGINATION_STOPS):
             problems.append(f"{key} invalid pagination_stop={ps!r}")
         if not isinstance(row.get("is_complete"), bool):
             problems.append(f"{key} missing bool is_complete")
-        if not isinstance(row.get("monotonic"), bool):
-            problems.append(f"{key} missing bool monotonic")
+        if row.get("monotonic") is not True:
+            problems.append(f"{key} monotonic must be True, got {row.get('monotonic')!r}")
         dr = row.get("dropped_rows")
         if not (_is_int(dr) and dr >= 0):
             problems.append(f"{key} invalid dropped_rows={dr!r}")
@@ -975,35 +1168,61 @@ def _evaluate_regression_block(
         else:
             sm = unit.get("summary") if isinstance(unit.get("summary"), dict) else unit
             disc = sm.get("discovered")
+            exec_c = sm.get("executed", disc)
+            pas_c = sm.get("passed")
+            fld_c = sm.get("failed")
+            err_c = sm.get("errors")
+            skp_c = sm.get("skipped", 0)
             if not (_is_int(disc) and disc >= 136):
                 problems.append(f"{ws_key} unit discovered={disc!r} (< 136)")
-            errs = sm.get("errors")
-            if not (_is_int(errs) and errs == 0):
-                problems.append(f"{ws_key} unit errors={errs!r}")
+            if not (_is_int(exec_c) and exec_c == disc):
+                problems.append(f"{ws_key} unit executed={exec_c!r} != discovered={disc!r}")
+            if not (_is_int(pas_c) and _is_int(fld_c) and _is_int(err_c) and _is_int(skp_c)):
+                problems.append(f"{ws_key} unit counts must be ints")
+            else:
+                if pas_c + fld_c + err_c + skp_c != exec_c:
+                    problems.append(f"{ws_key} unit count mismatch: {pas_c}+{fld_c}+{err_c}+{skp_c} != {exec_c}")
+                if err_c != 0:
+                    problems.append(f"{ws_key} unit errors={err_c!r}")
+                if skp_c != 0:
+                    problems.append(f"{ws_key} unit skipped={skp_c!r}")
             fails = sm.get("failures")
             if not isinstance(fails, list):
                 problems.append(f"{ws_key} unit failures must be a list")
             elif ws_key == "workspace_B":
-                if unit.get("status") != "passed" or sm.get("failed", 0) != 0 or len(fails) != 0:
-                    problems.append(f"workspace_B unit status={unit.get('status')!r} failed={sm.get('failed')}")
+                if unit.get("status") != "passed" or fld_c != 0 or len(fails) != 0:
+                    problems.append(f"workspace_B unit status={unit.get('status')!r} failed={fld_c!r}")
             else:
                 if fails:
-                    unexpected_wsa = [f for f in fails if f != KNOWN_PREEXISTING_WSA_FAILURE]
+                    unexpected_wsa = [f for f in fails if not isinstance(f, str) or f != KNOWN_PREEXISTING_WSA_FAILURE]
                     if unexpected_wsa:
                         problems.append(f"workspace_A unexpected failure(s): {unexpected_wsa}")
-                    if len(fails) != 1:
-                        problems.append(f"workspace_A expected 1 known failure, got {len(fails)}")
+                    if len(fails) != 1 or fld_c != 1:
+                        problems.append(f"workspace_A expected 1 known failure, got len={len(fails)} failed={fld_c!r}")
                 elif unit.get("status") != "passed":
                     problems.append(f"workspace_A unit status={unit.get('status')!r} without known failure detail")
 
         e2e = ws.get("e2e_4tier")
         if not (isinstance(e2e, dict) and e2e.get("status") == "passed"):
             problems.append(f"{ws_key} e2e_4tier status={None if not isinstance(e2e, dict) else e2e.get('status')!r}")
+        elif require_exact_signatures:
+            esm = e2e.get("summary")
+            if not isinstance(esm, dict):
+                problems.append(f"{ws_key} e2e_4tier missing summary counts")
+            else:
+                ed, ee, ep, es, ef, er = (esm.get(k) for k in ("discovered", "executed", "passed", "skipped", "failed", "errors"))
+                if not all(_is_int(x) for x in (ed, ee, ep, es, ef, er)):
+                    problems.append(f"{ws_key} e2e_4tier summary counts must be ints")
+                elif ed < EXPECTED_E2E_MIN_TESTS or ee != ed or ep != ed or es != 0 or ef != 0 or er != 0:
+                    problems.append(f"{ws_key} e2e_4tier reconciliation failed: {esm}")
 
         harnesses = ws.get("standalone_harnesses")
         if not isinstance(harnesses, dict):
             problems.append(f"{ws_key} missing standalone_harnesses")
         else:
+            extra_h = sorted(set(harnesses.keys()) - set(EXPECTED_STANDALONE_HARNESSES))
+            if extra_h:
+                problems.append(f"{ws_key} unexpected standalone harness entries: {extra_h}")
             for h_name in EXPECTED_STANDALONE_HARNESSES:
                 h_res = harnesses.get(h_name)
                 if not isinstance(h_res, dict):
@@ -1028,6 +1247,12 @@ def _evaluate_regression_block(
                 else:
                     if hst != "passed":
                         problems.append(f"{ws_key} {h_name} status={hst!r}")
+
+    # C-01.6: Require regression_delta.has_new_regression is False when required
+    if require_exact_signatures:
+        rd = block.get("regression_delta")
+        if not isinstance(rd, dict) or rd.get("has_new_regression") is not False:
+            problems.append(f"regression_delta.has_new_regression must be False, got {rd!r}")
 
     wsb_raw = (ws_map.get("workspace_B") or {}).get("existing_unit_and_api") or {}
     wsb_sm = wsb_raw.get("summary") if isinstance(wsb_raw.get("summary"), dict) else wsb_raw
@@ -1207,10 +1432,11 @@ def evaluate_full_readiness(
 
         # Protected files
         pf_post = ev.get("protected_files_post_completion")
+        pf_post_keys_ok = isinstance(pf_post, dict) and set(pf_post.keys()) == FROZEN_PROTECTED_FILES_11
         _add(_check_entry(
             "protected_files_unchanged",
-            ev.get("protected_files_all_identical") is True and isinstance(pf_post, dict) and len(pf_post) == 11,
-            f"all_identical={ev.get('protected_files_all_identical')!r} count={len(pf_post) if isinstance(pf_post, dict) else 0}",
+            ev.get("protected_files_all_identical") is True and pf_post_keys_ok,
+            f"all_identical={ev.get('protected_files_all_identical')!r} count={len(pf_post) if isinstance(pf_post, dict) else 0} keys_ok={pf_post_keys_ok}",
             category="empirical_probe_matrix",
             provenance_stage="newly_obtained_final_pass",
         ))
@@ -1432,30 +1658,29 @@ def evaluate_phase1_readiness(
     if ev1_err:
         _add(_check_entry("phase1_evidence_valid", False, ev1_err, category="phase1_live_and_baseline_verification"))
 
-    # ── Category 8: Protected files, binding & wheel provenance ──
+    # ── Category 8: Protected files, binding & wheel provenance (C-01.3, C-01.7) ──
     preflight = rr.get("preflight") if isinstance(rr.get("preflight"), dict) else {}
     tv_info = preflight.get("tradingview") if isinstance(preflight.get("tradingview"), dict) else {}
     upstream = preflight.get("upstream_source") if isinstance(preflight.get("upstream_source"), dict) else {}
-    if tv_info:
-        _add(_check_entry(
-            "preflight_tradingview_binding",
-            tv_info.get("status") == "installed_ok" and tv_info.get("version") == EXPECTED_TV_RS_VERSION,
-            f"status={tv_info.get('status')!r} version={tv_info.get('version')!r}",
-            category="protected_files_and_provenance",
-        ))
-        _add(_check_entry(
-            "preflight_no_polars",
-            tv_info.get("polars_installed") is False,
-            f"polars_installed={tv_info.get('polars_installed')!r}",
-            category="protected_files_and_provenance",
-        ))
-    if upstream:
-        _add(_check_entry(
-            "preflight_upstream_pin",
-            bool(upstream.get("exists") and upstream.get("matches_pin")),
-            f"exists={upstream.get('exists')} head={upstream.get('head_commit')}",
-            category="protected_files_and_provenance",
-        ))
+    # C-01.7: NEVER silently skip missing preflight objects!
+    _add(_check_entry(
+        "preflight_tradingview_binding",
+        bool(tv_info) and tv_info.get("status") == "installed_ok" and tv_info.get("version") == EXPECTED_TV_RS_VERSION,
+        f"status={tv_info.get('status')!r} version={tv_info.get('version')!r}",
+        category="protected_files_and_provenance",
+    ))
+    _add(_check_entry(
+        "preflight_no_polars",
+        bool(tv_info) and tv_info.get("polars_installed") is False,
+        f"polars_installed={tv_info.get('polars_installed')!r}",
+        category="protected_files_and_provenance",
+    ))
+    _add(_check_entry(
+        "preflight_upstream_pin",
+        bool(upstream) and upstream.get("exists") is True and upstream.get("matches_pin") is True,
+        f"exists={upstream.get('exists')} head={upstream.get('head_commit')}",
+        category="protected_files_and_provenance",
+    ))
 
     if isinstance(ev1, dict):
         meta1 = ev1.get("evidence_metadata") if isinstance(ev1.get("evidence_metadata"), dict) else {}
@@ -1475,43 +1700,96 @@ def evaluate_phase1_readiness(
             f"schema={sv1!r} tv={meta1.get('tradingview_rs_version')!r} pin={meta1.get('pinned_upstream_commit')!r}",
             category="protected_files_and_provenance",
         ))
-        pf_final = ev1.get("protected_files_post_phase1b") if isinstance(ev1.get("protected_files_post_phase1b"), dict) else {}
-        pf_ok = ev1.get("protected_files_all_identical") is True and len(pf_final) == 11
-        if pf_ok and repo_root is not None:
-            mism = []
-            for rel, info in pf_final.items():
-                if not isinstance(info, dict) or not _is_hex64(info.get("sha256")) or not _is_int(info.get("size_bytes")):
-                    mism.append(f"malformed:{rel}")
-                    continue
+
+        # C-01.3: Exact 4-way protected-file verification against frozen Phase 0 inventory!
+        pf_frozen = (ev0.get("protected_files_pre_phase0") if isinstance(ev0, dict) else None)
+        pf_pre1 = ev1.get("protected_files_pre_phase1b_original")
+        pf_post1 = ev1.get("protected_files_post_phase1b")
+        pf_probs: list[str] = []
+
+        def _valid_pf_map(m: Any, label: str, *, allow_bytes_key: bool = False) -> dict[str, tuple[str, int]] | None:
+            if not isinstance(m, dict):
+                pf_probs.append(f"{label} missing or not dict")
+                return None
+            keys = set(m.keys())
+            if keys != FROZEN_PROTECTED_FILES_11:
+                pf_probs.append(f"{label} path mismatch: missing={sorted(FROZEN_PROTECTED_FILES_11 - keys)[:3]} extra={sorted(keys - FROZEN_PROTECTED_FILES_11)[:3]}")
+                return None
+            norm: dict[str, tuple[str, int]] = {}
+            for rel, info in m.items():
+                if not isinstance(rel, str) or ".." in Path(rel).parts or rel.startswith("/"):
+                    pf_probs.append(f"{label} unsafe path {rel!r}")
+                    return None
+                if not isinstance(info, dict) or not _is_hex64(info.get("sha256")):
+                    pf_probs.append(f"{label} malformed entry {rel!r}")
+                    return None
+                sz_val = info.get("size_bytes")
+                if sz_val is None and allow_bytes_key:
+                    sz_val = info.get("bytes")
+                if not _is_int(sz_val) or sz_val < 0:
+                    pf_probs.append(f"{label} malformed size for {rel!r}")
+                    return None
+                norm[rel] = (info["sha256"], int(sz_val))
+            return norm
+
+        n_frz = _valid_pf_map(pf_frozen, "phase0_frozen", allow_bytes_key=True)
+        n_pre = _valid_pf_map(pf_pre1, "phase1_pre", allow_bytes_key=True)
+        n_post = _valid_pf_map(pf_post1, "phase1_post", allow_bytes_key=True)
+        if ev1.get("protected_files_all_identical") is not True:
+            pf_probs.append(f"protected_files_all_identical={ev1.get('protected_files_all_identical')!r}")
+        if n_frz is not None and n_pre is not None and n_pre != n_frz:
+            pf_probs.append("phase1_pre differs from frozen phase0 inventory")
+        if n_frz is not None and n_post is not None and n_post != n_frz:
+            pf_probs.append("phase1_post differs from frozen phase0 inventory")
+        if n_frz is not None and repo_root is not None:
+            root_res = repo_root.resolve()
+            for rel, (exp_sha, exp_sz) in sorted(n_frz.items()):
                 fp = repo_root / rel
-                if not fp.is_file():
-                    mism.append(f"missing:{rel}")
+                if fp.is_symlink() or not fp.is_file():
+                    pf_probs.append(f"disk missing/symlink: {rel}")
+                    continue
+                if not fp.resolve().is_relative_to(root_res):
+                    pf_probs.append(f"disk path escape: {rel}")
                     continue
                 raw_b = fp.read_bytes()
-                if hashlib.sha256(raw_b).hexdigest() != info["sha256"] or len(raw_b) != info["size_bytes"]:
-                    mism.append(f"changed:{rel}")
-            if mism:
-                pf_ok = False
-                pf_detail = f"disk protected-file mismatches: {mism}"
-            else:
-                pf_detail = "11/11 protected files verified identical on disk"
-        else:
-            pf_detail = f"all_identical={ev1.get('protected_files_all_identical')!r} count={len(pf_final)}"
-        _add(_check_entry("protected_files_11_integrity", pf_ok, pf_detail, category="protected_files_and_provenance"))
+                if hashlib.sha256(raw_b).hexdigest() != exp_sha or len(raw_b) != exp_sz:
+                    pf_probs.append(f"disk changed: {rel}")
+        _add(_check_entry(
+            "protected_files_11_integrity",
+            not pf_probs,
+            "11/11 frozen protected files match across Phase 0, Phase 1 pre/post, and disk" if not pf_probs else "; ".join(pf_probs[:5]),
+            category="protected_files_and_provenance",
+        ))
 
-        # Check wheel manifest provenance when repo_root available
+        # C-01.3: Structured approved_wheels.json manifest validation (no substring checks!)
         if repo_root is not None:
             wp = repo_root / "docs" / "tradingview-rs" / "approved_wheels.json"
             w_obj, w_err = _load_json_dict(wp, "approved_wheels.json")
             w_ok = False
+            w_det = w_err or "structured wheel manifest mismatch"
             if w_obj is not None:
-                wheels_blob = json.dumps(w_obj)
-                w_ok = EXPECTED_WHEEL_FILENAME in wheels_blob and EXPECTED_WHEEL_SHA256 in wheels_blob
-            _add(_check_entry(
-                "approved_wheel_manifest_pin", w_ok,
-                w_err or f"wheel={EXPECTED_WHEEL_FILENAME} sha256={EXPECTED_WHEEL_SHA256[:12]}...",
-                category="protected_files_and_provenance",
-            ))
+                builds = w_obj.get("approved_builds")
+                if (
+                    w_obj.get("package_name") == "tradingview-rs"
+                    and w_obj.get("expected_version") == EXPECTED_TV_RS_VERSION
+                    and w_obj.get("pinned_commit") == EXPECTED_TV_RS_COMMIT
+                    and isinstance(builds, list)
+                ):
+                    for b in builds:
+                        if (
+                            isinstance(b, dict)
+                            and b.get("wheel_filename") == EXPECTED_WHEEL_FILENAME
+                            and b.get("wheel_sha256") == EXPECTED_WHEEL_SHA256
+                            and b.get("source_commit") == EXPECTED_TV_RS_COMMIT
+                            and b.get("platform") == "macosx_11_0_arm64"
+                            and b.get("python_abi") == "cp310-abi3"
+                        ):
+                            w_ok = True
+                            w_det = f"structured build matched: {b.get('build_id')!r} sha256={EXPECTED_WHEEL_SHA256[:12]}..."
+                            break
+            _add(_check_entry("approved_wheel_manifest_pin", w_ok, w_det, category="protected_files_and_provenance"))
+        else:
+            _add(_check_entry("approved_wheel_manifest_pin", False, "repo_root required to validate approved_wheels.json", category="protected_files_and_provenance"))
 
     # ── Category 6: Revalidated Phase 0 empirical matrix (from preserved phase-0-evidence.json) ──
     if isinstance(ev0, dict):
@@ -1631,39 +1909,70 @@ def evaluate_phase1_readiness(
         ("test_tv_provider_and_cache.py", "test_phase1_hardening.py"),
     )
 
-    # ── Category 5: Live Integration Smoke ──
+    # ── Category 5: Live Integration Smoke (C-01.2: 7+ mandatory tests, exact names, prod fingerprint) ──
     live_entry = suites.get("live_tv_integration")
     p1_live_ev = (ev1 or {}).get("phase_1b_live_integration") if isinstance(ev1, dict) else {}
     p1_live_ev = p1_live_ev if isinstance(p1_live_ev, dict) else {}
+    meta1_live = (ev1 or {}).get("evidence_metadata") if isinstance(ev1, dict) and isinstance(ev1.get("evidence_metadata"), dict) else {}
+    live_fp_ok = True
+    live_fp_note = ""
+    if repo_root is not None:
+        rec_lfp = meta1_live.get("live_verified_production_fingerprint")
+        cur_lfp_res = compute_live_verified_production_fingerprint(repo_root)
+        if not _is_hex64(rec_lfp) or not cur_lfp_res["ok"] or rec_lfp != cur_lfp_res["live_verified_production_fingerprint"]:
+            live_fp_ok = False
+            live_fp_note = f" live_verified_production_fingerprint mismatch (recorded={str(rec_lfp)[:12]} current={str(cur_lfp_res.get('live_verified_production_fingerprint'))[:12]})"
+
     if require_live_smoke or (isinstance(live_entry, dict) and live_entry.get("status") not in (None, "skipped")):
         lsm = (live_entry or {}).get("summary") if isinstance(live_entry, dict) and isinstance(live_entry.get("summary"), dict) else {}
+        ld, le, lp, ls, lf, ler = (lsm.get(k) for k in ("discovered", "executed", "passed", "skipped", "failed", "errors"))
+        fresh_names = lsm.get("test_names")
+        fresh_names_ok = (fresh_names is None) or (_is_str_list(fresh_names) and MANDATORY_LIVE_TEST_NAMES.issubset(set(fresh_names)))
+        if fresh_names is None:
+            fresh_names_ok = False
         ok_ls = (
             isinstance(live_entry, dict)
             and live_entry.get("status") == "passed"
             and not (lsm.get("missing_files") or [])
             and not (lsm.get("zero_test_files") or [])
-            and _is_int(lsm.get("discovered")) and lsm["discovered"] >= 6
-            and _is_int(lsm.get("passed")) and lsm["passed"] == lsm["discovered"]
-            and lsm.get("skipped", 0) == 0 and lsm.get("failed", 0) == 0 and lsm.get("errors", 0) == 0
+            and all(_is_int(x) for x in (ld, le, lp, ls, lf, ler))
+            and ld >= EXPECTED_LIVE_TEST_MIN
+            and le == ld and lp == ld and ls == 0 and lf == 0 and ler == 0
+            and fresh_names_ok
         )
         _add(_check_entry(
             "live_integration_smoke", ok_ls,
-            f"status={None if not isinstance(live_entry, dict) else live_entry.get('status')!r} pass={lsm.get('passed')}/{lsm.get('discovered')}",
+            f"status={None if not isinstance(live_entry, dict) else live_entry.get('status')!r} pass={lp}/{ld} skip={ls} names_ok={fresh_names_ok}",
             category="live_integration_smoke",
             provenance_stage="newly_obtained_final_pass" if ok_ls else None,
         ))
     else:
         ut_live = p1_live_ev.get("unittest_live_tv_integration") if isinstance(p1_live_ev.get("unittest_live_tv_integration"), dict) else {}
-        ok_lh = ut_live.get("status") == "passed" and _is_int(ut_live.get("tests_run")) and ut_live["tests_run"] >= 6
+        ld = ut_live.get("discovered", ut_live.get("tests_run"))
+        le = ut_live.get("executed", ut_live.get("tests_run"))
+        lp = ut_live.get("passed", ut_live.get("tests_run"))
+        ls = ut_live.get("skipped")
+        lf = ut_live.get("failed")
+        ler = ut_live.get("errors")
+        names = ut_live.get("test_names")
+        names_ok = _is_str_list(names) and MANDATORY_LIVE_TEST_NAMES.issubset(set(names))
+        ok_lh = (
+            ut_live.get("status") == "passed"
+            and all(_is_int(x) for x in (ld, le, lp, ls, lf, ler))
+            and ld >= EXPECTED_LIVE_TEST_MIN
+            and le == ld and lp == ld and ls == 0 and lf == 0 and ler == 0
+            and names_ok
+            and live_fp_ok
+        )
         _add(_check_entry(
             "live_integration_smoke", ok_lh,
-            f"revalidated live manifest: status={ut_live.get('status')!r} tests_run={ut_live.get('tests_run')}",
+            f"revalidated live manifest: status={ut_live.get('status')!r} pass={lp}/{ld} skip={ls} names_ok={names_ok}{live_fp_note}",
             category="live_integration_smoke",
             provenance_stage="historical_evidence_revalidated" if ok_lh else None,
             historical_revalidated=ok_lh,
         ))
 
-    # ── Category 7: Phase 1 Live Assets, FX Boundaries, Replay Rejection, SEC & Baseline A ──
+    # ── Category 7: Phase 1 Live Assets, FX Boundaries, Replay Rejection, SEC & Baseline A (C-01.1, C-01.2) ──
     if isinstance(ev1, dict):
         p1a_sum = ev1.get("phase_1a_summary") if isinstance(ev1.get("phase_1a_summary"), dict) else {}
         sec1a = p1a_sum.get("sec_vintage_independent_corroboration") if isinstance(p1a_sum.get("sec_vintage_independent_corroboration"), dict) else {}
@@ -1676,72 +1985,164 @@ def evaluate_phase1_readiness(
             historical_revalidated=True,
         ))
 
+        # C-01.1: Fail closed if roc_auc_values missing, partial, non-finite, bool, wrong value, or checks!=313
         ba = p1_off_ev.get("baseline_a_dual_venv") if isinstance(p1_off_ev.get("baseline_a_dual_venv"), dict) else {}
         ob = ba.get("original_venv") if isinstance(ba.get("original_venv"), dict) else {}
         mb = ba.get("migration_venv") if isinstance(ba.get("migration_venv"), dict) else {}
-        auc_ok = True
         recorded_auc = ba.get("roc_auc_values")
-        if isinstance(recorded_auc, dict):
+        auc_probs: list[str] = []
+        if not isinstance(recorded_auc, dict):
+            auc_probs.append("missing roc_auc_values dict")
+        else:
+            missing_ak = sorted(set(EXPECTED_BASELINE_A_AUC.keys()) - set(recorded_auc.keys()))
+            if missing_ak:
+                auc_probs.append(f"missing AUC keys: {missing_ak}")
             for k, exp_v in EXPECTED_BASELINE_A_AUC.items():
                 got = recorded_auc.get(k)
-                if not (isinstance(got, (int, float)) and not isinstance(got, bool) and abs(got - exp_v) <= 1e-12):
-                    auc_ok = False
+                if not _is_finite_number(got) or abs(float(got) - exp_v) > 1e-12:
+                    auc_probs.append(f"bad AUC {k}={got!r} (expected {exp_v})")
+        for env_lbl, env_d in (("orig", ob), ("mig", mb)):
+            if "exit_code" in env_d and env_d.get("exit_code") != 0:
+                auc_probs.append(f"{env_lbl} exit_code={env_d.get('exit_code')!r}")
+            emb_auc = env_d.get("roc_auc_values")
+            if emb_auc is not None:
+                if not isinstance(emb_auc, dict):
+                    auc_probs.append(f"{env_lbl} roc_auc_values must be dict")
+                else:
+                    for k, exp_v in EXPECTED_BASELINE_A_AUC.items():
+                        got_e = emb_auc.get(k)
+                        if not _is_finite_number(got_e) or abs(float(got_e) - exp_v) > 1e-12:
+                            auc_probs.append(f"{env_lbl} bad embedded AUC {k}={got_e!r}")
+        ba_ok = (
+            ob.get("passed") is True and mb.get("passed") is True
+            and _is_int(ob.get("checks")) and ob["checks"] == 313
+            and _is_int(mb.get("checks")) and mb["checks"] == 313
+            and _is_int(ob.get("mismatches")) and ob["mismatches"] == 0
+            and _is_int(mb.get("mismatches")) and mb["mismatches"] == 0
+            and not auc_probs
+        )
         _add(_check_entry(
             "baseline_a_dual_venv_313",
-            ob.get("passed") is True and mb.get("passed") is True
-            and _is_int(ob.get("checks")) and ob["checks"] >= 313
-            and _is_int(mb.get("checks")) and mb["checks"] >= 313
-            and auc_ok,
-            f"orig={ob.get('passed')}({ob.get('checks')}) mig={mb.get('passed')}({mb.get('checks')}) auc_ok={auc_ok}",
+            ba_ok,
+            f"orig={ob.get('passed')}({ob.get('checks')},m={ob.get('mismatches')}) "
+            f"mig={mb.get('passed')}({mb.get('checks')},m={mb.get('mismatches')})"
+            + ("" if not auc_probs else f" auc_errors={auc_probs}"),
             category="phase1_live_and_baseline_verification",
-            provenance_stage="newly_obtained_final_pass",
+            provenance_stage="newly_obtained_final_pass" if ba_ok else None,
         ))
 
         struct = p1_live_ev.get("structured_spy_and_representative_assets") if isinstance(p1_live_ev.get("structured_spy_and_representative_assets"), dict) else {}
         spy = struct.get("spy_5y") if isinstance(struct.get("spy_5y"), dict) else {}
+        rej_det = spy.get("cross_identity_rejection_details") if isinstance(spy.get("cross_identity_rejection_details"), dict) else {}
+        req_rej_keys = ("cross_symbol_aapl", "cross_adjustment_none", "cross_session_extended", "cross_interval_1W")
+        all_rej_ok = all(rej_det.get(rk) is True for rk in req_rej_keys)
         spy_ok = (
-            spy.get("canonical_symbol") == "AMEX:SPY"
+            live_fp_ok
+            and spy.get("canonical_symbol") == "AMEX:SPY"
+            and isinstance(spy.get("requested_start_date"), str) and isinstance(spy.get("requested_end_date"), str)
             and _is_int(spy.get("rows")) and spy["rows"] > 1000
             and spy.get("requests_after_cold_miss") == 1
             and spy.get("requests_after_subwindow_hit") == 1
+            and spy.get("requests_after_force_refresh") == 2
             and spy.get("replay_exact_match") is True
             and spy.get("disk_sha256_matches") is True
+            and _is_hex64(spy.get("snapshot_sha256"))
+            and _is_hex64(spy.get("replay_manifest_id"))
+            and spy.get("original_provenance_preserved") is True
+            and _parse_iso_utc(spy.get("original_fetched_at_utc")) is not None
+            and spy.get("dataset_version_cold") == 1
+            and _is_int(spy.get("dataset_version_after_refresh")) and spy["dataset_version_after_refresh"] >= 1
             and spy.get("coverage_decision_cold") == "PROCEED"
+            and spy.get("refresh_coverage_decision") == "PROCEED"
             and spy.get("cross_identity_replay_rejected") is True
+            and all_rej_ok
         )
         _add(_check_entry(
             "phase1b_live_spy_5y_and_replay_isolation", spy_ok,
             f"rows={spy.get('rows')} cold={spy.get('coverage_decision_cold')} hit_reqs={spy.get('requests_after_subwindow_hit')} "
-            f"replay={spy.get('replay_exact_match')} cross_id_rejected={spy.get('cross_identity_replay_rejected')}",
+            f"ref_reqs={spy.get('requests_after_force_refresh')} replay={spy.get('replay_exact_match')} "
+            f"all_4_rej={all_rej_ok}{live_fp_note}",
             category="phase1_live_and_baseline_verification",
-            provenance_stage="newly_obtained_final_pass" if spy_ok else None,
+            provenance_stage="historical_evidence_revalidated" if spy_ok else None,
+            historical_revalidated=spy_ok,
         ))
 
         reps = struct.get("representative_assets") if isinstance(struct.get("representative_assets"), list) else []
-        seen_reps = {
-            r.get("canonical_symbol")
-            for r in reps
-            if isinstance(r, dict)
-            and isinstance(r.get("canonical_symbol"), str)
-            and r.get("matches_expected") is True
-            and _is_int(r.get("rows")) and r["rows"] > 20
-            and r.get("coverage_decision") == "PROCEED"
+        exp_rep_adj = {
+            "NASDAQ:AAPL": "dividends",
+            "COINBASE:BTCUSD": "none",
+            "BINANCE:BTCUSDT": "none",
+            "FX_IDC:EURUSD": "dividends",
         }
-        exp_reps = {"NASDAQ:AAPL", "COINBASE:BTCUSD", "BINANCE:BTCUSDT", "FX_IDC:EURUSD"}
+        seen_reps: list[str] = []
+        rep_probs: list[str] = []
+        for r in reps:
+            if not isinstance(r, dict) or not isinstance(r.get("canonical_symbol"), str):
+                rep_probs.append("malformed representative asset row")
+                continue
+            cs = r["canonical_symbol"]
+            if cs in seen_reps:
+                rep_probs.append(f"duplicate {cs}")
+                continue
+            seen_reps.append(cs)
+            if cs not in exp_rep_adj:
+                rep_probs.append(f"unexpected {cs}")
+                continue
+            if not (
+                r.get("matches_expected") is True
+                and _is_int(r.get("rows")) and r["rows"] > 20
+                and r.get("coverage_decision") == "PROCEED"
+                and r.get("cache_hit_zero_extra_reqs") is True
+                and r.get("replay_exact_match") is True
+                and r.get("effective_adjustment") == exp_rep_adj[cs]
+                and _is_hex64(r.get("snapshot_sha256"))
+                and _is_hex64(r.get("replay_manifest_id"))
+                and r.get("original_provenance_preserved") is True
+                and _parse_iso_utc(r.get("original_fetched_at_utc")) is not None
+            ):
+                rep_probs.append(f"incomplete/invalid {cs}")
+        reps_ok = live_fp_ok and set(seen_reps) == set(exp_rep_adj.keys()) and not rep_probs
         _add(_check_entry(
-            "phase1b_live_4_representative_assets", seen_reps == exp_reps,
-            f"verified_proceed={sorted(seen_reps)} expected={sorted(exp_reps)}",
+            "phase1b_live_4_representative_assets", reps_ok,
+            f"verified_proceed={sorted(seen_reps)} probs={rep_probs[:4]}{live_fp_note}",
             category="phase1_live_and_baseline_verification",
-            provenance_stage="newly_obtained_final_pass" if seen_reps == exp_reps else None,
+            provenance_stage="historical_evidence_revalidated" if reps_ok else None,
+            historical_revalidated=reps_ok,
         ))
 
         fx_b = struct.get("fx_completed_week_boundaries") if isinstance(struct.get("fx_completed_week_boundaries"), dict) else {}
-        fx_ok = fx_b.get("status") == "passed" and fx_b.get("winter_passed") is True and fx_b.get("summer_passed") is True
+        seasons = fx_b.get("seasons") if isinstance(fx_b.get("seasons"), dict) else {}
+        fx_probs: list[str] = []
+        if fx_b.get("status") != "passed" or fx_b.get("winter_passed") is not True or fx_b.get("summer_passed") is not True:
+            fx_probs.append("fx summary flags not passed")
+        for s_name, exp_mon, exp_tue, exp_fri, exp_mth in (
+            ("winter_2025_01", ["2025-01-06"], ["2025-01-07"], ["2025-01-10"], ["2025-01-06", "2025-01-07", "2025-01-08", "2025-01-09"]),
+            ("summer_2025_07", ["2025-07-07"], ["2025-07-08"], ["2025-07-11"], ["2025-07-07", "2025-07-08", "2025-07-09", "2025-07-10"]),
+        ):
+            sd = seasons.get(s_name)
+            if not isinstance(sd, dict):
+                fx_probs.append(f"missing season {s_name}")
+                continue
+            rm = sd.get("replay_matches") if isinstance(sd.get("replay_matches"), dict) else {}
+            if not (
+                sd.get("passed") is True
+                and sd.get("coverage_decision") == "PROCEED"
+                and sd.get("cache_hit_zero_extra_reqs") is True
+                and isinstance(sd.get("full_week_bars"), list) and len(sd["full_week_bars"]) == 5
+                and sd.get("monday_only_sessions") == exp_mon
+                and sd.get("tuesday_only_sessions") == exp_tue
+                and sd.get("friday_only_sessions") == exp_fri
+                and sd.get("mon_thu_sessions") == exp_mth
+                and all(rm.get(k) is True for k in ("mon", "tue", "fri", "mon_thu", "full_week"))
+            ):
+                fx_probs.append(f"invalid season evidence {s_name}")
+        fx_ok = live_fp_ok and not fx_probs
         _add(_check_entry(
             "phase1b_live_fx_completed_weeks", fx_ok,
-            f"status={fx_b.get('status')!r} winter={fx_b.get('winter_passed')} summer={fx_b.get('summer_passed')}",
+            f"status={fx_b.get('status')!r} probs={fx_probs[:4]}{live_fp_note}",
             category="phase1_live_and_baseline_verification",
-            provenance_stage="newly_obtained_final_pass" if fx_ok else None,
+            provenance_stage="historical_evidence_revalidated" if fx_ok else None,
+            historical_revalidated=fx_ok,
         ))
 
         # ── Categories 1 & 2: Frozen v3 + Candidate Regressions (exact M2/M3/WS-A + live fingerprint!) ──
@@ -1773,6 +2174,40 @@ def evaluate_phase1_readiness(
             is_frozen_v3=False,
             repo_root=repo_root,
             require_exact_signatures=True,
+        ))
+        # Explicit cross-comparison parity check between frozen v3 and candidate
+        parity_probs: list[str] = []
+        if isinstance(fv3, dict) and isinstance(cand_b, dict):
+            fw = fv3.get("isolated_workspaces") if isinstance(fv3.get("isolated_workspaces"), dict) else {}
+            cw = cand_b.get("isolated_workspaces") if isinstance(cand_b.get("isolated_workspaces"), dict) else {}
+            for wk in ("workspace_A", "workspace_B"):
+                f_ws, c_ws = fw.get(wk), cw.get(wk)
+                if not isinstance(f_ws, dict) or not isinstance(c_ws, dict):
+                    parity_probs.append(f"{wk} missing from parity comparison")
+                    continue
+                fu = (f_ws.get("existing_unit_and_api") or {}).get("summary") or f_ws.get("existing_unit_and_api") or {}
+                cu = (c_ws.get("existing_unit_and_api") or {}).get("summary") or c_ws.get("existing_unit_and_api") or {}
+                if _is_int(fu.get("passed")) and _is_int(cu.get("passed")) and cu["passed"] < fu["passed"]:
+                    parity_probs.append(f"{wk} candidate unit passed {cu['passed']} < frozen {fu['passed']}")
+                if set(cu.get("failures") or []) - set(fu.get("failures") or []):
+                    parity_probs.append(f"{wk} candidate introduced new unit failure(s)")
+                fe = (f_ws.get("e2e_4tier") or {}).get("summary") or {}
+                ce = (c_ws.get("e2e_4tier") or {}).get("summary") or {}
+                if _is_int(fe.get("passed")) and _is_int(ce.get("passed")) and ce["passed"] < fe["passed"]:
+                    parity_probs.append(f"{wk} candidate E2E passed {ce['passed']} < frozen {fe['passed']}")
+                fh = f_ws.get("standalone_harnesses") if isinstance(f_ws.get("standalone_harnesses"), dict) else {}
+                ch = c_ws.get("standalone_harnesses") if isinstance(c_ws.get("standalone_harnesses"), dict) else {}
+                for hn in EXPECTED_STANDALONE_HARNESSES:
+                    if (fh.get(hn) or {}).get("status") == "passed" and (ch.get(hn) or {}).get("status") != "passed":
+                        parity_probs.append(f"{wk} {hn} regressed from passed")
+        else:
+            parity_probs.append("frozen_v3 or candidate block missing")
+        _add(_check_entry(
+            "frozen_vs_candidate_parity",
+            not parity_probs,
+            "zero new unit, E2E, or harness regressions vs frozen v3" if not parity_probs else "; ".join(parity_probs[:5]),
+            category="candidate_regression",
+            provenance_stage="newly_obtained_final_pass" if not parity_probs else None,
         ))
 
     categories_summary: dict[str, str] = {}

@@ -155,9 +155,9 @@ def _make_valid_runner_and_evidence() -> tuple[dict, dict]:
             "status": "executed", "cleaned_up": True, "missing_datasets": [], "dataset_hash_mismatches": [],
             "existing_unit_and_api": {
                 "status": "failed" if is_a else "passed",
-                "summary": {"discovered": 136, "passed": 135 if is_a else 136, "failed": 1 if is_a else 0, "errors": 0, "failures": fails},
+                "summary": {"discovered": 136, "executed": 136, "passed": 135 if is_a else 136, "failed": 1 if is_a else 0, "errors": 0, "skipped": 0, "failures": fails},
             },
-            "e2e_4tier": {"status": "passed"},
+            "e2e_4tier": {"status": "passed", "summary": {"discovered": 89, "executed": 89, "passed": 89, "skipped": 0, "failed": 0, "errors": 0}},
             "standalone_harnesses": {
                 "tests/challenge_m1_harness.py": {"status": "passed"},
                 "tests/challenge_m2_harness.py": {"status": "failed", "stderr_tail": m2_err},
@@ -177,7 +177,7 @@ def _make_valid_runner_and_evidence() -> tuple[dict, dict]:
             "checkpoint_edf7f6f": phase0_readiness.EXPECTED_CHECKPOINT_EDF7F6F,
         },
         "protected_files_all_identical": True,
-        "protected_files_post_completion": {f"f{i}": {} for i in range(11)},
+        "protected_files_post_completion": {p: {} for p in sorted(phase0_readiness.FROZEN_PROTECTED_FILES_11)},
         "probe_1_environment_and_build": {
             "provenance_stage": "reused_validated_from_edf7f6f",
             "local_wheel_build": {"sha256": "c" * 64},
@@ -286,6 +286,8 @@ def _make_valid_runner_and_evidence() -> tuple[dict, dict]:
             ).hexdigest(),
             "has_pending_modifications": True,
             "pending_file_hashes": {"scripts/run_all_tests.py": "3" * 64},
+            "execution_source_fingerprint": "2" * 64,
+            "regression_delta": {"has_new_regression": False},
             "isolated_workspaces": {"workspace_A": _ws_block(True), "workspace_B": _ws_block(False)},
         },
     }
@@ -841,20 +843,21 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
             ws_a = {
                 "status": "executed",
                 "meta": {"cleaned_up": True, "missing_datasets": [], "dataset_hash_mismatches": []},
-                "existing_unit_and_api": {"status": "failed", "summary": {"discovered": 136, "passed": 135, "failed": 1, "errors": 0, "failures": [phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE]}},
-                "e2e_4tier": {"status": "passed"},
+                "existing_unit_and_api": {"status": "failed", "summary": {"discovered": 136, "executed": 136, "passed": 135, "failed": 1, "errors": 0, "skipped": 0, "failures": [phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE]}},
+                "e2e_4tier": {"status": "passed", "summary": {"discovered": 89, "executed": 89, "passed": 89, "skipped": 0, "failed": 0, "errors": 0}},
                 "standalone_harnesses": copy.deepcopy(harnesses),
             }
             ws_b = {
                 "status": "executed",
                 "meta": {"cleaned_up": True, "missing_datasets": [], "dataset_hash_mismatches": []},
-                "existing_unit_and_api": {"status": "passed", "summary": {"discovered": 136, "passed": 136, "failed": 0, "errors": 0, "failures": []}},
-                "e2e_4tier": {"status": "passed"},
+                "existing_unit_and_api": {"status": "passed", "summary": {"discovered": 136, "executed": 136, "passed": 136, "failed": 0, "errors": 0, "skipped": 0, "failures": []}},
+                "e2e_4tier": {"status": "passed", "summary": {"discovered": 89, "executed": 89, "passed": 89, "skipped": 0, "failed": 0, "errors": 0}},
                 "standalone_harnesses": copy.deepcopy(harnesses),
             }
             blk: dict[str, Any] = {
                 "provenance_stage": "newly_obtained_final_pass",
                 "resolved_commit_sha": sha,
+                "regression_delta": {"has_new_regression": False},
                 "isolated_workspaces": {"workspace_A": ws_a, "workspace_B": ws_b},
             }
             if is_cand:
@@ -912,6 +915,7 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
                 "phase1_offline_contracts": {"status": "passed", "summary": copy.deepcopy(p1_sum)},
             },
         }
+        live_fp_cur = phase0_readiness.compute_live_verified_production_fingerprint(REPO_ROOT)["live_verified_production_fingerprint"]
         ev1: dict[str, Any] = {
             "evidence_metadata": {
                 "schema_version": 4,
@@ -922,8 +926,10 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
                 "checkpoint_edf7f6f": phase0_readiness.EXPECTED_CHECKPOINT_EDF7F6F,
                 "checkpoint_ed33788a": phase0_readiness.EXPECTED_CHECKPOINT_ED33788A,
                 "phase_1a_commit": phase0_readiness.EXPECTED_CHECKPOINT_1C2DB8F,
+                "live_verified_production_fingerprint": live_fp_cur,
             },
-            "protected_files_post_phase1b": pf_map,
+            "protected_files_pre_phase1b_original": copy.deepcopy(ev0_obj["protected_files_pre_phase0"]),
+            "protected_files_post_phase1b": copy.deepcopy(ev0_obj["protected_files_pre_phase0"]),
             "protected_files_all_identical": True,
             "phase_1a_summary": {
                 "sec_vintage_independent_corroboration": {
@@ -934,25 +940,67 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
                 "phase0_offline_contracts": {"summary": copy.deepcopy(p0_sum)},
                 "phase1_offline_contracts": {"summary": copy.deepcopy(p1_sum)},
                 "baseline_a_dual_venv": {
-                    "original_venv": {"passed": True, "checks": 313},
-                    "migration_venv": {"passed": True, "checks": 313},
+                    "original_venv": {"passed": True, "checks": 313, "mismatches": 0},
+                    "migration_venv": {"passed": True, "checks": 313, "mismatches": 0},
                     "roc_auc_values": dict(phase0_readiness.EXPECTED_BASELINE_A_AUC),
                 },
             },
             "phase_1b_live_integration": {
-                "unittest_live_tv_integration": {"status": "passed", "tests_run": 7},
+                "unittest_live_tv_integration": {
+                    "status": "passed",
+                    "discovered": 7, "executed": 7, "passed": 7, "skipped": 0, "failed": 0, "errors": 0,
+                    "test_names": sorted(phase0_readiness.MANDATORY_LIVE_TEST_NAMES),
+                },
                 "structured_spy_and_representative_assets": {
                     "spy_5y": {
-                        "canonical_symbol": "AMEX:SPY", "rows": 1250,
-                        "requests_after_cold_miss": 1, "requests_after_subwindow_hit": 1,
+                        "canonical_symbol": "AMEX:SPY",
+                        "requested_start_date": "2021-12-23", "requested_end_date": "2026-12-20",
+                        "rows": 1252,
+                        "requests_after_cold_miss": 1, "requests_after_subwindow_hit": 1, "requests_after_force_refresh": 2,
                         "replay_exact_match": True, "disk_sha256_matches": True,
-                        "coverage_decision_cold": "PROCEED", "cross_identity_replay_rejected": True,
+                        "snapshot_sha256": "a" * 64, "replay_manifest_id": "b" * 64,
+                        "original_provenance_preserved": True,
+                        "original_fetched_at_utc": "2026-12-22T01:00:00+00:00",
+                        "dataset_version_cold": 1, "dataset_version_after_refresh": 1,
+                        "coverage_decision_cold": "PROCEED", "refresh_coverage_decision": "PROCEED",
+                        "cross_identity_replay_rejected": True,
+                        "cross_identity_rejection_details": {
+                            "cross_symbol_aapl": True, "cross_adjustment_none": True,
+                            "cross_session_extended": True, "cross_interval_1W": True,
+                        },
                     },
                     "representative_assets": [
-                        {"canonical_symbol": s, "matches_expected": True, "rows": 100, "coverage_decision": "PROCEED"}
+                        {
+                            "canonical_symbol": s, "matches_expected": True, "rows": 62, "coverage_decision": "PROCEED",
+                            "cache_hit_zero_extra_reqs": True, "replay_exact_match": True,
+                            "effective_adjustment": ("none" if "BTC" in s else "dividends"),
+                            "snapshot_sha256": "c" * 64, "replay_manifest_id": "d" * 64,
+                            "original_provenance_preserved": True,
+                            "original_fetched_at_utc": "2026-12-22T01:00:00+00:00",
+                        }
                         for s in ("NASDAQ:AAPL", "COINBASE:BTCUSD", "BINANCE:BTCUSDT", "FX_IDC:EURUSD")
                     ],
-                    "fx_completed_week_boundaries": {"status": "passed", "winter_passed": True, "summer_passed": True},
+                    "fx_completed_week_boundaries": {
+                        "status": "passed", "winter_passed": True, "summer_passed": True,
+                        "seasons": {
+                            "winter_2025_01": {
+                                "passed": True, "coverage_decision": "PROCEED", "cache_hit_zero_extra_reqs": True,
+                                "full_week_bars": [{}] * 5,
+                                "monday_only_sessions": ["2025-01-06"], "tuesday_only_sessions": ["2025-01-07"],
+                                "friday_only_sessions": ["2025-01-10"],
+                                "mon_thu_sessions": ["2025-01-06", "2025-01-07", "2025-01-08", "2025-01-09"],
+                                "replay_matches": {"mon": True, "tue": True, "fri": True, "mon_thu": True, "full_week": True},
+                            },
+                            "summer_2025_07": {
+                                "passed": True, "coverage_decision": "PROCEED", "cache_hit_zero_extra_reqs": True,
+                                "full_week_bars": [{}] * 5,
+                                "monday_only_sessions": ["2025-07-07"], "tuesday_only_sessions": ["2025-07-08"],
+                                "friday_only_sessions": ["2025-07-11"],
+                                "mon_thu_sessions": ["2025-07-07", "2025-07-08", "2025-07-09", "2025-07-10"],
+                                "replay_matches": {"mon": True, "tue": True, "fri": True, "mon_thu": True, "full_week": True},
+                            },
+                        },
+                    },
                 },
             },
             "phase_1b_regression_comparison": {
@@ -1074,6 +1122,161 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
                 )["verdict"],
                 "FAIL",
             )
+
+            # ── C-01.1..C-01.7 Comprehensive Fail-Closed Negative Suite ──
+            def _assert_ev1_fails(mut_fn: Any, desc: str) -> None:
+                m = copy.deepcopy(ev1)
+                mut_fn(m)
+                ev1_p.write_text(json.dumps(m), encoding="utf-8")
+                res = phase0_readiness.evaluate_phase1_readiness(
+                    runner_results=runner_results, phase0_evidence_path=ev0_real, phase1_evidence_path=ev1_p, repo_root=REPO_ROOT
+                )
+                self.assertEqual(res["verdict"], "FAIL", f"Expected FAIL for {desc}")
+
+            # C-01.1: Baseline A missing dict, missing key, NaN, inf, bool, wrong count, mismatch
+            _assert_ev1_fails(lambda x: x["phase_1b_offline_verification"]["baseline_a_dual_venv"].pop("roc_auc_values"), "missing roc_auc_values")
+            _assert_ev1_fails(lambda x: x["phase_1b_offline_verification"]["baseline_a_dual_venv"]["roc_auc_values"].pop("basic_raw"), "missing single AUC key")
+            _assert_ev1_fails(lambda x: x["phase_1b_offline_verification"]["baseline_a_dual_venv"]["roc_auc_values"].update({"basic_raw": float("nan")}), "NaN AUC")
+            _assert_ev1_fails(lambda x: x["phase_1b_offline_verification"]["baseline_a_dual_venv"]["roc_auc_values"].update({"basic_raw": float("inf")}), "inf AUC")
+            _assert_ev1_fails(lambda x: x["phase_1b_offline_verification"]["baseline_a_dual_venv"]["roc_auc_values"].update({"basic_raw": True}), "bool AUC")
+            _assert_ev1_fails(lambda x: x["phase_1b_offline_verification"]["baseline_a_dual_venv"]["original_venv"].update({"checks": 312}), "checks=312")
+            _assert_ev1_fails(lambda x: x["phase_1b_offline_verification"]["baseline_a_dual_venv"]["migration_venv"].update({"mismatches": 1}), "mismatches=1")
+
+            # C-01.2: Live completeness & production fingerprint binding
+            _assert_ev1_fails(lambda x: x["phase_1b_live_integration"]["unittest_live_tv_integration"].update({"discovered": 6, "executed": 6, "passed": 6}), "live 6 tests")
+            _assert_ev1_fails(lambda x: x["phase_1b_live_integration"]["unittest_live_tv_integration"].update({"skipped": 1, "passed": 6}), "live skipped=1")
+            _assert_ev1_fails(lambda x: x["phase_1b_live_integration"]["unittest_live_tv_integration"]["test_names"].remove("test_live_fx_completed_week_boundaries"), "missing FX live test name")
+            _assert_ev1_fails(lambda x: x["evidence_metadata"].update({"live_verified_production_fingerprint": "f" * 64}), "stale live prod fingerprint")
+            _assert_ev1_fails(lambda x: x["phase_1b_live_integration"]["structured_spy_and_representative_assets"]["spy_5y"]["cross_identity_rejection_details"].update({"cross_interval_1W": False}), "SPY cross_interval_1W False")
+            _assert_ev1_fails(lambda x: x["phase_1b_live_integration"]["structured_spy_and_representative_assets"]["fx_completed_week_boundaries"]["seasons"]["winter_2025_01"].pop("friday_only_sessions"), "FX missing friday_only_sessions")
+
+            # C-01.3: Protected-file substitution & substring wheel
+            _assert_ev1_fails(lambda x: x["protected_files_post_phase1b"].pop("data/SPY.csv"), "missing protected file")
+            _assert_ev1_fails(lambda x: x["protected_files_post_phase1b"].update({"data/FAKE.csv": {"sha256": "a" * 64, "size_bytes": 1}}), "extra protected file")
+            fake_wheel_root = Path(td) / "wheel_fake"
+            (fake_wheel_root / "docs" / "tradingview-rs").mkdir(parents=True)
+            (fake_wheel_root / "docs" / "tradingview-rs" / "approved_wheels.json").write_text(
+                json.dumps({"x": phase0_readiness.EXPECTED_WHEEL_FILENAME, "y": phase0_readiness.EXPECTED_WHEEL_SHA256})
+            )
+            ev1_p.write_text(json.dumps(ev1), encoding="utf-8")
+            rw = phase0_readiness.evaluate_phase1_readiness(
+                runner_results=runner_results, phase0_evidence_path=ev0_real, phase1_evidence_path=ev1_p, repo_root=fake_wheel_root
+            )
+            self.assertFalse(next(c for c in rw["checks"] if c["requirement_id"] == "approved_wheel_manifest_pin")["passed"])
+
+            # C-01.4: Depth-28 monotonic=False, inverted UTC, list pagination_stop (no TypeError!)
+            ev0_bad = copy.deepcopy(ev0_obj)
+            ev0_bad["probe_5a_ws_historical"]["depth_matrix_bounded_2pages"][0]["monotonic"] = False
+            self.assertFalse(phase0_readiness._evaluate_probe_5a_depth_28(ev0_bad)["passed"])
+            self.assertEqual(phase0_probes.evaluate_depth_28_results(ev0_bad["probe_5a_ws_historical"]["depth_matrix_bounded_2pages"])["status"], "failed")
+            ev0_bad2 = copy.deepcopy(ev0_obj)
+            ev0_bad2["probe_5a_ws_historical"]["depth_matrix_bounded_2pages"][0]["pagination_stop"] = ["reached_from"]
+            self.assertFalse(phase0_readiness._evaluate_probe_5a_depth_28(ev0_bad2)["passed"])
+            self.assertEqual(phase0_probes.evaluate_depth_28_results(ev0_bad2["probe_5a_ws_historical"]["depth_matrix_bounded_2pages"])["status"], "failed")
+            ev0_bad3 = copy.deepcopy(ev0_obj)
+            ev0_bad3["probe_5a_ws_historical"]["depth_matrix_bounded_2pages"][0]["first_utc"] = "2099-01-01T00:00:00+00:00"
+            self.assertFalse(phase0_readiness._evaluate_probe_5a_depth_28(ev0_bad3)["passed"])
+            self.assertEqual(phase0_probes.evaluate_depth_28_results(ev0_bad3["probe_5a_ws_historical"]["depth_matrix_bounded_2pages"])["status"], "failed")
+            self.assertEqual(phase0_probes.evaluate_depth_28_results(ev0_obj["probe_5a_ws_historical"]["depth_matrix_bounded_2pages"])["status"], "passed")
+
+            # C-01.6: Tight M3 AUC, missing E2E summary, extra harness, classify_regression_delta E2E check
+            self.assertFalse(phase0_readiness.match_known_m3_signature("Ran 19 tests\nFAILED (failures=1)\nFAIL: test_16_spy_benchmark_metrics_thresholds\nGRU ROC-AUC 0.8410 < 0.85")[0])
+            self.assertFalse(phase0_readiness.match_known_m3_signature("Ran 19 tests\nFAILED (failures=1)\nFAIL: test_16_spy_benchmark_metrics_thresholds\nGRU ROC-AUC 0.8495 < 0.85")[0])
+            self.assertTrue(phase0_readiness.match_known_m3_signature("Ran 19 tests\nFAILED (failures=1)\nFAIL: test_16_spy_benchmark_metrics_thresholds\nAssertionError: 0.8482743164500225 not greater than or equal to 0.85 : GRU ROC-AUC 0.8483 < 0.85")[0])
+            _assert_ev1_fails(lambda x: x["phase_1b_regression_comparison"]["candidate"]["isolated_workspaces"]["workspace_B"]["e2e_4tier"].pop("summary"), "missing E2E summary")
+            _assert_ev1_fails(lambda x: x["phase_1b_regression_comparison"]["candidate"]["isolated_workspaces"]["workspace_B"]["e2e_4tier"]["summary"].update({"discovered": 88, "executed": 88, "passed": 88}), "E2E < 89")
+            _assert_ev1_fails(lambda x: x["phase_1b_regression_comparison"]["candidate"]["isolated_workspaces"]["workspace_B"]["standalone_harnesses"].update({"tests/extra.py": {"status": "failed"}}), "extra harness")
+            ws_no_e2e_sum = copy.deepcopy(ev1["phase_1b_regression_comparison"]["candidate"]["isolated_workspaces"])
+            ws_no_e2e_sum["workspace_B"]["e2e_4tier"].pop("summary")
+            self.assertTrue(run_all_tests.classify_regression_delta(ws_no_e2e_sum)["has_new_regression"])
+            ws_short_e2e = copy.deepcopy(ev1["phase_1b_regression_comparison"]["candidate"]["isolated_workspaces"])
+            ws_short_e2e["workspace_B"]["e2e_4tier"]["summary"].update({"discovered": 88, "executed": 88, "passed": 88})
+            self.assertTrue(run_all_tests.classify_regression_delta(ws_short_e2e)["has_new_regression"])
+
+            # C-01.7: Missing preflight fails closed!
+            ev1_p.write_text(json.dumps(ev1), encoding="utf-8")
+            rr_nopf = copy.deepcopy(runner_results)
+            rr_nopf.pop("preflight")
+            self.assertEqual(
+                phase0_readiness.evaluate_phase1_readiness(
+                    runner_results=rr_nopf, phase0_evidence_path=ev0_real, phase1_evidence_path=ev1_p, repo_root=REPO_ROOT
+                )["verdict"],
+                "FAIL",
+            )
+
+    def test_c01_5_doc_dirty_candidate_and_live_source_drift(self) -> None:
+        """C-01.5 / F-02: Doc-dirty candidate stays valid after doc commit, but ANY exec drift fails!"""
+        with tempfile.TemporaryDirectory(prefix="qb_c01_5_") as td:
+            rdir = Path(td) / "repo"
+            rdir.mkdir()
+            subprocess.check_call(["git", "init", "-q", "-b", "main"], cwd=rdir)
+            subprocess.check_call(["git", "config", "user.email", "t@t.local"], cwd=rdir)
+            subprocess.check_call(["git", "config", "user.name", "T"], cwd=rdir)
+            for mf in phase0_readiness.MANDATORY_PHASE1_FILES:
+                fp = rdir / mf
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_text("# v1\n")
+            doc = rdir / "docs" / "tradingview-rs" / "phase-1-verification-report.md"
+            doc.parent.mkdir(parents=True, exist_ok=True)
+            doc.write_text("# doc v1\n")
+            subprocess.check_call(["git", "add", "."], cwd=rdir)
+            subprocess.check_call(["git", "commit", "-q", "-m", "init"], cwd=rdir)
+            sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=rdir, text=True).strip()
+            tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=rdir, text=True).strip()
+
+            rel_doc = "docs/tradingview-rs/phase-1-verification-report.md"
+            doc.write_text("# doc v2\n")
+            dh = hashlib.sha256(doc.read_bytes()).hexdigest()
+            exec_fp = phase0_readiness.compute_execution_source_fingerprint_for_repo(
+                rdir, sha, modified_files={rel_doc: dh}
+            )["execution_source_fingerprint"]
+            snap_fp = hashlib.sha256(json.dumps({
+                "git_tree_sha": tree, "modified_files": {rel_doc: dh},
+                "added_files": {}, "deleted_files": [], "renamed_files": [],
+            }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            blk = {
+                "resolved_commit_sha": sha,
+                "source_provenance": {
+                    "resolved_commit_sha": sha, "git_tree_sha": tree,
+                    "has_pending_modifications": True,
+                    "modified_files": {rel_doc: dh}, "added_files": {},
+                    "deleted_files": [], "renamed_files": [],
+                    "pending_file_hashes": {rel_doc: dh},
+                    "candidate_snapshot_fingerprint": snap_fp,
+                    "execution_source_fingerprint": exec_fp,
+                },
+            }
+            # 1. Doc-dirty candidate passes before doc commit
+            ok1, probs1, _ = phase0_readiness.verify_candidate_source_provenance(blk, repo_root=rdir)
+            self.assertTrue(ok1, probs1)
+            # 2. Missing execution_source_fingerprint MUST fail
+            blk_no_efp = copy.deepcopy(blk)
+            blk_no_efp["source_provenance"].pop("execution_source_fingerprint")
+            self.assertFalse(phase0_readiness.verify_candidate_source_provenance(blk_no_efp, repo_root=rdir)[0])
+            # 3. Committing ONLY the self-referential doc keeps candidate valid!
+            subprocess.check_call(["git", "add", rel_doc], cwd=rdir)
+            subprocess.check_call(["git", "commit", "-q", "-m", "doc only"], cwd=rdir)
+            ok2, probs2, _ = phase0_readiness.verify_candidate_source_provenance(blk, repo_root=rdir)
+            self.assertTrue(ok2, probs2)
+            # 4. Uncommitted modification to tv_provider.py MUST fail even with has_pending_modifications=True!
+            tvp = rdir / "Trading Strategies Backtesting System" / "tv_provider.py"
+            tvp.write_text("# TAMPERED!\n")
+            ok3, probs3, _ = phase0_readiness.verify_candidate_source_provenance(blk, repo_root=rdir)
+            self.assertFalse(ok3)
+            self.assertTrue(any("drifted" in p for p in probs3), probs3)
+            # 5. Restore tv_provider.py, add untracked execution file -> MUST fail!
+            tvp.write_text("# v1\n")
+            extra_py = rdir / "rogue_exec.py"
+            extra_py.write_text("x = 1\n")
+            self.assertFalse(phase0_readiness.verify_candidate_source_provenance(blk, repo_root=rdir)[0])
+            extra_py.unlink()
+            # 6. File with space + rename -> MUST fail!
+            spaced = rdir / "Trading Strategies Backtesting System" / "file with space.py"
+            spaced.write_text("# s\n")
+            self.assertFalse(phase0_readiness.verify_candidate_source_provenance(blk, repo_root=rdir)[0])
+            spaced.unlink()
+            # 7. Clean again -> passes!
+            self.assertTrue(phase0_readiness.verify_candidate_source_provenance(blk, repo_root=rdir)[0])
 
 
 if __name__ == "__main__":

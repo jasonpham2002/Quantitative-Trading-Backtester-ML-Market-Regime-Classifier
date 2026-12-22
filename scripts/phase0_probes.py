@@ -1897,6 +1897,93 @@ async def run_probe_3_fundamentals_56() -> dict[str, Any]:
     return evaluate_fundamentals_56_results(matrix)
 
 
+def _parse_iso_utc_probe(val: Any) -> dt.datetime | None:
+    if not isinstance(val, str) or not val.strip():
+        return None
+    try:
+        s = val.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        parsed = dt.datetime.fromisoformat(s)
+        if parsed.tzinfo is None:
+            return None
+        return parsed.astimezone(dt.timezone.utc)
+    except Exception:
+        return None
+
+
+def evaluate_depth_28_results(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Validates all 28 unique (server, symbol, interval) depth rows strictly (C-01.4)."""
+    expected_28 = {
+        (srv, sym, iv)
+        for srv in ("prodata", "data")
+        for sym in ("AMEX:SPY", "COINBASE:BTCUSD")
+        for iv in ("1m", "5m", "15m", "1h", "4h", "1D", "1W")
+    }
+    if not isinstance(rows, list):
+        return {
+            "status": "failed",
+            "unique_valid_rows": 0,
+            "problems": ["depth_matrix_bounded_2pages must be a list"],
+            "depth_matrix_bounded_2pages": rows,
+        }
+    seen_28: set[tuple[str, str, str]] = set()
+    problems: list[str] = []
+    for idx, r in enumerate(rows):
+        if not isinstance(r, dict):
+            problems.append(f"row[{idx}] non-dict")
+            continue
+        srv, sym, iv = r.get("server"), r.get("symbol"), r.get("interval")
+        if not (isinstance(srv, str) and isinstance(sym, str) and isinstance(iv, str)):
+            problems.append(f"row[{idx}] malformed identity types")
+            continue
+        key = (srv.lower(), sym, iv)
+        if key in seen_28:
+            problems.append(f"duplicate {key}")
+            continue
+        if key not in expected_28:
+            problems.append(f"unexpected {key}")
+            continue
+        if r.get("status") != "ok":
+            problems.append(f"{key} status={r.get('status')!r}")
+            continue
+        bars = r.get("bars")
+        if not (isinstance(bars, int) and not isinstance(bars, bool) and bars > 0):
+            problems.append(f"{key} invalid bars={bars!r}")
+            continue
+        if r.get("monotonic") is not True:
+            problems.append(f"{key} monotonic must be True, got {r.get('monotonic')!r}")
+            continue
+        first_dt = _parse_iso_utc_probe(r.get("first_utc"))
+        last_dt = _parse_iso_utc_probe(r.get("last_utc"))
+        if first_dt is None or last_dt is None or first_dt > last_dt:
+            problems.append(f"{key} invalid or unordered UTC bounds")
+            continue
+        ps = r.get("pagination_stop")
+        if ps is not None and (not isinstance(ps, str) or ps not in _VALID_PAGINATION_STOPS):
+            problems.append(f"{key} invalid pagination_stop={ps!r}")
+            continue
+        if not isinstance(r.get("is_complete"), bool):
+            problems.append(f"{key} is_complete must be bool")
+            continue
+        dr = r.get("dropped_rows")
+        if not (isinstance(dr, int) and not isinstance(dr, bool) and dr >= 0):
+            problems.append(f"{key} invalid dropped_rows={dr!r}")
+            continue
+        seen_28.add(key)
+
+    missing = sorted(expected_28 - seen_28)
+    if missing:
+        problems.append(f"missing({len(missing)}): {missing[:3]}")
+    ok = not problems and seen_28 == expected_28 and len(rows) == 28
+    return {
+        "status": "passed" if ok else "failed",
+        "unique_valid_rows": len(seen_28),
+        "problems": problems,
+        "depth_matrix_bounded_2pages": rows,
+    }
+
+
 async def run_probe_5a_ws_historical_28() -> dict[str, Any]:
     """Full 28-row depth matrix: (prodata, data) x (AMEX:SPY, COINBASE:BTCUSD) x 7 intervals."""
     require_live_opt_in()
@@ -1933,27 +2020,7 @@ async def run_probe_5a_ws_historical_28() -> dict[str, Any]:
                 except Exception as exc:
                     rows.append({"server": srv_name, "symbol": f"{exch}:{sym}", "interval": iv_name, "status": "error", "error_type": type(exc).__name__, "error_msg": str(exc)[:240]})
                 await asyncio.sleep(0.35)
-    expected_28 = {
-        (srv, sym, iv)
-        for srv in ("prodata", "data")
-        for sym in ("AMEX:SPY", "COINBASE:BTCUSD")
-        for iv in ("1m", "5m", "15m", "1h", "4h", "1D", "1W")
-    }
-    seen_28 = {
-        (r.get("server"), r.get("symbol"), r.get("interval"))
-        for r in rows
-        if isinstance(r, dict)
-        and r.get("status") == "ok"
-        and isinstance(r.get("bars"), int) and not isinstance(r.get("bars"), bool) and r["bars"] > 0
-        and r.get("monotonic") is True
-        and isinstance(r.get("first_utc"), str) and bool(r.get("first_utc"))
-        and isinstance(r.get("last_utc"), str) and bool(r.get("last_utc"))
-        and (r.get("pagination_stop") is None or r.get("pagination_stop") in _VALID_PAGINATION_STOPS)
-        and isinstance(r.get("is_complete"), bool)
-        and isinstance(r.get("dropped_rows"), int) and not isinstance(r.get("dropped_rows"), bool) and r["dropped_rows"] >= 0
-    }
-    ok = len(rows) == 28 and seen_28 == expected_28
-    return {"status": "passed" if ok else "failed", "unique_valid_rows": len(seen_28), "depth_matrix_bounded_2pages": rows}
+    return evaluate_depth_28_results(rows)
 
 
 async def run_all(out_path: Path | None, selected: list[str]) -> tuple[dict[str, Any], int]:

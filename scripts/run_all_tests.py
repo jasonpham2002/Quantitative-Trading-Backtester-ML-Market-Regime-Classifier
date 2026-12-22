@@ -32,6 +32,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -123,10 +124,21 @@ t0 = time.perf_counter()
 runner = unittest.TextTestRunner(stream=sys.stderr, verbosity=2)
 res = runner.run(suite)
 dt = round(time.perf_counter() - t0, 3)
+def _iter_test_method_names(suite_obj):
+    names = []
+    for item in suite_obj:
+        if isinstance(item, unittest.TestSuite):
+            names.extend(_iter_test_method_names(item))
+        else:
+            m = getattr(item, "_testMethodName", None)
+            if isinstance(m, str):
+                names.append(m)
+    return names
 summary = {
     "per_file_discovered": per_file,
     "missing_files": missing_files,
     "zero_test_files": zero_test_files,
+    "test_names": sorted(set(_iter_test_method_names(suite))),
     "discovered": suite.countTestCases(),
     "executed": res.testsRun,
     "passed": res.testsRun - len(res.failures) - len(res.errors) - len(res.skipped),
@@ -358,6 +370,18 @@ def classify_regression_delta(ws_results: dict[str, Any]) -> dict[str, Any]:
         e2e = ws_entry.get("e2e_4tier") or {}
         if e2e.get("status") != "passed":
             new_regressions.append(f"{ws_key}.e2e_4tier: status={e2e.get('status')!r}")
+        else:
+            esm = e2e.get("summary")
+            if not isinstance(esm, dict):
+                new_regressions.append(f"{ws_key}.e2e_4tier: missing summary counts")
+            else:
+                ed, ee, ep, es, ef, er = (
+                    esm.get(k) for k in ("discovered", "executed", "passed", "skipped", "failed", "errors")
+                )
+                if not all(isinstance(x, int) and not isinstance(x, bool) for x in (ed, ee, ep, es, ef, er)):
+                    new_regressions.append(f"{ws_key}.e2e_4tier: malformed summary counts {esm!r}")
+                elif ed < phase0_readiness.EXPECTED_E2E_MIN_TESTS or ee != ed or ep != ed or es != 0 or ef != 0 or er != 0:
+                    new_regressions.append(f"{ws_key}.e2e_4tier: summary reconciliation failed {esm!r}")
 
         harnesses = ws_entry.get("standalone_harnesses") or {}
         for h_name in STANDALONE_HARNESSES:
@@ -539,7 +563,7 @@ def _run_subprocess_suite(
             timeout=timeout,
         )
         dt = round(time.perf_counter() - t0, 3)
-        return {
+        res_d: dict[str, Any] = {
             "label": label,
             "status": "passed" if proc.returncode == 0 else "failed",
             "exit_code": proc.returncode,
@@ -547,6 +571,22 @@ def _run_subprocess_suite(
             "stdout_tail": proc.stdout[-4000:],
             "stderr_tail": proc.stderr[-8000:],
         }
+        if label == "e2e_4tier":
+            m_e2e = re.search(
+                r"SUMMARY:\s*(\d+)\s+Tests\s*\|\s*(\d+)\s+Passed\s*\|\s*(\d+)\s+Skipped\s*\|\s*(\d+)\s+Failed\s*\|\s*(\d+)\s+Errors",
+                proc.stdout,
+            )
+            if m_e2e:
+                tot, pas, skp, fld, err = (int(x) for x in m_e2e.groups())
+                res_d["summary"] = {
+                    "discovered": tot,
+                    "executed": tot,
+                    "passed": pas,
+                    "skipped": skp,
+                    "failed": fld,
+                    "errors": err,
+                }
+        return res_d
     except subprocess.TimeoutExpired as exc:
         dt = round(time.perf_counter() - t0, 3)
         return {
@@ -656,7 +696,7 @@ def _provision_isolated_workspace(
     excluded_pending: list[dict[str, str]] = []
     if source_mode == "candidate" and git_ref == "HEAD":
         st = subprocess.run(
-            ["git", "-C", str(source_repo), "status", "--porcelain=v1", "-z"],
+            ["git", "-C", str(source_repo), "status", "--porcelain=v1", "-z", "--untracked-files=all"],
             capture_output=True,
             check=False,
         )
@@ -671,7 +711,7 @@ def _provision_isolated_workspace(
                 xy = entry[:2]
                 rel = entry[3:]
                 orig_rel: str | None = None
-                if xy[0] in ("R", "C") and i < len(tokens):
+                if ("R" in xy or "C" in xy) and i < len(tokens):
                     orig_rel = tokens[i]
                     i += 1
                 ok, reason = _is_safe_overlay_path(rel)
