@@ -20,7 +20,7 @@ from portfolio import run_portfolio_simulation
 from stress import run_friction_stress, run_monte_carlo
 from sweep import run_parameter_sweep
 from walk_forward import run_walk_forward_analysis
-from history import RunHistoryStore
+from history import PersistenceCancelledError, RunHistoryStore
 
 
 def _build_job_label(kind: str, config: dict[str, Any]) -> str:
@@ -305,11 +305,14 @@ class BacktestJobManager:
                         result_dict=res_dict,
                         label=config.get("run_label"),
                         cache=self.cache,
+                        cancel_event=cancel_ev,
                     )
 
             with self._lock:
                 job = self._jobs.get(run_id)
                 if job is not None:
+                    if cancel_ev.is_set() and history_id is None:
+                        raise JobCancelledError("Cancelled by user.")
                     job.status = "completed"
                     job.finished_at = time.time()
                     job.progress_pct = 100
@@ -329,7 +332,7 @@ class BacktestJobManager:
                 },
             )
         except Exception as exc:
-            is_cancelled = isinstance(exc, JobCancelledError) or cancel_ev.is_set()
+            is_cancelled = isinstance(exc, (JobCancelledError, PersistenceCancelledError)) or cancel_ev.is_set()
             err_msg = "Cancelled by user." if is_cancelled else str(exc)
             new_status = "cancelled" if is_cancelled else "failed"
 
