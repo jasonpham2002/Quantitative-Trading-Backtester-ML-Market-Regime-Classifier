@@ -753,16 +753,32 @@ class TestPhase2FastApiAndSpaContainment(unittest.TestCase):
                     resp = client.get(attack)
                     self.assertEqual(resp.status_code, 404, f"Expected 404 for {attack}, got {resp.status_code}")
 
-                # Job cancellation produces zero saved runs & zero snapshot_refs
-                r_job = client.post("/api/runs", json={"dataset_id": "AMEX:SPY", "strategy": "MACrossover", "params": {"short_window": 5, "long_window": 15}})
-                jid = r_job.json()["run_id"]
-                client.post(f"/api/jobs/{jid}/cancel")
-                time.sleep(0.15)
-                job_info = client.get(f"/api/jobs/{jid}").json()
-                if job_info["status"] == "cancelled":
-                    self.assertIsNone(app.state.history_store.get_run(jid))
-                    self.assertEqual(app.state.history_store.list_snapshot_refs(jid), [])
+                # Deterministic job cancellation produces zero saved runs & zero snapshot_refs (P2-09)
+                gate = threading.Event()
+                orig_rb = app.state.job_manager.cache.get_ohlcv
+
+                def _slow_get(*args, **kwargs):
+                    gate.wait(timeout=2.0)
+                    return orig_rb(*args, **kwargs)
+
+                with patch.object(app.state.job_manager.cache, "get_ohlcv", side_effect=_slow_get):
+                    r_job = client.post("/api/runs", json={"dataset_id": "AMEX:SPY", "strategy": "MACrossover", "params": {"short_window": 5, "long_window": 15}})
+                    self.assertEqual(r_job.status_code, 200)
+                    jid = r_job.json()["run_id"]
+                    c_resp = client.post(f"/api/jobs/{jid}/cancel")
+                    self.assertEqual(c_resp.status_code, 200)
+                    gate.set()
+                    job_info = {}
+                    for _ in range(80):
+                        job_info = client.get(f"/api/jobs/{jid}").json()
+                        if job_info.get("status") in ("cancelled", "failed", "completed"):
+                            break
+                        time.sleep(0.05)
+                self.assertEqual(job_info.get("status"), "cancelled", f"Expected cancelled, got {job_info}")
+                self.assertIsNone(app.state.history_store.get_run(jid))
+                self.assertEqual(app.state.history_store.list_snapshot_refs(jid), [])
             finally:
+                app.state.job_manager.shutdown(wait=True)
                 app.state.history_store.close()
 
 
@@ -785,11 +801,18 @@ class TestPhase2BaselinesCliAndNotebook(unittest.TestCase):
         self.assertEqual(float(p14.df["vol_regime"].iloc[-1]), 0.0)
 
     def test_baseline_b_offline_deterministic_reproduction(self):
+        """P2-07: Verifies fixture integrity (1,254 bars + content_sha256) and ALL 37 frozen Baseline B values."""
+        from ensemble_models import _roc_auc_np
+        from sklearn.metrics import roc_auc_score
+
         self.assertTrue(BASELINE_B_PATH.exists(), "Baseline B fixture missing")
         fix = json.loads(BASELINE_B_PATH.read_text(encoding="utf-8"))
         self.assertEqual(fix["split_policy"], "legacy_v1_phase2_pre_purged_v2")
         self.assertEqual(fix["returned_summary"]["canonical_symbol"], "AMEX:SPY")
         bars = fix["bars_utc"]
+        self.assertEqual(len(bars), 1254)
+        self.assertEqual(len(bars), fix["returned_summary"]["row_count"])
+
         idx = pd.DatetimeIndex(
             [dt.datetime.fromtimestamp(b["timestamp"], tz=UTC) for b in bars],
             tz="UTC",
@@ -805,6 +828,31 @@ class TestPhase2BaselinesCliAndNotebook(unittest.TestCase):
             },
             index=idx,
         )
+        session_df = to_daily_session_df(utc_df, calendar_id="XNYS")
+        self.assertEqual(len(session_df), 1254)
+        self.assertEqual(session_df.index.min().strftime("%Y-%m-%d"), fix["returned_summary"]["first_session_date"])
+        self.assertEqual(session_df.index.max().strftime("%Y-%m-%d"), fix["returned_summary"]["last_session_date"])
+        self.assertTrue(session_df.index.is_monotonic_increasing)
+        self.assertFalse(session_df.index.has_duplicates)
+
+        # Recompute content_sha256 independently from session_df (matching capture_tv_baseline_b.py)
+        payload = [
+            {
+                "date": ts.strftime("%Y-%m-%d"),
+                "Open": round(float(row["Open"]), 10),
+                "High": round(float(row["High"]), 10),
+                "Low": round(float(row["Low"]), 10),
+                "Close": round(float(row["Close"]), 10),
+                "Volume": None if pd.isna(row["Volume"]) else float(row["Volume"]),
+            }
+            for ts, row in session_df.iterrows()
+        ]
+        recomputed_sha = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        self.assertEqual(recomputed_sha, fix["returned_summary"]["content_sha256"])
+
+        checked_count = 0
         prov = _StubProvider({"AMEX:SPY": utc_df})
         with tempfile.TemporaryDirectory() as tmp:
             cache = MarketDataCache(
@@ -812,32 +860,114 @@ class TestPhase2BaselinesCliAndNotebook(unittest.TestCase):
                 provider=prov,
                 clock_fn=lambda: dt.datetime(2026, 9, 2, 12, 0, 0, tzinfo=UTC),
             )
+            # 1. MACrossover_20_50 (6 values)
             ma = engine.run_backtest(
                 {
                     "dataset_id": "AMEX:SPY",
                     "start_date": fix["requested_params"]["start_date"],
                     "end_date": fix["requested_params"]["end_date"],
                     "strategy": "MACrossover",
+                    "starting_capital": 100_000.0,
+                    "commission_pct": 0.0,
+                    "slippage_bps": 0.0,
                     "params": {"short_window": 20, "long_window": 50},
                 },
                 cache=cache,
             )
             exp_ma = fix["expected_strategies"]["MACrossover_20_50"]
-            self.assertAlmostEqual(ma.metrics["total_return"], exp_ma["total_return"], places=8)
-            self.assertAlmostEqual(ma.metrics["sharpe_ratio"], exp_ma["sharpe_ratio"], places=8)
-            self.assertAlmostEqual(ma.metrics["max_drawdown"], exp_ma["max_drawdown"], places=8)
+            for k in ("total_return", "sharpe_ratio", "max_drawdown", "win_rate", "benchmark_return"):
+                self.assertAlmostEqual(float(ma.metrics[k]), float(exp_ma[k]), places=8, msg=f"MA.{k}")
+                checked_count += 1
+            self.assertEqual(int(ma.metrics["total_trades"]), int(exp_ma["total_trades"]))
+            checked_count += 1
 
-            session_df = to_daily_session_df(utc_df, calendar_id="XNYS")
-            pipe = Pipeline(session_df, ticker="AMEX:SPY", feature_set="basic")
-            pipe.generate_features()
-            pipe.generate_target(horizon=5)
-            pipe.clean_and_prepare()
-            X_tr, X_te, y_tr, y_te = pipe.train_test_split_scale(train_ratio=0.8)
-            clf = LogisticRegression(learning_rate=0.05, n_epochs=3000, class_weight="balanced")
-            clf.fit(X_tr, y_tr)
-            from sklearn.metrics import roc_auc_score
-            auc_raw = float(roc_auc_score(y_te, clf.predict_proba(X_te)))
-            self.assertAlmostEqual(auc_raw, fix["expected_ml_logreg"]["basic_4f"]["roc_auc_raw"], places=8)
+            # 2. RSIMeanReversion_14_30_70 (6 values)
+            rsi = engine.run_backtest(
+                {
+                    "dataset_id": "AMEX:SPY",
+                    "start_date": fix["requested_params"]["start_date"],
+                    "end_date": fix["requested_params"]["end_date"],
+                    "strategy": "RSIMeanReversion",
+                    "starting_capital": 100_000.0,
+                    "commission_pct": 0.0,
+                    "slippage_bps": 0.0,
+                    "params": {"time_window": 14, "oversold": 30, "overbought": 70},
+                },
+                cache=cache,
+            )
+            exp_rsi = fix["expected_strategies"]["RSIMeanReversion_14_30_70"]
+            for k in ("total_return", "sharpe_ratio", "max_drawdown", "win_rate", "benchmark_return"):
+                self.assertAlmostEqual(float(rsi.metrics[k]), float(exp_rsi[k]), places=8, msg=f"RSI.{k}")
+                checked_count += 1
+            self.assertEqual(int(rsi.metrics["total_trades"]), int(exp_rsi["total_trades"]))
+            checked_count += 1
+
+            # 3. MLHybrid_LogReg_Basic (5 values)
+            hyb = engine.run_backtest(
+                {
+                    "dataset_id": "AMEX:SPY",
+                    "start_date": fix["requested_params"]["start_date"],
+                    "end_date": fix["requested_params"]["end_date"],
+                    "strategy": "MLHybridStrategy",
+                    "starting_capital": 100_000.0,
+                    "commission_pct": 0.0,
+                    "slippage_bps": 0.0,
+                    "params": {
+                        "base_strategy": "MACrossover",
+                        "short_window": 20,
+                        "long_window": 50,
+                        "model_type": "logistic_regression",
+                        "feature_set": "basic",
+                        "n_epochs": 1000,
+                        "threshold": 0.22,
+                        "smooth_window": 3,
+                    },
+                },
+                cache=cache,
+            )
+            exp_hyb = fix["expected_strategies"]["MLHybrid_LogReg_Basic"]
+            for k in ("total_return", "sharpe_ratio", "max_drawdown"):
+                self.assertAlmostEqual(float(hyb.metrics[k]), float(exp_hyb[k]), places=8, msg=f"HYB.{k}")
+                checked_count += 1
+            self.assertEqual(int(hyb.metrics["total_trades"]), int(exp_hyb["total_trades"]))
+            checked_count += 1
+            self.assertAlmostEqual(float(hyb.ml_diagnostics["classification"]["roc_auc"]), float(exp_hyb["roc_auc"]), places=8)
+            checked_count += 1
+
+            # 4 & 5. basic_4f (10 values) and extended_14f (10 values)
+            for fs_key, fs_name in (("basic_4f", "basic"), ("extended_14f", "extended")):
+                exp_ml = fix["expected_ml_logreg"][fs_key]
+                pipe = Pipeline(session_df.copy(), ticker="AMEX:SPY", feature_set=fs_name)
+                pipe.generate_features()
+                pipe.generate_target(horizon=5)
+                pipe.clean_and_prepare()
+                X_tr, X_te, y_tr, y_te = pipe.train_test_split_scale(train_ratio=0.8)
+                clf = LogisticRegression(learning_rate=0.05, n_epochs=3000, class_weight="balanced")
+                clf.fit(X_tr, y_tr)
+                probs = clf.predict_proba(X_te)
+                preds_raw = (probs >= 0.22).astype(int)
+                preds_sm = clf.predict(X_te, threshold=0.22, smooth_window=3)
+                ev_raw = clf.evaluate(y_te, preds_raw)
+                ev_sm = clf.evaluate(y_te, preds_sm)
+                p_sm = np.array([np.mean(probs[max(0, i - 2):i + 1]) for i in range(len(probs))])
+                auc_raw_sk = float(roc_auc_score(y_te, probs))
+                auc_sm_sk = float(roc_auc_score(y_te, p_sm))
+                # Independent cross-check vs repo _roc_auc_np
+                self.assertAlmostEqual(auc_raw_sk, _roc_auc_np(y_te, probs), places=12)
+                self.assertAlmostEqual(auc_sm_sk, _roc_auc_np(y_te, p_sm), places=12)
+
+                self.assertEqual(fs_name, exp_ml["feature_set"]); checked_count += 1
+                self.assertEqual(len(pipe.feature_names), exp_ml["feature_count"]); checked_count += 1
+                self.assertEqual(list(pipe.feature_names), exp_ml["feature_names"]); checked_count += 1
+                self.assertEqual(int(len(X_tr)), exp_ml["train_rows"]); checked_count += 1
+                self.assertEqual(int(len(X_te)), exp_ml["test_rows"]); checked_count += 1
+                self.assertAlmostEqual(float(ev_raw["Accuracy"]), exp_ml["accuracy_raw"], places=8); checked_count += 1
+                self.assertAlmostEqual(float(ev_sm["Accuracy"]), exp_ml["accuracy_smoothed"], places=8); checked_count += 1
+                self.assertAlmostEqual(auc_raw_sk, exp_ml["roc_auc_raw"], places=8); checked_count += 1
+                self.assertAlmostEqual(auc_sm_sk, exp_ml["roc_auc_smoothed"], places=8); checked_count += 1
+                self.assertAlmostEqual(float(np.mean(y_te == 1)), exp_ml["baseline_accuracy"], places=8); checked_count += 1
+
+        self.assertEqual(checked_count, 37, f"Expected all 37 frozen Baseline B values verified, got {checked_count}")
 
     def test_cli_success_partial_failure_alias_conflict_and_phase4_flags(self):
         df = _make_ohlcv_dates(periods=40)
@@ -876,38 +1006,154 @@ class TestPhase2BaselinesCliAndNotebook(unittest.TestCase):
             self.assertEqual(fetch_data_cli.main(["--tickers", "AMEX:SPY", "--start", "2024-01-02", "--end", "2024-03-01", "--with-calendar"], cache=cache), 2)
 
     def test_notebook_chapter1_cells_execute_in_isolation(self):
+        """P2-08: Executes actual migrated TV acquisition cell (offline populated cache) AND legacy Chapters 2-6."""
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        import socket
+
         nb = json.loads((BACKTEST_DIR / "TradingNotebook.ipynb").read_text(encoding="utf-8"))
-        ns: dict = {}
-        # Execute import cell, legacy SPY_5Y loader cell, and migrated TV demo cell (offline mode)
-        with patch.dict(os.environ, {"RUN_NOTEBOOK_LIVE_TV": "0", "QUANT_TV_CACHE_ROOT": ""}):
-            old_cwd = os.getcwd()
-            os.chdir(str(REPO_ROOT))
-            try:
-                for idx in (1, 3, 4):
-                    code = "".join(nb["cells"][idx]["source"])
-                    code = code.replace("display(", "print(")
-                    exec(compile(code, f"TradingNotebook.ipynb#cell{idx}", "exec"), ns)
-            finally:
-                os.chdir(old_cwd)
+        fix = json.loads(BASELINE_B_PATH.read_text(encoding="utf-8"))
+        bars = fix["bars_utc"]
+        idx = pd.DatetimeIndex(
+            [dt.datetime.fromtimestamp(b["timestamp"], tz=UTC) for b in bars],
+            tz="UTC",
+            name="timestamp_utc",
+        )
+        utc_df = pd.DataFrame(
+            {
+                "Open": [b["open"] for b in bars],
+                "High": [b["high"] for b in bars],
+                "Low": [b["low"] for b in bars],
+                "Close": [b["close"] for b in bars],
+                "Volume": [np.nan if b["volume"] is None else b["volume"] for b in bars],
+            },
+            index=idx,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="qb_nb_iso_") as tmp:
+            cache_root = Path(tmp) / "tv_cache"
+            pop_prov = _StubProvider({"AMEX:SPY": utc_df})
+            pop_cache = MarketDataCache(
+                cache_root=cache_root,
+                provider=pop_prov,
+                clock_fn=lambda: dt.datetime(2026, 9, 2, 12, 0, 0, tzinfo=UTC),
+            )
+            pop_cache.get_ohlcv(
+                "AMEX:SPY",
+                interval="1D",
+                start_date=fix["requested_params"]["start_date"],
+                end_date=fix["requested_params"]["end_date"],
+                adjustment="dividends",
+                session_type="regular",
+            )
+            ns: dict = {}
+
+            def _block_net(*args, **kwargs):
+                raise RuntimeError("Network forbidden during offline notebook test")
+
+            with (
+                patch.dict(os.environ, {"RUN_NOTEBOOK_LIVE_TV": "0", "QUANT_TV_CACHE_ROOT": str(cache_root), "MPLBACKEND": "Agg"}),
+                patch.object(socket, "create_connection", side_effect=_block_net),
+                patch.object(plt, "show", return_value=None),
+            ):
+                old_cwd = os.getcwd()
+                os.chdir(str(REPO_ROOT))
+                try:
+                    # Execute Chapter 1: imports (1), legacy SPY_5Y (3), migrated TV AMEX:SPY (4)
+                    for idx_c in (1, 3, 4):
+                        code = "".join(nb["cells"][idx_c]["source"]).replace("display(", "print(")
+                        exec(compile(code, f"TradingNotebook.ipynb#cell{idx_c}", "exec"), ns)
+                    # Execute legacy Chapters 2-4 downstream workflows on df_spy (cells 6, 7, 9, 10, 11, 13, 14, 15)
+                    for idx_c in (6, 7, 9, 10, 11, 13, 14, 15):
+                        code = "".join(nb["cells"][idx_c]["source"]).replace("display(", "print(")
+                        exec(compile(code, f"TradingNotebook.ipynb#cell{idx_c}", "exec"), ns)
+                finally:
+                    os.chdir(old_cwd)
+                    plt.close("all")
+
+        # Verify legacy Chapter 1 & migrated TV Chapter 1 BOTH executed on real data
         self.assertEqual(len(ns["df_spy"]), 1254)
-        self.assertIn("tv_demo_pipeline", ns)
+        self.assertIn("df_tv_spy", ns)
+        self.assertEqual(len(ns["df_tv_spy"]), 1254)
+        prov_tv = ns["tv_demo_pipeline"].last_provenance.get("AMEX:SPY")
+        self.assertIsNotNone(prov_tv)
+        self.assertEqual(prov_tv.provider, "tradingview")
+        self.assertEqual(prov_tv.canonical_symbol, "AMEX:SPY")
+        self.assertIsNotNone(prov_tv.snapshot_sha256)
+        self.assertIsNotNone(prov_tv.replay_manifest_id)
+        # Downstream calculations on migrated TradingView df_tv_spy
+        tv_ma = ns["Backtest"](ns["df_tv_spy"].copy(), ns["MACrossover"](ns["df_tv_spy"].copy(), 20, 50), starting_cash=100_000.0)
+        tv_ma.run()
+        self.assertAlmostEqual(
+            float(tv_ma.cal_metrics()["Total returns"]),
+            float(fix["expected_strategies"]["MACrossover_20_50"]["total_return"]),
+            places=6,
+        )
+        tv_pipe = Pipeline(ns["df_tv_spy"].copy(), ticker="AMEX:SPY", feature_set="basic")
+        tv_pipe.generate_features()
+        self.assertEqual(tv_pipe.feature_names, ["ret_5d", "vol_20d", "rsi_14", "sma50_ratio"])
 
     def test_matched_input_numerical_parity(self):
-        # Identical OHLCV passed through legacy CSV path vs TradingView cache path -> exact parity
+        """P2-07: Complete matched-input parity across OHLCV, 4F/14F features, target, splits, RSI, LR, MLHybrid."""
+        from sklearn.metrics import roc_auc_score
+
         _, leg_df, _ = engine._load_dataset_impl(LEGACY_SPY_ID)
         s_d, e_d = _date_bounds(leg_df)
         prov = _StubProvider({"AMEX:SPY": leg_df.copy()})
         with tempfile.TemporaryDirectory() as tmp:
             cache = MarketDataCache(cache_root=Path(tmp) / "tv_cache", provider=prov, clock_fn=_clock_for_df(leg_df))
+            _, tv_df, _ = engine._load_dataset_impl("AMEX:SPY", start_date=s_d, end_date=e_d, cache=cache)
+            # OHLCV prep parity
+            pd.testing.assert_index_equal(leg_df.index, tv_df.index)
+            for col in ("Open", "High", "Low", "Close", "Volume"):
+                np.testing.assert_allclose(leg_df[col].to_numpy(dtype=float), tv_df[col].to_numpy(dtype=float), rtol=0.0, atol=1e-10)
+
+            # 4F & 14F features, ordering, target, train/test split & scaling parity
+            for fs in ("basic", "extended"):
+                p_l = Pipeline(leg_df.copy(), feature_set=fs)
+                p_t = Pipeline(tv_df.copy(), feature_set=fs)
+                p_l.generate_features(); p_t.generate_features()
+                p_l.generate_target(horizon=5); p_t.generate_target(horizon=5)
+                self.assertEqual(p_l.feature_names, p_t.feature_names)
+                c_l = p_l.clean_and_prepare(); c_t = p_t.clean_and_prepare()
+                pd.testing.assert_frame_equal(c_l[p_l.feature_names + ["target"]], c_t[p_t.feature_names + ["target"]], check_exact=False, atol=1e-10)
+                Xl_tr, Xl_te, yl_tr, yl_te = p_l.train_test_split_scale(train_ratio=0.8)
+                Xt_tr, Xt_te, yt_tr, yt_te = p_t.train_test_split_scale(train_ratio=0.8)
+                np.testing.assert_allclose(Xl_tr, Xt_tr, atol=1e-10)
+                np.testing.assert_allclose(Xl_te, Xt_te, atol=1e-10)
+                np.testing.assert_array_equal(yl_tr, yt_tr)
+                np.testing.assert_array_equal(yl_te, yt_te)
+                # LR parity
+                m_l = LogisticRegression(learning_rate=0.05, n_epochs=600, class_weight="balanced")
+                m_t = LogisticRegression(learning_rate=0.05, n_epochs=600, class_weight="balanced")
+                m_l.fit(Xl_tr, yl_tr); m_t.fit(Xt_tr, yt_tr)
+                pl = m_l.predict_proba(Xl_te); pt = m_t.predict_proba(Xt_te)
+                np.testing.assert_allclose(pl, pt, atol=1e-10)
+                self.assertAlmostEqual(float(roc_auc_score(yl_te, pl)), float(roc_auc_score(yt_te, pt)), places=12)
+
+            # Strategy parity: MA, RSI, MLHybrid (metrics + signals + equity)
             ma_leg = engine.run_backtest({"dataset_id": LEGACY_SPY_ID, "strategy": "MACrossover", "params": {"short_window": 20, "long_window": 50}})
             ma_tv = engine.run_backtest({"dataset_id": "AMEX:SPY", "start_date": s_d, "end_date": e_d, "strategy": "MACrossover", "params": {"short_window": 20, "long_window": 50}}, cache=cache)
-            self.assertAlmostEqual(ma_leg.metrics["total_return"], ma_tv.metrics["total_return"], places=9)
-            self.assertAlmostEqual(ma_leg.metrics["sharpe_ratio"], ma_tv.metrics["sharpe_ratio"], places=9)
-            self.assertAlmostEqual(ma_leg.metrics["max_drawdown"], ma_tv.metrics["max_drawdown"], places=9)
+            for k in ("total_return", "sharpe_ratio", "max_drawdown", "win_rate"):
+                self.assertAlmostEqual(float(ma_leg.metrics[k]), float(ma_tv.metrics[k]), places=9)
+            self.assertEqual(ma_leg.metrics["total_trades"], ma_tv.metrics["total_trades"])
+            np.testing.assert_array_equal(ma_leg.equity_curve["signal"].to_numpy(), ma_tv.equity_curve["signal"].to_numpy())
 
             rsi_leg = engine.run_backtest({"dataset_id": LEGACY_SPY_ID, "strategy": "RSIMeanReversion"})
             rsi_tv = engine.run_backtest({"dataset_id": "AMEX:SPY", "start_date": s_d, "end_date": e_d, "strategy": "RSIMeanReversion"}, cache=cache)
-            self.assertAlmostEqual(rsi_leg.metrics["total_return"], rsi_tv.metrics["total_return"], places=9)
+            for k in ("total_return", "sharpe_ratio", "max_drawdown", "win_rate"):
+                self.assertAlmostEqual(float(rsi_leg.metrics[k]), float(rsi_tv.metrics[k]), places=9)
+
+            hyb_leg = engine.run_backtest({"dataset_id": LEGACY_SPY_ID, "strategy": "MLHybridStrategy", "params": {"model_type": "logistic_regression", "feature_set": "basic", "n_epochs": 500}})
+            hyb_tv = engine.run_backtest({"dataset_id": "AMEX:SPY", "start_date": s_d, "end_date": e_d, "strategy": "MLHybridStrategy", "params": {"model_type": "logistic_regression", "feature_set": "basic", "n_epochs": 500}}, cache=cache)
+            for k in ("total_return", "sharpe_ratio", "max_drawdown"):
+                self.assertAlmostEqual(float(hyb_leg.metrics[k]), float(hyb_tv.metrics[k]), places=9)
+            self.assertAlmostEqual(
+                float(hyb_leg.ml_diagnostics["classification"]["roc_auc"]),
+                float(hyb_tv.ml_diagnostics["classification"]["roc_auc"]),
+                places=12,
+            )
 
     def test_concurrent_refresh_mid_execution_no_snapshot_mixing(self):
         df_v1 = _make_ohlcv_dates(periods=130, base=100.0)
