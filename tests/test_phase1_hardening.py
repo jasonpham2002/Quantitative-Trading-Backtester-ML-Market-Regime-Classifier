@@ -461,8 +461,8 @@ class TestH05PublicationDepthAndSynthetic50k(unittest.TestCase):
                 return HistoricalFetchResult(
                     df=d, identity=self.ident, interval="1D",
                     requested_adjustment="none", effective_adjustment="none", adjustment_fallback_reason=None,
-                    requested_session_type="regular", effective_session_type="regular",
-                    sent_session_type="regular", session_verification_status="verified_daily_regular_contract",
+                    requested_session_type="regular", effective_session_type=None,
+                    sent_session_type="regular", session_verification_status="unverified_upstream_request_only",
                     data_server="data", pagination_stop=ps, pages_fetched=10,
                     dropped_rows_upstream=0, dropped_rows_local=0, duplicates_removed=0,
                     is_complete_upstream=(ps == "reached_from"), last_bar_complete_upstream=True,
@@ -563,13 +563,13 @@ class TestH05PublicationDepthAndSynthetic50k(unittest.TestCase):
                 self.assertEqual(meta_mid["active_snapshot_sha256"], sha_50k)
                 self.assertEqual(r_tail.provenance.revision_status, "full_refresh_depth_truncated")
 
-                # Full recovery clears truncated state cleanly!
+                # Full recovery clears truncated state cleanly with monotonic dataset_version=3 (v1=50k, v2=trunc, v3=full)!
                 prov.step = "full_recovery"
                 r_full = cache.get_ohlcv("COINBASE:BTCUSD", start_date=s0, end_date=e1, force_refresh=True)
                 self.assertEqual(r_full.coverage.decision, "PROCEED")
                 self.assertEqual(r_full.provenance.revision_status, "clean")
                 self.assertEqual(len(r_full.df), 50001)
-                self.assertEqual(r_full.provenance.dataset_version, 2)
+                self.assertEqual(r_full.provenance.dataset_version, 3)
         finally:
             tvc_mod.get_market_calendar = orig_get_cal
         _ = crypto_cal
@@ -1310,6 +1310,224 @@ class TestH11H12ProvenanceRedactionAndFilesystem(unittest.TestCase):
             with self.assertRaises(CacheCorruptionError):
                 cache._read_and_validate_snapshot("b" * 64)
             _ = r_a, r_b
+
+
+class TestC02C03OwnershipDepthAndProvenance(unittest.TestCase):
+    """C-02 (F-03, F-09) & C-03 (F-04, F-08): Ownership, schemas, multi-gen depth, truncated & session provenance."""
+
+    def test_cross_symbol_pointer_swap_missing_manifest_and_foreign_snapshot_preserved(self) -> None:
+        dates = ["2025-11-17", "2025-11-18", "2025-11-19", "2025-11-20", "2025-11-21"]
+        async def _h(_m: str, _c: Any, a: tuple[Any, ...], _kw: dict[str, Any]) -> Any:
+            return _make_hs(a[0], a[1], dates, base=(200.0 if a[0] == "AAPL" else 500.0))
+
+        with tempfile.TemporaryDirectory() as td:
+            prov = TradingViewProvider(
+                ProviderConfig(data_server="data"),
+                resolver=SymbolResolver(cache_root=td),
+                client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _h),
+            )
+            cache = MarketDataCache(td, prov, clock_fn=lambda: dt.datetime(2025, 11, 22, 12, 0, tzinfo=UTC))
+            spy = cache.get_ohlcv("AMEX:SPY", start_date=dates[0], end_date=dates[-1])
+            aapl = cache.get_ohlcv("NASDAQ:AAPL", start_date=dates[0], end_date=dates[-1])
+            aapl_sha = str(aapl.provenance.snapshot_sha256)
+            aapl_mid = str(aapl.provenance.replay_manifest_id)
+            aapl_snap_fp = Path(td) / "snapshots" / "ohlcv" / f"{aapl_sha}.parquet"
+            spy_meta_fp = next(p for p in (Path(td) / "ohlcv").glob("*SPY*.meta.json"))
+            orig_spy_meta = json.loads(spy_meta_fp.read_text())
+
+            # Case 1: SPY pointer swapped to AAPL SHA (keeping SPY manifest) -> REJECTED & AAPL snapshot preserved!
+            swap_sha = dict(orig_spy_meta)
+            swap_sha["active_snapshot_sha256"] = aapl_sha
+            spy_meta_fp.write_text(json.dumps(swap_sha))
+            with self.assertRaises(CacheCorruptionError):
+                cache.get_ohlcv("AMEX:SPY", start_date=dates[0], end_date=dates[-1], cache_only=True)
+            self.assertTrue(aapl_snap_fp.is_file())
+
+            # Case 2: SPY pointer swapped to BOTH AAPL SHA and AAPL manifest_id -> REJECTED & AAPL snapshot preserved!
+            swap_both = dict(orig_spy_meta)
+            swap_both["active_snapshot_sha256"] = aapl_sha
+            swap_both["active_manifest_id"] = aapl_mid
+            spy_meta_fp.write_text(json.dumps(swap_both))
+            with self.assertRaises(CacheCorruptionError):
+                cache.get_ohlcv("AMEX:SPY", start_date=dates[0], end_date=dates[-1], cache_only=True)
+            self.assertTrue(aapl_snap_fp.is_file())
+
+            # Normal refresh recovers SPY safely by quarantining ONLY the corrupt pointer (AAPL untouched)!
+            rec_spy = cache.get_ohlcv("AMEX:SPY", start_date=dates[0], end_date=dates[-1])
+            self.assertAlmostEqual(float(rec_spy.df["Close"].iloc[0]), float(spy.df["Close"].iloc[0]), places=6)
+            self.assertTrue(aapl_snap_fp.is_file())
+            self.assertEqual(len(cache.get_ohlcv("NASDAQ:AAPL", start_date=dates[0], end_date=dates[-1], cache_only=True).df), 5)
+
+            # Case 3: Missing active manifest -> REJECTED under cache_only!
+            spy_meta_cur = json.loads(next(p for p in (Path(td) / "ohlcv").glob("*SPY*.meta.json")).read_text())
+            spy_mf = Path(td) / "snapshots" / "manifests" / f"{spy_meta_cur['active_manifest_id']}.json"
+            saved_mf = spy_mf.read_text()
+            spy_mf.unlink()
+            with self.assertRaises(CacheCorruptionError):
+                cache.get_ohlcv("AMEX:SPY", start_date=dates[0], end_date=dates[-1], cache_only=True)
+            spy_mf.write_text(saved_mf)
+
+    def test_exact_parquet_schema_and_strict_nested_metadata_validation(self) -> None:
+        dates = ["2025-11-17", "2025-11-18", "2025-11-19"]
+        async def _h(_m: str, _c: Any, a: tuple[Any, ...], _kw: dict[str, Any]) -> Any:
+            return _make_hs(a[0], a[1], dates)
+
+        with tempfile.TemporaryDirectory() as td:
+            prov = TradingViewProvider(
+                ProviderConfig(data_server="data"),
+                resolver=SymbolResolver(cache_root=td),
+                client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _h),
+            )
+            cache = MarketDataCache(td, prov, clock_fn=lambda: dt.datetime(2025, 11, 22, 12, 0, tzinfo=UTC))
+            cache.get_ohlcv("AMEX:SPY", start_date=dates[0], end_date=dates[-1])
+            meta_fp = next((Path(td) / "ohlcv").glob("*.meta.json"))
+            orig_meta = json.loads(meta_fp.read_text())
+
+            # Extra unexpected Parquet column MUST fail _read_and_validate_snapshot!
+            idx = pd.date_range("2025-11-17", periods=3, freq="D", tz="UTC").as_unit("ns")
+            tbl_extra = pa.table({
+                "timestamp_utc": pa.array(idx.to_pydatetime(), type=pa.timestamp("ns", tz="UTC")),
+                "Open": pa.array([100.0, 101.0, 102.0], type=pa.float64()),
+                "High": pa.array([101.0, 102.0, 103.0], type=pa.float64()),
+                "Low": pa.array([99.0, 100.0, 101.0], type=pa.float64()),
+                "Close": pa.array([100.5, 101.5, 102.5], type=pa.float64()),
+                "Volume": pa.array([1000.0, 1000.0, 1000.0], type=pa.float64()),
+                "is_finalized": pa.array([True, True, True], type=pa.bool_()),
+                "sneaky_extra": pa.array([1, 2, 3], type=pa.int64()),
+            })
+            tmp_pq = Path(td) / "extra.parquet"
+            pq.write_table(tbl_extra, tmp_pq)
+            extra_sha = hashlib.sha256(tmp_pq.read_bytes()).hexdigest()
+            (Path(td) / "snapshots" / "ohlcv" / f"{extra_sha}.parquet").write_bytes(tmp_pq.read_bytes())
+            with self.assertRaises(CacheCorruptionError):
+                cache._read_and_validate_snapshot(extra_sha, quarantine_on_corrupt=False)
+
+            # Malformed nested metadata cases MUST raise CacheCorruptionError (never TypeError/KeyError/ValueError)
+            for mut_fn, label in (
+                (lambda m: m.update({"pagination_stop": ["reached_from"]}), "list pagination_stop"),
+                (lambda m: m.update({"provider_version": {"bad": 1}}), "dict provider_version"),
+                (lambda m: m.update({"revision_status": "invented_status"}), "invalid revision_status"),
+                (lambda m: m.update({"cache_schema_version": True}), "bool schema_version"),
+                (lambda m: m.update({"first_bar_utc": "2025-11-20T00:00:00+00:00", "last_finalized_bar_utc": "2025-11-17T00:00:00+00:00"}), "chronological violation"),
+                (lambda m: m.update({"dropped_rows_upstream": True}), "bool counter"),
+                (lambda m: m.update({"previous_snapshots": [{"snapshot_sha256": "not_sha"}]}), "malformed prev snapshot"),
+                (lambda m: m.pop("active_manifest_id"), "missing active_manifest_id"),
+                (lambda m: m.update({"truncated_snapshot_sha256": "a" * 64}), "dangling truncated ref"),
+            ):
+                bad = dict(orig_meta)
+                mut_fn(bad)
+                meta_fp.write_text(json.dumps(bad))
+                with self.assertRaises(CacheCorruptionError, msg=label):
+                    cache.get_ohlcv("AMEX:SPY", start_date=dates[0], end_date=dates[-1], cache_only=True)
+
+    def test_multi_generation_depth_truncation_tail_extension_and_bounded_force_refresh(self) -> None:
+        """C-03.1 & C-03.2: 50k->15k Day 100 -> ext Day 110 -> Day 1..105 recovery REJECTED -> Day 1..110 succeeds."""
+        xnys = get_market_calendar("XNYS")
+        all_d = xnys.expected_sessions("2024-01-02", "2024-06-28")
+        d_100 = all_d[:100]
+        d_105 = all_d[:105]
+        d_110 = all_d[:110]
+        mode = {"step": "init", "now": dt.datetime(2024, 5, 24, 22, 0, tzinfo=UTC)}
+
+        async def _h(_m: str, _c: Any, a: tuple[Any, ...], kw: dict[str, Any]) -> Any:
+            s = mode["step"]
+            if s == "init":
+                return _make_hs(a[0], a[1], d_100, base=100.0, factor=1.0, ps="reached_from")
+            if s == "trunc":
+                return _make_hs(a[0], a[1], d_100[-30:], base=100.0 + 70 * 0.25, factor=0.5, ps="bar_limit")
+            if s == "ext_110":
+                return _make_hs(a[0], a[1], d_110[-25:], base=100.0 + 85 * 0.25, factor=0.5, ps="reached_from")
+            if s == "partial_rec_105":
+                return _make_hs(a[0], a[1], d_105, base=100.0, factor=0.5, ps="reached_from")
+            if s == "full_rec_110":
+                return _make_hs(a[0], a[1], d_110, base=100.0, factor=0.5, ps="reached_from")
+            if s == "bounded_sub":
+                return _make_hs(a[0], a[1], d_110[-10:], base=100.0 + 100 * 0.25, factor=0.5, ps="reached_from")
+            raise AssertionError(s)
+
+        with tempfile.TemporaryDirectory() as td:
+            prov = TradingViewProvider(
+                ProviderConfig(data_server="data"),
+                resolver=SymbolResolver(cache_root=td),
+                client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _h),
+            )
+            cache = MarketDataCache(td, prov, clock_fn=lambda: mode["now"])
+            r0 = cache.get_ohlcv("AMEX:SPY", start_date=d_100[0], end_date=d_100[-1])
+            sha0 = str(r0.provenance.snapshot_sha256)
+            self.assertEqual(r0.provenance.dataset_version, 1)
+
+            # Truncated split revision on Day 1..100 (keeps Day 1..100 unrevised as active + last 30 revised as truncated!)
+            mode["step"] = "trunc"
+            r_tr = cache.get_ohlcv("AMEX:SPY", start_date=d_100[0], end_date=d_100[-1], force_refresh=True)
+            self.assertEqual(r_tr.provenance.revision_status, "full_refresh_depth_truncated")
+            self.assertEqual(r_tr.provenance.dataset_version, 2)
+            t_fetched_orig = r_tr.provenance.fetched_at_utc
+
+            # Advance clock and extend revised tail to Day 110
+            mode["now"] = dt.datetime(2024, 6, 8, 12, 0, tzinfo=UTC)
+            mode["step"] = "ext_110"
+            r_ext = cache.get_ohlcv("AMEX:SPY", start_date=d_100[-15], end_date=d_110[-1])
+            self.assertEqual(r_ext.provenance.revision_status, "full_refresh_depth_truncated")
+            ext_sha = str(r_ext.provenance.snapshot_sha256)
+            ext_mid = str(r_ext.provenance.replay_manifest_id)
+            ext_ver = r_ext.provenance.dataset_version
+            self.assertEqual(ext_ver, 3)
+
+            # C-03.2: Truncated cache hit MUST return truncated manifest's provenance (NOT parent v1!)
+            r_thit = cache.get_ohlcv("AMEX:SPY", start_date=d_100[-15], end_date=d_110[-1])
+            self.assertEqual(r_thit.provenance.cache_status, "hit")
+            self.assertEqual(r_thit.provenance.snapshot_sha256, ext_sha)
+            self.assertEqual(r_thit.provenance.replay_manifest_id, ext_mid)
+            self.assertEqual(r_thit.provenance.dataset_version, ext_ver)
+            self.assertEqual(r_thit.provenance.fetched_at_utc, r_ext.provenance.fetched_at_utc)
+            self.assertNotEqual(r_thit.provenance.fetched_at_utc, r0.provenance.fetched_at_utc)
+            self.assertEqual(r_thit.provenance.original_row_count, 40)
+
+            # C-03.1: Recovery Day 1..105 loses revised Day 106..110 -> MUST BE REJECTED!
+            mode["step"] = "partial_rec_105"
+            r_bad_rec = cache.get_ohlcv("AMEX:SPY", start_date=d_100[0], end_date=d_110[-1], force_refresh=True, allow_partial_history=True)
+            self.assertEqual(r_bad_rec.coverage.decision, "REJECT")
+            self.assertTrue(any(i.code == "HISTORY_DEPTH_LOSS" for i in r_bad_rec.coverage.issues))
+            meta_after_bad = json.loads(next((Path(td) / "ohlcv").glob("*.meta.json")).read_text())
+            self.assertEqual(meta_after_bad["active_snapshot_sha256"], sha0)
+            self.assertEqual(meta_after_bad["truncated_snapshot_sha256"], ext_sha)
+            self.assertEqual(meta_after_bad["revision_status"], "full_refresh_depth_truncated")
+
+            # Valid full recovery Day 1..110 clears truncated state & preserves monotonic version 4!
+            mode["step"] = "full_rec_110"
+            r_ok_rec = cache.get_ohlcv("AMEX:SPY", start_date=d_100[0], end_date=d_110[-1], force_refresh=True)
+            self.assertEqual(r_ok_rec.coverage.decision, "PROCEED")
+            self.assertEqual(r_ok_rec.provenance.revision_status, "clean")
+            self.assertEqual(len(r_ok_rec.df), 110)
+            self.assertEqual(r_ok_rec.provenance.dataset_version, 4)
+            full_sha = str(r_ok_rec.provenance.snapshot_sha256)
+
+            # Bounded force_refresh returns requested 10-bar window WITHOUT shrinking durable 110-bar cache!
+            mode["step"] = "bounded_sub"
+            r_bnd = cache.get_ohlcv("AMEX:SPY", start_date=d_110[-10], end_date=d_110[-1], force_refresh=True)
+            self.assertEqual(r_bnd.coverage.decision, "PROCEED")
+            self.assertEqual(len(r_bnd.df), 10)
+            self.assertEqual(r_bnd.provenance.cache_status, "bypass")
+            self.assertIsNone(r_bnd.provenance.snapshot_sha256)
+            self.assertEqual(r_bnd.provenance.revision_status, "bounded_refresh_not_cached")
+            meta_final = json.loads(next((Path(td) / "ohlcv").glob("*.meta.json")).read_text())
+            self.assertEqual(meta_final["active_snapshot_sha256"], full_sha)
+            self.assertEqual(meta_final["row_count"], 110)
+            _ = t_fetched_orig
+
+    def test_honest_unverified_session_provenance_for_all_sessions(self) -> None:
+        dates = ["2025-11-24", "2025-11-25"]
+        async def _h(_m: str, _c: Any, a: tuple[Any, ...], _kw: dict[str, Any]) -> Any:
+            return _make_hs(a[0], a[1], dates)
+        prov = TradingViewProvider(
+            ProviderConfig(data_server="data"),
+            client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _h),
+        )
+        for sess in ("regular", "extended", "premarket", "postmarket"):
+            r = prov.get_historical("AMEX:SPY", session_type=sess)
+            self.assertEqual(r.sent_session_type, sess)
+            self.assertIsNone(r.effective_session_type)
+            self.assertEqual(r.session_verification_status, "unverified_upstream_request_only")
 
 
 if __name__ == "__main__":

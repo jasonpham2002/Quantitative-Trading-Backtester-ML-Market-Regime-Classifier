@@ -844,7 +844,7 @@ class HistoricalFetchResult:
     end_filtered_rows: int = 0
     raw_provider_timestamps: list[int] = field(default_factory=list)
     sent_session_type: str = "regular"
-    session_verification_status: str = "verified_daily_regular_contract"
+    session_verification_status: str = "unverified_upstream_request_only"
     fallback_used: bool = False
 
 
@@ -1070,9 +1070,10 @@ class TradingViewProvider:
         return (self.config.auth_token, self.config.cookies_json, self._active_token)
 
     def _session_provenance(self, req_sess: str) -> tuple[str | None, str]:
-        # Only regular 1D session is empirically verified as the daily contract (H-11).
-        if req_sess == "regular":
-            return "regular", "verified_daily_regular_contract"
+        # C-03.3: Pinned tradingview-rs 0.4.7 symbol_init() sends `"session": s.to_string()`,
+        # but neither SymbolInfo nor HistoricalSeries echoes/confirms the server-applied effective
+        # session (crates/tradingview/src/utils.rs:327-329, chart/models.rs:343-420,
+        # tradingview-py/src/models/bar.rs:100-122). Report unverified for ALL sessions honestly.
         return None, "unverified_upstream_request_only"
 
     def _make_client(self, server: str, *, token: str | None = None) -> Any:

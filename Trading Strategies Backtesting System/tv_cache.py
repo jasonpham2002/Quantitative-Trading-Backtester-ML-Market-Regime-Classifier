@@ -37,7 +37,7 @@ from pathlib import Path
 import re
 import shutil
 import time
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Protocol, Sequence
 
 import numpy as np
 import pandas as pd
@@ -89,6 +89,21 @@ _DEPTH_ONLY_CODES: frozenset[str] = frozenset(
 )
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9_-]+")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+ALLOWED_REVISION_STATUSES: frozenset[str] = frozenset(
+    {
+        "clean",
+        "corporate_action_full_refresh",
+        "full_refresh_depth_truncated",
+    }
+)
+_REQUIRED_PARQUET_NON_NULL_COLS: tuple[str, ...] = (
+    "timestamp_utc",
+    "Open",
+    "High",
+    "Low",
+    "Close",
+    "is_finalized",
+)
 _REQUIRED_META_KEYS: frozenset[str] = frozenset(
     {
         "cache_schema_version",
@@ -97,6 +112,7 @@ _REQUIRED_META_KEYS: frozenset[str] = frozenset(
         "instrument",
         "dataset_version",
         "active_snapshot_sha256",
+        "active_manifest_id",
         "row_count",
         "first_bar_utc",
         "last_finalized_bar_utc",
@@ -260,7 +276,7 @@ class DataProvenance:
     served_from: str = "provider"  # "provider" | "cache" | "manifest_replay"
     replay_manifest_id: str | None = None
     sent_session_type: str = "regular"
-    session_verification_status: str = "verified_daily_regular_contract"
+    session_verification_status: str = "unverified_upstream_request_only"
     is_complete_upstream: bool | None = None
     dropped_rows_upstream: int = 0
     dropped_rows_local: int = 0
@@ -639,6 +655,43 @@ def _is_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
 
 
+def _is_nonneg_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def _is_sha64(val: Any) -> bool:
+    return isinstance(val, str) and bool(_SHA256_RE.match(val))
+
+
+def _parse_iso_utc_strict(val: Any, label: str) -> dt.datetime:
+    if not isinstance(val, str) or not val.strip():
+        raise CacheCorruptionError(f"Invalid/missing UTC timestamp for {label}: {val!r}")
+    s = val.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(s)
+    except Exception as exc:
+        raise CacheCorruptionError(f"Unparseable UTC timestamp for {label}={val!r}: {exc}") from None
+    if parsed.tzinfo is None:
+        raise CacheCorruptionError(f"Naive timestamp disallowed for {label}={val!r}")
+    return parsed.astimezone(UTC)
+
+
+def _validate_instrument_dict(inst: Any, canonical_symbol: str, label: str) -> InstrumentIdentity:
+    if not isinstance(inst, dict):
+        raise CacheCorruptionError(f"{label} instrument must be dict")
+    if inst.get("canonical_symbol") != canonical_symbol:
+        raise CacheCorruptionError(f"{label} instrument canonical_symbol mismatch")
+    try:
+        parsed = InstrumentIdentity.from_dict(inst)
+    except Exception as exc:
+        raise CacheCorruptionError(f"{label} invalid instrument metadata: {exc}") from None
+    if parsed.canonical_symbol != canonical_symbol:
+        raise CacheCorruptionError(f"{label} parsed instrument canonical mismatch")
+    return parsed
+
+
 def _is_valid_logical_key(val: Any) -> bool:
     if not isinstance(val, dict):
         return False
@@ -646,6 +699,21 @@ def _is_valid_logical_key(val: Any) -> bool:
     if set(val.keys()) != req:
         return False
     return all(isinstance(v, str) and bool(v) for v in val.values())
+
+
+def _max_seen_version(meta: dict[str, Any] | None) -> int:
+    if not isinstance(meta, dict):
+        return 0
+    mv = int(meta["dataset_version"]) if _is_int(meta.get("dataset_version")) and meta["dataset_version"] >= 1 else 0
+    tv = meta.get("truncated_dataset_version")
+    if _is_int(tv) and tv > mv:
+        mv = int(tv)
+    prevs = meta.get("previous_snapshots")
+    if isinstance(prevs, list):
+        for p in prevs:
+            if isinstance(p, dict) and _is_int(p.get("dataset_version")) and p["dataset_version"] > mv:
+                mv = int(p["dataset_version"])
+    return mv
 
 
 def compare_overlap_for_revision(
@@ -1146,33 +1214,62 @@ class MarketDataCache:
             raise CacheCorruptionError(f"Malformed replay manifest {manifest_id}: {exc}") from None
         if not isinstance(env, dict):
             raise CacheCorruptionError(f"Replay manifest root must be dict: {manifest_id}")
-        if env.get("manifest_schema_version") != MANIFEST_SCHEMA_VERSION:
-            raise CacheCorruptionError(f"Unsupported manifest_schema_version={env.get('manifest_schema_version')!r}")
+        msv = env.get("manifest_schema_version")
+        if not _is_int(msv) or msv != MANIFEST_SCHEMA_VERSION:
+            raise CacheCorruptionError(f"Unsupported manifest_schema_version={msv!r}")
         body = env.get("body")
         if not isinstance(body, dict):
             raise CacheCorruptionError(f"Replay manifest body must be dict: {manifest_id}")
-        recomputed = _sha256_json(body)
+        try:
+            recomputed = _sha256_json(body)
+        except Exception as exc:
+            raise CacheCorruptionError(f"Replay manifest {manifest_id} body not canonical JSON: {exc}") from None
         if env.get("manifest_id") != manifest_id or recomputed != manifest_id:
             raise CacheCorruptionError(f"Replay manifest self-hash mismatch for {manifest_id}")
         missing = sorted(_REQUIRED_MANIFEST_BODY_KEYS - set(body.keys()))
         if missing:
             raise CacheCorruptionError(f"Replay manifest {manifest_id} missing required fields: {missing}")
-        if not _is_valid_logical_key(body.get("logical_key")):
+        lkey = body.get("logical_key")
+        if not _is_valid_logical_key(lkey):
             raise CacheCorruptionError(f"Replay manifest {manifest_id} has invalid logical_key")
-        if not isinstance(body.get("content_sha256"), str) or not _SHA256_RE.match(body["content_sha256"]):
+        if not _is_sha64(body.get("content_sha256")):
             raise CacheCorruptionError(f"Replay manifest {manifest_id} has invalid content_sha256")
-        if body.get("provider_version") not in COMPATIBLE_REPLAY_PROVIDER_REVISIONS:
-            raise CacheCorruptionError(f"Incompatible replay provider_version={body.get('provider_version')!r}")
+        if body.get("provider") not in (None, "tradingview"):
+            raise CacheCorruptionError(f"Replay manifest {manifest_id} invalid provider={body.get('provider')!r}")
+        pv = body.get("provider_version")
+        if not isinstance(pv, str) or pv not in COMPATIBLE_REPLAY_PROVIDER_REVISIONS:
+            raise CacheCorruptionError(f"Incompatible replay provider_version={pv!r}")
         if not _is_int(body.get("dataset_version")) or body["dataset_version"] < 1:
             raise CacheCorruptionError(f"Invalid dataset_version={body.get('dataset_version')!r}")
         if not _is_int(body.get("row_count")) or body["row_count"] < 1:
             raise CacheCorruptionError(f"Invalid row_count={body.get('row_count')!r}")
-        if not isinstance(body.get("instrument"), dict):
-            raise CacheCorruptionError(f"Replay manifest {manifest_id} instrument must be dict")
-        if body["instrument"].get("canonical_symbol") != body["logical_key"]["canonical_symbol"]:
-            raise CacheCorruptionError(f"Replay manifest {manifest_id} instrument/logical_key canonical mismatch")
+        _validate_instrument_dict(body.get("instrument"), lkey["canonical_symbol"], f"Replay manifest {manifest_id}")
+        first_dt = _parse_iso_utc_strict(body.get("first_bar_utc"), f"manifest[{manifest_id}].first_bar_utc")
+        last_dt = _parse_iso_utc_strict(body.get("last_finalized_bar_utc"), f"manifest[{manifest_id}].last_finalized_bar_utc")
+        if first_dt > last_dt:
+            raise CacheCorruptionError(f"Replay manifest {manifest_id} first_bar_utc > last_finalized_bar_utc")
+        _parse_iso_utc_strict(body.get("fetched_at_utc"), f"manifest[{manifest_id}].fetched_at_utc")
+        for sk in ("data_server", "requested_adjustment", "effective_adjustment", "requested_session_type", "sent_session_type", "session_verification_status"):
+            if not isinstance(body.get(sk), str) or not body[sk]:
+                raise CacheCorruptionError(f"Replay manifest {manifest_id} invalid {sk}={body.get(sk)!r}")
+        if body.get("effective_session_type") is not None and not isinstance(body.get("effective_session_type"), str):
+            raise CacheCorruptionError(f"Replay manifest {manifest_id} effective_session_type must be str or None")
+        if body.get("adjustment_fallback_reason") is not None and not isinstance(body.get("adjustment_fallback_reason"), str):
+            raise CacheCorruptionError(f"Replay manifest {manifest_id} adjustment_fallback_reason must be str or None")
+        rev = body.get("revision_status")
+        if rev is not None and (not isinstance(rev, str) or rev not in ALLOWED_REVISION_STATUSES):
+            raise CacheCorruptionError(f"Replay manifest {manifest_id} invalid revision_status={rev!r}")
+        prior_sha = body.get("prior_unrevised_snapshot_sha256")
+        if prior_sha is not None and not _is_sha64(prior_sha):
+            raise CacheCorruptionError(f"Replay manifest {manifest_id} invalid prior_unrevised_snapshot_sha256={prior_sha!r}")
+        for ck in ("pages_fetched", "dropped_rows_upstream", "dropped_rows_local", "duplicates_removed", "history_coverage_loss_bars"):
+            if ck in body and body[ck] is not None and not _is_nonneg_int(body[ck]):
+                raise CacheCorruptionError(f"Replay manifest {manifest_id} invalid counter {ck}={body[ck]!r}")
+        for bk in ("is_complete_upstream", "last_bar_complete_at_fetch"):
+            if bk in body and body[bk] is not None and not isinstance(body[bk], bool):
+                raise CacheCorruptionError(f"Replay manifest {manifest_id} invalid bool {bk}={body[bk]!r}")
         ps = body.get("pagination_stop")
-        if ps is not None and ps not in VALID_PAGINATION_STOPS:
+        if ps is not None and (not isinstance(ps, str) or ps not in VALID_PAGINATION_STOPS):
             raise CacheCorruptionError(f"Replay manifest {manifest_id} invalid pagination_stop={ps!r}")
         return body
 
@@ -1232,12 +1329,18 @@ class MarketDataCache:
             raise CacheCorruptionError(f"Snapshot checksum mismatch: expected {snapshot_sha256}, got {actual_sha}")
         try:
             tbl = pq.read_table(snap_path)
-            # Enforce exact Parquet schema column types
-            for fld in _PARQUET_SCHEMA:
-                if fld.name not in tbl.schema.names:
-                    raise ValueError(f"missing column {fld.name}")
-                if tbl.schema.field(fld.name).type != fld.type:
-                    raise ValueError(f"column {fld.name} type {tbl.schema.field(fld.name).type} != {fld.type}")
+            # C-02.3: Enforce EXACT Parquet schema (count, names, order, types; zero duplicates/extras)!
+            exp_names = [f.name for f in _PARQUET_SCHEMA]
+            got_names = list(tbl.schema.names)
+            if got_names != exp_names:
+                raise ValueError(f"Parquet schema columns {got_names} != expected {exp_names}")
+            for i, fld in enumerate(_PARQUET_SCHEMA):
+                got_type = tbl.schema.field(i).type
+                if got_type != fld.type:
+                    raise ValueError(f"column {fld.name} type {got_type} != {fld.type}")
+            for req_col in _REQUIRED_PARQUET_NON_NULL_COLS:
+                if tbl.column(req_col).null_count > 0:
+                    raise ValueError(f"required column {req_col} contains null values")
             df = tbl.to_pandas()
         except Exception as exc:
             if quarantine_on_corrupt:
@@ -1290,32 +1393,131 @@ class MarketDataCache:
     def _validate_meta(self, meta: dict[str, Any], logical_key: dict[str, str]) -> None:
         if not isinstance(meta, dict) or meta.get("_corrupt_json"):
             raise CacheCorruptionError("Malformed pointer JSON")
-        if meta.get("cache_schema_version") != CACHE_SCHEMA_VERSION:
-            raise CacheCorruptionError(f"Unsupported cache_schema_version={meta.get('cache_schema_version')!r}")
+        csv = meta.get("cache_schema_version")
+        if not _is_int(csv) or csv != CACHE_SCHEMA_VERSION:
+            raise CacheCorruptionError(f"Unsupported cache_schema_version={csv!r}")
         missing = sorted(_REQUIRED_META_KEYS - set(meta.keys()))
         if missing:
             raise CacheCorruptionError(f"Pointer metadata missing required keys: {missing}")
         if not _is_valid_logical_key(meta.get("logical_key")) or meta.get("logical_key") != logical_key:
             raise CacheCorruptionError("Pointer logical_key mismatch")
-        if meta.get("provider_version") not in COMPATIBLE_CACHE_PROVIDER_REVISIONS:
-            raise CacheCorruptionError(f"Incompatible provider_version={meta.get('provider_version')!r}")
-        inst = meta.get("instrument")
-        if not isinstance(inst, dict) or inst.get("canonical_symbol") != logical_key["canonical_symbol"]:
-            raise CacheCorruptionError("Pointer instrument metadata does not match logical_key")
+        pv = meta.get("provider_version")
+        if not isinstance(pv, str) or pv not in COMPATIBLE_CACHE_PROVIDER_REVISIONS:
+            raise CacheCorruptionError(f"Incompatible provider_version={pv!r}")
+        _validate_instrument_dict(meta.get("instrument"), logical_key["canonical_symbol"], "Pointer")
         if not _is_int(meta.get("dataset_version")) or meta["dataset_version"] < 1:
             raise CacheCorruptionError(f"Invalid dataset_version={meta.get('dataset_version')!r}")
         if not _is_int(meta.get("row_count")) or meta["row_count"] < 1:
             raise CacheCorruptionError(f"Invalid row_count={meta.get('row_count')!r}")
-        sha = meta.get("active_snapshot_sha256")
-        if not isinstance(sha, str) or not _SHA256_RE.match(sha):
+        if not _is_sha64(meta.get("active_snapshot_sha256")):
             raise CacheCorruptionError("Invalid active_snapshot_sha256 in metadata")
+        if not _is_sha64(meta.get("active_manifest_id")):
+            raise CacheCorruptionError("Invalid active_manifest_id in metadata")
+        first_dt = _parse_iso_utc_strict(meta.get("first_bar_utc"), "meta.first_bar_utc")
+        last_dt = _parse_iso_utc_strict(meta.get("last_finalized_bar_utc"), "meta.last_finalized_bar_utc")
+        if first_dt > last_dt:
+            raise CacheCorruptionError("Pointer first_bar_utc > last_finalized_bar_utc")
+        _parse_iso_utc_strict(meta.get("fetched_at_utc"), "meta.fetched_at_utc")
+        if "data_server" in meta and (not isinstance(meta.get("data_server"), str) or not meta["data_server"]):
+            raise CacheCorruptionError(f"Invalid data_server={meta.get('data_server')!r}")
         ps = meta.get("pagination_stop")
-        if ps is not None and ps not in VALID_PAGINATION_STOPS:
+        if ps is not None and (not isinstance(ps, str) or ps not in VALID_PAGINATION_STOPS):
             raise CacheCorruptionError(f"Invalid pagination_stop={ps!r}")
+        rev = meta.get("revision_status", "clean")
+        if not isinstance(rev, str) or rev not in ALLOWED_REVISION_STATUSES:
+            raise CacheCorruptionError(f"Invalid revision_status={rev!r}")
         for ref_k in ("active_manifest_id", "prior_unrevised_snapshot_sha256", "prior_unrevised_manifest_id", "truncated_snapshot_sha256", "truncated_manifest_id"):
             rv = meta.get(ref_k)
-            if rv is not None and (not isinstance(rv, str) or not _SHA256_RE.match(rv)):
+            if rv is not None and not _is_sha64(rv):
                 raise CacheCorruptionError(f"Invalid {ref_k}={rv!r}")
+        for ck in ("pages_fetched", "dropped_rows_upstream", "dropped_rows_local", "dropped_rows_total", "duplicates_removed", "history_coverage_loss_bars"):
+            if ck in meta and meta[ck] is not None and not _is_nonneg_int(meta[ck]):
+                raise CacheCorruptionError(f"Invalid meta counter {ck}={meta[ck]!r}")
+        for bk in ("is_complete_upstream", "last_bar_complete_at_fetch"):
+            if bk in meta and meta[bk] is not None and not isinstance(meta[bk], bool):
+                raise CacheCorruptionError(f"Invalid meta bool {bk}={meta[bk]!r}")
+        if rev == "full_refresh_depth_truncated":
+            for req_tk in ("truncated_snapshot_sha256", "truncated_manifest_id", "prior_unrevised_snapshot_sha256"):
+                if not _is_sha64(meta.get(req_tk)):
+                    raise CacheCorruptionError(f"Truncated revision state missing valid {req_tk}")
+            _parse_iso_utc_strict(meta.get("truncated_first_bar_utc"), "meta.truncated_first_bar_utc")
+            if "truncated_dataset_version" in meta and meta["truncated_dataset_version"] is not None:
+                if not _is_int(meta["truncated_dataset_version"]) or meta["truncated_dataset_version"] < 1:
+                    raise CacheCorruptionError(f"Invalid truncated_dataset_version={meta.get('truncated_dataset_version')!r}")
+        else:
+            if meta.get("truncated_snapshot_sha256") is not None or meta.get("truncated_manifest_id") is not None:
+                raise CacheCorruptionError("Dangling truncated snapshot/manifest references on non-truncated pointer")
+        prevs = meta.get("previous_snapshots")
+        if prevs is not None:
+            if not isinstance(prevs, list):
+                raise CacheCorruptionError("Pointer previous_snapshots must be a list")
+            for idx, p in enumerate(prevs):
+                if not isinstance(p, dict):
+                    raise CacheCorruptionError(f"previous_snapshots[{idx}] must be dict")
+                if not _is_sha64(p.get("snapshot_sha256")):
+                    raise CacheCorruptionError(f"previous_snapshots[{idx}] invalid snapshot_sha256")
+                if p.get("manifest_id") is not None and not _is_sha64(p.get("manifest_id")):
+                    raise CacheCorruptionError(f"previous_snapshots[{idx}] invalid manifest_id")
+                if not _is_int(p.get("dataset_version")) or p["dataset_version"] < 1:
+                    raise CacheCorruptionError(f"previous_snapshots[{idx}] invalid dataset_version")
+                if not _is_nonneg_int(p.get("row_count", 0)):
+                    raise CacheCorruptionError(f"previous_snapshots[{idx}] invalid row_count")
+                if p.get("first_bar_utc") is not None:
+                    _parse_iso_utc_strict(p["first_bar_utc"], f"previous_snapshots[{idx}].first_bar_utc")
+                if p.get("last_finalized_bar_utc") is not None:
+                    _parse_iso_utc_strict(p["last_finalized_bar_utc"], f"previous_snapshots[{idx}].last_finalized_bar_utc")
+
+    def _load_verified_generation(
+        self,
+        *,
+        manifest_id: str,
+        expected_sha256: str,
+        logical_key: dict[str, str],
+        expected_dataset_version: int | None = None,
+        expected_row_count: int | None = None,
+        expected_first_utc: str | None = None,
+        expected_last_utc: str | None = None,
+        quarantine_corrupt_bytes: bool = False,
+    ) -> tuple[pd.DataFrame, dict[str, Any]]:
+        """Validates manifest ownership, identity, and bindings BEFORE trusting or quarantining Parquet bytes (C-02.1)."""
+        gc_fh = self._open_gc_lock(fcntl.LOCK_SH)
+        try:
+            body = self._read_and_validate_manifest(manifest_id)
+            if body["logical_key"] != logical_key:
+                raise SnapshotIdentityMismatchError(
+                    f"Manifest {manifest_id} logical_key {body['logical_key']} != requested {logical_key}"
+                )
+            if body["content_sha256"] != expected_sha256:
+                raise CacheCorruptionError(
+                    f"Manifest {manifest_id} content_sha256 {body['content_sha256']} != pointer {expected_sha256}"
+                )
+            if expected_dataset_version is not None and body["dataset_version"] != expected_dataset_version:
+                raise CacheCorruptionError(
+                    f"Manifest {manifest_id} dataset_version {body['dataset_version']} != expected {expected_dataset_version}"
+                )
+            if expected_row_count is not None and body["row_count"] != expected_row_count:
+                raise CacheCorruptionError(
+                    f"Manifest {manifest_id} row_count {body['row_count']} != pointer {expected_row_count}"
+                )
+            if expected_first_utc is not None and body["first_bar_utc"] != expected_first_utc:
+                raise CacheCorruptionError(
+                    f"Manifest {manifest_id} first_bar_utc {body['first_bar_utc']} != pointer {expected_first_utc}"
+                )
+            if expected_last_utc is not None and body["last_finalized_bar_utc"] != expected_last_utc:
+                raise CacheCorruptionError(
+                    f"Manifest {manifest_id} last_finalized_bar_utc {body['last_finalized_bar_utc']} != pointer {expected_last_utc}"
+                )
+            df = self._read_and_validate_snapshot(
+                body["content_sha256"],
+                expected_row_count=body["row_count"],
+                expected_first_utc=body["first_bar_utc"],
+                expected_last_utc=body["last_finalized_bar_utc"],
+                quarantine_on_corrupt=quarantine_corrupt_bytes,
+            )
+            return df, body
+        finally:
+            fcntl.flock(gc_fh.fileno(), fcntl.LOCK_UN)
+            gc_fh.close()
 
     # ── Immutable Replay (H-04, H-06, H-08, H-11) ──
 
@@ -1568,6 +1770,7 @@ class MarketDataCache:
         truncated_snapshot_sha256: str | None = None,
         truncated_manifest_id: str | None = None,
         truncated_first_bar_utc: str | None = None,
+        truncated_dataset_version: int | None = None,
     ) -> dict[str, Any]:
         return {
             "cache_schema_version": CACHE_SCHEMA_VERSION,
@@ -1612,6 +1815,7 @@ class MarketDataCache:
             "truncated_snapshot_sha256": truncated_snapshot_sha256,
             "truncated_manifest_id": truncated_manifest_id,
             "truncated_first_bar_utc": truncated_first_bar_utc,
+            "truncated_dataset_version": truncated_dataset_version,
         }
 
     def _publish_snapshot_manifest_and_meta(
@@ -1646,6 +1850,7 @@ class MarketDataCache:
         prev_sha: str | None = None,
         prev_manifest_id: str | None = None,
         prev_ver: int = 0,
+        max_seen_version: int | None = None,
         cached_df: pd.DataFrame | None = None,
         superseded_reason: str = "refresh",
     ) -> tuple[str, str, int]:
@@ -1653,7 +1858,8 @@ class MarketDataCache:
         gc_fh = self._open_gc_lock(fcntl.LOCK_SH)
         try:
             sha = self._write_snapshot_atomic(df)
-            new_ver = prev_ver if (prev_sha == sha and prev_ver > 0) else (prev_ver + 1)
+            base_max = max(prev_ver, int(max_seen_version or 0))
+            new_ver = prev_ver if (prev_sha == sha and prev_ver > 0 and base_max <= prev_ver) else (base_max + 1)
             eff_prior_sha = prior_unrevised_snapshot_sha256 if (prev_sha != sha) else None
             eff_prior_mid = prior_unrevised_manifest_id if (prev_sha != sha) else None
             m_body = self._build_manifest_body(
@@ -1738,13 +1944,21 @@ class MarketDataCache:
         loss_bars: int,
         dataset_version: int,
         trunc_first_bar_iso: str,
-    ) -> tuple[str, str]:
-        """Stores a consistent truncated revision separately while preserving the FULL prior snapshot."""
+        prior_trunc_df: pd.DataFrame | None = None,
+    ) -> tuple[str, str, int]:
+        """Stores a consistent truncated revision separately with monotonic version while preserving the FULL prior snapshot."""
         gc_fh = self._open_gc_lock(fcntl.LOCK_SH)
         try:
             trunc_sha = self._write_snapshot_atomic(trunc_df)
+            prior_t_sha = existing_meta.get("truncated_snapshot_sha256")
+            prior_t_mid = existing_meta.get("truncated_manifest_id")
+            prior_t_ver = existing_meta.get("truncated_dataset_version")
+            if prior_t_sha == trunc_sha and _is_int(prior_t_ver) and prior_t_ver >= 1:
+                trunc_ver = int(prior_t_ver)
+            else:
+                trunc_ver = max(_max_seen_version(existing_meta), int(dataset_version)) + 1
             m_body = self._build_manifest_body(
-                content_sha256=trunc_sha, logical_key=logical_key, dataset_version=dataset_version,
+                content_sha256=trunc_sha, logical_key=logical_key, dataset_version=trunc_ver,
                 identity=identity, data_server=data_server, fetched_at_utc=fetched_at_utc,
                 df=trunc_df, pagination_stop=pagination_stop, pages_fetched=pages_fetched,
                 is_complete_upstream=is_complete_upstream,
@@ -1762,15 +1976,28 @@ class MarketDataCache:
             )
             trunc_mid = self._write_manifest_atomic(m_body)
             updated = dict(existing_meta)
+            prev_list = list(existing_meta.get("previous_snapshots") or [])
+            if prior_t_sha and prior_t_sha != trunc_sha and _is_int(prior_t_ver) and prior_t_ver >= 1:
+                prev_list.append({
+                    "dataset_version": int(prior_t_ver),
+                    "snapshot_sha256": prior_t_sha,
+                    "manifest_id": prior_t_mid,
+                    "first_bar_utc": prior_trunc_df.index[0].isoformat() if prior_trunc_df is not None and not prior_trunc_df.empty else existing_meta.get("truncated_first_bar_utc"),
+                    "last_finalized_bar_utc": prior_trunc_df.index[-1].isoformat() if prior_trunc_df is not None and not prior_trunc_df.empty else None,
+                    "row_count": len(prior_trunc_df) if prior_trunc_df is not None else 0,
+                    "superseded_reason": "truncated_revision_superseded",
+                })
+            updated["previous_snapshots"] = prev_list
             updated["revision_status"] = "full_refresh_depth_truncated"
             updated["prior_unrevised_snapshot_sha256"] = prior_full_sha
             updated["prior_unrevised_manifest_id"] = existing_meta.get("active_manifest_id")
             updated["truncated_snapshot_sha256"] = trunc_sha
             updated["truncated_manifest_id"] = trunc_mid
             updated["truncated_first_bar_utc"] = trunc_first_bar_iso
+            updated["truncated_dataset_version"] = trunc_ver
             updated["history_coverage_loss_bars"] = int(loss_bars)
             self._write_meta_atomic(meta_path, updated)
-            return trunc_sha, trunc_mid
+            return trunc_sha, trunc_mid, trunc_ver
         finally:
             fcntl.flock(gc_fh.fileno(), fcntl.LOCK_UN)
             gc_fh.close()
@@ -1792,8 +2019,9 @@ class MarketDataCache:
         feed_delay_sec: int | None,
         now: dt.datetime,
         drop_incomplete_last_bar: bool,
+        protected_dfs: Sequence[pd.DataFrame] | None = None,
     ) -> tuple[bool, CoverageReport, pd.DataFrame, pd.DataFrame | None, dict[str, Any]]:
-        """Centralized cache durability check (H-05): allow_partial_history NEVER weakens durability!"""
+        """Centralized multi-generation cache durability check (C-03.1): allow_partial_history NEVER weakens durability!"""
         cov_strict, fin_df, prov_df = evaluate_coverage(
             cand_df, calendar=cal,
             requested_start_date=full_req_start,
@@ -1811,17 +2039,39 @@ class MarketDataCache:
             expect_latest_history=(requested_end_date is None),
         )
         transport_bad = pagination_stop in ("timeout", "connection_closed")
-        depth_info: dict[str, Any] = {"preserved": True, "lost_earlier_bars": 0, "lost_interior_sessions": 0, "lost_trailing_sessions": 0}
-        if cached_df is not None:
-            depth_info = _check_depth_preservation(fin_df, cached_df, cal)
-            if not depth_info["preserved"]:
+        depth_info: dict[str, Any] = {
+            "preserved": True,
+            "lost_earlier_bars": 0,
+            "lost_earlier_sessions": 0,
+            "lost_interior_sessions": 0,
+            "lost_trailing_bars": 0,
+            "lost_trailing_sessions": 0,
+            "generations_checked": 0,
+        }
+        gens: list[pd.DataFrame]
+        if protected_dfs is not None:
+            gens = [g for g in protected_dfs if g is not None and not g.empty]
+        elif cached_df is not None and not cached_df.empty:
+            gens = [cached_df]
+        else:
+            gens = []
+        depth_info["generations_checked"] = len(gens)
+        for gen_idx, p_df in enumerate(gens):
+            di = _check_depth_preservation(fin_df, p_df, cal)
+            if not di["preserved"]:
+                depth_info["preserved"] = False
+                depth_info["lost_earlier_bars"] = max(depth_info["lost_earlier_bars"], int(di.get("lost_earlier_bars", 0)))
+                depth_info["lost_earlier_sessions"] = max(depth_info["lost_earlier_sessions"], int(di.get("lost_earlier_sessions", 0)))
+                depth_info["lost_interior_sessions"] = max(depth_info["lost_interior_sessions"], int(di.get("lost_interior_sessions", 0)))
+                depth_info["lost_trailing_bars"] = max(depth_info["lost_trailing_bars"], int(di.get("lost_trailing_bars", 0)))
+                depth_info["lost_trailing_sessions"] = max(depth_info["lost_trailing_sessions"], int(di.get("lost_trailing_sessions", 0)))
                 cov_strict.issues.append(CoverageIssue(
                     "HISTORY_DEPTH_LOSS", "REJECT_OVERRIDABLE",
-                    f"Candidate replacement loses historical coverage "
-                    f"(earlier_bars={depth_info['lost_earlier_bars']}, "
-                    f"interior={depth_info['lost_interior_sessions']}, "
-                    f"trailing={depth_info['lost_trailing_sessions']}).",
-                    depth_info,
+                    f"Candidate replacement loses historical coverage relative to protected generation #{gen_idx} "
+                    f"(earlier_bars={di.get('lost_earlier_bars', 0)}, "
+                    f"interior={di.get('lost_interior_sessions', 0)}, "
+                    f"trailing={di.get('lost_trailing_sessions', 0)}).",
+                    {**di, "generation_index": gen_idx},
                 ))
                 cov_strict.decision = "REJECT"
         ok = (cov_strict.decision != "REJECT") and (not transport_bad) and depth_info["preserved"] and (not fin_df.empty)
@@ -1963,27 +2213,43 @@ class MarketDataCache:
             try:
                 meta_path, existing_meta = self._resolve_pointer_path(logical_key, for_write=not cache_only)
                 cached_df: pd.DataFrame | None = None
+                active_manifest: dict[str, Any] | None = None
+                trunc_df: pd.DataFrame | None = None
+                trunc_manifest: dict[str, Any] | None = None
                 if existing_meta is not None:
                     try:
                         self._validate_meta(existing_meta, logical_key)
-                        gc_fh = self._open_gc_lock(fcntl.LOCK_SH)
-                        try:
-                            cached_df = self._read_and_validate_snapshot(
-                                existing_meta["active_snapshot_sha256"],
-                                expected_row_count=existing_meta.get("row_count"),
-                                expected_first_utc=existing_meta.get("first_bar_utc"),
-                                expected_last_utc=existing_meta.get("last_finalized_bar_utc"),
+                        cached_df, active_manifest = self._load_verified_generation(
+                            manifest_id=existing_meta["active_manifest_id"],
+                            expected_sha256=existing_meta["active_snapshot_sha256"],
+                            logical_key=logical_key,
+                            expected_dataset_version=int(existing_meta["dataset_version"]),
+                            expected_row_count=int(existing_meta["row_count"]),
+                            expected_first_utc=existing_meta["first_bar_utc"],
+                            expected_last_utc=existing_meta["last_finalized_bar_utc"],
+                            quarantine_corrupt_bytes=not cache_only,
+                        )
+                        if (
+                            existing_meta.get("revision_status") == "full_refresh_depth_truncated"
+                            and existing_meta.get("truncated_snapshot_sha256")
+                            and existing_meta.get("truncated_manifest_id")
+                        ):
+                            exp_tv = existing_meta.get("truncated_dataset_version")
+                            trunc_df, trunc_manifest = self._load_verified_generation(
+                                manifest_id=existing_meta["truncated_manifest_id"],
+                                expected_sha256=existing_meta["truncated_snapshot_sha256"],
+                                logical_key=logical_key,
+                                expected_dataset_version=int(exp_tv) if _is_int(exp_tv) else None,
+                                expected_first_utc=existing_meta.get("truncated_first_bar_utc"),
+                                quarantine_corrupt_bytes=False,
                             )
-                        finally:
-                            fcntl.flock(gc_fh.fileno(), fcntl.LOCK_UN)
-                            gc_fh.close()
-                        if isinstance(existing_meta.get("instrument"), dict):
-                            ident = InstrumentIdentity.from_dict(existing_meta["instrument"])
-                    except (CacheCorruptionError, SnapshotNotFoundError) as exc:
+                        ident = InstrumentIdentity.from_dict(active_manifest["instrument"])
+                    except (CacheCorruptionError, SnapshotNotFoundError, SnapshotIdentityMismatchError) as exc:
                         if cache_only:
                             raise CacheCorruptionError(
-                                f"Corrupt cache for {ident.canonical_symbol} under cache_only=True: {exc}"
+                                f"Corrupt or mismatched cache for {ident.canonical_symbol} under cache_only=True: {exc}"
                             ) from None
+                        # Quarantine ONLY the corrupt pointer (NEVER destroy foreign shared snapshots!)
                         self._quarantine(meta_path, "corrupt_meta_or_snapshot")
                         if self.provider is None:
                             raise CacheCorruptionError(
@@ -1991,13 +2257,16 @@ class MarketDataCache:
                             ) from None
                         existing_meta = None
                         cached_df = None
+                        active_manifest = None
+                        trunc_df = None
+                        trunc_manifest = None
 
                 # H-07: Strict cache_only miss raises immediately with ZERO network!
-                if cache_only and (cached_df is None or existing_meta is None):
+                if cache_only and (cached_df is None or existing_meta is None or active_manifest is None):
                     raise CacheMissError(f"No valid local cache for {logical_key}")
 
                 # Check cache hit (or truncated-revision serving!)
-                if cached_df is not None and existing_meta is not None and not force_refresh:
+                if cached_df is not None and existing_meta is not None and active_manifest is not None and not force_refresh:
                     rev_status = existing_meta.get("revision_status", "clean")
                     loss_bars = int(existing_meta.get("history_coverage_loss_bars") or 0)
                     prior_sha = existing_meta.get("prior_unrevised_snapshot_sha256")
@@ -2007,9 +2276,11 @@ class MarketDataCache:
 
                     eval_df = cached_df
                     eval_sha = existing_meta["active_snapshot_sha256"]
-                    eval_mid = existing_meta.get("active_manifest_id")
-                    if rev_status == "full_refresh_depth_truncated" and trunc_start_iso:
+                    eval_mid = existing_meta["active_manifest_id"]
+                    eval_manifest = active_manifest
+                    if rev_status == "full_refresh_depth_truncated" and trunc_start_iso and trunc_df is not None and trunc_manifest is not None:
                         trunc_ts = pd.Timestamp(trunc_start_iso)
+                        t_ident = InstrumentIdentity.from_dict(trunc_manifest["instrument"])
                         if _request_reaches_before_bar(start_date, trunc_ts, cal):
                             empty_df = _empty_ohlcv_df()
                             cov_rej, _, _ = evaluate_coverage(
@@ -2021,43 +2292,41 @@ class MarketDataCache:
                                 now_utc=now,
                             )
                             prov = self._build_provenance(
-                                identity=ident, requested_symbol=symbol, requested_adjustment=req_adj,
-                                effective_adjustment=eff_adj, adjustment_fallback_reason=adj_reason,
+                                identity=t_ident, requested_symbol=symbol, requested_adjustment=req_adj,
+                                effective_adjustment=trunc_manifest["effective_adjustment"],
+                                adjustment_fallback_reason=trunc_manifest.get("adjustment_fallback_reason"),
                                 requested_session=req_sess,
-                                sent_session=existing_meta.get("sent_session_type", req_sess),
-                                effective_session=existing_meta.get("effective_session_type"),
-                                session_verification_status=existing_meta.get("session_verification_status", "unverified_upstream_request_only"),
+                                sent_session=trunc_manifest.get("sent_session_type", req_sess),
+                                effective_session=trunc_manifest.get("effective_session_type"),
+                                session_verification_status=trunc_manifest.get("session_verification_status", "unverified_upstream_request_only"),
                                 interval=norm_iv, start_date=start_date, end_date=end_date, df=empty_df,
-                                data_server=existing_meta.get("data_server", "cache"),
-                                pagination_stop=existing_meta.get("pagination_stop"),
-                                pages_fetched=int(existing_meta.get("pages_fetched") or 0),
-                                cache_status="hit", snapshot_sha256=trunc_sha or eval_sha,
-                                replay_manifest_id=trunc_mid or eval_mid,
-                                dataset_version=existing_meta.get("dataset_version"),
-                                revision_status=rev_status, history_coverage_loss_bars=loss_bars,
-                                prior_unrevised_snapshot_sha256=prior_sha,
-                                fetched_at_utc=existing_meta["fetched_at_utc"],
+                                data_server=trunc_manifest.get("data_server", "cache"),
+                                pagination_stop=trunc_manifest.get("pagination_stop"),
+                                pages_fetched=int(trunc_manifest.get("pages_fetched") or 0),
+                                cache_status="hit", snapshot_sha256=trunc_sha,
+                                replay_manifest_id=trunc_mid,
+                                dataset_version=int(trunc_manifest["dataset_version"]),
+                                revision_status=trunc_manifest.get("revision_status", rev_status),
+                                history_coverage_loss_bars=int(trunc_manifest.get("history_coverage_loss_bars", loss_bars) or 0),
+                                prior_unrevised_snapshot_sha256=trunc_manifest.get("prior_unrevised_snapshot_sha256", prior_sha),
+                                fetched_at_utc=trunc_manifest["fetched_at_utc"],
                                 accessed_at_utc=access_iso, served_from="cache", coverage=cov_rej,
-                                is_complete_upstream=existing_meta.get("is_complete_upstream"),
-                                dropped_rows_upstream=int(existing_meta.get("dropped_rows_upstream") or 0),
-                                dropped_rows_local=int(existing_meta.get("dropped_rows_local") or 0),
-                                duplicates_removed=int(existing_meta.get("duplicates_removed") or 0),
-                                last_bar_complete_at_fetch=existing_meta.get("last_bar_complete_at_fetch"),
-                                original_first_utc=existing_meta.get("first_bar_utc"),
-                                original_last_utc=existing_meta.get("last_finalized_bar_utc"),
-                                original_row_count=int(existing_meta.get("row_count") or 0),
+                                is_complete_upstream=trunc_manifest.get("is_complete_upstream"),
+                                dropped_rows_upstream=int(trunc_manifest.get("dropped_rows_upstream") or 0),
+                                dropped_rows_local=int(trunc_manifest.get("dropped_rows_local") or 0),
+                                duplicates_removed=int(trunc_manifest.get("duplicates_removed") or 0),
+                                last_bar_complete_at_fetch=trunc_manifest.get("last_bar_complete_at_fetch"),
+                                original_first_utc=trunc_manifest.get("first_bar_utc"),
+                                original_last_utc=trunc_manifest.get("last_finalized_bar_utc"),
+                                original_row_count=int(trunc_manifest.get("row_count") or 0),
                             )
                             return CacheResult(df=empty_df, coverage=cov_rej, provenance=prov)
-                        if trunc_sha:
-                            gc_fh = self._open_gc_lock(fcntl.LOCK_SH)
-                            try:
-                                eval_df = self._read_and_validate_snapshot(trunc_sha)
-                            finally:
-                                fcntl.flock(gc_fh.fileno(), fcntl.LOCK_UN)
-                                gc_fh.close()
-                            eval_sha = trunc_sha
-                            eval_mid = trunc_mid
+                        eval_df = trunc_df
+                        eval_sha = str(trunc_sha)
+                        eval_mid = str(trunc_mid)
+                        eval_manifest = trunc_manifest
 
+                    eval_ident = InstrumentIdentity.from_dict(eval_manifest["instrument"])
                     first_ts = eval_df.index[0]
                     last_ts = eval_df.index[-1]
                     covers_start = True
@@ -2078,7 +2347,7 @@ class MarketDataCache:
 
                     covers_end = False
                     if end_date and cal is not None:
-                        latest_fin = cal.latest_expected_finalized_session(now_utc=now, feed_delay_sec=ident.feed_delay_sec or 0)
+                        latest_fin = cal.latest_expected_finalized_session(now_utc=now, feed_delay_sec=eval_ident.feed_delay_sec or 0)
                         target_end = min(end_date[:10], latest_fin)
                         first_sess_e = cal.utc_to_session_date(first_ts)
                         last_sess = cal.utc_to_session_date(last_ts)
@@ -2087,7 +2356,7 @@ class MarketDataCache:
                             exp_end_list = cal.expected_sessions(first_sess_e, target_end)
                         covers_end = (last_sess >= exp_end_list[-1]) if exp_end_list else (last_sess >= target_end or cache_only)
                     elif cal is not None:
-                        covers_end = cal.is_cache_fresh(last_ts, now_utc=now, feed_delay_sec=ident.feed_delay_sec or 0)
+                        covers_end = cal.is_cache_fresh(last_ts, now_utc=now, feed_delay_sec=eval_ident.feed_delay_sec or 0)
                     else:
                         covers_end = cache_only
 
@@ -2095,44 +2364,46 @@ class MarketDataCache:
                         sliced = self._slice_df(eval_df, cal, start_date, end_date)
                         cov, fin_df, prov_df = evaluate_coverage(
                             sliced, calendar=cal, requested_start_date=start_date, requested_end_date=end_date,
-                            pagination_stop=existing_meta.get("pagination_stop"),
-                            is_complete_upstream=existing_meta.get("is_complete_upstream"),
-                            dropped_rows_upstream=int(existing_meta.get("dropped_rows_upstream") or 0),
-                            dropped_rows_local=int(existing_meta.get("dropped_rows_local") or 0),
-                            duplicates_removed=int(existing_meta.get("duplicates_removed") or 0),
+                            pagination_stop=eval_manifest.get("pagination_stop"),
+                            is_complete_upstream=eval_manifest.get("is_complete_upstream"),
+                            dropped_rows_upstream=int(eval_manifest.get("dropped_rows_upstream") or 0),
+                            dropped_rows_local=int(eval_manifest.get("dropped_rows_local") or 0),
+                            duplicates_removed=int(eval_manifest.get("duplicates_removed") or 0),
                             last_bar_complete_upstream=True,
-                            feed_delay_sec=ident.feed_delay_sec or 0, now_utc=now,
+                            feed_delay_sec=eval_manifest.get("feed_delay_sec") or 0, now_utc=now,
                             allow_partial_history=allow_partial_history,
                             drop_incomplete_last_bar=drop_incomplete_last_bar,
                             min_required_rows=min_required_rows, warmup_bars=warmup_bars,
                             expect_latest_history=(end_date is None),
                         )
                         prov = self._build_provenance(
-                            identity=ident, requested_symbol=symbol, requested_adjustment=req_adj,
-                            effective_adjustment=eff_adj, adjustment_fallback_reason=adj_reason,
+                            identity=eval_ident, requested_symbol=symbol, requested_adjustment=req_adj,
+                            effective_adjustment=eval_manifest["effective_adjustment"],
+                            adjustment_fallback_reason=eval_manifest.get("adjustment_fallback_reason"),
                             requested_session=req_sess,
-                            sent_session=existing_meta.get("sent_session_type", req_sess),
-                            effective_session=existing_meta.get("effective_session_type"),
-                            session_verification_status=existing_meta.get("session_verification_status", "unverified_upstream_request_only"),
+                            sent_session=eval_manifest.get("sent_session_type", req_sess),
+                            effective_session=eval_manifest.get("effective_session_type"),
+                            session_verification_status=eval_manifest.get("session_verification_status", "unverified_upstream_request_only"),
                             interval=norm_iv, start_date=start_date, end_date=end_date, df=fin_df,
-                            data_server=existing_meta.get("data_server", "cache"),
-                            pagination_stop=existing_meta.get("pagination_stop"),
-                            pages_fetched=int(existing_meta.get("pages_fetched") or 0),
+                            data_server=eval_manifest.get("data_server", "cache"),
+                            pagination_stop=eval_manifest.get("pagination_stop"),
+                            pages_fetched=int(eval_manifest.get("pages_fetched") or 0),
                             cache_status="hit", snapshot_sha256=eval_sha,
                             replay_manifest_id=eval_mid,
-                            dataset_version=existing_meta.get("dataset_version"),
-                            revision_status=rev_status, history_coverage_loss_bars=loss_bars,
-                            prior_unrevised_snapshot_sha256=prior_sha,
-                            fetched_at_utc=existing_meta["fetched_at_utc"],
+                            dataset_version=int(eval_manifest["dataset_version"]),
+                            revision_status=eval_manifest.get("revision_status", rev_status),
+                            history_coverage_loss_bars=int(eval_manifest.get("history_coverage_loss_bars", loss_bars) or 0),
+                            prior_unrevised_snapshot_sha256=eval_manifest.get("prior_unrevised_snapshot_sha256", prior_sha),
+                            fetched_at_utc=eval_manifest["fetched_at_utc"],
                             accessed_at_utc=access_iso, served_from="cache", coverage=cov,
-                            is_complete_upstream=existing_meta.get("is_complete_upstream"),
-                            dropped_rows_upstream=int(existing_meta.get("dropped_rows_upstream") or 0),
-                            dropped_rows_local=int(existing_meta.get("dropped_rows_local") or 0),
-                            duplicates_removed=int(existing_meta.get("duplicates_removed") or 0),
-                            last_bar_complete_at_fetch=existing_meta.get("last_bar_complete_at_fetch"),
-                            original_first_utc=eval_df.index[0].isoformat(),
-                            original_last_utc=eval_df.index[-1].isoformat(),
-                            original_row_count=len(eval_df),
+                            is_complete_upstream=eval_manifest.get("is_complete_upstream"),
+                            dropped_rows_upstream=int(eval_manifest.get("dropped_rows_upstream") or 0),
+                            dropped_rows_local=int(eval_manifest.get("dropped_rows_local") or 0),
+                            duplicates_removed=int(eval_manifest.get("duplicates_removed") or 0),
+                            last_bar_complete_at_fetch=eval_manifest.get("last_bar_complete_at_fetch"),
+                            original_first_utc=eval_manifest["first_bar_utc"],
+                            original_last_utc=eval_manifest["last_finalized_bar_utc"],
+                            original_row_count=int(eval_manifest["row_count"]),
                         )
                         return CacheResult(df=fin_df, coverage=cov, provenance=prov, provisional_df=prov_df)
 
@@ -2144,6 +2415,28 @@ class MarketDataCache:
                 prev_sha = existing_meta.get("active_snapshot_sha256") if existing_meta else None
                 prev_mid = existing_meta.get("active_manifest_id") if existing_meta else None
                 rev_state = existing_meta.get("revision_status", "clean") if existing_meta else "clean"
+                max_ver = _max_seen_version(existing_meta)
+                protected_gens: list[pd.DataFrame] = [g for g in (cached_df, trunc_df) if g is not None and not g.empty]
+
+                def _append_prior_trunc_to_prev(base_prevs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                    out_p = list(base_prevs)
+                    if (
+                        existing_meta is not None
+                        and existing_meta.get("truncated_snapshot_sha256")
+                        and existing_meta.get("truncated_manifest_id")
+                    ):
+                        tv_old = existing_meta.get("truncated_dataset_version")
+                        if _is_int(tv_old) and tv_old >= 1:
+                            out_p.append({
+                                "dataset_version": int(tv_old),
+                                "snapshot_sha256": existing_meta["truncated_snapshot_sha256"],
+                                "manifest_id": existing_meta["truncated_manifest_id"],
+                                "first_bar_utc": trunc_df.index[0].isoformat() if trunc_df is not None and not trunc_df.empty else existing_meta.get("truncated_first_bar_utc"),
+                                "last_finalized_bar_utc": trunc_df.index[-1].isoformat() if trunc_df is not None and not trunc_df.empty else None,
+                                "row_count": len(trunc_df) if trunc_df is not None else 0,
+                                "superseded_reason": "truncated_revision_cleared_by_full_recovery",
+                            })
+                    return out_p
 
                 need_earlier = False
                 if cached_df is not None and start_date:
@@ -2159,23 +2452,40 @@ class MarketDataCache:
                             else dt.datetime.fromisoformat(start_date[:10]).replace(tzinfo=UTC)
                         )
                         if cached_df is not None and (force_refresh or need_earlier):
-                            fetch_start_dt = min(req_s_dt, cached_df.index[0].to_pydatetime())
-                            cached_fs = cal.utc_to_session_date(cached_df.index[0]) if cal else cached_df.index[0].strftime("%Y-%m-%d")
-                            full_req_start: str | None = min(start_date[:10], cached_fs)
+                            min_prot_dt = min(g.index[0].to_pydatetime() for g in protected_gens)
+                            fetch_start_dt = min(req_s_dt, min_prot_dt)
+                            prot_fs = min(
+                                (cal.utc_to_session_date(g.index[0]) if cal else g.index[0].strftime("%Y-%m-%d"))
+                                for g in protected_gens
+                            )
+                            full_req_start: str | None = min(start_date[:10], prot_fs)
                         else:
                             fetch_start_dt = req_s_dt
                             full_req_start = start_date[:10]
                     elif cached_df is not None:
-                        fetch_start_dt = cached_df.index[0].to_pydatetime()
-                        full_req_start = cal.utc_to_session_date(cached_df.index[0]) if cal else cached_df.index[0].strftime("%Y-%m-%d")
+                        min_prot_dt = min(g.index[0].to_pydatetime() for g in protected_gens)
+                        fetch_start_dt = min_prot_dt
+                        full_req_start = min(
+                            (cal.utc_to_session_date(g.index[0]) if cal else g.index[0].strftime("%Y-%m-%d"))
+                            for g in protected_gens
+                        )
                     else:
                         fetch_start_dt = None
                         full_req_start = None
 
-                    # End filter in fetch uses exclusive UTC bound when end_date specified (H-06)
+                    # End filter in fetch uses exclusive UTC bound when end_date specified (H-06);
+                    # if durable protected history extends past end_date on force_refresh/backfill, request union!
+                    full_req_end: str | None = end_date
+                    if end_date and protected_gens and (force_refresh or need_earlier):
+                        prot_ls = max(
+                            (cal.utc_to_session_date(g.index[-1]) if cal else g.index[-1].strftime("%Y-%m-%d"))
+                            for g in protected_gens
+                        )
+                        if prot_ls > end_date[:10]:
+                            full_req_end = prot_ls
                     fetch_end_dt = (
-                        (cal.date_range_to_utc_half_open_bounds(end_date, end_date)[1] - dt.timedelta(microseconds=1))
-                        if (end_date and cal is not None)
+                        (cal.date_range_to_utc_half_open_bounds(full_req_end, full_req_end)[1] - dt.timedelta(microseconds=1))
+                        if (full_req_end and cal is not None)
                         else None
                     )
                     res = self.provider.get_historical(
@@ -2191,7 +2501,7 @@ class MarketDataCache:
                     pub_ok, cov_full, fin_full, prov_df, _depth_info = self._validate_candidate_publication(
                         res.df, cached_df, cal,
                         full_req_start=full_req_start,
-                        requested_end_date=end_date,
+                        requested_end_date=full_req_end,
                         pagination_stop=res.pagination_stop,
                         is_complete_upstream=res.is_complete_upstream,
                         dropped_rows_upstream=res.dropped_rows_upstream,
@@ -2201,11 +2511,12 @@ class MarketDataCache:
                         feed_delay_sec=res.feed_delay_sec,
                         now=now,
                         drop_incomplete_last_bar=drop_incomplete_last_bar,
+                        protected_dfs=protected_gens,
                     )
                     if not pub_ok:
                         if cached_df is not None and existing_meta is not None and force_refresh and _is_consistent_depth_truncation(fin_full, cached_df, cov_full, res.pagination_stop, _depth_info):
                             trunc_loss = int((cached_df.index < fin_full.index[0]).sum())
-                            t_sha, t_mid = self._publish_truncated_revision(
+                            t_sha, t_mid, t_ver = self._publish_truncated_revision(
                                 meta_path=meta_path, existing_meta=existing_meta,
                                 trunc_df=fin_full, logical_key=logical_key, identity=res.identity,
                                 data_server=res.data_server, fetched_at_utc=res.fetched_at_utc,
@@ -2222,6 +2533,7 @@ class MarketDataCache:
                                 coverage=cov_full, prior_full_sha=str(prev_sha),
                                 loss_bars=trunc_loss, dataset_version=prev_ver,
                                 trunc_first_bar_iso=fin_full.index[0].isoformat(),
+                                prior_trunc_df=trunc_df,
                             )
                             req_old = _request_reaches_before_bar(start_date, fin_full.index[0], cal)
                             ret_df = _empty_ohlcv_df() if req_old else self._slice_df(fin_full, cal, start_date, end_date)
@@ -2241,7 +2553,7 @@ class MarketDataCache:
                                 interval=norm_iv, start_date=start_date, end_date=end_date, df=fin_ret,
                                 data_server=res.data_server, pagination_stop=res.pagination_stop,
                                 pages_fetched=res.pages_fetched, cache_status="full_refresh",
-                                snapshot_sha256=t_sha, replay_manifest_id=t_mid, dataset_version=prev_ver,
+                                snapshot_sha256=t_sha, replay_manifest_id=t_mid, dataset_version=t_ver,
                                 revision_status="full_refresh_depth_truncated",
                                 history_coverage_loss_bars=trunc_loss,
                                 prior_unrevised_snapshot_sha256=prev_sha,
@@ -2252,8 +2564,58 @@ class MarketDataCache:
                                 dropped_rows_local=res.dropped_rows_local,
                                 duplicates_removed=res.duplicates_removed,
                                 last_bar_complete_at_fetch=res.last_bar_complete_upstream,
+                                original_first_utc=fin_full.index[0].isoformat(),
+                                original_last_utc=fin_full.index[-1].isoformat(),
+                                original_row_count=len(fin_full),
                             )
                             return CacheResult(df=fin_ret, coverage=cov_ret, provenance=prov, provisional_df=prov_df)
+
+                        # C-03.1: Bounded force_refresh may return valid requested subwindow WITHOUT shrinking durable cache!
+                        if (
+                            cached_df is not None
+                            and force_refresh
+                            and (start_date or end_date)
+                            and not fin_full.empty
+                            and res.pagination_stop not in ("timeout", "connection_closed", "bar_limit", "max_pages", "no_more_data")
+                            and not any(i.severity == "REJECT_HARD" for i in cov_full.issues)
+                            and all(i.code in {"HISTORY_DEPTH_LOSS", "START_COVERAGE_SHORTFALL", "END_COVERAGE_SHORTFALL"} for i in cov_full.issues if i.severity == "REJECT_OVERRIDABLE")
+                        ):
+                            b_sliced = self._slice_df(fin_full, cal, start_date, end_date)
+                            cov_b, fin_b, _ = evaluate_coverage(
+                                b_sliced, calendar=cal, requested_start_date=start_date, requested_end_date=end_date,
+                                pagination_stop=res.pagination_stop, is_complete_upstream=res.is_complete_upstream,
+                                dropped_rows_upstream=res.dropped_rows_upstream, dropped_rows_local=res.dropped_rows_local,
+                                duplicates_removed=res.duplicates_removed, last_bar_complete_upstream=True,
+                                feed_delay_sec=res.feed_delay_sec, now_utc=now,
+                                allow_partial_history=False,
+                                min_required_rows=min_required_rows, warmup_bars=warmup_bars,
+                                expect_latest_history=(end_date is None),
+                            )
+                            if cov_b.decision != "REJECT" and not fin_b.empty:
+                                prov_b = self._build_provenance(
+                                    identity=res.identity, requested_symbol=symbol, requested_adjustment=req_adj,
+                                    effective_adjustment=eff_adj, adjustment_fallback_reason=adj_reason,
+                                    requested_session=req_sess, sent_session=res.sent_session_type,
+                                    effective_session=res.effective_session_type,
+                                    session_verification_status=res.session_verification_status,
+                                    interval=norm_iv, start_date=start_date, end_date=end_date, df=fin_b,
+                                    data_server=res.data_server, pagination_stop=res.pagination_stop,
+                                    pages_fetched=res.pages_fetched, cache_status="bypass",
+                                    snapshot_sha256=None, replay_manifest_id=None, dataset_version=prev_ver or None,
+                                    revision_status="bounded_refresh_not_cached",
+                                    history_coverage_loss_bars=0, prior_unrevised_snapshot_sha256=prev_sha,
+                                    fetched_at_utc=res.fetched_at_utc, accessed_at_utc=access_iso,
+                                    served_from="provider", coverage=cov_b,
+                                    is_complete_upstream=res.is_complete_upstream,
+                                    dropped_rows_upstream=res.dropped_rows_upstream,
+                                    dropped_rows_local=res.dropped_rows_local,
+                                    duplicates_removed=res.duplicates_removed,
+                                    last_bar_complete_at_fetch=res.last_bar_complete_upstream,
+                                    original_first_utc=fin_full.index[0].isoformat(),
+                                    original_last_utc=fin_full.index[-1].isoformat(),
+                                    original_row_count=len(fin_full),
+                                )
+                                return CacheResult(df=fin_b, coverage=cov_b, provenance=prov_b, provisional_df=prov_df)
 
                         # H-05: Rejected publication leaves prior valid cache untouched AND returns empty df + snapshot_sha256=None!
                         empty_df = _empty_ohlcv_df()
@@ -2280,10 +2642,11 @@ class MarketDataCache:
                         )
                         return CacheResult(df=empty_df, coverage=cov_full, provenance=prov, provisional_df=prov_df)
 
-                    # Full validated publication (clears full_refresh_depth_truncated ONLY when full span recovered!)
+                    # Full validated publication (clears full_refresh_depth_truncated ONLY when ALL protected spans recovered!)
+                    pub_prev_snaps = _append_prior_trunc_to_prev(prev_snaps)
                     new_sha, new_mid, new_ver = self._publish_snapshot_manifest_and_meta(
                         meta_path=meta_path, df=fin_full, logical_key=logical_key,
-                        dataset_version=prev_ver + 1, identity=res.identity,
+                        dataset_version=max_ver + 1, identity=res.identity,
                         data_server=res.data_server, fetched_at_utc=res.fetched_at_utc,
                         pagination_stop=res.pagination_stop, pages_fetched=res.pages_fetched,
                         is_complete_upstream=res.is_complete_upstream,
@@ -2295,10 +2658,11 @@ class MarketDataCache:
                         requested_session=req_sess, sent_session=res.sent_session_type,
                         effective_session=res.effective_session_type,
                         session_verification_status=res.session_verification_status,
-                        coverage=cov_full, previous_snapshots=prev_snaps,
+                        coverage=cov_full, previous_snapshots=pub_prev_snaps,
                         revision_status="clean",
                         prior_unrevised_snapshot_sha256=prev_sha,
-                        prev_sha=prev_sha, prev_manifest_id=prev_mid, prev_ver=prev_ver, cached_df=cached_df,
+                        prev_sha=prev_sha, prev_manifest_id=prev_mid, prev_ver=prev_ver,
+                        max_seen_version=max_ver, cached_df=cached_df,
                         superseded_reason="force_refresh" if force_refresh else "backfill_full_refresh",
                     )
                     sliced = self._slice_df(fin_full, cal, start_date, end_date)
@@ -2341,14 +2705,9 @@ class MarketDataCache:
                 # ── Normal tail refresh with ~20-bar overlap corporate-action check (§9.1) ──
                 assert cached_df is not None and existing_meta is not None
                 base_df = cached_df
-                is_trunc_state = rev_state == "full_refresh_depth_truncated" and bool(existing_meta.get("truncated_snapshot_sha256"))
-                if is_trunc_state:
-                    gc_fh = self._open_gc_lock(fcntl.LOCK_SH)
-                    try:
-                        base_df = self._read_and_validate_snapshot(existing_meta["truncated_snapshot_sha256"])
-                    finally:
-                        fcntl.flock(gc_fh.fileno(), fcntl.LOCK_UN)
-                        gc_fh.close()
+                is_trunc_state = rev_state == "full_refresh_depth_truncated" and trunc_df is not None
+                if is_trunc_state and trunc_df is not None:
+                    base_df = trunc_df
 
                 tail_fetch_end_dt = (
                     (cal.date_range_to_utc_half_open_bounds(end_date, end_date)[1] - dt.timedelta(microseconds=1))
@@ -2410,11 +2769,12 @@ class MarketDataCache:
                         feed_delay_sec=full_res.feed_delay_sec,
                         now=now,
                         drop_incomplete_last_bar=drop_incomplete_last_bar,
+                        protected_dfs=protected_gens,
                     )
                     if not pub_ok:
                         if _is_consistent_depth_truncation(fin_f, cached_df, cov_f, full_res.pagination_stop, _di):
                             loss = int((cached_df.index < fin_f.index[0]).sum())
-                            t_sha, t_mid = self._publish_truncated_revision(
+                            t_sha, t_mid, t_ver = self._publish_truncated_revision(
                                 meta_path=meta_path, existing_meta=existing_meta,
                                 trunc_df=fin_f, logical_key=logical_key, identity=full_res.identity,
                                 data_server=full_res.data_server, fetched_at_utc=full_res.fetched_at_utc,
@@ -2431,6 +2791,7 @@ class MarketDataCache:
                                 coverage=cov_f, prior_full_sha=str(prev_sha),
                                 loss_bars=loss, dataset_version=prev_ver,
                                 trunc_first_bar_iso=fin_f.index[0].isoformat(),
+                                prior_trunc_df=trunc_df,
                             )
                             req_old = _request_reaches_before_bar(start_date, fin_f.index[0], cal)
                             ret_df = _empty_ohlcv_df() if req_old else self._slice_df(fin_f, cal, start_date, end_date)
@@ -2451,7 +2812,7 @@ class MarketDataCache:
                                 interval=norm_iv, start_date=start_date, end_date=end_date, df=fin_ret,
                                 data_server=full_res.data_server, pagination_stop=full_res.pagination_stop,
                                 pages_fetched=full_res.pages_fetched, cache_status="full_refresh",
-                                snapshot_sha256=t_sha, replay_manifest_id=t_mid, dataset_version=prev_ver,
+                                snapshot_sha256=t_sha, replay_manifest_id=t_mid, dataset_version=t_ver,
                                 revision_status="full_refresh_depth_truncated",
                                 history_coverage_loss_bars=loss, prior_unrevised_snapshot_sha256=prev_sha,
                                 fetched_at_utc=full_res.fetched_at_utc, accessed_at_utc=access_iso,
@@ -2461,6 +2822,9 @@ class MarketDataCache:
                                 dropped_rows_local=full_res.dropped_rows_local,
                                 duplicates_removed=full_res.duplicates_removed,
                                 last_bar_complete_at_fetch=full_res.last_bar_complete_upstream,
+                                original_first_utc=fin_f.index[0].isoformat(),
+                                original_last_utc=fin_f.index[-1].isoformat(),
+                                original_row_count=len(fin_f),
                             )
                             return CacheResult(df=fin_ret, coverage=cov_ret, provenance=prov, provisional_df=prov_f)
 
@@ -2488,9 +2852,10 @@ class MarketDataCache:
                         )
                         return CacheResult(df=empty_df, coverage=cov_f, provenance=prov, provisional_df=prov_f)
 
+                    pub_prev_snaps = _append_prior_trunc_to_prev(prev_snaps)
                     new_sha, new_mid, new_ver = self._publish_snapshot_manifest_and_meta(
                         meta_path=meta_path, df=fin_f, logical_key=logical_key,
-                        dataset_version=prev_ver + 1, identity=full_res.identity,
+                        dataset_version=max_ver + 1, identity=full_res.identity,
                         data_server=full_res.data_server, fetched_at_utc=full_res.fetched_at_utc,
                         pagination_stop=full_res.pagination_stop, pages_fetched=full_res.pages_fetched,
                         is_complete_upstream=full_res.is_complete_upstream,
@@ -2502,11 +2867,12 @@ class MarketDataCache:
                         requested_session=req_sess, sent_session=full_res.sent_session_type,
                         effective_session=full_res.effective_session_type,
                         session_verification_status=full_res.session_verification_status,
-                        coverage=cov_f, previous_snapshots=prev_snaps,
+                        coverage=cov_f, previous_snapshots=pub_prev_snaps,
                         revision_status="corporate_action_full_refresh",
                         prior_unrevised_snapshot_sha256=prev_sha,
                         prior_unrevised_manifest_id=prev_mid,
-                        prev_sha=prev_sha, prev_manifest_id=prev_mid, prev_ver=prev_ver, cached_df=cached_df,
+                        prev_sha=prev_sha, prev_manifest_id=prev_mid, prev_ver=prev_ver,
+                        max_seen_version=max_ver, cached_df=cached_df,
                         superseded_reason="corporate_action_adjustment_revision",
                     )
                     sliced = self._slice_df(fin_f, cal, start_date, end_date)
@@ -2589,7 +2955,7 @@ class MarketDataCache:
                 # If currently in full_refresh_depth_truncated state, PRESERVE that state & full prior snapshot!
                 if is_trunc_state:
                     loss = int(existing_meta.get("history_coverage_loss_bars") or 0)
-                    t_sha, t_mid = self._publish_truncated_revision(
+                    t_sha, t_mid, t_ver = self._publish_truncated_revision(
                         meta_path=meta_path, existing_meta=existing_meta,
                         trunc_df=merged_fin, logical_key=logical_key, identity=tail_res.identity,
                         data_server=tail_res.data_server, fetched_at_utc=tail_res.fetched_at_utc,
@@ -2606,6 +2972,7 @@ class MarketDataCache:
                         coverage=cov_merge, prior_full_sha=str(prev_sha),
                         loss_bars=loss, dataset_version=prev_ver,
                         trunc_first_bar_iso=merged_fin.index[0].isoformat(),
+                        prior_trunc_df=trunc_df,
                     )
                     req_old = _request_reaches_before_bar(start_date, merged_fin.index[0], cal)
                     ret_df = _empty_ohlcv_df() if req_old else self._slice_df(merged_fin, cal, start_date, end_date)
@@ -2626,7 +2993,7 @@ class MarketDataCache:
                         data_server=tail_res.data_server, pagination_stop=tail_res.pagination_stop,
                         pages_fetched=tail_res.pages_fetched,
                         cache_status="tail_append" if not new_tail.empty else "hit",
-                        snapshot_sha256=t_sha, replay_manifest_id=t_mid, dataset_version=prev_ver,
+                        snapshot_sha256=t_sha, replay_manifest_id=t_mid, dataset_version=t_ver,
                         revision_status="full_refresh_depth_truncated",
                         history_coverage_loss_bars=loss, prior_unrevised_snapshot_sha256=prev_sha,
                         fetched_at_utc=tail_res.fetched_at_utc, accessed_at_utc=access_iso,
@@ -2636,13 +3003,16 @@ class MarketDataCache:
                         dropped_rows_local=tail_res.dropped_rows_local,
                         duplicates_removed=tail_res.duplicates_removed,
                         last_bar_complete_at_fetch=tail_res.last_bar_complete_upstream,
+                        original_first_utc=merged_fin.index[0].isoformat(),
+                        original_last_utc=merged_fin.index[-1].isoformat(),
+                        original_row_count=len(merged_fin),
                     )
                     return CacheResult(df=fin_ret, coverage=cov_ret, provenance=prov, provisional_df=tail_prov)
 
                 # Clean tail append publication
                 new_sha, new_mid, new_ver = self._publish_snapshot_manifest_and_meta(
                     meta_path=meta_path, df=merged_fin, logical_key=logical_key,
-                    dataset_version=prev_ver + 1, identity=tail_res.identity,
+                    dataset_version=max_ver + 1, identity=tail_res.identity,
                     data_server=tail_res.data_server, fetched_at_utc=tail_res.fetched_at_utc,
                     pagination_stop=tail_res.pagination_stop, pages_fetched=tail_res.pages_fetched,
                     is_complete_upstream=tail_res.is_complete_upstream,
@@ -2656,7 +3026,8 @@ class MarketDataCache:
                     session_verification_status=tail_res.session_verification_status,
                     coverage=cov_merge, previous_snapshots=prev_snaps,
                     revision_status="clean",
-                    prev_sha=prev_sha, prev_manifest_id=prev_mid, prev_ver=prev_ver, cached_df=cached_df,
+                    prev_sha=prev_sha, prev_manifest_id=prev_mid, prev_ver=prev_ver,
+                    max_seen_version=max_ver, cached_df=cached_df,
                     superseded_reason="tail_append",
                 )
                 sliced = self._slice_df(merged_fin, cal, start_date, end_date)
