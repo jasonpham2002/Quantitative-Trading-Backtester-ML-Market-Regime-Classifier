@@ -23,13 +23,26 @@ web/frontend/node_modules/
 web/frontend/dist/
 .vite/
 
-# Local cached market data & SQLite run history
+# Local environment & secret files (.env.example stays tracked)
+.env
+.env.*
+!.env.example
+
+# Local cached market data, immutable snapshots, locks, quarantine & SQLite run history
 data/*.csv
 data/*.parquet
 *_Market
 data/runs.db
 data/runs.db-wal
 data/runs.db-shm
+data/snapshots/
+data/ohlcv/
+data/fundamentals/
+data/calendar/
+data/locks/
+data/paper_models/
+data/symbol_cache.json
+data/.corrupt/
 
 # Phase 0 migration isolated venv, wheel builds & scratch
 .venv-tv-migration/
