@@ -1243,6 +1243,16 @@ class TestP210FailureSafeSQLiteRestore(unittest.TestCase):
 
 
 class TestP206ReadinessHardeningAndMutations(unittest.TestCase):
+    def _dist_artifacts(self) -> dict[str, str]:
+        dist_root = REPO_ROOT / "web" / "frontend" / "dist"
+        out: dict[str, str] = {}
+        for fp in sorted(dist_root.rglob("*")):
+            if fp.is_file():
+                rel = fp.relative_to(dist_root).as_posix()
+                if rel == "index.html" or rel.startswith("assets/"):
+                    out[rel] = hashlib.sha256(fp.read_bytes()).hexdigest()
+        return out
+
     def _build_valid_synthetic_evidence(self):
         cand_sha = subprocess.check_output(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], text=True).strip()
         cand_tree = subprocess.check_output(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD^{tree}"], text=True).strip()
@@ -1252,22 +1262,9 @@ class TestP206ReadinessHardeningAndMutations(unittest.TestCase):
         bb_raw = bb_path.read_bytes()
         bb_obj = json.loads(bb_raw.decode("utf-8"))
 
-        def _suite(files: tuple[str, ...], count: int, anchors: list[str] | None = None):
-            pf: dict[str, list[str]] = {f: [] for f in files}
-            ids: list[str] = []
-            for a in (anchors or []):
-                mod = a.split(".")[1] + ".py"
-                if mod in pf:
-                    pf[mod].append(a)
-                    ids.append(a)
-            i = 0
-            while len(ids) < count:
-                fk = files[i % len(files)]
-                tid = f"tests.{fk[:-3]}.Suite.test_{i:03d}"
-                i += 1
-                if tid not in ids:
-                    pf[fk].append(tid)
-                    ids.append(tid)
+        def _real_suite(files: tuple[str, ...]):
+            pf = phase2_readiness._discover_candidate_test_ids(REPO_ROOT, files)
+            ids = sorted(tid for flist in pf.values() for tid in flist)
             return {
                 "status": "passed",
                 "exit_code": 0,
@@ -1330,6 +1327,26 @@ class TestP206ReadinessHardeningAndMutations(unittest.TestCase):
             "workspace_A": _ws_entry(137, []),
             "workspace_B": _ws_entry(137, []),
         }
+        full_browser_scenarios = {
+            "health_ok": {"passed": True, "provider": "tradingview-rs", "version": "0.4.7"},
+            "cold_cache_tv_default": {"passed": True, "selected_dataset_id": "AMEX:SPY", "provider": "tradingview", "canonical_symbol": "AMEX:SPY"},
+            "warm_cache_tv_default": {"passed": True, "served_from": "cache", "provider_fetches": 0},
+            "provider_unavailable_no_legacy_fallback": {"passed": True, "status": "failed", "selected_dataset_id": "AMEX:SPY", "error": "Simulated outage"},
+            "explicit_offline_cache_only_miss": {"passed": True, "status": "failed", "error": "No valid local cache"},
+            "symbol_search_autocomplete": {"passed": True, "selected": "AMEX:SPY"},
+            "backtest_and_provenance": {"passed": True, "run_id": "r1", "snapshot_sha256": "a" * 64, "canonical_symbol": "AMEX:SPY"},
+            "history_replay_snapshot": {"passed": True, "served_from": "manifest_replay", "snapshot_sha256": "a" * 64},
+            "history_rerun_latest": {"passed": True, "new_snapshot_sha256": "b" * 64, "differs": True},
+            "missing_snapshot_error": {"passed": True, "status": "failed", "error": "Snapshot missing"},
+            "legacy_unknown_explicit_dataset_prompt": {"passed": True, "runs_after": 9},
+            "legacy_unknown_load_no_silent_execution": {"passed": True, "no_auto_exec": True, "cancel_stays_blocked": True},
+            "legacy_unknown_blocks_sweep_and_wfa_views": {"passed": True, "sweep_disabled": True, "wfa_disabled": True, "sweep_dataset_value": "", "wfa_dataset_value": ""},
+            "view_navigation_preserves_unknown_block_zero_posts": {"passed": True, "forbidden_post_count": 0, "block_persisted_across_views": True},
+            "replay_pin_cleared_on_config_change": {"passed": True, "served_from_after_change": "provider", "effective_adjustment": "splits"},
+            "explicit_legacy_spy_5y_and_csv_routing": {"passed": True, "spy_5y_provider": "legacy_csv", "csv_spy_provider": "legacy_csv_local"},
+            "return_from_legacy_to_tradingview": {"passed": True, "provider": "tradingview"},
+            "sweep_and_wfa_preserve_data_source_settings": {"passed": True, "sweep_adjustment": "splits", "sweep_session_type": "extended", "cell_adjustment": "splits", "cell_session_type": "extended", "replay_pin_cleared": True},
+        }
 
         ev = {
             "phase3_started": False,
@@ -1359,13 +1376,9 @@ class TestP206ReadinessHardeningAndMutations(unittest.TestCase):
                 "exit_code": 0,
             },
             "offline_verification": {
-                "phase0_offline_contracts": _suite(phase2_readiness.REQUIRED_PHASE0_FILES, 68),
-                "phase1_offline_contracts": _suite(phase2_readiness.REQUIRED_PHASE1_FILES, 47),
-                "phase2_offline_contracts": _suite(
-                    phase2_readiness.REQUIRED_PHASE2_FILES,
-                    25,
-                    anchors=sorted(phase2_readiness.MANDATORY_PHASE2_ANCHOR_TEST_IDS),
-                ),
+                "phase0_offline_contracts": _real_suite(phase2_readiness.REQUIRED_PHASE0_FILES),
+                "phase1_offline_contracts": _real_suite(phase2_readiness.REQUIRED_PHASE1_FILES),
+                "phase2_offline_contracts": _real_suite(phase2_readiness.REQUIRED_PHASE2_FILES),
             },
             "baseline_a_dual_venv": {
                 "legacy_venv": {"exit_code": 0, "total_checks": 313, "mismatches": 0, "roc_aucs": dict(phase2_readiness.EXPECTED_BASELINE_A_AUC)},
@@ -1393,24 +1406,55 @@ class TestP206ReadinessHardeningAndMutations(unittest.TestCase):
                 "candidate_isolated_workspaces": cand_ws,
                 "candidate_regression_delta": run_all_tests.classify_regression_delta(cand_ws),
             },
-            "frontend_build": {"command": "tsc --noEmit && vite build", "tsc_exit_code": 0, "vite_build_exit_code": 0},
+            "frontend_build": {
+                "command": "cd web/frontend && ./node_modules/.bin/tsc --noEmit && ./node_modules/.bin/vite build",
+                "cwd": "web/frontend",
+                "candidate_commit": cand_sha,
+                "tsc_exit_code": 0,
+                "vite_build_exit_code": 0,
+                "dist_artifacts": self._dist_artifacts(),
+            },
             "browser_smoke_test": {
                 "passed": True,
+                "command": "scripts/run_phase2_browser_smoke.py --json-out out.json",
+                "exit_code": 0,
                 "candidate_commit": cand_sha,
                 "page_errors": [],
-                "scenarios_passed": sorted(phase2_readiness.REQUIRED_BROWSER_SCENARIOS),
-                "scenarios": {s: {"passed": True} for s in phase2_readiness.REQUIRED_BROWSER_SCENARIOS},
+                "console_errors": [],
+                "scenarios_count": 18,
+                "scenarios_passed": sorted(full_browser_scenarios.keys()),
+                "scenarios": full_browser_scenarios,
             },
             "live_integration": {
                 "live_verification_commit": cand_sha,
-                "unittest_live_tv_integration": _suite(phase2_readiness.REQUIRED_LIVE_FILES, 7),
+                "unittest_live_tv_integration": _real_suite(phase2_readiness.REQUIRED_LIVE_FILES),
                 "bounded_live_engine_smoke": {
-                    "passed": True,
+                    "command": "scripts/run_phase2_live_smoke.py --include-live --json-out out.json",
                     "commit": cand_sha,
+                    "passed": True,
+                    "assertions_passed": True,
+                    "process_completed": True,
+                    "cleanup_ok": True,
+                    "cleanup_error": None,
+                    "exit_code": 0,
+                    "search_hits_count": 5,
+                    "search_top_symbol": "AMEX:SPY",
                     "backtest_resolved_symbol": "AMEX:SPY",
                     "backtest_provider": "tradingview",
                     "backtest_snapshot_sha256": "1" * 64,
                     "backtest_replay_manifest_id": "2" * 64,
+                    "backtest_dataset_version": 1,
+                    "backtest_total_return": 0.067457,
+                    "snapshot_refs_persisted": 1,
+                    "persisted_ref_snapshot_sha256": "1" * 64,
+                    "persisted_ref_replay_manifest_id": "2" * 64,
+                    "persisted_ref_dataset_version": 1,
+                    "offline_replay_served_from": "manifest_replay",
+                    "offline_replay_snapshot_sha256": "1" * 64,
+                    "offline_replay_replay_manifest_id": "2" * 64,
+                    "offline_replay_provider_calls": 0,
+                    "offline_replay_total_return": 0.067457,
+                    "replay_total_return_diff": 0.0,
                     "offline_replay_matched": True,
                 },
             },
@@ -1418,7 +1462,7 @@ class TestP206ReadinessHardeningAndMutations(unittest.TestCase):
         }
         return ev
 
-    def test_positive_control_and_29_targeted_negative_mutations(self) -> None:
+    def test_positive_control_and_34_targeted_negative_mutations(self) -> None:
         db_ref = REPO_ROOT / "docs/tradingview-rs/phase-2-db-integrity-reference.json"
         base_ev = self._build_valid_synthetic_evidence()
 
@@ -1426,8 +1470,22 @@ class TestP206ReadinessHardeningAndMutations(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 ep = Path(td) / "ev.json"
                 ep.write_text(json.dumps(ev_obj), encoding="utf-8")
-                # Use repo_root; note working-tree check passes only once clean (skip dirty check in synthetic unit test if files uncommitted)
                 return phase2_readiness.evaluate_phase2_readiness(phase2_evidence_path=ep, repo_root=REPO_ROOT, db_integrity_reference_path=ref_p)
+
+        # P2-06B: Unmodified positive control MUST PASS 100% with ZERO blocking failures!
+        pos = _eval(base_ev)
+        self.assertTrue(pos["passed"], f"Positive control failed! blocking={pos['blocking_failures']}")
+        self.assertEqual(pos["blocking_failures"], [])
+        self.assertEqual(pos["checks_passed"], pos["checks_total"])
+
+        def _mutate_live_fabricated_id(e):
+            sm = e["live_integration"]["unittest_live_tv_integration"]["summary"]
+            old_id = sm["discovered_test_ids"][0]
+            fake_id = old_id + "_fabricated"
+            for k in ("discovered_test_ids", "executed_test_ids", "passed_test_ids"):
+                sm[k] = [fake_id if x == old_id else x for x in sm[k]]
+            for fk, flist in sm["per_file_discovered_ids"].items():
+                sm["per_file_discovered_ids"][fk] = [fake_id if x == old_id else x for x in flist]
 
         mutations: list[tuple[str, str, callable]] = [
             ("01_bad_tree", "candidate_commit_tree_and_ancestry", lambda e: e["evidence_metadata"].__setitem__("candidate_git_tree_sha", "0" * 40)),
@@ -1459,16 +1517,23 @@ class TestP206ReadinessHardeningAndMutations(unittest.TestCase):
             ("27_live_dup_ids", "live_tv_integration_7_of_7", lambda e: e["live_integration"]["unittest_live_tv_integration"]["summary"]["passed_test_ids"].__setitem__(-1, e["live_integration"]["unittest_live_tv_integration"]["summary"]["passed_test_ids"][0])),
             ("28_live_bad_commit", "live_tv_integration_7_of_7", lambda e: e["live_integration"].__setitem__("live_verification_commit", "0" * 40)),
             ("29_upstream_dirty", "upstream_repo_read_only_clean", lambda e: e["upstream_repo_verification"].__setitem__("clean", False)),
+            # 4 newly reproduced auditor mutations (P2-06A/B):
+            ("30_browser_stub_and_console_err", "isolated_browser_smoke_test", lambda e: (e["browser_smoke_test"].__setitem__("scenarios", {k: {"passed": True} for k in e["browser_smoke_test"]["scenarios"]}), e["browser_smoke_test"].__setitem__("console_errors", ["Uncaught TypeError"]))),
+            ("31_live_smoke_zero_refs_diff9_exit1", "live_tv_integration_7_of_7", lambda e: e["live_integration"]["bounded_live_engine_smoke"].update({"snapshot_refs_persisted": 0, "replay_total_return_diff": 9.0, "exit_code": 1})),
+            ("32_fabricated_consistent_live_id", "live_tv_integration_7_of_7", _mutate_live_fabricated_id),
+            ("33_frontend_echo_skipped", "frontend_tsc_and_vite_build", lambda e: e["frontend_build"].__setitem__("command", "echo skipped")),
         ]
         for m_name, expected_check, fn in mutations:
             mut_ev = copy.deepcopy(base_ev)
             fn(mut_ev)
             res = _eval(mut_ev)
+            self.assertFalse(res["passed"], f"Mutation {m_name} unexpectedly passed overall!")
             failed_checks = {c["check"] for c in res["checks"] if not c["passed"]}
             self.assertIn(expected_check, failed_checks, f"Mutation {m_name} did NOT fail expected check {expected_check}; failed={failed_checks}")
 
-        # Also test missing / wrong accepted DB integrity reference explicitly
+        # 34. Missing accepted DB integrity reference
         no_ref_res = _eval(base_ev, ref_p=None)
+        self.assertFalse(no_ref_res["passed"])
         self.assertIn("protected_files_11_unchanged", {c["check"] for c in no_ref_res["checks"] if not c["passed"]})
 
 

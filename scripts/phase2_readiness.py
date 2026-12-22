@@ -102,6 +102,7 @@ MANDATORY_PHASE2_ANCHOR_TEST_IDS: frozenset[str] = frozenset(
         "tests.test_phase2_daily_migration.TestPhase2BaselinesCliAndNotebook.test_matched_input_numerical_parity",
         "tests.test_phase2_daily_migration.TestPhase2BaselinesCliAndNotebook.test_concurrent_refresh_mid_execution_no_snapshot_mixing",
         "tests.test_phase2_daily_migration.TestPhase2BaselinesCliAndNotebook.test_notebook_chapter1_cells_execute_in_isolation",
+        "tests.test_phase2_daily_migration.TestPhase2BaselinesCliAndNotebook.test_notebook_chapter6_workflows_legacy_and_tradingview",
     }
 )
 
@@ -119,11 +120,93 @@ REQUIRED_BROWSER_SCENARIOS: frozenset[str] = frozenset(
         "missing_snapshot_error",
         "legacy_unknown_explicit_dataset_prompt",
         "legacy_unknown_load_no_silent_execution",
+        "legacy_unknown_blocks_sweep_and_wfa_views",
+        "view_navigation_preserves_unknown_block_zero_posts",
         "replay_pin_cleared_on_config_change",
         "explicit_legacy_spy_5y_and_csv_routing",
         "return_from_legacy_to_tradingview",
+        "sweep_and_wfa_preserve_data_source_settings",
     }
 )
+
+_REQUIRED_BROWSER_FIELDS: dict[str, tuple[str, ...]] = {
+    "health_ok": ("provider", "version"),
+    "cold_cache_tv_default": ("selected_dataset_id", "provider", "canonical_symbol"),
+    "warm_cache_tv_default": ("served_from", "provider_fetches"),
+    "provider_unavailable_no_legacy_fallback": ("status", "selected_dataset_id", "error"),
+    "explicit_offline_cache_only_miss": ("status", "error"),
+    "symbol_search_autocomplete": ("selected",),
+    "backtest_and_provenance": ("run_id", "snapshot_sha256", "canonical_symbol"),
+    "history_replay_snapshot": ("served_from", "snapshot_sha256"),
+    "history_rerun_latest": ("new_snapshot_sha256", "differs"),
+    "missing_snapshot_error": ("status", "error"),
+    "legacy_unknown_explicit_dataset_prompt": ("runs_after",),
+    "legacy_unknown_load_no_silent_execution": ("no_auto_exec", "cancel_stays_blocked"),
+    "legacy_unknown_blocks_sweep_and_wfa_views": ("sweep_disabled", "wfa_disabled", "sweep_dataset_value", "wfa_dataset_value"),
+    "view_navigation_preserves_unknown_block_zero_posts": ("forbidden_post_count", "block_persisted_across_views"),
+    "replay_pin_cleared_on_config_change": ("served_from_after_change", "effective_adjustment"),
+    "explicit_legacy_spy_5y_and_csv_routing": ("spy_5y_provider", "csv_spy_provider"),
+    "return_from_legacy_to_tradingview": ("provider",),
+    "sweep_and_wfa_preserve_data_source_settings": ("sweep_adjustment", "sweep_session_type", "cell_adjustment", "cell_session_type", "replay_pin_cleared"),
+}
+
+_DISCOVERY_CACHE: dict[tuple[str, str, tuple[str, ...]], dict[str, list[str]]] = {}
+
+
+def _discover_candidate_test_ids(repo_root: Path, files: tuple[str, ...]) -> dict[str, list[str]]:
+    """Network-free, DB-isolated unittest discovery establishing actual candidate per-file test IDs."""
+    tree_p = _git_cmd(repo_root, "rev-parse", "HEAD^{tree}")
+    tree_sha = tree_p.stdout.strip() if tree_p.returncode == 0 else "unknown"
+    cache_key = (str(repo_root.resolve()), tree_sha, tuple(files))
+    if cache_key in _DISCOVERY_CACHE:
+        return {k: list(v) for k, v in _DISCOVERY_CACHE[cache_key].items()}
+
+    import os
+    import tempfile
+
+    script = (
+        "import json, sys, unittest\n"
+        "from pathlib import Path\n"
+        "root = Path(sys.argv[1])\n"
+        "files = sys.argv[2:]\n"
+        "for sub in ('', 'Trading Strategies Backtesting System', 'Market_Regime_Prediction', 'web/backend', 'scripts'):\n"
+        "    p = str(root / sub) if sub else str(root)\n"
+        "    if p not in sys.path: sys.path.insert(0, p)\n"
+        "def _flatten(suite):\n"
+        "    out = []\n"
+        "    for item in suite:\n"
+        "        if isinstance(item, unittest.TestSuite):\n"
+        "            out.extend(_flatten(item))\n"
+        "        else:\n"
+        "            out.append(item.id())\n"
+        "    return out\n"
+        "res = {}\n"
+        "loader = unittest.TestLoader()\n"
+        "for f in files:\n"
+        "    s = loader.discover(str(root / 'tests'), pattern=f, top_level_dir=str(root))\n"
+        "    res[f] = sorted(_flatten(s))\n"
+        "print(json.dumps(res))\n"
+    )
+    with tempfile.TemporaryDirectory(prefix="qb_p2_disc_") as td:
+        env = dict(os.environ)
+        env["QUANT_RUNS_DB_PATH"] = str(Path(td) / "sentinel_disc.db")
+        env["QUANT_TV_CACHE_ROOT"] = str(Path(td) / "sentinel_disc_cache")
+        env["LIVE_TV_TESTS"] = "0"
+        env.setdefault("MPLCONFIGDIR", "/tmp")
+        proc = subprocess.run(
+            [sys.executable, "-c", script, str(repo_root.resolve()), *files],
+            cwd=str(repo_root.resolve()),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"Candidate test discovery failed (rc={proc.returncode}): {proc.stderr[-600:]}")
+        parsed: dict[str, list[str]] = json.loads(proc.stdout.strip().splitlines()[-1])
+    _DISCOVERY_CACHE[cache_key] = parsed
+    return {k: list(v) for k, v in parsed.items()}
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -213,8 +296,9 @@ def _reconcile_suite_strict(
     required_files: tuple[str, ...],
     min_passed: int,
     required_anchor_ids: frozenset[str] = frozenset(),
+    repo_root: Path | None = None,
 ) -> tuple[bool, str]:
-    """Full R-02A style outcome partition + per-file test identity reconciliation."""
+    """Full R-02A outcome partition + per-file + candidate-derived test identity reconciliation (P2-06A)."""
     if not isinstance(block, dict):
         return False, f"{label}: missing or non-dict summary"
     if block.get("status") != "passed" or block.get("exit_code") != 0:
@@ -232,12 +316,29 @@ def _reconcile_suite_strict(
         return False, "; ".join(probs[:4])
     if inner.get("skipped", 0) != 0:
         return False, f"{label}: skipped={inner.get('skipped')} != 0"
+    if repo_root is not None:
+        try:
+            actual_per_file = _discover_candidate_test_ids(repo_root, required_files)
+        except Exception as exc:
+            return False, f"{label}: candidate test discovery error: {exc}"
+        ev_pf = inner.get("per_file_discovered_ids")
+        if not isinstance(ev_pf, dict) or set(ev_pf.keys()) != set(actual_per_file.keys()):
+            return False, f"{label}: per_file_discovered_ids keys mismatch vs candidate discovery"
+        for fk, expected_ids in actual_per_file.items():
+            got_ids = ev_pf.get(fk)
+            if not isinstance(got_ids, list) or sorted(got_ids) != expected_ids:
+                return False, f"{label}: fabricated or mismatched test IDs in {fk} vs candidate discovery"
+        expected_all = sorted(tid for ids in actual_per_file.values() for tid in ids)
+        for field_name in ("discovered_test_ids", "executed_test_ids", "passed_test_ids"):
+            ev_list = inner.get(field_name)
+            if not isinstance(ev_list, list) or sorted(ev_list) != expected_all:
+                return False, f"{label}: {field_name} mismatch vs candidate-discovered inventory"
     if required_anchor_ids:
         passed_ids = set(inner.get("passed_test_ids") or [])
         missing_anch = sorted(required_anchor_ids - passed_ids)
         if missing_anch:
             return False, f"{label}: missing mandatory anchor test IDs: {missing_anch[:3]}"
-    return True, f"{label}: {inner.get('passed')}/{inner.get('executed')} passed (reconciled)"
+    return True, f"{label}: {inner.get('passed')}/{inner.get('executed')} passed (candidate-reconciled)"
 
 
 def _recompute_baseline_b_content_sha(bars_utc: list[dict[str, Any]]) -> str:
@@ -414,11 +515,11 @@ def evaluate_phase2_readiness(
         f"commit={p2a.get('d01_commit_sha')}, {p2a.get('checks_passed')}/{p2a.get('checks_total')}",
     )
 
-    # 6. Strict R-02A offline suites reconciliation
+    # 6. Strict R-02A + candidate-derived offline suites reconciliation (P2-06A)
     off = ev.get("offline_verification") if isinstance(ev.get("offline_verification"), dict) else {}
-    ok0, d0 = _reconcile_suite_strict(off.get("phase0_offline_contracts"), label="phase0", required_files=REQUIRED_PHASE0_FILES, min_passed=68)
+    ok0, d0 = _reconcile_suite_strict(off.get("phase0_offline_contracts"), label="phase0", required_files=REQUIRED_PHASE0_FILES, min_passed=68, repo_root=repo_root)
     _rec("phase0_offline_suite", ok0, d0)
-    ok1, d1 = _reconcile_suite_strict(off.get("phase1_offline_contracts"), label="phase1", required_files=REQUIRED_PHASE1_FILES, min_passed=47)
+    ok1, d1 = _reconcile_suite_strict(off.get("phase1_offline_contracts"), label="phase1", required_files=REQUIRED_PHASE1_FILES, min_passed=47, repo_root=repo_root)
     _rec("phase1_offline_suite", ok1, d1)
     ok2, d2 = _reconcile_suite_strict(
         off.get("phase2_offline_contracts"),
@@ -426,6 +527,7 @@ def evaluate_phase2_readiness(
         required_files=REQUIRED_PHASE2_FILES,
         min_passed=20,
         required_anchor_ids=MANDATORY_PHASE2_ANCHOR_TEST_IDS,
+        repo_root=repo_root,
     )
     _rec("phase2_offline_suite_and_anchors", ok2, d2)
 
@@ -515,29 +617,57 @@ def evaluate_phase2_readiness(
                 reg_probs.append(f"candidate {ws_k} e2e mismatch: {e2e.get('passed')}")
     _rec("regression_no_new_regressions", not reg_probs, "ok (independently derived)" if not reg_probs else "; ".join(reg_probs[:4]))
 
-    # 10. Frontend production build
+    # 10. Frontend production build (strict command, cwd, commit, exit codes & dist artifact SHAs!)
     fe = ev.get("frontend_build") if isinstance(ev.get("frontend_build"), dict) else {}
-    _rec(
-        "frontend_tsc_and_vite_build",
-        fe.get("tsc_exit_code") == 0 and fe.get("vite_build_exit_code") == 0 and bool(fe.get("command")),
-        f"tsc_exit={fe.get('tsc_exit_code')}, build_exit={fe.get('vite_build_exit_code')}",
-    )
+    fe_probs: list[str] = []
+    fe_cmd = str(fe.get("command") or "")
+    fe_cwd = str(fe.get("cwd") or "")
+    if "tsc --noEmit" not in fe_cmd or "vite build" not in fe_cmd or any(bad_tok in fe_cmd for bad_tok in ("echo ", "skip", ";", "||")):
+        fe_probs.append(f"invalid frontend build command: {fe_cmd!r}")
+    if not fe_cwd.endswith("web/frontend"):
+        fe_probs.append(f"invalid frontend build cwd: {fe_cwd!r}")
+    if fe.get("candidate_commit") != cand_sha:
+        fe_probs.append(f"frontend candidate_commit mismatch: {fe.get('candidate_commit')!r} != {cand_sha!r}")
+    if fe.get("tsc_exit_code") != 0 or fe.get("vite_build_exit_code") != 0:
+        fe_probs.append(f"nonzero exit: tsc={fe.get('tsc_exit_code')}, vite={fe.get('vite_build_exit_code')}")
+    dist_art = fe.get("dist_artifacts")
+    dist_root = repo_root / "web" / "frontend" / "dist"
+    if not isinstance(dist_art, dict) or "index.html" not in dist_art:
+        fe_probs.append("missing dist_artifacts (index.html + assets)")
+    else:
+        has_css = any(k.startswith("assets/") and k.endswith(".css") for k in dist_art)
+        has_js = any(k.startswith("assets/") and k.endswith(".js") for k in dist_art)
+        if not (has_css and has_js):
+            fe_probs.append("dist_artifacts missing css or js bundle")
+        for rel_a, rec_sha in dist_art.items():
+            fp_a = dist_root / rel_a
+            if not _is_sha64(rec_sha) or not fp_a.is_file():
+                fe_probs.append(f"dist artifact missing or invalid sha: {rel_a}")
+                continue
+            disk_sha = _sha256_bytes(fp_a.read_bytes())
+            if disk_sha != rec_sha:
+                fe_probs.append(f"dist artifact sha mismatch: {rel_a}")
+    _rec("frontend_tsc_and_vite_build", not fe_probs, "ok (command, cwd & dist artifact SHAs verified)" if not fe_probs else "; ".join(fe_probs[:4]))
 
-    # 11. Structured 15-scenario browser smoke validation
+    # 11. Structured 18-scenario behavioral browser smoke validation (P2-06A)
     br = ev.get("browser_smoke_test") if isinstance(ev.get("browser_smoke_test"), dict) else {}
     br_probs: list[str] = []
     if br.get("passed") is not True:
         br_probs.append(f"passed={br.get('passed')!r}")
     if br.get("candidate_commit") != cand_sha:
         br_probs.append(f"candidate_commit={br.get('candidate_commit')!r} != {cand_sha!r}")
+    if br.get("exit_code") != 0 or "run_phase2_browser_smoke.py" not in str(br.get("command") or ""):
+        br_probs.append(f"invalid browser command/exit_code: cmd={br.get('command')!r}, exit={br.get('exit_code')!r}")
     if br.get("page_errors"):
         br_probs.append(f"page_errors={br.get('page_errors')[:2]}")
+    if br.get("console_errors"):
+        br_probs.append(f"console_errors={br.get('console_errors')[:2]}")
     sc_list = br.get("scenarios_passed")
     sc_map = br.get("scenarios")
-    if not isinstance(sc_list, list) or len(sc_list) != len(set(sc_list)):
-        br_probs.append("scenarios_passed missing or contains duplicates")
-    elif not isinstance(sc_map, dict):
-        br_probs.append("scenarios detail map missing")
+    if not isinstance(sc_list, list) or len(sc_list) != len(set(sc_list)) or br.get("scenarios_count") != len(REQUIRED_BROWSER_SCENARIOS):
+        br_probs.append("scenarios_passed/count missing, wrong, or contains duplicates")
+    elif not isinstance(sc_map, dict) or set(sc_map.keys()) != REQUIRED_BROWSER_SCENARIOS:
+        br_probs.append("scenarios detail map keys mismatch vs required 18 scenarios")
     else:
         missing_sc = sorted(REQUIRED_BROWSER_SCENARIOS - set(sc_list))
         if missing_sc:
@@ -546,30 +676,69 @@ def evaluate_phase2_readiness(
             entry = sc_map.get(sname)
             if not isinstance(entry, dict) or entry.get("passed") is not True:
                 br_probs.append(f"scenario {sname} missing or not passed in detail map")
-    _rec("isolated_browser_smoke_test", not br_probs, "ok (15/15 scenarios, 0 page errors)" if not br_probs else "; ".join(br_probs[:4]))
+                continue
+            for req_f in _REQUIRED_BROWSER_FIELDS.get(sname, ()):
+                if req_f not in entry or entry[req_f] is None:
+                    br_probs.append(f"scenario {sname} missing behavioral field {req_f!r}")
+        if (sc_map.get("warm_cache_tv_default") or {}).get("provider_fetches") != 0:
+            br_probs.append("warm_cache_tv_default provider_fetches != 0")
+        if (sc_map.get("view_navigation_preserves_unknown_block_zero_posts") or {}).get("forbidden_post_count") != 0:
+            br_probs.append("view_navigation_preserves_unknown_block_zero_posts forbidden_post_count != 0")
+        if (sc_map.get("cold_cache_tv_default") or {}).get("selected_dataset_id") != "AMEX:SPY":
+            br_probs.append("cold_cache_tv_default selected_dataset_id != AMEX:SPY")
+        if (sc_map.get("history_replay_snapshot") or {}).get("served_from") != "manifest_replay":
+            br_probs.append("history_replay_snapshot served_from != manifest_replay")
+        if (sc_map.get("legacy_unknown_blocks_sweep_and_wfa_views") or {}).get("sweep_disabled") is not True:
+            br_probs.append("legacy_unknown_blocks_sweep_and_wfa_views sweep_disabled != True")
+    _rec("isolated_browser_smoke_test", not br_probs, "ok (18/18 behavioral scenarios, 0 page/console errors)" if not br_probs else "; ".join(br_probs[:4]))
 
-    # 12. Strict live integration reconciliation + bounded live smoke
+    # 12. Strict live integration reconciliation (candidate-derived IDs!) + strict bounded live smoke validation (P2-06B)
     li = ev.get("live_integration") if isinstance(ev.get("live_integration"), dict) else {}
     li_ok, li_det = _reconcile_suite_strict(
         li.get("unittest_live_tv_integration"),
         label="live_tv",
         required_files=REQUIRED_LIVE_FILES,
         min_passed=7,
+        repo_root=repo_root,
     )
     bsm = li.get("bounded_live_engine_smoke") if isinstance(li.get("bounded_live_engine_smoke"), dict) else {}
-    bsm_ok = (
-        bsm.get("passed") is True
-        and bsm.get("commit") == cand_sha
-        and bsm.get("backtest_resolved_symbol") == "AMEX:SPY"
-        and bsm.get("backtest_provider") == "tradingview"
-        and _is_sha64(bsm.get("backtest_snapshot_sha256"))
-        and _is_sha64(bsm.get("backtest_replay_manifest_id"))
-        and bsm.get("offline_replay_matched") is True
-    )
+    bsm_probs: list[str] = []
+    if bsm.get("passed") is not True or bsm.get("assertions_passed") is not True:
+        bsm_probs.append("passed/assertions_passed != True")
+    if bsm.get("process_completed") is not True or bsm.get("cleanup_ok") is not True or bsm.get("cleanup_error") is not None:
+        bsm_probs.append(f"process/cleanup failure: completed={bsm.get('process_completed')}, cleanup_ok={bsm.get('cleanup_ok')}, err={bsm.get('cleanup_error')}")
+    if bsm.get("exit_code") != 0 or "run_phase2_live_smoke.py" not in str(bsm.get("command") or ""):
+        bsm_probs.append(f"invalid live smoke command/exit: exit={bsm.get('exit_code')}")
+    if bsm.get("commit") != cand_sha:
+        bsm_probs.append("live smoke commit mismatch")
+    if bsm.get("backtest_resolved_symbol") != "AMEX:SPY" or bsm.get("backtest_provider") != "tradingview":
+        bsm_probs.append("live smoke symbol/provider mismatch")
+    if not _is_sha64(bsm.get("backtest_snapshot_sha256")) or not _is_sha64(bsm.get("backtest_replay_manifest_id")):
+        bsm_probs.append("live smoke invalid snapshot/manifest SHA")
+    if bsm.get("snapshot_refs_persisted") != 1:
+        bsm_probs.append(f"snapshot_refs_persisted={bsm.get('snapshot_refs_persisted')!r} != 1")
+    if bsm.get("persisted_ref_snapshot_sha256") != bsm.get("backtest_snapshot_sha256") or bsm.get("persisted_ref_replay_manifest_id") != bsm.get("backtest_replay_manifest_id"):
+        bsm_probs.append("persisted ref identity mismatch vs backtest provenance")
+    if not isinstance(bsm.get("backtest_dataset_version"), int) or bsm.get("backtest_dataset_version", 0) < 1 or bsm.get("persisted_ref_dataset_version") != bsm.get("backtest_dataset_version"):
+        bsm_probs.append("dataset_version invalid or mismatch")
+    if bsm.get("offline_replay_served_from") != "manifest_replay" or bsm.get("offline_replay_provider_calls") != 0:
+        bsm_probs.append(f"invalid replay mode/calls: served={bsm.get('offline_replay_served_from')!r}, calls={bsm.get('offline_replay_provider_calls')!r}")
+    if bsm.get("offline_replay_snapshot_sha256") != bsm.get("backtest_snapshot_sha256") or bsm.get("offline_replay_replay_manifest_id") != bsm.get("backtest_replay_manifest_id"):
+        bsm_probs.append("replay snapshot/manifest mismatch")
+    ltr, rtr, diff = bsm.get("backtest_total_return"), bsm.get("offline_replay_total_return"), bsm.get("replay_total_return_diff")
+    if not (_is_finite_num(ltr) and _is_finite_num(rtr) and _is_finite_num(diff)):
+        bsm_probs.append("non-finite live/replay total return or diff")
+    else:
+        actual_diff = abs(float(ltr) - float(rtr))
+        if float(diff) > 1e-12 or actual_diff > 1e-12 or abs(actual_diff - float(diff)) > 1e-12:
+            bsm_probs.append(f"replay diff exceeded tolerance or inconsistent: reported={diff}, actual={actual_diff}")
+    if bsm.get("offline_replay_matched") is not True:
+        bsm_probs.append("offline_replay_matched != True")
+    bsm_ok = not bsm_probs
     _rec(
         "live_tv_integration_7_of_7",
         li_ok and li.get("live_verification_commit") == cand_sha and bsm_ok,
-        f"{li_det}; commit_match={li.get('live_verification_commit') == cand_sha}; bounded_smoke={bsm_ok}",
+        f"{li_det}; commit_match={li.get('live_verification_commit') == cand_sha}; bounded_smoke={'ok' if bsm_ok else '; '.join(bsm_probs[:3])}",
     )
 
     # 13. Protected files (strict P2-01 explicit accepted post-migration DB integrity context)
