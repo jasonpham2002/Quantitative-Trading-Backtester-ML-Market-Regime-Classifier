@@ -1833,14 +1833,34 @@ class TestC04GCContainmentAndRefCoordination(unittest.TestCase):
                 p.join(timeout=20)
                 self.assertEqual(p.exitcode, 0)
             msgs = [q.get(timeout=5) for _ in range(3)]
-            self.assertEqual([m for m in msgs if not m.get("ok")], [], msgs)
-            gc_deleted = [d for m in msgs if m.get("role") == "gc" for d in m.get("deleted", [])]
+            gc_msgs = [m for m in msgs if m.get("role") == "gc"]
+            reg_msgs = [m for m in msgs if m.get("role") == "registrar"]
+            self.assertEqual(len(gc_msgs), 2)
+            self.assertEqual(len(reg_msgs), 1)
+            self.assertTrue(all(m.get("ok") for m in gc_msgs), gc_msgs)
+            gc_deleted = [d for m in gc_msgs for d in m.get("deleted", [])]
             self.assertIn(orphan_sha, gc_deleted, "Expected GC to genuinely delete orphan!")
             self.assertFalse(orphan_fp.exists())
-            # If registrar won lock first, r1 is guaranteed intact; verify invariant!
-            if str(r1.provenance.snapshot_sha256) in _read_file_registry(Path(reg_file)):
-                self.assertTrue((Path(td) / "snapshots" / "ohlcv" / f"{r1.provenance.snapshot_sha256}.parquet").is_file())
-                self.assertEqual(len(cache.replay_snapshot(replay_manifest_id=str(r1.provenance.replay_manifest_id))), 3)
+
+            r1_sha = str(r1.provenance.snapshot_sha256)
+            r1_mid = str(r1.provenance.replay_manifest_id)
+            reg_res = reg_msgs[0]
+            reg_refs = _read_file_registry(Path(reg_file))
+            if reg_res.get("ok"):
+                # Outcome A (registrar won LOCK_SH before GC LOCK_EX): r1 MUST be registered AND preserved intact!
+                self.assertIn(r1_sha, reg_refs)
+                self.assertIn(r1_mid, reg_refs)
+                self.assertNotIn(r1_sha, gc_deleted)
+                self.assertTrue((Path(td) / "snapshots" / "ohlcv" / f"{r1_sha}.parquet").is_file())
+                self.assertEqual(len(cache.replay_snapshot(replay_manifest_id=r1_mid)), 3)
+            else:
+                # Outcome B (GC won LOCK_EX before registrar LOCK_SH): GC deleted r1, AND registrar safely refused
+                # with SnapshotNotFoundError without inserting a dangling reference into the registry!
+                self.assertIn("SnapshotNotFoundError", str(reg_res.get("error", "")), reg_res)
+                self.assertIn(r1_sha, gc_deleted)
+                self.assertNotIn(r1_sha, reg_refs)
+                self.assertNotIn(r1_mid, reg_refs)
+                self.assertFalse((Path(td) / "snapshots" / "ohlcv" / f"{r1_sha}.parquet").exists())
 
 
     def test_c05_sync_dispatch_failure_and_deterministic_event_cancellation(self) -> None:
