@@ -16,8 +16,10 @@ import unittest
 from zoneinfo import ZoneInfo
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT / "scripts") not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+BT_DIR = REPO_ROOT / "Trading Strategies Backtesting System"
+for _p in (str(REPO_ROOT / "scripts"), str(BT_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import phase0_probes  # noqa: E402
 
@@ -227,6 +229,63 @@ class TestLiveTradingViewBindings(unittest.TestCase):
             self.assertEqual(rep["leaked_python_tasks"], 0, f"Leaked Python tasks after teardown: {rep}")
 
         asyncio.run(_run())
+
+
+@unittest.skipUnless(LIVE_ENABLED, "Set LIVE_TV_TESTS=1 to run live TradingView integration tests.")
+class TestLivePhase1ProviderAndCache(unittest.TestCase):
+    """Phase 1B bounded live integration against disposable temporary cache root (never touches data/)."""
+
+    def setUp(self) -> None:
+        if TV_IMPORT_STATUS == "broken_native_binding":
+            self.fail(f"Broken native tradingview binding: {TV_IMPORT_ERROR}")
+        if TV_IMPORT_STATUS != "installed_ok":
+            self.skipTest(f"BLOCKED: tradingview-rs 0.4.7 not installed ({TV_IMPORT_ERROR})")
+
+    def test_live_phase1_spy_5y_and_representative_assets(self) -> None:
+        import tempfile
+        import pandas as pd
+        from tv_cache import MarketDataCache
+        from tv_provider import ProviderConfig, TradingViewProvider
+        from tv_symbols import SymbolResolver
+
+        with tempfile.TemporaryDirectory(prefix="qb_phase1_live_cache_") as td:
+            resolver = SymbolResolver(cache_root=td)
+            provider = TradingViewProvider(ProviderConfig(data_server="prodata"), resolver=resolver)
+            cache = MarketDataCache(td, provider)
+
+            # 18-step AMEX:SPY 5-year daily integration
+            end_d = dt.datetime.now(UTC).date().isoformat()
+            start_d = (dt.datetime.now(UTC).date() - dt.timedelta(days=5 * 365)).isoformat()
+            r1 = cache.get_ohlcv("SPY", interval="1D", start_date=start_d, end_date=end_d, adjustment="dividends", session_type="regular")
+            self.assertEqual(r1.provenance.canonical_symbol, "AMEX:SPY")
+            self.assertGreater(len(r1.df), 1000)
+            self.assertEqual(r1.provenance.cache_status, "miss")
+            self.assertEqual(provider.request_count, 1)
+            sha1 = str(r1.provenance.snapshot_sha256)
+            self.assertTrue((Path(td) / "snapshots" / "ohlcv" / f"{sha1}.parquet").is_file())
+
+            # Subwindow cache hit -> ZERO additional network calls
+            mid_start = (dt.datetime.now(UTC).date() - dt.timedelta(days=365)).isoformat()
+            r2 = cache.get_ohlcv("SPY", interval="1D", start_date=mid_start, end_date=end_d, adjustment="dividends", session_type="regular")
+            self.assertEqual(r2.provenance.cache_status, "hit")
+            self.assertEqual(provider.request_count, 1)
+            self.assertGreater(len(r2.df), 200)
+
+            # Replay exact immutable snapshot
+            replayed = cache.replay_snapshot(sha1, start_date=start_d, end_date=end_d)
+            pd.testing.assert_frame_equal(r1.df, replayed, check_freq=False)
+
+            # Representative additional instruments
+            for raw, exp_canon, exp_adj in (
+                ("AAPL", "NASDAQ:AAPL", "dividends"),
+                ("BTC-USD", "COINBASE:BTCUSD", "none"),
+                ("BINANCE:BTCUSDT", "BINANCE:BTCUSDT", "none"),
+                ("FX_IDC:EURUSD", "FX_IDC:EURUSD", "dividends"),
+            ):
+                rr = cache.get_ohlcv(raw, interval="1D", start_date=(dt.datetime.now(UTC).date() - dt.timedelta(days=90)).isoformat(), end_date=end_d, adjustment="dividends", allow_partial_history=True)
+                self.assertEqual(rr.provenance.canonical_symbol, exp_canon)
+                self.assertEqual(rr.provenance.effective_adjustment, exp_adj)
+                self.assertGreater(len(rr.df), 20)
 
 
 if __name__ == "__main__":

@@ -57,6 +57,9 @@ PHASE0_OFFLINE_TESTS: tuple[str, ...] = (
     "test_runner_safety.py",
     "test_streaming_failure_paths.py",
 )
+PHASE1_OFFLINE_TESTS: tuple[str, ...] = (
+    "test_tv_provider_and_cache.py",
+)
 LIVE_TESTS: tuple[str, ...] = ("test_live_tv_integration.py",)
 STANDALONE_HARNESSES: tuple[str, ...] = (
     "tests/challenge_m1_harness.py",
@@ -232,7 +235,7 @@ def _is_safe_overlay_path(rel_posix: str) -> tuple[bool, str | None]:
     if any(part in _EXCLUDED_OVERLAY_PARTS for part in p.parts):
         return False, "excluded_dir"
     name = p.name
-    if name.startswith(".env"):
+    if name.startswith(".env") and name != ".env.example":
         return False, "secret_env"
     if name.startswith("runs.db"):
         return False, "database"
@@ -545,7 +548,7 @@ def _discover_existing_unit_patterns(cwd: Path) -> list[str]:
     tests_dir = cwd / "tests"
     if not tests_dir.exists():
         return []
-    excluded = set(PHASE0_OFFLINE_TESTS) | set(LIVE_TESTS)
+    excluded = set(PHASE0_OFFLINE_TESTS) | set(PHASE1_OFFLINE_TESTS) | set(LIVE_TESTS)
     return sorted(
         p.name
         for p in tests_dir.glob("test_*.py")
@@ -877,6 +880,7 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(description="QuantBacktester unified isolation-safe test runner")
     parser.add_argument("--cwd", type=Path, default=REPO_ROOT, help="Repository root containing source/tests")
+    parser.add_argument("--phase1-only", action="store_true", help="Run only Phase 1 offline provider/cache/calendar/concurrency tests")
     parser.add_argument("--phase0-only", action="store_true", help="Run only Phase 0 offline contract & baseline suites")
     parser.add_argument("--existing-only", action="store_true", help="Run only pre-existing unit/API, E2E, and harnesses")
     parser.add_argument("--include-live", action="store_true", help="Also run LIVE_TV_TESTS=1 integration smoke tests")
@@ -896,6 +900,12 @@ def main() -> int:
     if args.phase0_only and args.existing_only:
         print("ERROR: --phase0-only and --existing-only are mutually exclusive (would execute 0 suites).", file=sys.stderr)
         return 2
+    if args.phase1_only and (args.phase0_only or args.existing_only):
+        print("ERROR: --phase1-only is mutually exclusive with --phase0-only and --existing-only.", file=sys.stderr)
+        return 2
+    if args.phase1_only and (args.strict_phase0 or args.include_live or args.evaluate_readiness):
+        print("ERROR: --phase1-only cannot be combined with --strict-phase0, --include-live, or --evaluate-readiness.", file=sys.stderr)
+        return 2
     if args.existing_only and (args.strict_phase0 or args.include_live or args.evaluate_readiness):
         print("ERROR: --existing-only cannot be combined with --strict-phase0, --include-live, or --evaluate-readiness.", file=sys.stderr)
         return 2
@@ -904,8 +914,9 @@ def main() -> int:
     dataset_source = (args.dataset_source or cwd).resolve()
     tv_rs_root = Path(os.environ.get("TV_RS_ROOT", str(DEFAULT_TV_RS_ROOT)))
 
-    run_existing = not args.phase0_only
-    run_phase0 = not args.existing_only
+    run_existing = not args.phase0_only and not args.phase1_only
+    run_phase0 = not args.existing_only and not args.phase1_only
+    run_phase1 = args.phase1_only
     live_env_enabled = os.environ.get("LIVE_TV_TESTS") == "1"
     run_live = bool(args.include_live and live_env_enabled)
 
@@ -935,6 +946,7 @@ def main() -> int:
         "requested_source_ref": resolved_ref,
         "resolved_commit_sha": resolved_sha,
         "flags": {
+            "phase1_only": args.phase1_only,
             "phase0_only": args.phase0_only,
             "existing_only": args.existing_only,
             "include_live": args.include_live,
@@ -1021,6 +1033,27 @@ def main() -> int:
             results["suites"]["phase0_offline_contracts"] = _run_unittest_group(
                 "phase0_offline_contracts",
                 list(PHASE0_OFFLINE_TESTS),
+                cwd,
+                timeout=args.timeout,
+                tmpdir=Path(tmp_s),
+            )
+        if not args.phase0_only and all((cwd / "tests" / f).is_file() for f in PHASE1_OFFLINE_TESTS):
+            print(f"[Phase 1] Provider, calendar, symbol, concurrency & cache suite ({len(PHASE1_OFFLINE_TESTS)} file)...", flush=True)
+            with tempfile.TemporaryDirectory(prefix="qb_phase1_tmp_") as tmp_s:
+                results["suites"]["phase1_offline_contracts"] = _run_unittest_group(
+                    "phase1_offline_contracts",
+                    list(PHASE1_OFFLINE_TESTS),
+                    cwd,
+                    timeout=args.timeout,
+                    tmpdir=Path(tmp_s),
+                )
+
+    if run_phase1:
+        print(f"[Phase 1] Provider, calendar, symbol, concurrency & cache suite ({len(PHASE1_OFFLINE_TESTS)} file)...", flush=True)
+        with tempfile.TemporaryDirectory(prefix="qb_phase1_tmp_") as tmp_s:
+            results["suites"]["phase1_offline_contracts"] = _run_unittest_group(
+                "phase1_offline_contracts",
+                list(PHASE1_OFFLINE_TESTS),
                 cwd,
                 timeout=args.timeout,
                 tmpdir=Path(tmp_s),

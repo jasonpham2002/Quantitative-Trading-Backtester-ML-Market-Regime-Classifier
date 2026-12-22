@@ -385,12 +385,20 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
     def test_incompatible_flags_rejected(self) -> None:
         for bad_flags in (
             ["--phase0-only", "--existing-only"],
+            ["--phase1-only", "--phase0-only"],
+            ["--phase1-only", "--existing-only"],
+            ["--phase1-only", "--strict-phase0"],
+            ["--phase1-only", "--include-live"],
+            ["--phase1-only", "--evaluate-readiness"],
             ["--existing-only", "--strict-phase0"],
             ["--existing-only", "--include-live"],
             ["--existing-only", "--evaluate-readiness"],
         ):
             proc = subprocess.run([sys.executable, str(RUNNER), *bad_flags], env=_clean_env(), capture_output=True, text=True, timeout=30)
             self.assertEqual(proc.returncode, 2, f"Expected exit 2 for {bad_flags}, got {proc.returncode}")
+        self.assertEqual(run_all_tests._is_safe_overlay_path(".env.example"), (True, None))
+        self.assertEqual(run_all_tests._is_safe_overlay_path(".env"), (False, "secret_env"))
+        self.assertEqual(run_all_tests._is_safe_overlay_path(".env.local"), (False, "secret_env"))
 
     def test_recursive_invocation_refused(self) -> None:
         proc = subprocess.run([sys.executable, str(RUNNER), "--phase0-only"], env=_clean_env({"QB_RUNNER_ACTIVE": "1"}), capture_output=True, text=True, timeout=30)
