@@ -46,3 +46,15 @@ An independent audit of checkpoint `d50bce8f` (which followed Phase 1A commit `1
 - **`H-03` (Empirical probe outcome integrity & malformed JSON guards):** Commit `6257853` replaced count-only completion checks in `scripts/phase0_probes.py` with `evaluate_fundamentals_56_results` (reproduced failure-first against `d50bce8f`, where 56 errors previously returned `passed`) and added strict nested type guards across `scripts/phase0_readiness.py` so malformed objects, arrays, booleans, or non-list `acknowledged_contract_changes` fail safely with diagnostics instead of raising `TypeError`/`AttributeError`.
 
 See [phase-1-verification-report.md](phase-1-verification-report.md) and [phase-1-evidence.json](phase-1-evidence.json) for full post-hardening verification results.
+
+
+## 5. Final Targeted Phase 1 Correction Addendum (2026-12-22 UTC)
+
+An independent audit of `910a8db2` found nine remaining defects (`F-01`–`F-09`). Sections 1–4 above are preserved unaltered. The final correction pass (`C-01`–`C-06`, commits `9a91e73`, `6ce425a`, `f37d42d`, `01c0e67`, `6727ac4`, `327377e`) affected the Phase 1A requirements as follows:
+
+- **`A-01`–`A-04` (evidence validation):** strengthened by `C-01`. The gate now fails closed on missing/malformed Baseline A, live, protected-file, wheel, depth-matrix, regression and preflight evidence. Malformed nested values (list- or dict-valued `pagination_stop`, symbol, interval, server) return a structured failure instead of raising `TypeError`.
+- **`A-05` (candidate fingerprint):** strengthened by `C-01.5`. The live working tree is always reconstructed; `has_pending_modifications=True` no longer suppresses that check. A separate `live_verified_production_fingerprint` binds live evidence to the tested production modules.
+- **`A-06` (regression delta):** E2E `SUMMARY` (`89/89`) is now parsed and reconciled, and the M3 failure signature requires the exact AUC `0.8482743164500225`.
+- **`A-07`–`A-12`:** unchanged and still satisfied.
+
+Final results on execution candidate `327377ec3dc1664a59ddddc28b7bf8b37e94d884`: Phase 0 offline `65/65`, Phase 1 offline `41/41`, Baseline A `313/313` in both venvs, frozen-vs-candidate `has_new_regression=false`, live `7/7 OK` (on production-identical `6727ac42`), `11/11` protected files unchanged, and `--evaluate-phase1-readiness` **`PASS (27/27 checks)`**. See [phase-1-verification-report.md](phase-1-verification-report.md) (Final Correction Matrix) and [phase-1-evidence.json](phase-1-evidence.json).
