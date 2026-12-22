@@ -964,11 +964,21 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             ev1_p = Path(td) / "phase-1-evidence.json"
             # Positive case (if working tree has uncommitted execution files during dev, mark pending overlay cleanly)
-            rc_st = subprocess.run(["git", "status", "--porcelain"], cwd=REPO_ROOT, capture_output=True, text=True).stdout
-            dirty_exec = [
-                ln[3:].strip().strip('"') for ln in rc_st.splitlines()
-                if ln[3:].strip().strip('"') and ln[3:].strip().strip('"') not in phase0_readiness.SELF_REFERENTIAL_DOC_EXCLUSIONS
-            ]
+            st_raw = subprocess.run(["git", "status", "--porcelain=v1", "-z"], cwd=REPO_ROOT, capture_output=True).stdout
+            st_tokens = [t.decode("utf-8", errors="replace") for t in st_raw.split(b"\0") if t]
+            dirty_exec: list[str] = []
+            _ti = 0
+            while _ti < len(st_tokens):
+                _tok = st_tokens[_ti]
+                _xy = _tok[:2]
+                _rp = _tok[3:]
+                if ("R" in _xy or "C" in _xy) and _ti + 1 < len(st_tokens):
+                    _rp = st_tokens[_ti + 1]
+                    _ti += 2
+                else:
+                    _ti += 1
+                if _rp and _rp not in phase0_readiness.SELF_REFERENTIAL_DOC_EXCLUSIONS:
+                    dirty_exec.append(_rp)
             if dirty_exec:
                 mod_m: dict[str, str] = {}
                 add_m: dict[str, str] = {}

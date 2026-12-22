@@ -371,13 +371,25 @@ def verify_candidate_source_provenance(
                         problems.append(f"execution-affecting file(s) changed after tested candidate {sha[:8]}: {non_doc[:5]}")
 
             # Check live working-tree execution files have no uncommitted drift vs tested candidate
-            rc_st, st_out = _git_output(repo_root, ["status", "--porcelain"])
-            if rc_st == 0 and st_out.strip() and sp.get("has_pending_modifications") is not True:
-                dirty_exec = []
-                for ln in st_out.splitlines():
-                    p = ln[3:].strip().strip('"')
-                    if p and p not in SELF_REFERENTIAL_DOC_EXCLUSIONS:
-                        dirty_exec.append(p)
+            st_proc = subprocess.run(
+                ["git", "-C", str(repo_root), "status", "--porcelain=v1", "-z"],
+                capture_output=True, check=False, timeout=15,
+            )
+            if st_proc.returncode == 0 and st_proc.stdout and sp.get("has_pending_modifications") is not True:
+                tokens = [t.decode("utf-8", errors="replace") for t in st_proc.stdout.split(b"\0") if t]
+                dirty_exec: list[str] = []
+                i_tok = 0
+                while i_tok < len(tokens):
+                    tok = tokens[i_tok]
+                    xy = tok[:2]
+                    rel_p = tok[3:]
+                    if ("R" in xy or "C" in xy) and i_tok + 1 < len(tokens):
+                        rel_p = tokens[i_tok + 1]
+                        i_tok += 2
+                    else:
+                        i_tok += 1
+                    if rel_p and rel_p not in SELF_REFERENTIAL_DOC_EXCLUSIONS:
+                        dirty_exec.append(rel_p)
                 if dirty_exec:
                     problems.append(f"uncommitted execution-affecting changes after clean candidate run: {dirty_exec[:5]}")
 
