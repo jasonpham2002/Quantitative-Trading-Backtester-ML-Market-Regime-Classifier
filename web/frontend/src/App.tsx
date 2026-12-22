@@ -89,6 +89,8 @@ export function App() {
 
   const [jobs, setJobs] = useState<JobSummary[]>([]);
   const [jobsOpen, setJobsOpen] = useState(false);
+  const [pendingUnknownDatasetRun, setPendingUnknownDatasetRun] = useState<SavedRunSummary | null>(null);
+  const [unknownSelectionBlocked, setUnknownSelectionBlocked] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const initializedRef = useRef(false);
@@ -176,9 +178,8 @@ export function App() {
         if (healthInfo) setHealth(healthInfo);
 
         const defaultDs =
-          dsList.find((d) => d.id === "AMEX:SPY" && d.cached) ??
-          dsList.find((d) => d.id === "LEGACY:SPY_5Y") ??
-          dsList.find((d) => d.cached) ??
+          dsList.find((d) => d.id === "AMEX:SPY") ??
+          dsList.find((d) => d.source === "tradingview") ??
           dsList[0];
         const defaultStrat = stratList.find((s) => s.id === "MACrossover") ?? stratList[0];
         const initialConfig: BacktestConfig = {
@@ -193,11 +194,13 @@ export function App() {
           session_type: "regular",
           drop_incomplete_last_bar: true,
           allow_partial_history: false,
+          cache_only: false,
           params: defaultStrat ? buildDefaultParams(defaultStrat) : { short_window: 20, long_window: 50 },
         };
         setConfig(initialConfig);
 
-        if (!initializedRef.current && defaultDs && defaultDs.cached) {
+        // Always default to TradingView AMEX:SPY on both cold and warm caches (never fall back to legacy CSV).
+        if (!initializedRef.current) {
           initializedRef.current = true;
           void executeRun(initialConfig, false);
         }
@@ -215,7 +218,36 @@ export function App() {
   const handleChangeConfig = useCallback(
     (updater: (prev: BacktestConfig) => BacktestConfig) => {
       setErrorMessage(null);
-      setConfig(updater);
+      setConfig((prev) => {
+        const next = updater(prev);
+        if (next.dataset_id !== prev.dataset_id) {
+          setUnknownSelectionBlocked(false);
+          setPendingUnknownDatasetRun(null);
+        }
+        const pinChanged =
+          next.snapshot_sha256 !== prev.snapshot_sha256 ||
+          next.replay_manifest_id !== prev.replay_manifest_id ||
+          next.expected_dataset_version !== prev.expected_dataset_version;
+        const incompatibleChange =
+          next.dataset_id !== prev.dataset_id ||
+          next.interval !== prev.interval ||
+          next.adjustment !== prev.adjustment ||
+          next.session_type !== prev.session_type ||
+          next.start_date !== prev.start_date ||
+          next.end_date !== prev.end_date ||
+          next.drop_incomplete_last_bar !== prev.drop_incomplete_last_bar ||
+          next.allow_partial_history !== prev.allow_partial_history;
+        if (!pinChanged && incompatibleChange && (prev.snapshot_sha256 || prev.replay_manifest_id)) {
+          return {
+            ...next,
+            snapshot_sha256: null,
+            replay_manifest_id: null,
+            expected_dataset_version: null,
+            cache_only: false,
+          };
+        }
+        return next;
+      });
     },
     []
   );
@@ -260,10 +292,55 @@ export function App() {
     void executeRun(nextCfg, true);
   };
 
-  const handleLoadFromHistory = (savedCfg: BacktestConfig) => {
-    setConfig(savedCfg);
+  const handleLoadFromHistory = (run: SavedRunSummary) => {
+    const prov = run.data_provenance ?? run.metadata?.data_provenance ?? null;
+    const provider = run.provider ?? prov?.provider ?? "legacy_unknown";
+    const isUnknown = provider === "legacy_unknown";
+    const loadedCfg: BacktestConfig = {
+      ...run.config,
+      dataset_id: isUnknown ? run.config.dataset_id : (run.canonical_symbol ?? run.config.dataset_id),
+      snapshot_sha256: null,
+      replay_manifest_id: null,
+      expected_dataset_version: null,
+      cache_only: false,
+      force_refresh: false,
+    };
+    setErrorMessage(null);
+    setConfig(loadedCfg);
+    // P2-05: Load populates configuration WITHOUT executing immediately.
+    // Unknown-provenance records require explicit dataset selection before execution.
+    setPendingUnknownDatasetRun(isUnknown ? run : null);
+    setUnknownSelectionBlocked(isUnknown);
     setActiveMode("backtest");
-    void executeRun(savedCfg, false);
+  };
+
+  const handleConfirmUnknownDataset = (datasetId: string) => {
+    setPendingUnknownDatasetRun(null);
+    setUnknownSelectionBlocked(false);
+    setErrorMessage(null);
+    setConfig((prev) => ({
+      ...prev,
+      dataset_id: datasetId,
+      snapshot_sha256: null,
+      replay_manifest_id: null,
+      expected_dataset_version: null,
+      cache_only: false,
+      force_refresh: false,
+    }));
+  };
+
+  const handleCancelUnknownDataset = () => {
+    setPendingUnknownDatasetRun(null);
+    setUnknownSelectionBlocked(true);
+    setErrorMessage("Execution blocked until an explicit dataset is selected for this legacy_unknown run.");
+  };
+
+  const handleRunFromSidebar = () => {
+    if (pendingUnknownDatasetRun || unknownSelectionBlocked) {
+      setErrorMessage("Select and confirm an explicit dataset before running this legacy_unknown configuration.");
+      return;
+    }
+    void executeRun(config, true);
   };
 
   const handleReplaySnapshot = (run: SavedRunSummary) => {
@@ -368,12 +445,16 @@ export function App() {
             config={config}
             onChangeConfig={handleChangeConfig}
             onSelectStrategy={handleSelectStrategy}
-            onRun={() => void executeRun(config, true)}
+            onRun={handleRunFromSidebar}
             isRunning={isRunning}
             progress={progress}
             errorMessage={errorMessage}
             provenance={result ? result.metadata.data_provenance ?? null : null}
             health={health}
+            pendingUnknownDatasetRun={pendingUnknownDatasetRun}
+            unknownSelectionBlocked={unknownSelectionBlocked}
+            onConfirmUnknownDataset={handleConfirmUnknownDataset}
+            onCancelUnknownDataset={handleCancelUnknownDataset}
             isOpen={sidebarOpen}
             onClose={() => setSidebarOpen(false)}
           />

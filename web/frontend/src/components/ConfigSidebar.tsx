@@ -27,6 +27,10 @@ interface ConfigSidebarProps {
   errorMessage: string | null;
   provenance?: DataProvenance | null;
   health?: HealthInfo | null;
+  pendingUnknownDatasetRun?: { run_id: string; label: string } | null;
+  unknownSelectionBlocked?: boolean;
+  onConfirmUnknownDataset?: (datasetId: string) => void;
+  onCancelUnknownDataset?: () => void;
   isOpen: boolean;
   onClose: () => void;
 }
@@ -66,11 +70,16 @@ export function ConfigSidebar({
   errorMessage,
   provenance,
   health,
+  pendingUnknownDatasetRun,
+  unknownSelectionBlocked,
+  onConfirmUnknownDataset,
+  onCancelUnknownDataset,
   isOpen,
   onClose,
 }: ConfigSidebarProps) {
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [dropdownId, setDropdownId] = useState(config.dataset_id);
+  const [unknownChoice, setUnknownChoice] = useState("AMEX:SPY");
 
   useEffect(() => {
     const match = datasets.find((d) => d.id === config.dataset_id);
@@ -354,7 +363,7 @@ export function ConfigSidebar({
               datasets={datasets}
               onSelect={handleSearchSelect}
               onEnterSubmit={() => {
-                if (!isRunning && !validationError) onRun();
+                if (!isRunning && !validationError && !pendingUnknownDatasetRun && !unknownSelectionBlocked) onRun();
               }}
             />
           </div>
@@ -433,6 +442,20 @@ export function ConfigSidebar({
                     }
                   />
                   <span className="field__label">Allow partial history</span>
+                </label>
+                <label className="toggle-field">
+                  <input
+                    id="cache-only-toggle"
+                    type="checkbox"
+                    checked={config.cache_only ?? false}
+                    onChange={(e) =>
+                      onChangeConfig((prev) => ({
+                        ...prev,
+                        cache_only: e.target.checked,
+                      }))
+                    }
+                  />
+                  <span className="field__label">Offline (cache-only)</span>
                 </label>
               </div>
             </>
@@ -708,6 +731,40 @@ export function ConfigSidebar({
       </div>
 
       <div className="sidebar__footer">
+        {pendingUnknownDatasetRun && (
+          <div className="validation-banner" role="alert" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <div>
+              <strong>Unknown provenance ({pendingUnknownDatasetRun.label}):</strong> explicitly choose a dataset before running.
+            </div>
+            <select
+              aria-label="Explicit dataset for loaded legacy run"
+              className="select"
+              value={unknownChoice}
+              onChange={(e) => setUnknownChoice(e.target.value)}
+            >
+              {datasets.map((d) => (
+                <option key={d.id} value={d.id}>{d.id}</option>
+              ))}
+            </select>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button
+                type="button"
+                className="mini-btn"
+                onClick={() => onConfirmUnknownDataset?.(unknownChoice)}
+              >
+                Confirm dataset
+              </button>
+              <button
+                type="button"
+                className="mini-btn"
+                onClick={() => onCancelUnknownDataset?.()}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
         {(validationError || errorMessage) && (
           <div className="validation-banner" role="alert">
             {validationError || errorMessage}
@@ -718,7 +775,7 @@ export function ConfigSidebar({
           type="button"
           className="btn-primary"
           onClick={onRun}
-          disabled={isRunning || Boolean(validationError) || datasets.length === 0}
+          disabled={isRunning || Boolean(validationError) || Boolean(pendingUnknownDatasetRun) || Boolean(unknownSelectionBlocked) || datasets.length === 0}
         >
           {isRunning ? (
             <>

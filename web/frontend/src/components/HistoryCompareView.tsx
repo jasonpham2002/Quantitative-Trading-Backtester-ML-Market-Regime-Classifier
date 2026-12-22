@@ -10,7 +10,6 @@ import {
 } from "lightweight-charts";
 import { compareHistoryRuns, deleteHistoryRun, updateHistoryLabel } from "../api/client";
 import type {
-  BacktestConfig,
   CompareRunsResponse,
   DatasetInfo,
   SavedRunSummary,
@@ -22,7 +21,7 @@ interface HistoryCompareViewProps {
   datasets: DatasetInfo[];
   theme: ThemeMode;
   onRefreshHistory: () => Promise<void>;
-  onLoadConfig: (config: BacktestConfig) => void;
+  onLoadConfig: (run: SavedRunSummary) => void;
   onReplaySnapshot?: (run: SavedRunSummary) => void;
   onRerunLatest?: (run: SavedRunSummary, explicitDatasetId?: string) => void;
 }
@@ -299,7 +298,7 @@ export function HistoryCompareView({
                           type="button"
                           className="mini-btn"
                           title="Load this configuration in Backtest"
-                          onClick={() => onLoadConfig(run.config)}
+                          onClick={() => onLoadConfig(run)}
                         >
                           <ArrowUpRight size={12} />
                           <span>Load</span>
@@ -401,6 +400,13 @@ export function HistoryCompareView({
                                 }}
                               >
                                 Confirm Re-run
+                              </button>
+                              <button
+                                type="button"
+                                className="mini-btn"
+                                onClick={() => setUnknownPromptRunId(null)}
+                              >
+                                Cancel
                               </button>
                             </div>
                           )}
