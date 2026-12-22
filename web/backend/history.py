@@ -1,77 +1,542 @@
 from __future__ import annotations
 
+import datetime as dt
+import fcntl
 import json
+import os
+from pathlib import Path
+import re
 import sqlite3
 import threading
 import time
-from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_DB_PATH = REPO_ROOT / "data" / "runs.db"
 
+CURRENT_SCHEMA_VERSION = 1
+_SHA64_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
+_SAFE_DB_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+_RUNS_PROVENANCE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("provider", "TEXT NOT NULL DEFAULT 'legacy_unknown'"),
+    ("canonical_symbol", "TEXT"),
+    ("interval", "TEXT NOT NULL DEFAULT '1D'"),
+    ("adjustment", "TEXT"),
+    ("session_type", "TEXT"),
+    ("snapshot_sha256", "TEXT"),
+    ("replay_manifest_id", "TEXT"),
+    ("dataset_version", "INTEGER"),
+    ("fetched_at_utc", "TEXT"),
+    ("provenance_json", "TEXT"),
+)
+
+
+def get_default_db_path() -> Path:
+    """Resolves the SQLite DB path dynamically from QUANT_RUNS_DB_PATH (zero writes)."""
+    env_path = os.environ.get("QUANT_RUNS_DB_PATH", "").strip()
+    if env_path:
+        return Path(env_path).expanduser().resolve()
+    return DEFAULT_DB_PATH
+
+
+def _utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def _utc_backup_stamp() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+
+
+def _fsync_path(path: Path) -> None:
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _is_sha64(val: Any) -> bool:
+    return isinstance(val, str) and bool(_SHA64_RE.fullmatch(val))
+
+
+def create_wal_safe_backup(db_path: Path, target_ver: int) -> Path:
+    """Creates an online WAL-safe SQLite backup and verifies PRAGMA integrity_check == 'ok'."""
+    safe_name = _SAFE_DB_NAME_RE.sub("_", db_path.name)
+    backup_path = db_path.parent / f"{safe_name}.pre_v{int(target_ver)}.{_utc_backup_stamp()}.bak"
+    if backup_path.exists():
+        # Extremely rare same-microsecond collision guard
+        time.sleep(0.001)
+        backup_path = db_path.parent / f"{safe_name}.pre_v{int(target_ver)}.{_utc_backup_stamp()}.bak"
+
+    src = sqlite3.connect(str(db_path), timeout=10.0)
+    dst = sqlite3.connect(str(backup_path), timeout=10.0)
+    try:
+        src.backup(dst)
+        dst.commit()
+    finally:
+        dst.close()
+        src.close()
+
+    _fsync_path(backup_path)
+    _fsync_path(backup_path.parent)
+
+    chk = sqlite3.connect(f"file:{backup_path}?mode=ro", uri=True, timeout=10.0)
+    try:
+        row = chk.execute("PRAGMA integrity_check").fetchone()
+    finally:
+        chk.close()
+    if row is None or str(row[0]).lower() != "ok":
+        raise RuntimeError(f"SQLite backup integrity check failed for {backup_path}: {row!r}")
+    return backup_path
+
+
+def restore_from_backup(backup_path: Path | str, target_db_path: Path | str) -> None:
+    """Restores a SQLite database from a verified backup using sqlite3.Connection.backup()."""
+    bp = Path(backup_path).resolve()
+    tp = Path(target_db_path).resolve()
+    if not bp.exists() or not bp.is_file():
+        raise FileNotFoundError(f"Backup file not found: {bp}")
+
+    chk = sqlite3.connect(f"file:{bp}?mode=ro", uri=True, timeout=10.0)
+    try:
+        row = chk.execute("PRAGMA integrity_check").fetchone()
+    finally:
+        chk.close()
+    if row is None or str(row[0]).lower() != "ok":
+        raise RuntimeError(f"Refusing to restore corrupt backup {bp}: {row!r}")
+
+    tp.parent.mkdir(parents=True, exist_ok=True)
+    # Remove stale WAL/SHM companions only when replacing target from clean backup
+    for suffix in ("-wal", "-shm"):
+        companion = Path(f"{tp}{suffix}")
+        if companion.exists():
+            companion.unlink()
+
+    src = sqlite3.connect(f"file:{bp}?mode=ro", uri=True, timeout=10.0)
+    dst = sqlite3.connect(str(tp), timeout=10.0)
+    try:
+        src.backup(dst)
+        dst.commit()
+    finally:
+        dst.close()
+        src.close()
+    _fsync_path(tp)
+    _fsync_path(tp.parent)
+
+
+def _create_base_tables(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS runs (
+            run_id TEXT PRIMARY KEY,
+            created_at REAL NOT NULL,
+            label TEXT NOT NULL,
+            ticker TEXT NOT NULL,
+            dataset_id TEXT NOT NULL,
+            strategy TEXT NOT NULL,
+            strategy_label TEXT NOT NULL,
+            effective_start TEXT NOT NULL,
+            effective_end TEXT NOT NULL,
+            simulated_days INTEGER NOT NULL,
+            config_json TEXT NOT NULL,
+            metrics_json TEXT NOT NULL,
+            metadata_json TEXT NOT NULL,
+            ml_summary_json TEXT,
+            equity_series_json TEXT NOT NULL,
+            provider TEXT NOT NULL DEFAULT 'legacy_unknown',
+            canonical_symbol TEXT,
+            interval TEXT NOT NULL DEFAULT '1D',
+            adjustment TEXT,
+            session_type TEXT,
+            snapshot_sha256 TEXT,
+            replay_manifest_id TEXT,
+            dataset_version INTEGER,
+            fetched_at_utc TEXT,
+            provenance_json TEXT
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS jobs (
+            job_id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            label TEXT NOT NULL,
+            status TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            started_at REAL,
+            finished_at REAL,
+            progress_pct INTEGER NOT NULL DEFAULT 0,
+            message TEXT NOT NULL DEFAULT '',
+            error TEXT,
+            config_json TEXT NOT NULL,
+            result_json TEXT
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS snapshot_refs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'ohlcv',
+            snapshot_sha256 TEXT NOT NULL,
+            replay_manifest_id TEXT,
+            logical_key_json TEXT,
+            dataset_version INTEGER,
+            created_at_utc TEXT NOT NULL,
+            FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_snapshot_refs_sha ON snapshot_refs(kind, snapshot_sha256)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_snapshot_refs_run ON snapshot_refs(run_id)"
+    )
+
+
+def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
+def _existing_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    return {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
+
 
 class RunHistoryStore:
-    """Thread-safe SQLite store for completed backtest runs and multi-run comparison."""
+    """Thread-safe SQLite store with WAL-safe v1 migrations and atomic snapshot_refs coordination."""
 
-    def __init__(self, db_path: Path | str = DEFAULT_DB_PATH):
-        self.db_path = Path(db_path)
+    def __init__(
+        self,
+        db_path: Path | str | None = None,
+        *,
+        migration_hook: Callable[[sqlite3.Connection, str], None] | None = None,
+    ):
+        self.db_path = Path(db_path).resolve() if db_path is not None else get_default_db_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.locks_dir = self.db_path.parent / "locks"
+        self.migration_lock_path = self.locks_dir / "db_migration.lock"
+        self.last_backup_path: Path | None = None
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._migration_hook = migration_hook
+
+        self._run_startup_migrations()
+
+        self._conn = sqlite3.connect(
+            str(self.db_path),
+            check_same_thread=False,
+            isolation_level=None,
+            timeout=10.0,
+        )
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL")
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS runs (
-                    run_id TEXT PRIMARY KEY,
-                    created_at REAL NOT NULL,
-                    label TEXT NOT NULL,
-                    ticker TEXT NOT NULL,
-                    dataset_id TEXT NOT NULL,
-                    strategy TEXT NOT NULL,
-                    strategy_label TEXT NOT NULL,
-                    effective_start TEXT NOT NULL,
-                    effective_end TEXT NOT NULL,
-                    simulated_days INTEGER NOT NULL,
-                    config_json TEXT NOT NULL,
-                    metrics_json TEXT NOT NULL,
-                    metadata_json TEXT NOT NULL,
-                    ml_summary_json TEXT,
-                    equity_series_json TEXT NOT NULL
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'cancelled',
+                        error = COALESCE(error, 'Interrupted by server restart'),
+                        finished_at = COALESCE(finished_at, ?)
+                    WHERE status IN ('queued', 'running')
+                    """,
+                    (time.time(),),
                 )
-                """
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def _run_startup_migrations(self) -> None:
+        self.locks_dir.mkdir(parents=True, exist_ok=True)
+        lock_fh = self.migration_lock_path.open("a+", encoding="utf-8")
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            db_existed_before = self.db_path.exists() and self.db_path.stat().st_size > 0
+
+            # Inspect existing schema under exclusive migration lock
+            conn = sqlite3.connect(
+                str(self.db_path),
+                isolation_level=None,
+                timeout=10.0,
             )
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS jobs (
-                    job_id TEXT PRIMARY KEY,
-                    kind TEXT NOT NULL,
-                    label TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    created_at REAL NOT NULL,
-                    started_at REAL,
-                    finished_at REAL,
-                    progress_pct INTEGER NOT NULL DEFAULT 0,
-                    message TEXT NOT NULL DEFAULT '',
-                    error TEXT,
-                    config_json TEXT NOT NULL,
-                    result_json TEXT
+            try:
+                conn.execute("PRAGMA busy_timeout=5000")
+                conn.execute("PRAGMA foreign_keys=ON")
+                conn.execute("PRAGMA journal_mode=WAL")
+
+                has_runs = _table_exists(conn, "runs")
+                has_ledger = _table_exists(conn, "schema_migrations")
+                applied_versions: set[int] = set()
+                if has_ledger:
+                    applied_versions = {
+                        int(r[0]) for r in conn.execute("SELECT version FROM schema_migrations").fetchall()
+                    }
+
+                if CURRENT_SCHEMA_VERSION in applied_versions:
+                    # Already migrated: strict no-op (no duplicate backup)
+                    return
+
+                if db_existed_before and has_runs:
+                    # Pre-v1 existing DB: WAL-safe online backup + integrity check BEFORE altering schema
+                    conn.close()
+                    conn = None
+                    backup_path = create_wal_safe_backup(self.db_path, CURRENT_SCHEMA_VERSION)
+                    self.last_backup_path = backup_path
+
+                    conn = sqlite3.connect(
+                        str(self.db_path),
+                        isolation_level=None,
+                        timeout=10.0,
+                    )
+                    conn.execute("PRAGMA busy_timeout=5000")
+                    conn.execute("PRAGMA foreign_keys=ON")
+                    conn.execute("PRAGMA journal_mode=WAL")
+
+                # Explicit transactional migration: BEGIN IMMEDIATE -> DDL/ledger -> COMMIT
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS schema_migrations (
+                            version INTEGER PRIMARY KEY,
+                            name TEXT NOT NULL,
+                            applied_at_utc TEXT NOT NULL
+                        )
+                        """
+                    )
+                    if not has_runs:
+                        _create_base_tables(conn)
+                    else:
+                        existing_cols = _existing_columns(conn, "runs")
+                        for col_name, col_def in _RUNS_PROVENANCE_COLUMNS:
+                            if col_name not in existing_cols:
+                                conn.execute(f"ALTER TABLE runs ADD COLUMN {col_name} {col_def}")
+                        if not _table_exists(conn, "jobs"):
+                            conn.execute(
+                                """
+                                CREATE TABLE IF NOT EXISTS jobs (
+                                    job_id TEXT PRIMARY KEY,
+                                    kind TEXT NOT NULL,
+                                    label TEXT NOT NULL,
+                                    status TEXT NOT NULL,
+                                    created_at REAL NOT NULL,
+                                    started_at REAL,
+                                    finished_at REAL,
+                                    progress_pct INTEGER NOT NULL DEFAULT 0,
+                                    message TEXT NOT NULL DEFAULT '',
+                                    error TEXT,
+                                    config_json TEXT NOT NULL,
+                                    result_json TEXT
+                                )
+                                """
+                            )
+                        conn.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS snapshot_refs (
+                                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                                run_id TEXT NOT NULL,
+                                kind TEXT NOT NULL DEFAULT 'ohlcv',
+                                snapshot_sha256 TEXT NOT NULL,
+                                replay_manifest_id TEXT,
+                                logical_key_json TEXT,
+                                dataset_version INTEGER,
+                                created_at_utc TEXT NOT NULL,
+                                FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+                            )
+                            """
+                        )
+                        conn.execute(
+                            "CREATE INDEX IF NOT EXISTS idx_snapshot_refs_sha ON snapshot_refs(kind, snapshot_sha256)"
+                        )
+                        conn.execute(
+                            "CREATE INDEX IF NOT EXISTS idx_snapshot_refs_run ON snapshot_refs(run_id)"
+                        )
+
+                    if self._migration_hook is not None:
+                        self._migration_hook(conn, "before_ledger_commit")
+
+                    conn.execute(
+                        "INSERT INTO schema_migrations (version, name, applied_at_utc) VALUES (?, ?, ?)",
+                        (CURRENT_SCHEMA_VERSION, "v1_provenance_and_snapshot_refs", _utc_now_iso()),
+                    )
+                    conn.execute("COMMIT")
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
+            finally:
+                if conn is not None:
+                    conn.close()
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            lock_fh.close()
+
+    def close(self) -> None:
+        with self._lock:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+
+    def get_schema_version(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()
+            return int(row[0]) if row and row[0] is not None else 0
+
+    def get_referenced_snapshot_shas(self, kind: str = "ohlcv") -> set[str]:
+        """Implements SnapshotReferenceProvider using a separate read-only WAL connection.
+
+        Zero lock inversion: safe to invoke while GC holds Level 2 ``_snapshots_gc.lock (LOCK_EX)``.
+        """
+        if not self.db_path.exists():
+            return set()
+        ro_conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=10.0)
+        try:
+            ro_conn.execute("PRAGMA busy_timeout=5000")
+            if not _table_exists(ro_conn, "snapshot_refs"):
+                return set()
+            rows = ro_conn.execute(
+                "SELECT snapshot_sha256, replay_manifest_id FROM snapshot_refs WHERE kind = ?",
+                (str(kind),),
+            ).fetchall()
+        finally:
+            ro_conn.close()
+        refs: set[str] = set()
+        for snap_sha, manifest_id in rows:
+            if _is_sha64(snap_sha):
+                refs.add(snap_sha)
+            if _is_sha64(manifest_id):
+                refs.add(manifest_id)
+        return refs
+
+    def _insert_run_and_refs_atomic(
+        self,
+        *,
+        run_id: str,
+        created_at: float,
+        auto_label: str,
+        ticker: str,
+        dataset_id: str,
+        strategy: str,
+        strat_label: str,
+        effective_start: str,
+        effective_end: str,
+        simulated_days: int,
+        config: dict[str, Any],
+        metrics: dict[str, Any],
+        meta: dict[str, Any],
+        ml_summary: dict[str, Any] | None,
+        compact_eq: list[dict[str, Any]],
+        prov: dict[str, Any] | None,
+        ref_snap_sha: str | None,
+        ref_manifest_id: str | None,
+        logical_key: dict[str, str] | None,
+        on_after_run_insert: Callable[[], None] | None = None,
+    ) -> None:
+        provider = str(prov.get("provider") or "legacy_unknown") if prov else "legacy_unknown"
+        canonical_symbol = prov.get("canonical_symbol") if prov else None
+        interval = str(prov.get("interval") or meta.get("interval") or "1D") if prov else "1D"
+        adjustment = (
+            prov.get("effective_adjustment_public")
+            or prov.get("effective_adjustment")
+            or prov.get("requested_adjustment")
+        ) if prov else None
+        session_type = (
+            prov.get("effective_session_type")
+            or prov.get("requested_session_type")
+        ) if prov else None
+        snap_sha = prov.get("snapshot_sha256") if prov else None
+        manifest_id = prov.get("replay_manifest_id") if prov else None
+        ds_ver = prov.get("dataset_version") if prov else None
+        fetched_at = prov.get("fetched_at_utc") if prov else None
+        prov_json = json.dumps(prov, allow_nan=False) if prov is not None else None
+
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO runs (
+                        run_id, created_at, label, ticker, dataset_id, strategy, strategy_label,
+                        effective_start, effective_end, simulated_days,
+                        config_json, metrics_json, metadata_json, ml_summary_json, equity_series_json,
+                        provider, canonical_symbol, interval, adjustment, session_type,
+                        snapshot_sha256, replay_manifest_id, dataset_version, fetched_at_utc, provenance_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        run_id,
+                        created_at,
+                        auto_label,
+                        ticker,
+                        dataset_id,
+                        strategy,
+                        strat_label,
+                        effective_start,
+                        effective_end,
+                        simulated_days,
+                        json.dumps(config, allow_nan=False),
+                        json.dumps(metrics, allow_nan=False),
+                        json.dumps(meta, allow_nan=False),
+                        json.dumps(ml_summary, allow_nan=False) if ml_summary is not None else None,
+                        json.dumps(compact_eq, allow_nan=False),
+                        provider,
+                        canonical_symbol,
+                        interval,
+                        adjustment,
+                        session_type,
+                        snap_sha,
+                        manifest_id,
+                        int(ds_ver) if ds_ver is not None else None,
+                        fetched_at,
+                        prov_json,
+                    ),
                 )
-                """
-            )
-            self._conn.execute(
-                """
-                UPDATE jobs
-                SET status = 'cancelled',
-                    error = COALESCE(error, 'Interrupted by server restart'),
-                    finished_at = COALESCE(finished_at, ?)
-                WHERE status IN ('queued', 'running')
-                """,
-                (time.time(),),
-            )
-            self._conn.commit()
+                # Replace any previous snapshot refs for this run_id atomically
+                self._conn.execute("DELETE FROM snapshot_refs WHERE run_id = ?", (run_id,))
+                if on_after_run_insert is not None:
+                    on_after_run_insert()
+                if _is_sha64(ref_snap_sha):
+                    self._conn.execute(
+                        """
+                        INSERT INTO snapshot_refs (
+                            run_id, kind, snapshot_sha256, replay_manifest_id,
+                            logical_key_json, dataset_version, created_at_utc
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            run_id,
+                            "ohlcv",
+                            ref_snap_sha,
+                            ref_manifest_id if _is_sha64(ref_manifest_id) else None,
+                            json.dumps(logical_key, sort_keys=True) if logical_key is not None else None,
+                            int(ds_ver) if ds_ver is not None else None,
+                            _utc_now_iso(),
+                        ),
+                    )
+                self._conn.execute("COMMIT")
+            except Exception:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
 
     def save_run(
         self,
@@ -79,10 +544,14 @@ class RunHistoryStore:
         config: dict[str, Any],
         result_dict: dict[str, Any],
         label: str | None = None,
+        *,
+        cache: Any = None,
+        _on_after_run_insert: Callable[[], None] | None = None,
     ) -> str:
         meta = result_dict.get("metadata") or {}
         metrics = result_dict.get("metrics") or {}
         ml_diag = result_dict.get("ml_diagnostics")
+        prov = meta.get("data_provenance") if isinstance(meta.get("data_provenance"), dict) else None
 
         ml_summary = None
         if ml_diag:
@@ -114,79 +583,91 @@ class RunHistoryStore:
         ]
 
         ticker = str(meta.get("ticker") or config.get("dataset_id", "SPY"))
-        strat_label = str(meta.get("strategy_label") or meta.get("strategy") or config.get("strategy", ""))
+        dataset_id = str(meta.get("dataset_id") or config.get("dataset_id", ticker))
+        strategy = str(meta.get("strategy") or config.get("strategy", ""))
+        strat_label = str(meta.get("strategy_label") or strategy)
         auto_label = label.strip() if label and label.strip() else f"{ticker} · {strat_label}"
+        created_at = time.time()
+        effective_start = str(meta.get("effective_start_date") or "")
+        effective_end = str(meta.get("effective_end_date") or "")
+        simulated_days = int(meta.get("simulated_days") or 0)
 
-        with self._lock:
-            self._conn.execute(
-                """
-                INSERT OR REPLACE INTO runs (
-                    run_id, created_at, label, ticker, dataset_id, strategy, strategy_label,
-                    effective_start, effective_end, simulated_days,
-                    config_json, metrics_json, metadata_json, ml_summary_json, equity_series_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    run_id,
-                    time.time(),
-                    auto_label,
-                    ticker,
-                    str(meta.get("dataset_id") or config.get("dataset_id", ticker)),
-                    str(meta.get("strategy") or config.get("strategy", "")),
-                    strat_label,
-                    str(meta.get("effective_start_date") or ""),
-                    str(meta.get("effective_end_date") or ""),
-                    int(meta.get("simulated_days") or 0),
-                    json.dumps(config, allow_nan=False),
-                    json.dumps(metrics, allow_nan=False),
-                    json.dumps(meta, allow_nan=False),
-                    json.dumps(ml_summary, allow_nan=False) if ml_summary is not None else None,
-                    json.dumps(compact_eq, allow_nan=False),
-                ),
+        is_tv = bool(prov and prov.get("provider") == "tradingview")
+        snap_sha = prov.get("snapshot_sha256") if is_tv else None
+        manifest_id = prov.get("replay_manifest_id") if is_tv else None
+        has_tv_ref = is_tv and _is_sha64(snap_sha) and _is_sha64(manifest_id)
+
+        def _do_insert(resolved_lk: dict[str, str] | None = None) -> None:
+            self._insert_run_and_refs_atomic(
+                run_id=run_id,
+                created_at=created_at,
+                auto_label=auto_label,
+                ticker=ticker,
+                dataset_id=dataset_id,
+                strategy=strategy,
+                strat_label=strat_label,
+                effective_start=effective_start,
+                effective_end=effective_end,
+                simulated_days=simulated_days,
+                config=config,
+                metrics=metrics,
+                meta=meta,
+                ml_summary=ml_summary,
+                compact_eq=compact_eq,
+                prov=prov,
+                ref_snap_sha=snap_sha if has_tv_ref else None,
+                ref_manifest_id=manifest_id if has_tv_ref else None,
+                logical_key=resolved_lk,
+                on_after_run_insert=_on_after_run_insert,
             )
-            self._conn.commit()
+
+        if has_tv_ref and cache is not None:
+            # Hold Level 2 _snapshots_gc.lock LOCK_SH across validation + atomic SQLite commit
+            reg_holder: dict[str, Any] = {}
+
+            def _reg_cb(verified_sha: str, verified_mid: str) -> str:
+                reg_holder["sha"] = verified_sha
+                reg_holder["mid"] = verified_mid
+                _do_insert(None)
+                return run_id
+
+            reg_res = cache.register_snapshot_reference(
+                snapshot_sha256=snap_sha,
+                replay_manifest_id=manifest_id,
+                register_fn=_reg_cb,
+            )
+            lk = reg_res.get("logical_key")
+            if isinstance(lk, dict):
+                with self._lock:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        self._conn.execute(
+                            "UPDATE snapshot_refs SET logical_key_json = ? WHERE run_id = ? AND snapshot_sha256 = ?",
+                            (json.dumps(lk, sort_keys=True), run_id, snap_sha),
+                        )
+                        self._conn.execute("COMMIT")
+                    except Exception:
+                        try:
+                            self._conn.execute("ROLLBACK")
+                        except Exception:
+                            pass
+                        raise
+        else:
+            _do_insert(None)
+
         return run_id
 
-    def list_runs(self, limit: int = 100) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT run_id, created_at, label, ticker, dataset_id, strategy, strategy_label,
-                       effective_start, effective_end, simulated_days,
-                       config_json, metrics_json, metadata_json, ml_summary_json
-                FROM runs
-                ORDER BY created_at DESC
-                LIMIT ?
-                """,
-                (limit,),
-            ).fetchall()
-
-        return [
-            {
-                "run_id": r["run_id"],
-                "created_at": r["created_at"],
-                "label": r["label"],
-                "ticker": r["ticker"],
-                "dataset_id": r["dataset_id"],
-                "strategy": r["strategy"],
-                "strategy_label": r["strategy_label"],
-                "effective_start": r["effective_start"],
-                "effective_end": r["effective_end"],
-                "simulated_days": r["simulated_days"],
-                "config": json.loads(r["config_json"]),
-                "metrics": json.loads(r["metrics_json"]),
-                "metadata": json.loads(r["metadata_json"]),
-                "ml_summary": json.loads(r["ml_summary_json"]) if r["ml_summary_json"] else None,
-            }
-            for r in rows
-        ]
-
-    def get_run(self, run_id: str) -> dict[str, Any] | None:
-        with self._lock:
-            r = self._conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
-        if r is None:
-            return None
-        return {
+    @staticmethod
+    def _row_to_summary(r: sqlite3.Row, *, include_equity: bool = False) -> dict[str, Any]:
+        keys = set(r.keys())
+        meta = json.loads(r["metadata_json"])
+        prov = None
+        if "provenance_json" in keys and r["provenance_json"]:
+            prov = json.loads(r["provenance_json"])
+        elif isinstance(meta.get("data_provenance"), dict):
+            prov = meta["data_provenance"]
+        provider = r["provider"] if ("provider" in keys and r["provider"]) else (prov.get("provider") if prov else "legacy_unknown")
+        item: dict[str, Any] = {
             "run_id": r["run_id"],
             "created_at": r["created_at"],
             "label": r["label"],
@@ -199,10 +680,46 @@ class RunHistoryStore:
             "simulated_days": r["simulated_days"],
             "config": json.loads(r["config_json"]),
             "metrics": json.loads(r["metrics_json"]),
-            "metadata": json.loads(r["metadata_json"]),
+            "metadata": meta,
             "ml_summary": json.loads(r["ml_summary_json"]) if r["ml_summary_json"] else None,
-            "equity_series": json.loads(r["equity_series_json"]),
+            "provider": provider,
+            "canonical_symbol": r["canonical_symbol"] if "canonical_symbol" in keys else None,
+            "interval": r["interval"] if "interval" in keys else "1D",
+            "adjustment": r["adjustment"] if "adjustment" in keys else None,
+            "session_type": r["session_type"] if "session_type" in keys else None,
+            "snapshot_sha256": r["snapshot_sha256"] if "snapshot_sha256" in keys else None,
+            "replay_manifest_id": r["replay_manifest_id"] if "replay_manifest_id" in keys else None,
+            "dataset_version": r["dataset_version"] if "dataset_version" in keys else None,
+            "fetched_at_utc": r["fetched_at_utc"] if "fetched_at_utc" in keys else None,
+            "data_provenance": prov,
         }
+        if include_equity:
+            item["equity_series"] = json.loads(r["equity_series_json"])
+        return item
+
+    def list_runs(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT run_id, created_at, label, ticker, dataset_id, strategy, strategy_label,
+                       effective_start, effective_end, simulated_days,
+                       config_json, metrics_json, metadata_json, ml_summary_json,
+                       provider, canonical_symbol, interval, adjustment, session_type,
+                       snapshot_sha256, replay_manifest_id, dataset_version, fetched_at_utc, provenance_json
+                FROM runs
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [self._row_to_summary(r) for r in rows]
+
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            r = self._conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        if r is None:
+            return None
+        return self._row_to_summary(r, include_equity=True)
 
     def get_runs_for_comparison(self, run_ids: list[str]) -> dict[str, Any]:
         runs = []
@@ -223,7 +740,6 @@ class RunHistoryStore:
             ]
             runs.append(item)
 
-        # Collect union of parameter keys across selected runs for clean side-by-side diff
         param_keys: list[str] = []
         seen: set[str] = set()
         for r in runs:
@@ -245,15 +761,37 @@ class RunHistoryStore:
         if not cleaned:
             raise ValueError("Run label cannot be empty.")
         with self._lock:
-            cur = self._conn.execute("UPDATE runs SET label = ? WHERE run_id = ?", (cleaned, run_id))
-            self._conn.commit()
-            return cur.rowcount > 0
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._conn.execute("UPDATE runs SET label = ? WHERE run_id = ?", (cleaned, run_id))
+                self._conn.execute("COMMIT")
+                return cur.rowcount > 0
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
 
     def delete_run(self, run_id: str) -> bool:
         with self._lock:
-            cur = self._conn.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
-            self._conn.commit()
-            return cur.rowcount > 0
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute("DELETE FROM snapshot_refs WHERE run_id = ?", (run_id,))
+                cur = self._conn.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
+                self._conn.execute("COMMIT")
+                return cur.rowcount > 0
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def list_snapshot_refs(self, run_id: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if run_id is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM snapshot_refs WHERE run_id = ? ORDER BY id",
+                    (run_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute("SELECT * FROM snapshot_refs ORDER BY id").fetchall()
+        return [dict(r) for r in rows]
 
     def upsert_job(
         self,
@@ -272,48 +810,53 @@ class RunHistoryStore:
         result: dict[str, Any] | None = None,
     ) -> None:
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO jobs (
-                    job_id, kind, label, status, created_at, started_at, finished_at,
-                    progress_pct, message, error, config_json, result_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(job_id) DO UPDATE SET
-                    status = excluded.status,
-                    started_at = COALESCE(excluded.started_at, jobs.started_at),
-                    finished_at = COALESCE(excluded.finished_at, jobs.finished_at),
-                    progress_pct = excluded.progress_pct,
-                    message = excluded.message,
-                    error = excluded.error,
-                    result_json = COALESCE(excluded.result_json, jobs.result_json)
-                """,
-                (
-                    job_id,
-                    kind,
-                    label,
-                    status,
-                    created_at,
-                    started_at,
-                    finished_at,
-                    int(progress_pct),
-                    str(message or ""),
-                    error,
-                    json.dumps(config or {}, allow_nan=False),
-                    json.dumps(result, allow_nan=False) if result is not None else None,
-                ),
-            )
-            self._conn.execute(
-                """
-                DELETE FROM jobs
-                WHERE job_id IN (
-                    SELECT job_id FROM jobs
-                    WHERE status IN ('completed', 'failed', 'cancelled')
-                    ORDER BY created_at DESC
-                    LIMIT -1 OFFSET 50
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO jobs (
+                        job_id, kind, label, status, created_at, started_at, finished_at,
+                        progress_pct, message, error, config_json, result_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(job_id) DO UPDATE SET
+                        status = excluded.status,
+                        started_at = COALESCE(excluded.started_at, jobs.started_at),
+                        finished_at = COALESCE(excluded.finished_at, jobs.finished_at),
+                        progress_pct = excluded.progress_pct,
+                        message = excluded.message,
+                        error = excluded.error,
+                        result_json = COALESCE(excluded.result_json, jobs.result_json)
+                    """,
+                    (
+                        job_id,
+                        kind,
+                        label,
+                        status,
+                        created_at,
+                        started_at,
+                        finished_at,
+                        int(progress_pct),
+                        str(message or ""),
+                        error,
+                        json.dumps(config or {}, allow_nan=False),
+                        json.dumps(result, allow_nan=False) if result is not None else None,
+                    ),
                 )
-                """
-            )
-            self._conn.commit()
+                self._conn.execute(
+                    """
+                    DELETE FROM jobs
+                    WHERE job_id IN (
+                        SELECT job_id FROM jobs
+                        WHERE status IN ('completed', 'failed', 'cancelled')
+                        ORDER BY created_at DESC
+                        LIMIT -1 OFFSET 50
+                    )
+                    """
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
 
     def list_jobs(self, limit: int = 40) -> list[dict[str, Any]]:
         with self._lock:
