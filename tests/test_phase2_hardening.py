@@ -44,7 +44,16 @@ for _p in (str(REPO_ROOT), str(BACKTEST_DIR), str(ML_DIR), str(WEB_BACKEND_DIR),
 import app as fastapi_app_mod  # noqa: E402
 import engine  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
-from history import PersistenceCancelledError, PersistenceInvariantError, RunHistoryStore, restore_from_backup  # noqa: E402
+from history import (  # noqa: E402
+    PersistenceCancelledError,
+    PersistenceInvariantError,
+    RunHistoryStore,
+    _compute_db_logical_digest,
+    _inspect_sqlite_digest_ro,
+    _restore_state_path,
+    recover_interrupted_restore,
+    restore_from_backup,
+)
 from jobs import BacktestJobManager  # noqa: E402
 from market_calendar import get_market_calendar  # noqa: E402
 import phase0_readiness  # noqa: E402
@@ -816,45 +825,200 @@ class TestP209DeterministicConcurrency(unittest.TestCase):
 
 
 class TestP210FailureSafeSQLiteRestore(unittest.TestCase):
-    def test_all_15_restore_and_failure_injection_scenarios(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="qb_p210_") as td:
+    """P2-10A/B/C: continuous EXCLUSIVE locking, genuine uncheckpointed WAL, SIGKILL crash recovery (20 scenarios)."""
+
+    @staticmethod
+    def _create_genuine_uncheckpointed_wal_db(db_path: Path, base_ids: list[str], wal_only_id: str) -> None:
+        """Creates an OFFLINE WAL database where ``wal_only_id`` exists ONLY in ``-wal``, NOT main DB."""
+        staging = db_path.parent / f".stage_{db_path.name}"
+        w = sqlite3.connect(str(staging), isolation_level=None)
+        w.execute("PRAGMA journal_mode=WAL")
+        w.execute("PRAGMA wal_autocheckpoint=0")
+        w.execute(
+            """CREATE TABLE IF NOT EXISTS runs (
+                run_id TEXT PRIMARY KEY, created_at REAL NOT NULL, label TEXT NOT NULL,
+                ticker TEXT NOT NULL, dataset_id TEXT NOT NULL, strategy TEXT NOT NULL,
+                strategy_label TEXT NOT NULL, effective_start TEXT NOT NULL, effective_end TEXT NOT NULL,
+                simulated_days INTEGER NOT NULL, config_json TEXT NOT NULL, metrics_json TEXT NOT NULL,
+                metadata_json TEXT NOT NULL, ml_summary_json TEXT, equity_series_json TEXT NOT NULL
+            )"""
+        )
+        w.execute("BEGIN IMMEDIATE")
+        for i, rid in enumerate(base_ids):
+            w.execute(
+                "INSERT INTO runs VALUES (?, ?, ?, 'SPY', 'SPY', 'MACrossover', 'MA', '2024-01-02', '2024-03-01', 40, '{}', '{}', '{}', NULL, '[]')",
+                (rid, float(1000 + i), f"Run {rid}"),
+            )
+        w.execute("COMMIT")
+        w.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        w.execute("BEGIN IMMEDIATE")
+        w.execute(
+            "INSERT INTO runs VALUES (?, 2500.0, 'WAL-ONLY', 'SPY', 'SPY', 'MACrossover', 'MA', '2024-01-02', '2024-03-01', 40, '{}', '{}', '{}', NULL, '[]')",
+            (wal_only_id,),
+        )
+        w.execute("COMMIT")
+        # Copy main DB + non-empty -wal BEFORE closing writer (simulates offline uncheckpointed WAL!)
+        db_path.write_bytes(staging.read_bytes())
+        Path(f"{db_path}-wal").write_bytes(Path(f"{staging}-wal").read_bytes())
+        w.close()
+        for suf in ("", "-wal", "-shm"):
+            p = Path(f"{staging}{suf}")
+            if p.exists():
+                p.unlink()
+
+    def _prove_wal_precondition_on_copies(self, db_path: Path, expected_base: set[str], wal_only_id: str) -> None:
+        wal_p = Path(f"{db_path}-wal")
+        self.assertTrue(wal_p.exists() and wal_p.stat().st_size > 0, "Expected non-empty -wal file")
+        with tempfile.TemporaryDirectory(prefix="qb_wal_chk_") as td:
+            main_only = Path(td) / "main_only.db"
+            main_only.write_bytes(db_path.read_bytes())
+            c_m = sqlite3.connect(f"file:{main_only}?mode=ro", uri=True)
+            try:
+                m_rows = {r[0] for r in c_m.execute("SELECT run_id FROM runs").fetchall()}
+            finally:
+                c_m.close()
+            self.assertEqual(m_rows, expected_base, "Main DB already contained WAL-only record!")
+            self.assertNotIn(wal_only_id, m_rows)
+
+            wal_copy = Path(td) / "wal_copy.db"
+            wal_copy.write_bytes(db_path.read_bytes())
+            Path(f"{wal_copy}-wal").write_bytes(wal_p.read_bytes())
+            c_w = sqlite3.connect(str(wal_copy))
+            try:
+                w_rows = {r[0] for r in c_w.execute("SELECT run_id FROM runs").fetchall()}
+            finally:
+                c_w.close()
+            self.assertEqual(w_rows, expected_base | {wal_only_id})
+
+    def test_p210a_late_writer_after_rollback_capture_is_blocked_no_write_loss(self) -> None:
+        """Permanent regression test for the auditor-reproduced committed-write-loss bug."""
+        with tempfile.TemporaryDirectory(prefix="qb_p210a_") as td:
+            root = Path(td)
+            bak = root / "backup.bak"
+            _create_sample_db(bak, ["bak_1"])
+            tgt = root / "target.db"
+            _create_sample_db(tgt, ["target"])
+            late_writer_result: dict[str, str] = {}
+
+            def _hook(stage: str, ctx: dict) -> None:
+                if stage == "after_rollback_capture":
+                    # External SQLite writer attempts to commit a late record during the critical interval
+                    w = sqlite3.connect(str(tgt), isolation_level=None, timeout=0.05)
+                    try:
+                        w.execute("PRAGMA busy_timeout=50")
+                        w.execute("BEGIN IMMEDIATE")
+                        w.execute("INSERT INTO runs VALUES ('committed_late', 9999.0, 'Late', 'SPY', 'SPY', 'MA', 'MA', '2024-01-02', '2024-03-01', 40, '{}', '{}', '{}', NULL, '[]')")
+                        w.execute("COMMIT")
+                        late_writer_result["outcome"] = "COMMITTED"
+                    except sqlite3.OperationalError as exc:
+                        late_writer_result["outcome"] = f"BLOCKED:{exc}"
+                    finally:
+                        w.close()
+                elif stage == "during_replace":
+                    raise RuntimeError("Injected failure during replace")
+
+            with self.assertRaises(RuntimeError):
+                restore_from_backup(bak, tgt, _hook=_hook)
+            self.assertTrue(
+                late_writer_result.get("outcome", "").startswith("BLOCKED:"),
+                f"External writer MUST be blocked by continuous EXCLUSIVE lock; got {late_writer_result}",
+            )
+            self.assertEqual(_run_ids_ro(tgt), {"target"})
+            self.assertFalse(_restore_state_path(tgt).exists())
+
+    def test_p210b_genuine_uncheckpointed_wal_preserved_across_all_failure_stages(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="qb_p210b_") as td:
+            root = Path(td)
+            bak = root / "good.bak"
+            _create_sample_db(bak, ["bak_1", "bak_2"])
+            stages = (
+                "after_lock", "after_backup_read", "after_tmp_create", "after_backup_exec",
+                "after_candidate_integrity", "before_rollback_capture", "after_rollback_capture",
+                "before_replace", "during_replace", "after_sidecar_cleanup", "after_replace",
+                "before_rollback_cleanup",
+            )
+            for stage in stages:
+                with self.subTest(stage=stage):
+                    tgt = root / f"wal_{stage}.db"
+                    self._create_genuine_uncheckpointed_wal_db(tgt, ["orig_1"], "wal_only_2")
+                    # Prove precondition BEFORE invoking restore!
+                    self._prove_wal_precondition_on_copies(tgt, {"orig_1"}, "wal_only_2")
+
+                    def _inject(st, ctx, target_st=stage):
+                        if st == target_st:
+                            raise RuntimeError(f"Injected failure at {st}")
+
+                    with self.assertRaises(RuntimeError):
+                        restore_from_backup(bak, tgt, _hook=_inject)
+                    self.assertEqual(_run_ids_ro(tgt), {"orig_1", "wal_only_2"}, f"WAL record lost at {stage}")
+
+    def test_p210c_real_sigkill_interruption_and_idempotent_recovery(self) -> None:
+        kill_stages = (
+            "before_rollback_capture",
+            "after_rollback_capture",
+            "after_candidate_integrity",
+            "before_replace",
+            "during_replace",
+            "after_sidecar_cleanup",
+            "after_replace",
+            "before_rollback_cleanup",
+        )
+        with tempfile.TemporaryDirectory(prefix="qb_p210c_") as td:
+            root = Path(td)
+            bak = root / "good.bak"
+            _create_sample_db(bak, ["bak_1", "bak_2"])
+            child_code = (
+                "import os, signal, sys; from pathlib import Path; "
+                f"sys.path.insert(0, {str(WEB_BACKEND_DIR)!r}); "
+                "from history import restore_from_backup; "
+                "bp, tp, stg = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]; "
+                "restore_from_backup(bp, tp, _hook=lambda s, c: os.kill(os.getpid(), signal.SIGKILL) if s == stg else None)"
+            )
+            for stage in kill_stages:
+                with self.subTest(stage=stage):
+                    tgt = root / f"kill_{stage}.db"
+                    self._create_genuine_uncheckpointed_wal_db(tgt, ["orig_1"], "wal_only_2")
+                    self._prove_wal_precondition_on_copies(tgt, {"orig_1"}, "wal_only_2")
+                    proc = subprocess.run([sys.executable, "-c", child_code, str(bak), str(tgt), stage], capture_output=True, text=True, timeout=30)
+                    self.assertNotEqual(proc.returncode, 0, f"Child should have died via SIGKILL at {stage}")
+
+                    # Fresh process recovery
+                    rec_out = recover_interrupted_restore(tgt)
+                    self.assertFalse(_restore_state_path(tgt).exists())
+                    # Idempotent repeat
+                    rep_out = recover_interrupted_restore(tgt)
+                    self.assertEqual(rep_out["status"], "clean")
+
+                    got = _run_ids_ro(tgt)
+                    if stage == "before_rollback_cleanup":
+                        self.assertEqual(rec_out["status"], "recovered_forward")
+                        self.assertEqual(got, {"bak_1", "bak_2"})
+                    else:
+                        self.assertIn(rec_out["status"], ("recovered_rollback", "recovered_pre_replace"))
+                        self.assertEqual(got, {"orig_1", "wal_only_2"}, f"Original WAL record lost after SIGKILL at {stage}")
+                    # Verify clean integrity & zero leftover sidecars/rollback files
+                    chk_meta, _ = _inspect_sqlite_digest_ro(tgt, f"recovered_{stage}")
+                    self.assertIn("runs", chk_meta["tables"])
+                    self.assertEqual(list(root.glob(f".{tgt.name}.rollback.*.bak")), [])
+                    self.assertEqual(list(root.glob(f".{tgt.name}.restore.*.tmp")), [])
+
+    def test_all_remaining_restore_matrix_scenarios(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="qb_p210m_") as td:
             root = Path(td)
             bak = root / "good.bak"
             _create_sample_db(bak, ["bak_1", "bak_2"])
 
-            # 1 & 2. Successful restore into empty destination
+            # Empty destination & overwrite existing
             empty_dest = root / "empty.db"
             out = restore_from_backup(bak, empty_dest)
             self.assertEqual(out["status"], "restored")
             self.assertEqual(_run_ids_ro(empty_dest), {"bak_1", "bak_2"})
-
-            # 3. Restore over existing DB
             over = root / "over.db"
             _create_sample_db(over, ["old_1"])
             restore_from_backup(bak, over)
             self.assertEqual(_run_ids_ro(over), {"bak_1", "bak_2"})
 
-            # 4 & 15. Uncheckpointed committed WAL records preserved when failure occurs at every stage!
-            for stage in ("after_lock", "after_backup_read", "after_tmp_create", "after_backup_exec", "after_candidate_integrity", "before_replace", "during_replace", "after_replace"):
-                tgt = root / f"wal_{stage}.db"
-                _create_sample_db(tgt, ["orig_1"])
-                wc = sqlite3.connect(str(tgt), isolation_level=None)
-                wc.execute("PRAGMA journal_mode=WAL")
-                wc.execute("PRAGMA wal_autocheckpoint=0")
-                wc.execute("BEGIN IMMEDIATE")
-                wc.execute("INSERT INTO runs VALUES ('wal_only_2', 2000.0, 'WAL', 'SPY', 'SPY', 'MA', 'MA', '2024-01-02', '2024-03-01', 40, '{}', '{}', '{}', NULL, '[]')")
-                wc.execute("COMMIT")
-                wc.close()
-
-                def _inject(st, ctx, target_st=stage):
-                    if st == target_st:
-                        raise RuntimeError(f"Injected failure at {st}")
-
-                with self.assertRaises(RuntimeError):
-                    restore_from_backup(bak, tgt, _hook=_inject)
-                self.assertEqual(_run_ids_ro(tgt), {"orig_1", "wal_only_2"}, f"WAL data lost on failure at {stage}!")
-
-            # 5. Corrupt backup rejected
+            # Corrupt backup & missing backup
             corrupt = root / "corrupt.bak"
             corrupt.write_bytes(b"NOT A SQLITE DB" * 20)
             tgt_c = root / "tgt_c.db"
@@ -862,23 +1026,51 @@ class TestP210FailureSafeSQLiteRestore(unittest.TestCase):
             with self.assertRaises((RuntimeError, sqlite3.DatabaseError)):
                 restore_from_backup(corrupt, tgt_c)
             self.assertEqual(_run_ids_ro(tgt_c), {"keep_me"})
-
-            # 6. Missing backup rejected
             with self.assertRaises(FileNotFoundError):
                 restore_from_backup(root / "missing.bak", tgt_c)
 
-            # 12. Incompatible active exclusive DB user rejected
-            holder = sqlite3.connect(str(tgt_c), isolation_level=None)
-            holder.execute("BEGIN EXCLUSIVE")
+            # Incompatible source schema (missing required base column)
+            bad_schema = root / "bad_schema.bak"
+            c_bs = sqlite3.connect(str(bad_schema))
+            c_bs.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY)")
+            c_bs.execute("INSERT INTO runs VALUES ('x')")
+            c_bs.commit()
+            c_bs.close()
+            with self.assertRaises(RuntimeError):
+                restore_from_backup(bad_schema, tgt_c)
+            self.assertEqual(_run_ids_ro(tgt_c), {"keep_me"})
+
+            # Equal row count but different content produces different logical digest & fails parity check
+            bak_same_cnt = root / "same_cnt_diff_content.bak"
+            _create_sample_db(bak_same_cnt, ["bak_1", "bak_DIFFERENT"])
+            _, dig_a = _inspect_sqlite_digest_ro(bak, "a")
+            _, dig_b = _inspect_sqlite_digest_ro(bak_same_cnt, "b")
+            self.assertNotEqual(dig_a, dig_b)
+
+            # Active reader blocks restore
+            rd = sqlite3.connect(str(tgt_c), isolation_level=None)
+            rd.execute("BEGIN DEFERRED")
+            rd.execute("SELECT * FROM runs").fetchall()
             try:
                 with self.assertRaises(RuntimeError):
                     restore_from_backup(bak, tgt_c)
             finally:
-                holder.execute("ROLLBACK")
-                holder.close()
+                rd.execute("ROLLBACK")
+                rd.close()
             self.assertEqual(_run_ids_ro(tgt_c), {"keep_me"})
 
-            # 13. Concurrent restore lock contention rejected
+            # Active writer blocks restore
+            wr = sqlite3.connect(str(tgt_c), isolation_level=None)
+            wr.execute("BEGIN EXCLUSIVE")
+            try:
+                with self.assertRaises(RuntimeError):
+                    restore_from_backup(bak, tgt_c)
+            finally:
+                wr.execute("ROLLBACK")
+                wr.close()
+            self.assertEqual(_run_ids_ro(tgt_c), {"keep_me"})
+
+            # Concurrent restore lock contention rejected
             locks_d = tgt_c.parent / "locks"
             locks_d.mkdir(parents=True, exist_ok=True)
             lf = (locks_d / "db_migration.lock").open("a+")
@@ -889,6 +1081,28 @@ class TestP210FailureSafeSQLiteRestore(unittest.TestCase):
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
                 lf.close()
+
+            # Sidecar cleanup failure triggers automatic rollback preserving target!
+            tgt_sc = root / "tgt_sc.db"
+            self._create_genuine_uncheckpointed_wal_db(tgt_sc, ["orig_1"], "wal_only_2")
+            def _fail_unlink(p: Path) -> None:
+                raise OSError(13, "simulated sidecar unlink EACCES")
+            # Force a fake sidecar file right before cleanup hook runs
+            def _drop_sidecar(st, ctx):
+                if st == "during_replace":
+                    Path(f"{tgt_sc}-wal").write_bytes(b"stale-wal")
+            with self.assertRaises(RuntimeError):
+                restore_from_backup(bak, tgt_sc, _hook=_drop_sidecar, _unlink_sidecar_fn=_fail_unlink)
+            self.assertEqual(_run_ids_ro(tgt_sc), {"orig_1", "wal_only_2"})
+
+            # Refuses new restore while unresolved interrupted state exists
+            st_p = _restore_state_path(tgt_c)
+            st_p.write_text(json.dumps({"state": "rollback_captured"}), encoding="utf-8")
+            try:
+                with self.assertRaises(RuntimeError):
+                    restore_from_backup(bak, tgt_c)
+            finally:
+                st_p.unlink()
 
 
 # ─────────────────────────────────────────────────────────────────────────────

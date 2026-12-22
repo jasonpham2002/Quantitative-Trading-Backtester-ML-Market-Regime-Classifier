@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import threading
 import time
@@ -178,18 +180,285 @@ def create_wal_safe_backup(db_path: Path, target_ver: int) -> Path:
     return backup_path
 
 
+_REQUIRED_BASE_RUNS_COLS: frozenset[str] = frozenset(
+    {
+        "run_id",
+        "created_at",
+        "label",
+        "ticker",
+        "dataset_id",
+        "strategy",
+        "strategy_label",
+        "effective_start",
+        "effective_end",
+        "simulated_days",
+        "config_json",
+        "metrics_json",
+        "metadata_json",
+        "ml_summary_json",
+        "equity_series_json",
+    }
+)
+_REQUIRED_V1_INDEXES: frozenset[str] = frozenset(
+    {"idx_snapshot_refs_sha", "idx_snapshot_refs_run"}
+)
+
+
+def _restore_state_path(tp: Path) -> Path:
+    safe_name = _SAFE_DB_NAME_RE.sub("_", tp.name)
+    return tp.parent / f".{safe_name}.restore_state.json"
+
+
+def _write_restore_state(state_path: Path, payload: dict[str, Any]) -> None:
+    tmp_p = state_path.parent / f"{state_path.name}.{uuid.uuid4().hex[:8]}.tmp"
+    data = (json.dumps(payload, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    with tmp_p.open("wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_p, state_path)
+    _fsync_path(state_path.parent)
+
+
+def _strict_unlink_sidecars(tp: Path, *, _unlink_fn: Callable[[Path], None] | None = None) -> None:
+    """Removes WAL/SHM sidecars strictly; raises RuntimeError on failure so callers roll back."""
+    unlinker = _unlink_fn or (lambda p: p.unlink())
+    for suffix in ("-wal", "-shm"):
+        sp = Path(f"{tp}{suffix}")
+        if sp.exists() or sp.is_symlink():
+            try:
+                unlinker(sp)
+            except OSError as exc:
+                raise RuntimeError(f"Failed to remove SQLite sidecar {sp}: {exc}") from exc
+
+
+def _atomic_copy_replace(src: Path, dst: Path) -> None:
+    """Copies src onto a sibling temp file, fsyncs, and atomically replaces dst (preserving src)."""
+    tmp_p = dst.parent / f".{dst.name}.copy.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        shutil.copyfile(src, tmp_p)
+        _fsync_path(tmp_p)
+        os.replace(tmp_p, dst)
+        _fsync_path(dst)
+        _fsync_path(dst.parent)
+    except Exception:
+        try:
+            if tmp_p.exists():
+                tmp_p.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _compute_db_logical_digest(conn: sqlite3.Connection, label: str) -> tuple[dict[str, Any], str]:
+    """Validates SQLite integrity, required schema/indexes, and hashes ALL table schemas + row contents."""
+    row = conn.execute("PRAGMA integrity_check").fetchone()
+    if row is None or str(row[0]).lower() != "ok":
+        raise RuntimeError(f"SQLite integrity check failed for {label}: {row!r}")
+
+    schema_rows = conn.execute(
+        "SELECT type, name, tbl_name, sql FROM sqlite_master "
+        "WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+    ).fetchall()
+    tables = sorted(str(r[1]) for r in schema_rows if str(r[0]) == "table")
+    indexes = {str(r[1]) for r in schema_rows if str(r[0]) == "index"}
+    if "runs" not in tables:
+        raise RuntimeError(f"{label} missing required 'runs' table: {tables}")
+
+    runs_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(runs)").fetchall()}
+    missing_base = sorted(_REQUIRED_BASE_RUNS_COLS - runs_cols)
+    if missing_base:
+        raise RuntimeError(f"{label} 'runs' table missing required base columns: {missing_base}")
+
+    schema_ver = 0
+    if "schema_migrations" in tables:
+        v_row = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()
+        schema_ver = int(v_row[0]) if v_row and v_row[0] is not None else 0
+        if schema_ver >= 1:
+            req_prov = {c for c, _ in _RUNS_PROVENANCE_COLUMNS}
+            missing_prov = sorted(req_prov - runs_cols)
+            if missing_prov:
+                raise RuntimeError(f"{label} claims schema v{schema_ver} but lacks columns: {missing_prov}")
+            if "snapshot_refs" not in tables:
+                raise RuntimeError(f"{label} claims schema v{schema_ver} but lacks 'snapshot_refs' table")
+            missing_idx = sorted(_REQUIRED_V1_INDEXES - indexes)
+            if missing_idx:
+                raise RuntimeError(f"{label} claims schema v{schema_ver} but lacks indexes: {missing_idx}")
+
+    hasher = hashlib.sha256()
+    hasher.update(b"SCHEMA\0")
+    hasher.update(
+        json.dumps(
+            [[str(r[0]), str(r[1]), str(r[2]), str(r[3] or "")] for r in schema_rows],
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
+    table_counts: dict[str, int] = {}
+    for tbl in tables:
+        hasher.update(f"\nTABLE:{tbl}\0".encode("utf-8"))
+        q_tbl = '"' + tbl.replace('"', '""') + '"'
+        col_info = conn.execute(f"PRAGMA table_info({q_tbl})").fetchall()
+        col_names = [str(c[1]) for c in col_info]
+        # Canonical row serialization sorted lexicographically for order-independent exact content parity
+        encoded_rows: list[str] = []
+        for r in conn.execute(f"SELECT * FROM {q_tbl}").fetchall():
+            vals: list[Any] = []
+            for v in r:
+                if isinstance(v, bytes):
+                    vals.append({"__bytes__": v.hex()})
+                else:
+                    vals.append(v)
+            encoded_rows.append(json.dumps(vals, separators=(",", ":"), ensure_ascii=False))
+        encoded_rows.sort()
+        table_counts[tbl] = len(encoded_rows)
+        hasher.update(json.dumps(col_names, separators=(",", ":")).encode("utf-8"))
+        for er in encoded_rows:
+            hasher.update(b"\n")
+            hasher.update(er.encode("utf-8"))
+
+    meta = {
+        "tables": tables,
+        "runs_count": table_counts.get("runs", 0),
+        "table_counts": table_counts,
+        "schema_version": schema_ver,
+    }
+    return meta, hasher.hexdigest()
+
+
+def _inspect_sqlite_digest_ro(db_fp: Path, label: str) -> tuple[dict[str, Any], str]:
+    chk = sqlite3.connect(f"file:{db_fp}?mode=ro", uri=True, timeout=5.0)
+    try:
+        return _compute_db_logical_digest(chk, label)
+    finally:
+        chk.close()
+
+
+def _safe_unlink_quiet(p: Path | None) -> None:
+    if p is None:
+        return
+    try:
+        if p.exists() or p.is_symlink():
+            p.unlink()
+    except OSError:
+        pass
+
+
+def recover_interrupted_restore(
+    target_db_path: Path | str,
+    *,
+    _hook: Callable[[str, dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Recovers deterministically after a crash/SIGKILL during restore_from_backup() (P2-10C).
+
+    Idempotent: calling again after recovery returns ``{'status': 'clean'}``.
+    Never deletes rollback artifacts until the recovered target is independently re-verified.
+    """
+    tp = Path(target_db_path).resolve()
+    state_p = _restore_state_path(tp)
+    if not state_p.exists():
+        return {"status": "clean", "target_path": str(tp)}
+
+    locks_dir = tp.parent / "locks"
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = locks_dir / "db_migration.lock"
+    lock_fh = lock_path.open("a+", encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(
+                f"Another migration or restoration already holds {lock_path}; aborting recovery."
+            ) from exc
+
+        if not state_p.exists():
+            return {"status": "clean", "target_path": str(tp)}
+
+        st = json.loads(state_p.read_text(encoding="utf-8"))
+        phase = str(st.get("state") or "")
+        rb_raw = st.get("rollback_bundle")
+        rb_path = Path(rb_raw) if rb_raw else None
+        tmp_raw = st.get("tmp_candidate")
+        tmp_path = Path(tmp_raw) if tmp_raw else None
+        backup_digest = st.get("backup_digest")
+        rollback_digest = st.get("rollback_digest")
+
+        if _hook is not None:
+            _hook("before_recover", {"state": phase, "target_path": tp, "rollback_bundle": rb_path})
+
+        if phase == "verified":
+            _strict_unlink_sidecars(tp)
+            meta, dig = _inspect_sqlite_digest_ro(tp, "recovered target (verified)")
+            if backup_digest and dig != backup_digest:
+                raise RuntimeError(
+                    f"Interrupted verified target digest {dig} != backup_digest {backup_digest}; retaining rollback artifacts."
+                )
+            _safe_unlink_quiet(rb_path)
+            _safe_unlink_quiet(tmp_path)
+            _safe_unlink_quiet(state_p)
+            return {"status": "recovered_forward", "target_path": str(tp), "runs_count": meta["runs_count"], "digest": dig}
+
+        # Incomplete/interrupted before verification: preserve original target records!
+        if rb_path is not None and rb_path.exists():
+            rb_meta, rb_dig = _inspect_sqlite_digest_ro(rb_path, "rollback bundle")
+            if rollback_digest and rb_dig != rollback_digest:
+                raise RuntimeError(
+                    f"Rollback bundle digest {rb_dig} != expected {rollback_digest}; aborting recovery."
+                )
+            need_restore = True
+            if tp.exists() and not any(Path(f"{tp}{s}").exists() for s in ("-wal", "-shm")):
+                try:
+                    _, cur_dig = _inspect_sqlite_digest_ro(tp, "existing target")
+                    need_restore = cur_dig != rb_dig
+                except Exception:
+                    need_restore = True
+            if need_restore:
+                _atomic_copy_replace(rb_path, tp)
+            _strict_unlink_sidecars(tp)
+            _fsync_path(tp)
+            _fsync_path(tp.parent)
+            chk_meta, chk_dig = _inspect_sqlite_digest_ro(tp, "rolled-back target")
+            if chk_dig != rb_dig:
+                raise RuntimeError(
+                    f"Post-recovery digest mismatch ({chk_dig} != {rb_dig}); retaining rollback bundle {rb_path}."
+                )
+            _safe_unlink_quiet(rb_path)
+            _safe_unlink_quiet(tmp_path)
+            _safe_unlink_quiet(state_p)
+            return {"status": "recovered_rollback", "target_path": str(tp), "runs_count": chk_meta["runs_count"], "digest": chk_dig}
+
+        # No rollback bundle existed (crash before rollback capture or empty destination)
+        _safe_unlink_quiet(tmp_path)
+        if phase == "replacing" and not rollback_digest and tp.exists():
+            # Target didn't exist before restore; if interrupted after replacing empty dest, remove partial or keep valid backup
+            try:
+                _, cur_dig = _inspect_sqlite_digest_ro(tp, "partial empty-dest target")
+                if backup_digest and cur_dig != backup_digest:
+                    _safe_unlink_quiet(tp)
+            except Exception:
+                _safe_unlink_quiet(tp)
+        _safe_unlink_quiet(state_p)
+        return {"status": "recovered_pre_replace", "target_path": str(tp)}
+    finally:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lock_fh.close()
+
+
 def restore_from_backup(
     backup_path: Path | str,
     target_db_path: Path | str,
     *,
     _hook: Callable[[str, dict[str, Any]], None] | None = None,
+    _unlink_sidecar_fn: Callable[[Path], None] | None = None,
 ) -> dict[str, Any]:
-    """Failure-safe offline SQLite restoration preserving committed target WAL state (P2-10).
+    """Failure-safe offline SQLite restoration with continuous EXCLUSIVE locking (P2-10A/B/C).
 
-    Coordinates exclusively via ``<target_dir>/locks/db_migration.lock``, rejects active
-    incompatible database users, validates the source backup and isolated temp candidate
-    before touching the target, captures a WAL-safe rollback snapshot of an existing target,
-    and automatically recovers the target on any mid-swap or post-swap failure.
+    Holds a kernel SQLite ``PRAGMA locking_mode=EXCLUSIVE`` lock across rollback capture,
+    WAL folding, and atomic main-DB replacement so no external writer can commit a late row
+    during the critical interval. Uses a durable state journal for crash recovery via
+    ``recover_interrupted_restore()``.
     """
     bp = Path(backup_path).resolve()
     tp = Path(target_db_path).resolve()
@@ -200,60 +469,20 @@ def restore_from_backup(
     locks_dir = tp.parent / "locks"
     locks_dir.mkdir(parents=True, exist_ok=True)
     lock_path = locks_dir / "db_migration.lock"
+    state_p = _restore_state_path(tp)
 
     def _fire(stage: str, ctx: dict[str, Any]) -> None:
         if _hook is not None:
             _hook(stage, ctx)
 
-    def _probe_exclusive_idle(db_fp: Path) -> None:
-        if not db_fp.exists():
-            return
-        probe = sqlite3.connect(str(db_fp), isolation_level=None, timeout=0.05)
-        try:
-            probe.execute("PRAGMA busy_timeout=50")
-            try:
-                probe.execute("BEGIN EXCLUSIVE")
-            except sqlite3.OperationalError as exc:
-                raise RuntimeError(
-                    f"Target database is actively locked/in use; aborting offline restore: {exc}"
-                ) from exc
-            try:
-                probe.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
-        finally:
-            probe.close()
-
-    def _inspect_sqlite_ro(db_fp: Path, label: str) -> tuple[list[str], int]:
-        chk = sqlite3.connect(f"file:{db_fp}?mode=ro", uri=True, timeout=5.0)
-        try:
-            row = chk.execute("PRAGMA integrity_check").fetchone()
-            if row is None or str(row[0]).lower() != "ok":
-                raise RuntimeError(f"SQLite integrity check failed for {label} ({db_fp}): {row!r}")
-            tables = sorted(
-                str(r[0])
-                for r in chk.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()
-            )
-            if "runs" not in tables:
-                raise RuntimeError(f"{label} missing required 'runs' table: {tables}")
-            runs_cnt = int(chk.execute("SELECT COUNT(*) FROM runs").fetchone()[0])
-            return tables, runs_cnt
-        finally:
-            chk.close()
-
-    def _safe_unlink(p: Path | None) -> None:
-        if p is None:
-            return
-        try:
-            if p.exists():
-                p.unlink()
-        except OSError:
-            pass
-
     lock_fh = lock_path.open("a+", encoding="utf-8")
+    excl_conn: sqlite3.Connection | None = None
     tmp_candidate: Path | None = None
     rollback_bundle: Path | None = None
+    rb_digest: str | None = None
     target_replaced = False
+    preserve_recovery_artifacts = False
+    owns_state_journal = False
     try:
         try:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -262,14 +491,16 @@ def restore_from_backup(
                 f"Another migration or restoration already holds {lock_path}; aborting."
             ) from exc
 
-        ctx: dict[str, Any] = {"backup_path": bp, "target_path": tp}
+        if state_p.exists():
+            raise RuntimeError(
+                f"Unresolved interrupted restore state found at {state_p}; run recover_interrupted_restore() first."
+            )
+
+        ctx: dict[str, Any] = {"backup_path": bp, "target_path": tp, "state_path": state_p}
         _fire("after_lock", ctx)
 
-        # Reject incompatible active database users before doing any write
-        _probe_exclusive_idle(tp)
-
-        # Validate source backup read-only
-        src_tables, src_runs_cnt = _inspect_sqlite_ro(bp, "source backup")
+        # Validate source backup read-only (integrity + required schema/indexes + full logical digest)
+        src_meta, src_digest = _inspect_sqlite_digest_ro(bp, "source backup")
         _fire("after_backup_read", ctx)
 
         # Build isolated candidate DB in the same directory so os.replace is atomic
@@ -277,6 +508,19 @@ def restore_from_backup(
         safe_name = _SAFE_DB_NAME_RE.sub("_", tp.name)
         tmp_candidate = tp.parent / f".{safe_name}.restore.{nonce}.tmp"
         ctx["tmp_candidate"] = tmp_candidate
+        _write_restore_state(
+            state_p,
+            {
+                "state": "preparing",
+                "target_path": str(tp),
+                "backup_path": str(bp),
+                "tmp_candidate": str(tmp_candidate),
+                "rollback_bundle": None,
+                "backup_digest": src_digest,
+                "rollback_digest": None,
+            },
+        )
+        owns_state_journal = True
         _fire("after_tmp_create", ctx)
 
         src = sqlite3.connect(f"file:{bp}?mode=ro", uri=True, timeout=10.0)
@@ -291,82 +535,176 @@ def restore_from_backup(
         _fsync_path(tmp_candidate)
         _fire("after_backup_exec", ctx)
 
-        cand_tables, cand_runs_cnt = _inspect_sqlite_ro(tmp_candidate, "restored candidate")
-        if cand_tables != src_tables or cand_runs_cnt != src_runs_cnt:
+        cand_meta, cand_digest = _inspect_sqlite_digest_ro(tmp_candidate, "restored candidate")
+        if cand_digest != src_digest:
             raise RuntimeError(
-                f"Candidate parity mismatch vs backup: tables {cand_tables} != {src_tables} "
-                f"or runs {cand_runs_cnt} != {src_runs_cnt}"
+                f"Candidate logical content parity mismatch vs backup: {cand_digest} != {src_digest}"
             )
         _fire("after_candidate_integrity", ctx)
 
-        # Capture WAL-safe rollback snapshot of existing target (including uncheckpointed WAL rows!)
+        _fire("before_rollback_capture", ctx)
+
         if tp.exists():
+            # Acquire a CONTINUOUS SQLite EXCLUSIVE OS lock (blocks readers AND writers until close!)
+            excl_conn = sqlite3.connect(str(tp), isolation_level=None, timeout=0.05)
+            try:
+                excl_conn.execute("PRAGMA busy_timeout=50")
+                excl_conn.execute("PRAGMA locking_mode=EXCLUSIVE")
+                excl_conn.execute("BEGIN EXCLUSIVE")
+                excl_conn.execute("COMMIT")
+            except sqlite3.OperationalError as exc:
+                excl_conn.close()
+                excl_conn = None
+                raise RuntimeError(
+                    f"Target database is actively locked/in use; aborting offline restore: {exc}"
+                ) from exc
+
+            _, live_digest = _compute_db_logical_digest(excl_conn, "live target under EXCLUSIVE lock")
+
             rollback_bundle = tp.parent / f".{safe_name}.rollback.{nonce}.bak"
             ctx["rollback_bundle"] = rollback_bundle
-            t_src = sqlite3.connect(str(tp), timeout=10.0)
             t_dst = sqlite3.connect(str(rollback_bundle), timeout=10.0)
             try:
-                t_src.backup(t_dst)
+                excl_conn.backup(t_dst)
                 t_dst.execute("PRAGMA journal_mode=DELETE")
                 t_dst.commit()
             finally:
                 t_dst.close()
-                t_src.close()
             _fsync_path(rollback_bundle)
-            _inspect_sqlite_ro(rollback_bundle, "target rollback snapshot")
 
-            # Re-verify no incompatible user appeared while building candidate
-            _probe_exclusive_idle(tp)
+            _, rb_digest = _inspect_sqlite_digest_ro(rollback_bundle, "target rollback snapshot")
+            if rb_digest != live_digest:
+                raise RuntimeError(
+                    f"Rollback snapshot logical digest mismatch ({rb_digest} != {live_digest}); aborting before replace."
+                )
+
+            _write_restore_state(
+                state_p,
+                {
+                    "state": "rollback_captured",
+                    "target_path": str(tp),
+                    "backup_path": str(bp),
+                    "tmp_candidate": str(tmp_candidate),
+                    "rollback_bundle": str(rollback_bundle),
+                    "backup_digest": src_digest,
+                    "rollback_digest": rb_digest,
+                },
+            )
+            _fire("after_rollback_capture", ctx)
+
+            # Fold WAL into main DB file while STILL holding PRAGMA locking_mode=EXCLUSIVE (no lock gap!)
+            excl_conn.execute("PRAGMA journal_mode=DELETE")
+            _write_restore_state(
+                state_p,
+                {
+                    "state": "replacing",
+                    "target_path": str(tp),
+                    "backup_path": str(bp),
+                    "tmp_candidate": str(tmp_candidate),
+                    "rollback_bundle": str(rollback_bundle),
+                    "backup_digest": src_digest,
+                    "rollback_digest": rb_digest,
+                },
+            )
+        else:
+            _write_restore_state(
+                state_p,
+                {
+                    "state": "replacing",
+                    "target_path": str(tp),
+                    "backup_path": str(bp),
+                    "tmp_candidate": str(tmp_candidate),
+                    "rollback_bundle": None,
+                    "backup_digest": src_digest,
+                    "rollback_digest": None,
+                },
+            )
 
         _fire("before_replace", ctx)
 
-        # Atomically replace target main DB file FIRST (sidecars untouched until after replace!)
+        # Atomically replace target main DB file while excl_conn STILL holds EXCLUSIVE on the original inode
         os.replace(tmp_candidate, tp)
         target_replaced = True
         tmp_candidate = None
         _fire("during_replace", ctx)
 
-        for suffix in ("-wal", "-shm"):
-            _safe_unlink(Path(f"{tp}{suffix}"))
+        if excl_conn is not None:
+            excl_conn.close()
+            excl_conn = None
+
+        _strict_unlink_sidecars(tp, _unlink_fn=_unlink_sidecar_fn)
+        _fire("after_sidecar_cleanup", ctx)
+
         _fsync_path(tp)
         _fsync_path(tp.parent)
 
-        final_tables, final_runs_cnt = _inspect_sqlite_ro(tp, "restored target")
-        if final_tables != src_tables or final_runs_cnt != src_runs_cnt:
+        final_meta, final_digest = _inspect_sqlite_digest_ro(tp, "restored target")
+        if final_digest != src_digest:
             raise RuntimeError(
-                f"Restored target parity mismatch: tables {final_tables} != {src_tables} "
-                f"or runs {final_runs_cnt} != {src_runs_cnt}"
+                f"Restored target logical digest mismatch: {final_digest} != {src_digest}"
             )
         _fire("after_replace", ctx)
 
-        # Only delete rollback bundle once restoration is fully verified
-        _safe_unlink(rollback_bundle)
+        _write_restore_state(
+            state_p,
+            {
+                "state": "verified",
+                "target_path": str(tp),
+                "backup_path": str(bp),
+                "tmp_candidate": None,
+                "rollback_bundle": str(rollback_bundle) if rollback_bundle else None,
+                "backup_digest": src_digest,
+                "rollback_digest": rb_digest,
+            },
+        )
+        _fire("before_rollback_cleanup", ctx)
+
+        _safe_unlink_quiet(rollback_bundle)
         rollback_bundle = None
+        _safe_unlink_quiet(state_p)
         return {
             "status": "restored",
             "backup_path": str(bp),
             "target_path": str(tp),
-            "tables": final_tables,
-            "runs_count": final_runs_cnt,
+            "tables": final_meta["tables"],
+            "runs_count": final_meta["runs_count"],
+            "digest": final_digest,
         }
-    except Exception:
-        # Automatic recovery preserving all original committed WAL state!
+    except Exception as orig_exc:
+        if excl_conn is not None:
+            try:
+                excl_conn.close()
+            except Exception:
+                pass
+            excl_conn = None
         if target_replaced and rollback_bundle is not None and rollback_bundle.exists():
             try:
-                os.replace(rollback_bundle, tp)
-                rollback_bundle = None
-                for suffix in ("-wal", "-shm"):
-                    _safe_unlink(Path(f"{tp}{suffix}"))
+                _atomic_copy_replace(rollback_bundle, tp)
+                _strict_unlink_sidecars(tp)
                 _fsync_path(tp)
                 _fsync_path(tp.parent)
-            except Exception:
-                # Retain rollback_bundle on disk as last-resort recovery artifact
-                pass
-        _safe_unlink(tmp_candidate)
-        if not target_replaced:
-            _safe_unlink(rollback_bundle)
+                _, chk_dig = _inspect_sqlite_digest_ro(tp, "rolled-back target")
+                if rb_digest is not None and chk_dig != rb_digest:
+                    raise RuntimeError(f"rollback digest mismatch: {chk_dig} != {rb_digest}")
+            except Exception as rec_exc:
+                # Retain rollback_bundle and state journal for manual/restart recovery!
+                preserve_recovery_artifacts = True
+                raise RuntimeError(
+                    f"Restore failed ({orig_exc}) AND automatic rollback failed ({rec_exc}); "
+                    f"recovery artifacts preserved at {rollback_bundle} and {state_p}."
+                ) from orig_exc
+        if not preserve_recovery_artifacts:
+            _safe_unlink_quiet(tmp_candidate)
+            _safe_unlink_quiet(rollback_bundle)
+            if owns_state_journal:
+                _safe_unlink_quiet(state_p)
         raise
     finally:
+        if excl_conn is not None:
+            try:
+                excl_conn.close()
+            except Exception:
+                pass
         try:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
         except OSError:
