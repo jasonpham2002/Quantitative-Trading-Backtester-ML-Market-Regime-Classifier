@@ -7,7 +7,9 @@ import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 import threading
+from typing import Any
 from urllib.parse import unquote
 
 # Set before importing torch so XGBoost/LightGBM + PyTorch coexist on macOS arm64.
@@ -407,56 +409,109 @@ def create_app(
     cache_root: Path | str | None = None,
     cache=None,
     resolver: SymbolResolver | None = None,
+    history_store: RunHistoryStore | None = None,
+    job_manager: BacktestJobManager | None = None,
     frontend_dist: Path | str | None = None,
 ) -> FastAPI:
-    """Factory creating an isolated FastAPI app instance with injectable DB, cache, and resolver.
+    """Factory creating a FastAPI app instance with consistent resource resolution and ownership.
 
-    Explicitly injected resources always override ambient environment variables.
-    When no explicit resources are supplied, initialization is deferred until ASGI lifespan startup
-    (or first request) so importing or calling ``create_app()`` causes zero production DB writes.
+    * Zero injected resources: fully lazy; ambient env/default DB + cache are used only at
+      lifespan startup (or first request), never at factory time.
+    * Any injected resource (partial or full): ambient ``QUANT_RUNS_DB_PATH`` / ``QUANT_TV_CACHE_ROOT``
+      are NEVER consulted; omitted DB/cache locations fall back to a per-app disposable directory.
+    * Ownership follows what the factory actually creates: owned stores / job managers are closed at
+      lifespan exit (and recreated on re-entry); externally injected ones are never closed.
     """
-    runtime_lock = threading.Lock()
-    explicit_mode = any(v is not None for v in (db_path, cache_root, cache, resolver))
+    runtime_lock = threading.RLock()
+    explicit_mode = any(
+        v is not None for v in (db_path, cache_root, cache, resolver, history_store, job_manager)
+    )
     dist_dir = Path(frontend_dist).resolve() if frontend_dist is not None else FRONTEND_DIST
+    iso_holder: dict[str, Any] = {"td": None}
 
-    local_cache = cache if cache is not None else (get_shared_cache(cache_root) if cache_root is not None else None)
-    local_resolver = resolver if resolver is not None else (get_shared_resolver(cache_root) if cache_root is not None else None)
-    local_store = RunHistoryStore(db_path=db_path) if db_path is not None else None
-    local_jm = BacktestJobManager(history_store=local_store, cache=local_cache) if local_store is not None else None
-    if explicit_mode and local_cache is None:
-        local_cache = get_shared_cache(cache_root)
-    if explicit_mode and local_resolver is None:
-        local_resolver = get_shared_resolver(cache_root)
-    if explicit_mode and local_store is None:
-        local_store = RunHistoryStore(db_path=db_path)
-    if explicit_mode and local_jm is None:
-        local_jm = BacktestJobManager(history_store=local_store, cache=local_cache)
+    def _iso_dir() -> Path:
+        if iso_holder["td"] is None:
+            iso_holder["td"] = tempfile.TemporaryDirectory(prefix="qb_app_iso_")
+            new_app.state._iso_tmp = iso_holder["td"]
+        return Path(iso_holder["td"].name)
+
+    def _effective_cache_root() -> Path | None:
+        if cache_root is not None:
+            return Path(cache_root).resolve()
+        if cache is not None:
+            croot = getattr(cache, "cache_root", None)
+            if croot is not None:
+                return Path(croot)
+        if explicit_mode:
+            return _iso_dir() / "tv_cache"
+        return None
+
+    def _effective_db_path() -> Path | None:
+        if db_path is not None:
+            return Path(db_path).resolve()
+        if explicit_mode:
+            return _iso_dir() / "runs.db"
+        return None
 
     state_rt: dict[str, Any] = {
-        "cache": local_cache,
-        "resolver": local_resolver,
-        "store": local_store,
-        "jm": local_jm,
-        "owns_store": local_store is not None and db_path is not None,
-        "owns_jm": local_jm is not None,
+        "cache": cache,
+        "resolver": resolver,
+        "store": history_store,
+        "jm": job_manager,
+        "owns_store": False,
+        "owns_jm": False,
     }
+
+    def _publish() -> None:
+        new_app.state.history_store = state_rt["store"]
+        new_app.state.job_manager = state_rt["jm"]
+        new_app.state.tv_cache = state_rt["cache"]
+        new_app.state.tv_resolver = state_rt["resolver"]
 
     def _ensure_rt() -> dict[str, Any]:
         with runtime_lock:
-            if state_rt["cache"] is None:
-                state_rt["cache"] = get_shared_cache(cache_root)
-            if state_rt["resolver"] is None:
-                state_rt["resolver"] = get_shared_resolver(cache_root)
-            if state_rt["store"] is None:
-                state_rt["store"] = RunHistoryStore(db_path=db_path)
-                state_rt["owns_store"] = True
-            if state_rt["jm"] is None:
-                state_rt["jm"] = BacktestJobManager(history_store=state_rt["store"], cache=state_rt["cache"])
-                state_rt["owns_jm"] = True
-            new_app.state.history_store = state_rt["store"]
-            new_app.state.job_manager = state_rt["jm"]
-            new_app.state.tv_cache = state_rt["cache"]
-            new_app.state.tv_resolver = state_rt["resolver"]
+            created_store = None
+            created_jm = None
+            try:
+                if state_rt["cache"] is None:
+                    state_rt["cache"] = get_shared_cache(_effective_cache_root())
+                if state_rt["resolver"] is None:
+                    prov_resolver = getattr(getattr(state_rt["cache"], "provider", None), "resolver", None)
+                    if cache is not None and prov_resolver is not None:
+                        state_rt["resolver"] = prov_resolver
+                    else:
+                        state_rt["resolver"] = get_shared_resolver(_effective_cache_root())
+                st = state_rt["store"]
+                if st is not None and state_rt["owns_store"] and st.is_closed:
+                    # Owned store was closed externally: drop it (and its owned manager) and recreate.
+                    if state_rt["jm"] is not None and state_rt["owns_jm"]:
+                        state_rt["jm"].shutdown(wait=True)
+                        state_rt["jm"] = None
+                    state_rt["store"] = None
+                if state_rt["store"] is None:
+                    created_store = RunHistoryStore(db_path=_effective_db_path())
+                    state_rt["store"] = created_store
+                    state_rt["owns_store"] = True
+                if state_rt["jm"] is None:
+                    created_jm = BacktestJobManager(history_store=state_rt["store"], cache=state_rt["cache"])
+                    state_rt["jm"] = created_jm
+                    state_rt["owns_jm"] = True
+            except Exception:
+                if created_jm is not None:
+                    try:
+                        created_jm.shutdown(wait=True)
+                    except Exception:
+                        pass
+                    state_rt["jm"] = None
+                if created_store is not None:
+                    try:
+                        created_store.close()
+                    except Exception:
+                        pass
+                    state_rt["store"] = None
+                _publish()
+                raise
+            _publish()
             return state_rt
 
     @asynccontextmanager
@@ -470,8 +525,13 @@ def create_app(
                 st_ref = state_rt["store"]
                 if jm_ref is not None and state_rt["owns_jm"]:
                     jm_ref.shutdown(wait=True)
+                    state_rt["jm"] = None
+                    state_rt["owns_jm"] = False
                 if st_ref is not None and state_rt["owns_store"]:
                     st_ref.close()
+                    state_rt["store"] = None
+                    state_rt["owns_store"] = False
+                _publish()
 
     new_app = FastAPI(title="Quant Backtester API", version="3.0.0", lifespan=_lifespan)
     new_app.add_middleware(
@@ -489,19 +549,26 @@ def create_app(
         allow_headers=["*"],
     )
 
-    new_app.state.history_store = local_store
-    new_app.state.job_manager = local_jm
-    new_app.state.tv_cache = local_cache
-    new_app.state.tv_resolver = local_resolver
+    _publish()
+
+    def _get(key: str):
+        with runtime_lock:
+            cur = state_rt[key]
+            if cur is None or (key == "store" and state_rt["owns_store"] and cur.is_closed):
+                return _ensure_rt()[key]
+            return cur
 
     _configure_app_routes(
         new_app,
-        get_store=lambda: state_rt["store"] if state_rt["store"] is not None else _ensure_rt()["store"],
-        get_jm=lambda: state_rt["jm"] if state_rt["jm"] is not None else _ensure_rt()["jm"],
-        get_cache=lambda: state_rt["cache"] if state_rt["cache"] is not None else _ensure_rt()["cache"],
-        get_resolver=lambda: state_rt["resolver"] if state_rt["resolver"] is not None else _ensure_rt()["resolver"],
+        get_store=lambda: _get("store"),
+        get_jm=lambda: _get("jm"),
+        get_cache=lambda: _get("cache"),
+        get_resolver=lambda: _get("resolver"),
         dist_dir=dist_dir,
     )
+    # Callers that pass a DB location (or a store) expect app.state.history_store immediately.
+    if db_path is not None or history_store is not None:
+        _ensure_rt()
     return new_app
 
 

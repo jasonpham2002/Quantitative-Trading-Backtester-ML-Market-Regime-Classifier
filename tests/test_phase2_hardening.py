@@ -207,6 +207,186 @@ class TestP202ImportAndLifecycleIsolation(unittest.TestCase):
                 self.assertFalse(sentinel_cache.exists(), f"{name} created unsafe sentinel cache")
 
 
+class TestP202AFactoryLifecycleAndOwnership(unittest.TestCase):
+    """P2-02A: factory resource resolution, ownership, repeated lifespans, partial injection."""
+
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory(prefix="qb_p202a_")
+        self.root = Path(self._td.name)
+        self.sentinel_db = self.root / "ambient" / "runs.db"
+        self.sentinel_cache = self.root / "ambient" / "tv_cache"
+        self._env = patch.dict(
+            os.environ,
+            {"QUANT_RUNS_DB_PATH": str(self.sentinel_db), "QUANT_TV_CACHE_ROOT": str(self.sentinel_cache)},
+        )
+        self._env.start()
+
+    def tearDown(self) -> None:
+        self._env.stop()
+        self._td.cleanup()
+
+    def _assert_no_ambient(self) -> None:
+        self.assertFalse(self.sentinel_db.exists(), "ambient DB was created")
+        self.assertFalse(self.sentinel_cache.exists(), "ambient cache was created")
+
+    def _stub_cache(self, name: str = "c"):
+        df = _make_df(40)
+        return MarketDataCache(
+            cache_root=self.root / name, provider=_StubProvider({"AMEX:SPY": df}), clock_fn=_clock_for(df)
+        )
+
+    def test_no_injected_resources_is_fully_lazy(self) -> None:
+        app = fastapi_app_mod.create_app()
+        self.assertIsNone(app.state.history_store)
+        self.assertIsNone(app.state.job_manager)
+        self._assert_no_ambient()
+
+    def test_db_path_only_and_job_manager_cache_identity(self) -> None:
+        app = fastapi_app_mod.create_app(db_path=self.root / "a.db")
+        self.assertIsNotNone(app.state.history_store)
+        self.assertIs(app.state.job_manager.cache, app.state.tv_cache)
+        self.assertIs(app.state.job_manager.history_store, app.state.history_store)
+        self.assertNotIn(str(self.sentinel_cache.parent), str(app.state.tv_cache.cache_root))
+        with TestClient(app) as c:
+            self.assertEqual(c.get("/api/health").status_code, 200)
+        self.assertTrue((self.root / "a.db").exists())
+        self._assert_no_ambient()
+
+    def test_partial_injection_never_touches_ambient_and_owned_db_closes(self) -> None:
+        cases = {
+            "cache_root_only": dict(cache_root=self.root / "cr"),
+            "cache_obj_only": dict(cache=self._stub_cache("co")),
+            "resolver_only": dict(resolver=_StubResolver(_StubProvider({}))),
+            "cache_and_resolver": dict(cache=self._stub_cache("cr2"), resolver=_StubResolver(_StubProvider({}))),
+            "db_and_cache_root": dict(db_path=self.root / "d1.db", cache_root=self.root / "cr3"),
+            "db_and_cache_obj": dict(db_path=self.root / "d2.db", cache=self._stub_cache("co2")),
+        }
+        for name, kw in cases.items():
+            with self.subTest(name):
+                app = fastapi_app_mod.create_app(**kw)
+                if "db_path" not in kw:
+                    self.assertIsNone(app.state.history_store, "no DB may exist at factory time")
+                with TestClient(app) as c:
+                    self.assertEqual(c.get("/api/health").status_code, 200)
+                    store = app.state.history_store
+                    jm = app.state.job_manager
+                    self.assertIsNotNone(store)
+                    self.assertIs(jm.cache, app.state.tv_cache)
+                    if "cache" in kw:
+                        self.assertIs(app.state.tv_cache, kw["cache"])
+                    if "resolver" in kw:
+                        self.assertIs(app.state.tv_resolver, kw["resolver"])
+                self.assertTrue(store.is_closed, "owned store must be closed after lifespan")
+                self.assertIsNone(app.state.history_store)
+                self._assert_no_ambient()
+
+    def test_fully_specified_and_external_resources_not_closed(self) -> None:
+        store = RunHistoryStore(self.root / "ext.db")
+        cache = self._stub_cache("ext_c")
+        jm = BacktestJobManager(history_store=store, cache=cache)
+        try:
+            app = fastapi_app_mod.create_app(
+                history_store=store, job_manager=jm, cache=cache, resolver=_StubResolver(_StubProvider({}))
+            )
+            self.assertIs(app.state.history_store, store)
+            self.assertIs(app.state.job_manager, jm)
+            for _ in range(2):
+                with TestClient(app) as c:
+                    self.assertEqual(c.get("/api/health").status_code, 200)
+                self.assertFalse(store.is_closed, "externally owned store must stay open")
+            self.assertEqual(store.list_runs(), [])
+        finally:
+            jm.shutdown(wait=True)
+            store.close()
+        self._assert_no_ambient()
+
+    def test_repeated_lifespan_recreates_owned_resources(self) -> None:
+        app = fastapi_app_mod.create_app(db_path=self.root / "rep.db", cache_root=self.root / "repc")
+        seen_stores, seen_jms = [], []
+        for _ in range(3):
+            with TestClient(app) as c:
+                self.assertEqual(c.get("/api/history").status_code, 200)
+                seen_stores.append(app.state.history_store)
+                seen_jms.append(app.state.job_manager)
+                self.assertFalse(app.state.history_store.is_closed)
+        self.assertTrue(all(s.is_closed for s in seen_stores))
+        self.assertEqual(len({id(s) for s in seen_stores}), 3)
+        self.assertEqual(len({id(j) for j in seen_jms}), 3)
+        self._assert_no_ambient()
+
+    def test_two_instances_distinct_resources(self) -> None:
+        a1 = fastapi_app_mod.create_app(db_path=self.root / "i1.db", cache_root=self.root / "i1c")
+        a2 = fastapi_app_mod.create_app(db_path=self.root / "i2.db", cache_root=self.root / "i2c")
+        with TestClient(a1) as c1, TestClient(a2) as c2:
+            self.assertEqual(c1.get("/api/health").status_code, 200)
+            self.assertEqual(c2.get("/api/health").status_code, 200)
+            self.assertIsNot(a1.state.history_store, a2.state.history_store)
+            self.assertIsNot(a1.state.job_manager, a2.state.job_manager)
+            self.assertNotEqual(a1.state.history_store.db_path, a2.state.history_store.db_path)
+        self._assert_no_ambient()
+
+    def test_failed_startup_cleans_up_and_recovers(self) -> None:
+        app = fastapi_app_mod.create_app(cache_root=self.root / "fs")
+        real_jm = fastapi_app_mod.BacktestJobManager
+        created: list = []
+        calls = {"n": 0}
+
+        def flaky(*a, **kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("jm boom")
+            jm = real_jm(*a, **kw)
+            created.append(jm)
+            return jm
+
+        captured: dict = {}
+        real_store = fastapi_app_mod.RunHistoryStore
+
+        def spy_store(*a, **kw):
+            s = real_store(*a, **kw)
+            captured.setdefault("stores", []).append(s)
+            return s
+
+        with patch.object(fastapi_app_mod, "BacktestJobManager", side_effect=flaky), patch.object(
+            fastapi_app_mod, "RunHistoryStore", side_effect=spy_store
+        ):
+            with self.assertRaises(RuntimeError):
+                with TestClient(app):
+                    pass
+            self.assertTrue(captured["stores"][0].is_closed, "partially created store must be closed")
+            self.assertIsNone(app.state.history_store)
+            with TestClient(app) as c:
+                self.assertEqual(c.get("/api/health").status_code, 200)
+                self.assertFalse(app.state.history_store.is_closed)
+        self._assert_no_ambient()
+
+    def test_shutdown_with_recent_job_and_worker_pool(self) -> None:
+        df = _make_df(70)
+        s_d, e_d = _date_bounds(df)
+        cache = MarketDataCache(
+            cache_root=self.root / "jobc", provider=_StubProvider({"AMEX:SPY": df}), clock_fn=_clock_for(df)
+        )
+        app = fastapi_app_mod.create_app(db_path=self.root / "job.db", cache=cache)
+        with TestClient(app) as c:
+            rid = c.post(
+                "/api/runs",
+                json={"dataset_id": "AMEX:SPY", "start_date": s_d, "end_date": e_d, "strategy": "MACrossover"},
+            ).json()["run_id"]
+            jm = app.state.job_manager
+            for _ in range(100):
+                if jm.get_job(rid)["status"] in ("completed", "failed", "cancelled"):
+                    break
+                time.sleep(0.05)
+            store = app.state.history_store
+        with self.assertRaises(RuntimeError):
+            jm._executor.submit(lambda: None)  # worker pool shut down
+        self.assertTrue(store.is_closed)
+        with TestClient(app):
+            self.assertIsNot(app.state.job_manager, jm)
+            app.state.job_manager._executor.submit(lambda: None).result(timeout=5)
+        self._assert_no_ambient()
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # P2-03: Durable & atomic TradingView snapshot persistence (17 scenarios)
 # ─────────────────────────────────────────────────────────────────────────────

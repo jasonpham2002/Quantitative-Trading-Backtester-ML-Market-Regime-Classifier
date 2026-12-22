@@ -427,6 +427,7 @@ class RunHistoryStore:
         self.migration_lock_path = self.locks_dir / "db_migration.lock"
         self.last_backup_path: Path | None = None
         self._lock = threading.Lock()
+        self._closed = False
         self._migration_hook = migration_hook
 
         self._run_startup_migrations()
@@ -586,8 +587,13 @@ class RunHistoryStore:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
             lock_fh.close()
 
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
+
     def close(self) -> None:
         with self._lock:
+            self._closed = True
             try:
                 self._conn.close()
             except Exception:
