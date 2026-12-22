@@ -1391,6 +1391,23 @@ class TradingViewProvider:
         assert last_err is not None
         raise last_err from None
 
+    def _prepare_batch_wave(
+        self,
+        remaining: list[tuple[InstrumentIdentity, str, str | None]],
+        slots: int,
+    ) -> tuple[
+        list[tuple[InstrumentIdentity, str, str | None]],
+        list[tuple[InstrumentIdentity, str, str | None]],
+        dict[str, tuple[InstrumentIdentity, str | None]],
+        list[tuple[str, str]],
+    ]:
+        """Slices one wave and builds symbol tuples safely inside the lease-owning try/finally (R-04.2)."""
+        wave = remaining[:slots]
+        rest = remaining[slots:]
+        ident_by_canon = {ident.canonical_symbol: (ident, adj_reason) for ident, _, adj_reason in wave}
+        sym_tuples = [split_canonical_symbol(ident.canonical_symbol) for ident, _, _ in wave]
+        return wave, rest, ident_by_canon, sym_tuples
+
     async def async_get_historical_batch(
         self,
         symbols: Sequence[str],
@@ -1479,18 +1496,18 @@ class TradingViewProvider:
                     req_width, 1, category="historical",
                     timeout=self.config.request_timeout_sec, cancel_event=cancel_event,
                 )
-                wave = remaining[:lease.slots]
-                remaining = remaining[lease.slots:]
-                ident_by_canon = {ident.canonical_symbol: (ident, adj_reason) for ident, _, adj_reason in wave}
-                sym_tuples = [split_canonical_symbol(ident.canonical_symbol) for ident, _, _ in wave]
-
+                # R-04.2: Transfer acquired lease to guarded ownership IMMEDIATELY before any wave prep!
+                active_lease: SlotLease | None = lease
+                wave: list[tuple[InstrumentIdentity, str, str | None]] = []
+                ident_by_canon: dict[str, tuple[InstrumentIdentity, str | None]] = {}
+                sym_tuples: list[tuple[str, str]] = []
                 wave_srv_idx = 0
                 wave_retries_used = 0
                 wave_refreshed = False
                 batch: Any = None
                 wave_err: ProviderError | None = None
-                active_lease: SlotLease | None = lease
                 try:
+                    wave, remaining, ident_by_canon, sym_tuples = self._prepare_batch_wave(remaining, active_lease.slots)
                     while wave_srv_idx < len(servers):
                         srv_name = servers[wave_srv_idx]
                         if self.config.cookies_json and not self._active_token and not wave_refreshed:
@@ -1514,9 +1531,8 @@ class TradingViewProvider:
                         diag["total_dispatches"] += 1
                         for c_sym in ident_by_canon:
                             per_symbol_dispatches[c_sym] = per_symbol_dispatches.get(c_sym, 0) + 1
-                        cur_lease = active_lease
-                        active_lease = None
-                        def _start_batch(_srv_name: str = srv_name, _slots: int = cur_lease.slots) -> Coroutine[Any, Any, Any]:
+                        _cur_slots = active_lease.slots
+                        def _start_batch(_srv_name: str = srv_name, _slots: int = _cur_slots) -> Coroutine[Any, Any, Any]:
                             client = self._make_client(_srv_name)
                             srv_enum = _server_to_enum(_srv_name, mod)
                             kwargs: dict[str, Any] = {
@@ -1539,11 +1555,14 @@ class TradingViewProvider:
                                 kwargs["page_size"] = int(self.config.page_size)
                                 kwargs["page_delay"] = float(self.config.page_delay_sec)
                             return client.get_historical_batch(sym_tuples, **kwargs)
+                        _wave_timeout = self.config.request_timeout_sec * max(1, len(wave))
+                        cur_lease = active_lease
+                        active_lease = None
                         try:
                             batch = await _dispatch_leased(
                                 cur_lease,
                                 _start_batch,
-                                self.config.request_timeout_sec * max(1, len(wave)),
+                                _wave_timeout,
                             )
                             wave_err = None
                             break
