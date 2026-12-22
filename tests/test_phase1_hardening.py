@@ -1493,7 +1493,11 @@ class TestC02C03OwnershipDepthAndProvenance(unittest.TestCase):
                     cache.get_ohlcv("AMEX:SPY", start_date=dates[0], end_date=dates[-1], cache_only=True)
 
     def test_multi_generation_depth_truncation_tail_extension_and_bounded_force_refresh(self) -> None:
-        """C-03.1 & C-03.2: 50k->15k Day 100 -> ext Day 110 -> Day 1..105 recovery REJECTED -> Day 1..110 succeeds."""
+        """C-03.1 & C-03.2 rapid-diagnosis 100-session fixture (100 -> 30 trunc -> 40 ext -> 105 rejected -> 110 recovered).
+
+        Note: the combined full-scale 50,000 -> 15,000 -> 15,010 -> 50,005 -> 50,010 fixture is
+        ``TestR05CombinedFullScaleDepthRecovery.test_combined_full_scale_50000_multi_generation_depth_recovery``.
+        """
         xnys = get_market_calendar("XNYS")
         all_d = xnys.expected_sessions("2024-01-02", "2024-06-28")
         d_100 = all_d[:100]
@@ -2133,6 +2137,555 @@ class TestC06PaginationMatrixAndRecovery(unittest.TestCase):
             self.assertEqual(cache.prune_unreferenced_snapshots(_BoomReg())["status"], "aborted_reference_registry_error")
             self.assertEqual(cache.prune_unreferenced_snapshots(_OkReg(), keep_latest_per_key=0, max_age_days=0)["status"], "ok")
             self.assertTrue((Path(td) / "snapshots" / "ohlcv" / f"{r_ok.provenance.snapshot_sha256}.parquet").is_file())
+
+
+class TestR03GCAndInstrumentSafety(unittest.TestCase):
+    """R-03.4: All 18 deterministic fail-closed GC, metadata relationship, and InstrumentIdentity fixtures."""
+
+    def _build_fixture(self, td: str) -> tuple[MarketDataCache, dict[str, Any]]:
+        import tv_cache as tvc_mod
+        now_box = [dt.datetime(2027, 1, 1, 0, 0, tzinfo=UTC)]
+        cache = MarketDataCache(td, clock_fn=lambda: now_box[0])
+        xnys = get_market_calendar("XNYS")
+        d1 = xnys.expected_sessions("2025-01-02", "2025-01-17")
+        d2 = xnys.expected_sessions("2025-01-02", "2025-01-24")
+        idx1 = pd.DatetimeIndex([pd.Timestamp(f"{d}T14:30:00Z") for d in d1], name="timestamp_utc").as_unit("ns")
+        idx2 = pd.DatetimeIndex([pd.Timestamp(f"{d}T14:30:00Z") for d in d2], name="timestamp_utc").as_unit("ns")
+        df_v1 = pd.DataFrame({"Open": 100.0, "High": 101.0, "Low": 99.0, "Close": 100.5, "Volume": 1000.0}, index=idx1)
+        df_v2 = pd.DataFrame({"Open": 200.0, "High": 201.0, "Low": 199.0, "Close": 200.5, "Volume": 2000.0}, index=idx2)
+        df_orphan = pd.DataFrame({"Open": 300.0, "High": 301.0, "Low": 299.0, "Close": 300.5, "Volume": 3000.0}, index=idx1)
+        lkey = cache._build_logical_key("AMEX:SPY", "1D", "dividends", "regular")
+        ident = SymbolResolver().resolve_offline("AMEX:SPY")
+        sha_v1 = cache._write_snapshot_atomic(df_v1)
+        sha_v2 = cache._write_snapshot_atomic(df_v2)
+        sha_orphan = cache._write_snapshot_atomic(df_orphan)
+
+        def _mk_manifest(sha: str, df: pd.DataFrame, ver: int, rev: str = "clean", prior: str | None = None) -> str:
+            return cache._write_manifest_atomic({
+                "logical_key": lkey, "content_sha256": sha, "dataset_version": ver, "instrument": ident.to_dict(),
+                "provider": "tradingview", "provider_version": tvc_mod.PROVIDER_REVISION,
+                "fetched_at_utc": "2025-02-01T00:00:00+00:00",
+                "row_count": len(df), "first_bar_utc": df.index[0].isoformat(), "last_finalized_bar_utc": df.index[-1].isoformat(),
+                "data_server": "prodata", "requested_adjustment": "dividends", "effective_adjustment": "dividends",
+                "adjustment_fallback_reason": None, "requested_session_type": "regular", "sent_session_type": "regular",
+                "effective_session_type": None, "session_verification_status": "unverified_upstream_request_only",
+                "pagination_stop": "reached_from", "pages_fetched": 1, "is_complete_upstream": True,
+                "dropped_rows_upstream": 0, "dropped_rows_local": 0, "duplicates_removed": 0, "last_bar_complete_at_fetch": True,
+                "revision_status": rev, "history_coverage_loss_bars": 0, "prior_unrevised_snapshot_sha256": prior,
+            })
+
+        mid_v1 = _mk_manifest(sha_v1, df_v1, 1)
+        mid_v2 = _mk_manifest(sha_v2, df_v2, 2)
+        mid_orphan = _mk_manifest(sha_orphan, df_orphan, 1)
+        meta_path = cache.meta_dir / f"{cache._base_stem(lkey)}.meta.json"
+        meta = {
+            "cache_schema_version": tvc_mod.CACHE_SCHEMA_VERSION,
+            "logical_key": lkey,
+            "provider_version": tvc_mod.PROVIDER_REVISION,
+            "data_server": "prodata",
+            "instrument": ident.to_dict(),
+            "dataset_version": 2,
+            "active_snapshot_sha256": sha_v2,
+            "active_manifest_id": mid_v2,
+            "previous_snapshots": [
+                {
+                    "dataset_version": 1,
+                    "snapshot_sha256": sha_v1,
+                    "manifest_id": mid_v1,
+                    "row_count": len(df_v1),
+                    "first_bar_utc": df_v1.index[0].isoformat(),
+                    "last_finalized_bar_utc": df_v1.index[-1].isoformat(),
+                }
+            ],
+            "row_count": len(df_v2),
+            "first_bar_utc": df_v2.index[0].isoformat(),
+            "last_finalized_bar_utc": df_v2.index[-1].isoformat(),
+            "fetched_at_utc": "2025-02-01T00:00:00+00:00",
+            "revision_status": "clean",
+        }
+        cache._write_meta_atomic(meta_path, meta)
+        return cache, {
+            "lkey": lkey, "ident": ident, "meta_path": meta_path, "meta": meta,
+            "sha_v1": sha_v1, "mid_v1": mid_v1, "sha_v2": sha_v2, "mid_v2": mid_v2,
+            "sha_orphan": sha_orphan, "mid_orphan": mid_orphan, "df_v1": df_v1, "df_v2": df_v2,
+            "mk_manifest": _mk_manifest,
+        }
+
+    def _inv(self, cache: MarketDataCache) -> tuple[dict[str, str], dict[str, str]]:
+        snaps = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(cache.snapshots_dir.glob("*.parquet"))}
+        mans = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(cache.manifests_dir.glob("*.json"))}
+        return snaps, mans
+
+    def test_r03_all_11_gc_abort_and_recovery_fixtures(self) -> None:
+        import copy
+        class _StaticReg:
+            def __init__(self, val: Any) -> None:
+                self._val = val
+            def get_referenced_snapshot_shas(self, kind: str = "ohlcv") -> Any:
+                return self._val
+
+        class _IterBoom:
+            def __iter__(self) -> Any:
+                yield "a" * 64
+                raise RuntimeError("mid-iteration failure")
+
+        # Cases 2–5: Malformed registry responses MUST abort with ZERO deletions & untouched artifacts
+        with tempfile.TemporaryDirectory() as td:
+            cache, fx = self._build_fixture(td)
+            snaps0, mans0 = self._inv(cache)
+            meta0 = fx["meta_path"].read_text(encoding="utf-8")
+            bad_regs: list[tuple[str, Any, str]] = [
+                ("mixed_valid_invalid", [fx["sha_v1"], "not-a-sha"], "aborted_reference_registry_invalid"),
+                ("bare_string", fx["sha_v1"], "aborted_reference_registry_invalid"),
+                ("nested_value", [[fx["sha_v1"]]], "aborted_reference_registry_invalid"),
+                ("dict_value", {fx["sha_v1"]: True}, "aborted_reference_registry_invalid"),
+                ("iter_failure", _IterBoom(), "aborted_reference_registry_error"),
+            ]
+            for label, val, exp_status in bad_regs:
+                res = cache.prune_unreferenced_snapshots(_StaticReg(val), keep_latest_per_key=0, max_age_days=0)
+                self.assertEqual(res["status"], exp_status, f"{label}: {res}")
+                self.assertEqual(res["deleted"], [], label)
+                self.assertEqual(res["deleted_manifests"], [], label)
+                self.assertEqual(self._inv(cache), (snaps0, mans0), label)
+                self.assertEqual(fx["meta_path"].read_text(encoding="utf-8"), meta0, label)
+                self.assertFalse((cache.corrupt_dir).exists() and any(cache.corrupt_dir.iterdir()), label)
+
+            # Cases 6–11: Invalid mutable metadata & relationship failures MUST abort with ZERO deletions
+            other_lkey = cache._build_logical_key("NASDAQ:AAPL", "1D", "dividends", "regular")
+            other_ident = SymbolResolver().resolve_offline("NASDAQ:AAPL")
+            import tv_cache as tvc_mod
+            foreign_mid = cache._write_manifest_atomic({
+                "logical_key": other_lkey, "content_sha256": fx["sha_v2"], "dataset_version": 2,
+                "instrument": other_ident.to_dict(), "provider": "tradingview", "provider_version": tvc_mod.PROVIDER_REVISION,
+                "fetched_at_utc": "2025-02-01T00:00:00+00:00",
+                "row_count": len(fx["df_v2"]), "first_bar_utc": fx["df_v2"].index[0].isoformat(),
+                "last_finalized_bar_utc": fx["df_v2"].index[-1].isoformat(),
+                "data_server": "prodata", "requested_adjustment": "dividends", "effective_adjustment": "dividends",
+                "adjustment_fallback_reason": None, "requested_session_type": "regular", "sent_session_type": "regular",
+                "effective_session_type": None, "session_verification_status": "unverified_upstream_request_only",
+                "pagination_stop": "reached_from", "pages_fetched": 1, "is_complete_upstream": True,
+                "dropped_rows_upstream": 0, "dropped_rows_local": 0, "duplicates_removed": 0, "last_bar_complete_at_fetch": True,
+                "revision_status": "clean", "history_coverage_loss_bars": 0, "prior_unrevised_snapshot_sha256": None,
+            })
+            snaps1, mans1 = self._inv(cache)
+            bad_metas: list[tuple[str, dict[str, Any]]] = []
+            m_no_mid = copy.deepcopy(fx["meta"]); m_no_mid.pop("active_manifest_id")
+            bad_metas.append(("missing_active_manifest_id", m_no_mid))
+            m_bad_sha = copy.deepcopy(fx["meta"]); m_bad_sha["active_snapshot_sha256"] = "not-a-sha"
+            bad_metas.append(("invalid_active_snapshot_sha", m_bad_sha))
+            m_swap = copy.deepcopy(fx["meta"]); m_swap["active_manifest_id"] = foreign_mid
+            bad_metas.append(("active_manifest_ownership_mismatch", m_swap))
+            m_bad_trunc = copy.deepcopy(fx["meta"])
+            m_bad_trunc.update({
+                "revision_status": "full_refresh_depth_truncated",
+                "prior_unrevised_snapshot_sha256": fx["sha_v2"],
+                "truncated_snapshot_sha256": fx["sha_v1"],
+                "truncated_manifest_id": foreign_mid,
+                "truncated_first_bar_utc": fx["df_v1"].index[0].isoformat(),
+                "truncated_dataset_version": 3,
+            })
+            bad_metas.append(("invalid_truncated_manifest_rel", m_bad_trunc))
+            m_bad_prev = copy.deepcopy(fx["meta"]); m_bad_prev["previous_snapshots"] = [{"snapshot_sha256": "bad"}]
+            bad_metas.append(("malformed_previous_snapshot", m_bad_prev))
+            bad_metas.append(("missing_required_pointer_fields", {"logical_key": fx["lkey"]}))
+
+            for label, bm in bad_metas:
+                cache._write_meta_atomic(fx["meta_path"], bm)
+                bm_text = fx["meta_path"].read_text(encoding="utf-8")
+                res = cache.prune_unreferenced_snapshots(_StaticReg(set()), keep_latest_per_key=0, max_age_days=0)
+                self.assertTrue(res["status"].startswith("aborted_invalid_meta"), f"{label}: {res}")
+                self.assertEqual(res["deleted"], [], label)
+                self.assertEqual(res["deleted_manifests"], [], label)
+                self.assertEqual(self._inv(cache), (snaps1, mans1), label)
+                self.assertEqual(fx["meta_path"].read_text(encoding="utf-8"), bm_text, label)
+                self.assertFalse(cache.corrupt_dir.exists() and any(cache.corrupt_dir.iterdir()), label)
+
+            # Case 1: Restore valid meta + genuinely valid empty registry -> eligible orphan & v1 deleted cleanly!
+            cache._write_meta_atomic(fx["meta_path"], fx["meta"])
+            res_ok = cache.prune_unreferenced_snapshots(_StaticReg(set()), keep_latest_per_key=0, max_age_days=0)
+            self.assertEqual(res_ok["status"], "ok", res_ok)
+            self.assertIn(fx["sha_orphan"], res_ok["deleted"])
+            self.assertIn(fx["sha_v1"], res_ok["deleted"])
+            self.assertNotIn(fx["sha_v2"], res_ok["deleted"])
+            self.assertIn(fx["mid_orphan"], res_ok["deleted_manifests"])
+            self.assertIn(fx["mid_v1"], res_ok["deleted_manifests"])
+            # Bidirectional closure protects foreign_mid because it binds protected active content sha_v2!
+            self.assertNotIn(foreign_mid, res_ok["deleted_manifests"])
+
+    def test_r03_nested_instrument_and_symbol_cache_validation_fixtures(self) -> None:
+        from tv_symbols import InstrumentIdentity, InvalidSymbolError
+        base = SymbolResolver().resolve_offline("AMEX:SPY").to_dict()
+        # Cases 12–17: All malformed/contradictory InstrumentIdentity fields rejected at runtime
+        bad_cases: list[tuple[str, dict[str, Any]]] = [
+            ("exchange_contradiction", {**base, "provider_exchange": "NASDAQ"}),
+            ("symbol_contradiction", {**base, "provider_symbol": "AAPL"}),
+            ("invalid_asset_class_type", {**base, "asset_class": 123}),
+            ("unsupported_asset_class", {**base, "asset_class": "magic_asset"}),
+            ("list_feed_delay", {**base, "feed_delay_sec": [0]}),
+            ("bool_feed_delay", {**base, "feed_delay_sec": True}),
+            ("negative_feed_delay", {**base, "feed_delay_sec": -5}),
+            ("nan_tick_size", {**base, "tick_size": float("nan")}),
+            ("inf_tick_size", {**base, "tick_size": float("inf")}),
+            ("negative_tick_size", {**base, "tick_size": -0.01}),
+            ("zero_tick_size", {**base, "tick_size": 0.0}),
+            ("bool_tick_size", {**base, "tick_size": True}),
+        ]
+        for label, bad_d in bad_cases:
+            with self.assertRaises(InvalidSymbolError, msg=label):
+                InstrumentIdentity.from_dict(bad_d)
+
+        # Case 18: Invalid persisted symbol_cache.json entry is rejected BEFORE provider dispatch!
+        with tempfile.TemporaryDirectory() as td:
+            cpath = Path(td) / "symbol_cache.json"
+            cpath.write_text(json.dumps({
+                "CUSTOM|type=": {
+                    "cached_at": time.time(),
+                    "identity": {**base, "provider_exchange": "WRONG"},
+                }
+            }), encoding="utf-8")
+            resolver = SymbolResolver(cache_root=td)
+            ident, status = resolver._read_cache_entry_with_status("CUSTOM|type=")
+            self.assertIsNone(ident)
+            self.assertEqual(status, "corrupt")
+
+
+class TestR04BatchLeaseOwnership(unittest.TestCase):
+    """R-04.3: All 8 post-acquisition batch lease ownership regressions."""
+
+    def test_r04_all_8_post_acquisition_lease_ownership_scenarios(self) -> None:
+        from types import SimpleNamespace
+        import tv_provider as tvp_mod
+
+        # 1. Injected exception immediately inside wave prep after initial async_acquire_up_to
+        async def _run_1_and_5_6_7_8() -> None:
+            b = ConnectionBudget(max_connections=4)
+            bucket = reset_process_token_bucket_for_tests(1000.0, 1000.0)
+            stream_lease = b.acquire_slots(1, category="stream")
+            call_n = {"n": 0}
+            async def _h(m: str, _c: Any, a: tuple[Any, ...], _kw: dict[str, Any]) -> Any:
+                if m == "get_historical_batch":
+                    import tradingview as tv
+                    succ = {f"{ex}:{sym}": _make_hs(sym, ex, ["2025-11-24", "2025-11-25"]) for sym, ex in a[0]}
+                    return tv.HistoricalBatch(succ, failed={})
+                return _make_hs(a[0], a[1], ["2025-11-24", "2025-11-25"])
+
+            prov = TradingViewProvider(
+                ProviderConfig(max_concurrency=4, data_server="data"),
+                resolver=SymbolResolver(),
+                budget=b,
+                token_bucket=bucket,
+                client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _h),
+            )
+            orig_prep = prov._prepare_batch_wave
+            def _boom_prep(rem: Any, slots: int) -> Any:
+                call_n["n"] += 1
+                raise RuntimeError("INJECTED_POST_ACQUIRE_PREP_BOOM")
+            prov._prepare_batch_wave = _boom_prep  # type: ignore[method-assign]
+            try:
+                # Repeated failures MUST accumulate zero leaked slots while keeping stream_lease intact!
+                for _ in range(3):
+                    with self.assertRaisesRegex(RuntimeError, "INJECTED_POST_ACQUIRE_PREP_BOOM"):
+                        await prov.async_get_historical_batch(["AMEX:SPY", "NASDAQ:AAPL"])
+                    snap = b.snapshot()
+                    self.assertEqual(snap["in_use_total"], 1)
+                    self.assertEqual(snap["in_use_by_category"].get("stream", 0), 1)
+                    self.assertEqual(snap["in_use_by_category"].get("historical", 0), 0)
+            finally:
+                prov._prepare_batch_wave = orig_prep  # type: ignore[method-assign]
+
+            # 8. Recovery through a subsequent valid batch succeeds cleanly!
+            ok_map, err_map = await prov.async_get_historical_batch(["AMEX:SPY", "NASDAQ:AAPL"])
+            self.assertEqual(err_map, {})
+            self.assertEqual(set(ok_map.keys()), {"AMEX:SPY", "NASDAQ:AAPL"})
+            self.assertEqual(b.snapshot()["in_use_total"], 1)
+            stream_lease.release()
+            # 5. Full-budget acquisition (all 4 slots) succeeds afterward!
+            full_lease = b.acquire_slots(4, category="historical")
+            self.assertEqual(full_lease.slots, 4)
+            full_lease.release()
+            self.assertEqual(b.snapshot()["in_use_total"], 0)
+
+        asyncio.run(_run_1_and_5_6_7_8())
+
+        # 2. Independent split_canonical_symbol failure (does NOT rely on InstrumentIdentity validation!)
+        async def _run_2_split_boom() -> None:
+            b = ConnectionBudget(max_connections=2)
+            prov = TradingViewProvider(
+                ProviderConfig(max_concurrency=2, data_server="data"),
+                resolver=SymbolResolver(),
+                budget=b,
+                token_bucket=reset_process_token_bucket_for_tests(1000.0, 1000.0),
+            )
+            orig_split = tvp_mod.split_canonical_symbol
+            tvp_mod.split_canonical_symbol = lambda _c: (_ for _ in ()).throw(RuntimeError("SPLIT_BOOM"))
+            try:
+                with self.assertRaisesRegex(RuntimeError, "SPLIT_BOOM"):
+                    await prov.async_get_historical_batch(["AMEX:SPY"])
+                self.assertEqual(b.snapshot()["in_use_total"], 0)
+            finally:
+                tvp_mod.split_canonical_symbol = orig_split
+            fl = b.acquire_slots(2, category="historical")
+            fl.release()
+
+        asyncio.run(_run_2_split_boom())
+
+        # 3. Malformed resolved identity returned from mock resolver -> zero leaked slots
+        class _BadResolver:
+            async def async_resolve(self, _raw: str) -> Any:
+                return SimpleNamespace(canonical_symbol="BAD_NO_COLON", asset_class="equity", instrument_type="stock", provider_exchange="X")
+
+        async def _run_3_malformed_ident() -> None:
+            b = ConnectionBudget(max_connections=2)
+            prov = TradingViewProvider(
+                ProviderConfig(max_concurrency=2, data_server="data"),
+                resolver=_BadResolver(),  # type: ignore[arg-type]
+                budget=b,
+                token_bucket=reset_process_token_bucket_for_tests(1000.0, 1000.0),
+            )
+            with self.assertRaises(Exception):
+                await prov.async_get_historical_batch(["BAD"])
+            self.assertEqual(b.snapshot()["in_use_total"], 0)
+
+        asyncio.run(_run_3_malformed_ident())
+
+        # 4. Failure during reacquired-wave path (after auth refresh releases initial lease and reacquires!)
+        async def _run_4_reacquire_boom() -> None:
+            b = ConnectionBudget(max_connections=2)
+            import tradingview as _real_tv
+            _fake_attrs = {k: getattr(_real_tv, k) for k in dir(_real_tv) if not k.startswith("__")}
+            _fake_attrs["TradingViewClient"] = SimpleNamespace(
+                from_cookies=classmethod(
+                    lambda _cls, _c, server=None: SimpleNamespace(get_tradingview_token=lambda: asyncio.sleep(0, result="fresh-tok"))
+                )
+            )
+            _FakeMod = SimpleNamespace(**_fake_attrs)
+            _FakeMod.TradingViewClient = type(
+                "_FakeClient",
+                (),
+                {
+                    "from_cookies": classmethod(
+                        lambda _cls, _c, server=None: SimpleNamespace(get_tradingview_token=lambda: asyncio.sleep(0, result="fresh-tok"))
+                    )
+                },
+            )
+
+            prov = TradingViewProvider(
+                ProviderConfig(max_concurrency=2, data_server="data", cookies_json='{"sessionid":"s"}'),
+                resolver=SymbolResolver(),
+                budget=b,
+                token_bucket=reset_process_token_bucket_for_tests(1000.0, 1000.0),
+                tv_module=_FakeMod,
+                client_factory=lambda auth_token=None, server=None: (_ for _ in ()).throw(RuntimeError("POST_REACQUIRE_BOOM")),
+            )
+            ok_m, err_m = await prov.async_get_historical_batch(["AMEX:SPY"])
+            self.assertEqual(ok_m, {})
+            self.assertIn("AMEX:SPY", err_m)
+            self.assertEqual(b.snapshot()["in_use_total"], 0)
+
+        asyncio.run(_run_4_reacquire_boom())
+
+
+class TestR05CombinedFullScaleDepthRecovery(unittest.TestCase):
+    """R-05: Single continuous synthetic 50,000 -> 15,000 -> 15,010 -> 50,005 rejected -> 50,010 recovered fixture."""
+
+    def test_combined_full_scale_50000_multi_generation_depth_recovery(self) -> None:
+        t0 = time.perf_counter()
+        idx_50010 = pd.date_range("1900-01-01", periods=50010, freq="D", tz="UTC", name="timestamp_utc").as_unit("ns")
+        close_all = np.linspace(100.0, 200.0, 50010, dtype="float64")
+        df_orig_50k = pd.DataFrame(
+            {"Open": close_all[:50000] - 0.1, "High": close_all[:50000] + 0.5, "Low": close_all[:50000] - 0.5, "Close": close_all[:50000], "Volume": 1000.0},
+            index=idx_50010[:50000],
+        )
+        df_rev_all = pd.DataFrame(
+            {"Open": (close_all - 0.1) * 0.5, "High": (close_all + 0.5) * 0.5, "Low": (close_all - 0.5) * 0.5, "Close": close_all * 0.5, "Volume": 2000.0},
+            index=idx_50010,
+        )
+        df_gen2_15k = df_rev_all.iloc[35000:50000].copy()  # Exactly 15,000 revised bars through Day 100
+        df_gen3_tail = df_rev_all.iloc[49985:50010].copy()  # Overlap 15 + 10 new sessions through Day 110 -> 15,010
+        df_gen4_50005 = df_rev_all.iloc[:50005].copy()      # Incomplete full recovery through Day 105
+        df_gen5_50010 = df_rev_all.copy()                   # Complete full recovery through Day 110
+
+        cal_state = {"latest": idx_50010[49999].strftime("%Y-%m-%d")}
+        now_box = [dt.datetime(2036, 12, 1, 0, 0, tzinfo=UTC)]
+
+        class _MockR05Provider:
+            def __init__(self) -> None:
+                self.resolver = SymbolResolver()
+                self.ident = self.resolver.resolve_offline("COINBASE:BTCUSD")
+                self.step = "gen1"
+                self.calls = 0
+
+            def _resolve_effective_adjustment(self, _ident: Any, _req: str) -> tuple[str, str | None]:
+                return "none", "crypto_unadjusted"
+
+            def get_historical(self, *_a: Any, **_kw: Any) -> Any:
+                from tv_provider import HistoricalFetchResult
+                self.calls += 1
+                s = self.step
+                if s == "gen1":
+                    d, ps = df_orig_50k, "reached_from"
+                elif s == "gen2_trunc":
+                    d, ps = df_gen2_15k, "bar_limit"
+                elif s == "gen3_ext":
+                    d, ps = df_gen3_tail, "reached_from"
+                elif s == "gen4_50005":
+                    d, ps = df_gen4_50005, "reached_from"
+                elif s == "gen4_bounded":
+                    d, ps = df_rev_all.iloc[50004:50010].copy(), "reached_from"
+                elif s == "gen5_50010":
+                    d, ps = df_gen5_50010, "reached_from"
+                else:
+                    raise AssertionError(s)
+                return HistoricalFetchResult(
+                    df=d, identity=self.ident, interval="1D",
+                    requested_adjustment="none", effective_adjustment="none", adjustment_fallback_reason=None,
+                    requested_session_type="regular", effective_session_type=None,
+                    sent_session_type="regular", session_verification_status="unverified_upstream_request_only",
+                    data_server="data", pagination_stop=ps, pages_fetched=10,
+                    dropped_rows_upstream=0, dropped_rows_local=0, duplicates_removed=0,
+                    is_complete_upstream=(ps == "reached_from"), last_bar_complete_upstream=True,
+                    feed_delay_sec=0, fetched_at_utc=now_box[0].isoformat(), retry_attempts=1,
+                    raw_symbol_info={"id": "COINBASE:BTCUSD"},
+                )
+
+        class _WideCalR05:
+            calendar_id = "CRYPTO_24_7"
+            def utc_to_session_date(self, ts: Any, provider_hint: Any = None) -> str:
+                return pd.Timestamp(ts).tz_convert("UTC").strftime("%Y-%m-%d")
+            def expected_sessions(self, s: str, e: str) -> list[str]:
+                return [d.strftime("%Y-%m-%d") for d in pd.date_range(s[:10], e[:10], freq="D")]
+            def latest_expected_finalized_session(self, **_kw: Any) -> str:
+                return cal_state["latest"]
+            def is_cache_fresh(self, last_ts: Any, **_kw: Any) -> bool:
+                return self.utc_to_session_date(last_ts) >= cal_state["latest"]
+            def evaluate_bar_finalization(self, *_a: Any, **_kw: Any) -> Any:
+                from market_calendar import FinalizationDecision
+                return FinalizationDecision("finalized", True, "synthetic")
+            def date_range_to_utc_half_open_bounds(self, s: str, e: str) -> tuple[dt.datetime, dt.datetime]:
+                return (
+                    dt.datetime.fromisoformat(s[:10]).replace(tzinfo=UTC),
+                    dt.datetime.fromisoformat(e[:10]).replace(tzinfo=UTC) + dt.timedelta(days=1),
+                )
+            def filter_df_by_session_dates(self, df: pd.DataFrame, s: str | None = None, e: str | None = None, **_kw: Any) -> pd.DataFrame:
+                out = df
+                if s:
+                    out = out[out.index >= pd.Timestamp(s[:10], tz="UTC")]
+                if e:
+                    out = out[out.index < pd.Timestamp(e[:10], tz="UTC") + pd.Timedelta(days=1)]
+                return out.copy()
+            def analyze_expected_session_gaps(self, actual: list[str], s: str, e: str) -> dict[str, Any]:
+                s_d, e_d = dt.date.fromisoformat(s[:10]), dt.date.fromisoformat(e[:10])
+                total = (e_d - s_d).days + 1
+                a_set = sorted(set(actual))
+                lead = max(0, (dt.date.fromisoformat(a_set[0]) - s_d).days) if a_set else total
+                trail = max(0, (e_d - dt.date.fromisoformat(a_set[-1])).days) if a_set else 0
+                interior = max(0, total - len(a_set) - lead - trail)
+                return {
+                    "calendar_id": "CRYPTO_24_7", "expected_sessions_count": total, "authorized_closures_count": 0,
+                    "leading_missing": [s[:10]] * lead, "trailing_missing": [e[:10]] * trail,
+                    "interior_missing": ["x"] * interior, "unexpected_sessions": [],
+                    "max_consecutive_interior_missing": interior,
+                    "missing_interior_pct": (interior / total) if total else 0.0,
+                    "missing_interior_denominator": total, "interior_missing_runs": [],
+                }
+
+        import tv_cache as tvc_mod
+        orig_get_cal = tvc_mod.get_market_calendar
+        tvc_mod.get_market_calendar = lambda *_a, **_kw: _WideCalR05()  # type: ignore[assignment]
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                prov = _MockR05Provider()
+                cache = MarketDataCache(td, prov, clock_fn=lambda: now_box[0])  # type: ignore[arg-type]
+                s0 = idx_50010[0].strftime("%Y-%m-%d")
+                s_15k = idx_50010[35000].strftime("%Y-%m-%d")
+                s_105 = idx_50010[50004].strftime("%Y-%m-%d")
+                e_100 = idx_50010[49999].strftime("%Y-%m-%d")
+                e_110 = idx_50010[50009].strftime("%Y-%m-%d")
+
+                # Generation 1: 50,000 original bars through Day 100
+                r1 = cache.get_ohlcv("COINBASE:BTCUSD", start_date=s0, end_date=e_100)
+                self.assertEqual(len(r1.df), 50000)
+                self.assertEqual(r1.coverage.decision, "PROCEED")
+                self.assertEqual(r1.provenance.revision_status, "clean")
+                self.assertEqual(r1.provenance.dataset_version, 1)
+                sha1, mid1 = str(r1.provenance.snapshot_sha256), str(r1.provenance.replay_manifest_id)
+
+                # Generation 2: 15,000 revised bars through same Day 100 -> truncated state, 35,000 lost
+                now_box[0] = dt.datetime(2036, 12, 2, 0, 0, tzinfo=UTC)
+                prov.step = "gen2_trunc"
+                r2 = cache.get_ohlcv("COINBASE:BTCUSD", start_date=s0, end_date=e_100, force_refresh=True)
+                self.assertEqual(r2.provenance.revision_status, "full_refresh_depth_truncated")
+                self.assertEqual(r2.provenance.history_coverage_loss_bars, 35000)
+                self.assertEqual(r2.provenance.prior_unrevised_snapshot_sha256, sha1)
+                self.assertEqual(r2.provenance.dataset_version, 2)
+                self.assertEqual(r2.coverage.decision, "REJECT")
+                self.assertTrue(any(i.code == "UNRECOVERABLE_PRE_REVISION_HISTORY" for i in r2.coverage.issues))
+                sha2, mid2 = str(r2.provenance.snapshot_sha256), str(r2.provenance.replay_manifest_id)
+                pd.testing.assert_frame_equal(cache.replay_snapshot(replay_manifest_id=mid1), r1.df, check_freq=False)
+
+                # Generation 3: +10 revised sessions through Day 110 -> EXACTLY 15,010 revised bars!
+                now_box[0] = dt.datetime(2036, 12, 12, 0, 0, tzinfo=UTC)
+                cal_state["latest"] = e_110
+                prov.step = "gen3_ext"
+                r3 = cache.get_ohlcv("COINBASE:BTCUSD", start_date=s_15k, end_date=e_110)
+                self.assertEqual(r3.coverage.decision, "PROCEED")
+                self.assertEqual(r3.provenance.revision_status, "full_refresh_depth_truncated")
+                self.assertEqual(len(r3.df), 15010)
+                self.assertEqual(r3.provenance.dataset_version, 3)
+                sha3, mid3 = str(r3.provenance.snapshot_sha256), str(r3.provenance.replay_manifest_id)
+                calls_before_hit = prov.calls
+                r3_hit = cache.get_ohlcv("COINBASE:BTCUSD", start_date=s_15k, end_date=e_110)
+                self.assertEqual(prov.calls, calls_before_hit)
+                self.assertEqual(r3_hit.provenance.cache_status, "hit")
+                self.assertEqual(r3_hit.provenance.original_row_count, 15010)
+                self.assertEqual(r3_hit.provenance.replay_manifest_id, mid3)
+                pd.testing.assert_frame_equal(cache.replay_snapshot(replay_manifest_id=mid1), r1.df, check_freq=False)
+
+                # Generation 4: Incomplete full recovery (50,005 bars through Day 105) -> REJECTED!
+                now_box[0] = dt.datetime(2036, 12, 13, 0, 0, tzinfo=UTC)
+                prov.step = "gen4_50005"
+                r4 = cache.get_ohlcv("COINBASE:BTCUSD", start_date=s0, end_date=e_110, force_refresh=True, allow_partial_history=True)
+                self.assertEqual(r4.coverage.decision, "REJECT")
+                self.assertTrue(any(i.code == "HISTORY_DEPTH_LOSS" for i in r4.coverage.issues))
+                meta_p = next((Path(td) / "ohlcv").glob("*.meta.json"))
+                m4 = json.loads(meta_p.read_text(encoding="utf-8"))
+                self.assertEqual(m4["active_snapshot_sha256"], sha1)
+                self.assertEqual(m4["truncated_snapshot_sha256"], sha3)
+                self.assertEqual(m4["revision_status"], "full_refresh_depth_truncated")
+                pd.testing.assert_frame_equal(cache.replay_snapshot(replay_manifest_id=mid3), r3.df, check_freq=False)
+
+                # Bounded force_refresh does not shrink durable history
+                prov.step = "gen4_bounded"
+                r4b = cache.get_ohlcv("COINBASE:BTCUSD", start_date=s_105, end_date=e_110, force_refresh=True)
+                self.assertEqual(r4b.provenance.cache_status, "bypass")
+                self.assertEqual(r4b.provenance.revision_status, "bounded_refresh_not_cached")
+                self.assertEqual(len(r4b.df), 6)
+                m4b = json.loads(meta_p.read_text(encoding="utf-8"))
+                self.assertEqual(m4b["active_snapshot_sha256"], sha1)
+                self.assertEqual(m4b["truncated_snapshot_sha256"], sha3)
+
+                # Generation 5: Complete full recovery (50,010 revised bars through Day 110) -> clean v4!
+                now_box[0] = dt.datetime(2036, 12, 14, 0, 0, tzinfo=UTC)
+                prov.step = "gen5_50010"
+                r5 = cache.get_ohlcv("COINBASE:BTCUSD", start_date=s0, end_date=e_110, force_refresh=True)
+                self.assertEqual(r5.coverage.decision, "PROCEED")
+                self.assertEqual(r5.provenance.revision_status, "clean")
+                self.assertEqual(len(r5.df), 50010)
+                self.assertEqual(r5.provenance.dataset_version, 4)
+                pd.testing.assert_frame_equal(r5.df, df_gen5_50010, check_freq=False)
+                # Verify prior generations remain replayable intact!
+                pd.testing.assert_frame_equal(cache.replay_snapshot(replay_manifest_id=mid1), r1.df, check_freq=False)
+                pd.testing.assert_frame_equal(cache.replay_snapshot(replay_manifest_id=mid3), r3.df, check_freq=False)
+                # Verify cache hit preserves Gen 5 original fetched_at_utc with 0 extra requests!
+                calls_g5 = prov.calls
+                r5_hit = cache.get_ohlcv("COINBASE:BTCUSD", start_date=s0, end_date=e_110)
+                self.assertEqual(prov.calls, calls_g5)
+                self.assertEqual(r5_hit.provenance.cache_status, "hit")
+                self.assertEqual(r5_hit.provenance.fetched_at_utc, r5.provenance.fetched_at_utc)
+                self.assertEqual(r5_hit.provenance.replay_manifest_id, r5.provenance.replay_manifest_id)
+                _ = (sha2, mid2, t0)
+        finally:
+            tvc_mod.get_market_calendar = orig_get_cal
 
 
 if __name__ == "__main__":
