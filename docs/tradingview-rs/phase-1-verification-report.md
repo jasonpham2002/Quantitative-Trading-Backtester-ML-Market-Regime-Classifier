@@ -4,10 +4,10 @@
 > **Branch:** `codex/tradingview-rs-migration`  
 > **Frozen `v3` base:** `5bd22a699ab1e949c88b849160f8eb82bbf6f612`  
 > **Upstream pin (read-only):** `tradingview-rs==0.4.7` (Rust core `0.5.0`) @ `5794fe4a6f0cfc94383d588f59a389b2ab193389`  
-> **Final tested execution candidate:** `d818bf07a06c423a37e691faeb811948b67c9fe4` (tree `bd65014f9e3e372dd54bb4fb16480d5f128651dd`; production modules last changed at `96fcbdf293d247d20377e886b9c07999da787199`; fresh structured live capture on `4ea742433a6b97e52b5af957716df2fc97278223` and fresh Path B live readiness on `d818bf07a06c423a37e691faeb811948b67c9fe4`)  
-> **Execution source fingerprint:** `b9cdc00539722b4242b3e22c74c67bbdc970658749c46dee2e215c3942e3e3a8` (`124` files)  
-> **Live-verified production fingerprint:** `c974ee0802b5d75c2cd6d3a47bfcc261a8e46b19838dd6558886cb9fa5e559cb` (identical at `4ea74243` and `d818bf07`)  
-> **Candidate snapshot fingerprint:** `da0c8350823415945056e1b6e1e419f244d272ea743c4e4b57e4fea356bc63df`  
+> **Final tested execution candidate:** `ab4a38c44931b8d9bad3c56a4109234b6504d8e3` (tree `7d7d585457bc9af13a02813941d99d2b9e154cfa`; `R-02A` at `fddd3e2`, `R-03A` at `ab4a38c`; fresh structured live capture & Path B fresh-live readiness directly on `ab4a38c44931b8d9bad3c56a4109234b6504d8e3`)  
+> **Execution source fingerprint:** `c003a447afd1b51ad063a2f63cc023ded0025ccba8873bb999c1f0bf36c9e289` (`124` files)  
+> **Live-verified production fingerprint:** `2c4c9ce8ac88ceef1eef3c7e10a036e3128210d162f663efc2ae8a9262394e26` (`5` files)  
+> **Candidate snapshot fingerprint:** `9bfb293b1ac24b7eb7463851e3886b4e2cb3b4364375f70ee88344744f804ea5`  
 > **Final Recommendation:** **`GO FOR INDEPENDENT PHASE 2 READINESS REVIEW`**  
 > **Phase 2 started:** `false` (stopped strictly before Phase 2 consumer migration)
 
@@ -19,7 +19,18 @@ Evidence artifacts: [phase-1-evidence.json](phase-1-evidence.json) · [phase-1a-
 
 **Recommendation: `GO FOR INDEPENDENT PHASE 2 READINESS REVIEW`.**
 
-### Phase 1 Final Targeted Corrections (`2073c0d8..d818bf07`, `R-01`–`R-05`)
+### Final Residual Phase 1 Targeted Corrections (`ba0ba465..ab4a38c`, `R-02A` & `R-03A`)
+
+The independent audit of `ba0ba46589eac2aad6613034ee1d1f4f7a724e64` confirmed all major Phase 1 requirements and identified exactly two residual findings: **`R-02A`** (outcome and per-file test identity reconciliation) and **`R-03A`** (trailing-newline SHA-256 acceptance enabling destructive GC). Both were reproduced failure-first against clean `git archive ba0ba465` (`2/2` reproduced, including actual destructive deletion of a referenced historical `v1` Parquet blob and manifest in a disposable temp cache), corrected in two focused commits (`fddd3e2` and `ab4a38c`), and verified across offline suites, dual Baseline A, isolated `frozen-v3` vs `candidate` regressions, fresh bounded live capture & `7/7` runner live suite, **both** unified readiness gates (Path B fresh-live and Path A historical-evidence), and `11/11` unchanged protected files.
+
+- **Path B Fresh-live unified readiness (`LIVE_TV_TESTS=1 --evaluate-phase1-readiness --include-live`):** **`PASS (27/27 checks)`**, exit `0`, `live_integration_smoke="passed"` (`7/7` mandatory IDs, `51.838s`).
+- **Path A Historical-evidence unified readiness (`--evaluate-phase1-readiness`):** **`PASS (27/27 checks)`**, exit `0`, `live_integration_smoke="historical_evidence_revalidated"`.
+- **Phase 0 offline (`ab4a38c`):** `68/68` passed, `0` failed/errors/skipped, full outcome & per-file identity reconciliation.
+- **Phase 1 offline (`ab4a38c`):** `47/47` passed, `0` failed/errors/skipped, full outcome & per-file identity reconciliation.
+- **Dual Baseline A:** `.venv` `313/313` and `.venv-tv-migration` `313/313`, `0` mismatches.
+- **Frozen `v3` (`5bd22a69`) vs Candidate (`ab4a38c`):** WS-A `135/136` (exact known SPY shadow ID), WS-B `136/136`, E2E `89/89` each, M1/M4/stress2 pass, exact M2/M3 known failures, `has_new_regression=false`, `cleaned_up=true`.
+
+### Preserved summary of the previous Phase 1 targeted corrections (`2073c0d8..d818bf07`, `R-01`–`R-05`)
 
 The independent audit of `2073c0d83c3b4e344d484417aec82d22ef640f7a` identified four remaining technical gaps (`R-01`–`R-04`) and one full-scale fixture discrepancy (`R-05`). All five defects were reproduced failure-first against clean `git archive 2073c0d8` (`5/5` reproduced), fixed in six focused local commits (`97c335d` → `d145226` → `96fcbdf` → `4ea7424` → `a0853e9` → `d818bf0`), and verified across offline suites, dual Baseline A, isolated `frozen-v3` vs `candidate` regressions with full test IDs, fresh structured live capture, **both** unified readiness gates (Path B fresh-live and Path A historical-evidence), and `11/11` unchanged protected files.
 
@@ -72,7 +83,9 @@ Key final verified outcomes:
 | Hardening docs commit | `910a8db284f7615ad2333ef89d27503e5aad3ca8` | Previous hardening evidence (audit starting HEAD for final pass) |
 | Final correction commits | `9a91e73` → `6ce425a` → `f37d42d` → `01c0e67` → `6727ac4` → `327377e` | Final targeted Phase 1 corrections (`C-01`–`C-06`); execution candidate `327377ec3dc1664a59ddddc28b7bf8b37e94d884` |
 | Previous final correction docs | `2073c0d83c3b4e344d484417aec82d22ef640f7a` | Previous Phase 1 verification documentation (audit starting HEAD for `R-01`–`R-05`) |
-| `R-01`–`R-05` targeted commits | `97c335d` → `d145226` → `96fcbdf` → `4ea7424` → `a0853e9` → `d818bf0` | Final targeted Phase 1 corrections; execution candidate `d818bf07a06c423a37e691faeb811948b67c9fe4` |
+| `R-01`–`R-05` targeted commits | `97c335d` → `d145226` → `96fcbdf` → `4ea7424` → `a0853e9` → `d818bf0` | Previous targeted Phase 1 corrections; execution candidate `d818bf07a06c423a37e691faeb811948b67c9fe4` |
+| Previous `R-01`–`R-05` docs | `ba0ba46589eac2aad6613034ee1d1f4f7a724e64` | Audit starting HEAD for `R-02A` & `R-03A` |
+| `R-02A` & `R-03A` commits | `fddd3e2` → `ab4a38c` | Final residual Phase 1 corrections; execution candidate `ab4a38c44931b8d9bad3c56a4109234b6504d8e3` |
 | Upstream `tradingview-rs` | `5794fe4a6f0cfc94383d588f59a389b2ab193389` | Read-only upstream checkout on `main` |
 
 All prior Phase 0 and Phase 1 commits were preserved unmodified (no amend, rebase, squash, reset, push, merge, or PR).
@@ -666,6 +679,40 @@ Fresh live structured capture (`4ea74243`, production-identical `live_verified_p
 - Representative assets (`PROCEED`, hit `0` extra reqs, exact replay, `original_provenance_preserved=true`): `NASDAQ:AAPL` (`62`, `dividends`, `mid=2072bacc7cca…`), `COINBASE:BTCUSD` (`89`, `none`, `mid=74cf7783e822…`), `BINANCE:BTCUSDT` (`89`, `none`, `mid=87096727e515…`), `FX_IDC:EURUSD` (`63`, `dividends`, `mid=c36ec9fd8e0f…`).
 - FX completed weeks (`5/5` replay matches `mon/tue/fri/mon_thu/full_week`, `0` unexpected reqs): `winter_2025_01` (`mid=e35dab16be4c…`), `summer_2025_07` (`mid=e68d44f22b78…`).
 
-**Both Unified Readiness Verdicts (`d818bf07`):**
+**Both Unified Readiness Verdicts (`d818bf07`, superseded by `ab4a38c` below):**
 - **Path B Fresh-live (`LIVE_TV_TESTS=1 --evaluate-phase1-readiness --include-live`):** **`PASS (27/27 checks)`**, exit `0`, `live_integration_smoke="passed"` (`newly_obtained_final_pass`).
+- **Path A Historical-evidence (`--evaluate-phase1-readiness`):** **`PASS (27/27 checks)`**, exit `0`, `live_integration_smoke="historical_evidence_revalidated"`.
+
+---
+
+## Final Residual Phase 1 Corrections (`R-02A` & `R-03A`, `ba0ba465..ab4a38c`)
+
+Pre-fix reproductions were executed against a clean `git archive ba0ba465` (`phase-1-evidence.json#failure_first_evidence.r02a_r03a_baseline_ba0ba465`). Post-fix results were executed directly on `ab4a38c44931b8d9bad3c56a4109234b6504d8e3` (tree `7d7d585457bc9af13a02813941d99d2b9e154cfa`).
+
+| ID | Priority | Original Defect | Pre-Fix Reproduction (`ba0ba465`) | Root Cause | Actual Correction | Changed Source Locations | Regression Test Identities | Observed Post-Fix Result | Evidence Location | Final Classification |
+| :--- | :---: | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`R-02A`** | P1 | Outcome identity lists validated mainly by type/length; per-file discovery IDs not cross-reconciled | Swapped `failed_test_ids`/`passed_test_ids`, unexecuted ID in `passed_test_ids`, swapped `per_file_discovered_ids`, and missing `per_file_discovered_ids` all returned `ok=True, probs=[]` | `_reconcile_unit_summary` treated outcome lists as optional length checks and lacked partition, disjointness, detail-pair, and per-file module/union checks | Added `_FQ_TEST_ID_RE`, `_TEST_FILE_NAME_RE`, `EXPECTED_EXISTING_UNIT_FILES`, `_validate_detail_pairs`, `require_fq=True`, mandatory 6-bucket outcome partition/exclusivity/unexecuted checks, exact correspondence with `failures`/`failures_detail`/`errors_list`/`errors_detail`/`skipped_list`, full `per_file_discovered_ids` validation (`exact_files=True`, counts, `tests.<stem>.` prefix, cross-file uniqueness, union == `discovered_test_ids`), updated all 4 Phase 1 call sites, and added `passed_test_ids`/`failed_test_ids` parity checks | `scripts/phase0_readiness.py` (`fddd3e2`) | `tests/test_runner_safety.py::TestUnifiedRunnerSafety::test_r02a_outcome_and_per_file_identity_reconciliation_all_18_cases` (all 18 cases + Path A/B live mutations + CLI nonzero exit) | All invalid mutations produce structured `FAIL` with diagnostic and zero uncaught exceptions; valid WS-B pass and WS-A known-failure inventories pass; Phase 0 offline `68/68` | `phase-1-evidence.json#failure_first_evidence.r02a_r03a_baseline_ba0ba465`, `#fresh_live_phase1_readiness`, `#full_phase1_readiness` | `VERIFIED — DETERMINISTIC` |
+| **`R-03A`** | P0 | `_SHA256_RE` used `^[0-9a-f]{64}$` with `.match()`, accepting trailing `\n` and allowing GC to delete referenced historical snapshots | `_is_sha64(valid+"\n")` returned `True`; `_validate_reference_registry_response([valid+"\n"])` accepted it; `prune_unreferenced_snapshots` returned `status="ok"` and deleted referenced `v1` Parquet blob & manifest (`deleted_count=2`, `deleted_manifests_count=2`, `v1_parquet_exists_after_gc=False`) | Python regex `$` matches immediately before trailing `\n`; direct `.match()` duplicated helper; GC did not pre-validate snapshot stems/symlinks; replay validated after lock acquisition | Tightened `_SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)` and `_is_sha64` (`len == 64 and fullmatch`); replaced all 5 direct `.match()` calls with `_is_sha64` (zero remaining `.match(` on `_SHA256_RE`); validated manifest envelope ID; moved replay SHA/manifest checks before lock/data access in `_replay_with_manifest` & `get_ohlcv`; pre-validated `snapshots_dir/*.parquet` stems/symlinks before any GC deletion | `Trading Strategies Backtesting System/tv_cache.py` (`ab4a38c`) | `tests/test_phase1_hardening.py::TestR03AStrictSHA256AndDestructiveGCSafety::test_r03a_sha256_22_case_validation_matrix`, `::test_r03a_all_13_gc_replay_and_registration_integration_fixtures` | All 21 malformed SHA inputs rejected (only valid 64 lowercase ASCII hex accepted); all unsafe GC fixtures abort with `deleted=[]`, `deleted_manifests=[]`, intact inventories/hashes/pointers, zero quarantine, and replayable data; valid SHA-only/manifest-only refs protect & empty registry deletes eligible orphan/`v1`; Phase 1 offline `47/47` | `phase-1-evidence.json#failure_first_evidence.r02a_r03a_baseline_ba0ba465`, `#phase_1b_live_integration` | `VERIFIED — LIVE` + `VERIFIED — DETERMINISTIC` |
+
+### Final Test Identity Reconciliation (`ab4a38c`, Path B + Path A)
+
+| Suite | Discovered | Executed | Unique Discovered IDs | Unique Executed IDs | Passed | Failed | Errors | Skipped | Status / Delta |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `phase0_offline_contracts` (4 files) | `68` | `68` | `68` | `68` | `68` | `0` | `0` | `0` | `passed` (exit `0`) |
+| `phase1_offline_contracts` (2 files) | `47` | `47` | `47` | `47` | `47` | `0` | `0` | `0` | `passed` (exit `0`) |
+| `frozen-v3` WS-A `existing_unit_and_api` | `136` | `136` | `136` | `136` | `135` | `1` | `0` | `0` | Exact known SPY shadow ID |
+| `frozen-v3` WS-B `existing_unit_and_api` | `136` | `136` | `136` | `136` | `136` | `0` | `0` | `0` | `passed` |
+| `candidate` WS-A `existing_unit_and_api` | `136` | `136` | `136` | `136` | `135` | `1` | `0` | `0` | Exact match to `frozen-v3` |
+| `candidate` WS-B `existing_unit_and_api` | `136` | `136` | `136` | `136` | `136` | `0` | `0` | `0` | Exact match to `frozen-v3` |
+| `e2e_4tier` (frozen & candidate, WS-A & WS-B) | `89` | `89` | `89` | `89` | `89` | `0` | `0` | `0` | Exact match across all 4 |
+| `live_tv_integration` (Path B fresh-live, `51.838s`) | `7` | `7` | `7` | `7` | `7` | `0` | `0` | `0` | All 7 mandatory IDs present |
+
+### Fresh Live Capture (`ab4a38c`, `live_verified_production_fingerprint=2c4c9ce8ac88ceef1eef3c7e10a036e3128210d162f663efc2ae8a9262394e26`)
+
+- **`AMEX:SPY` 5Y (`2021-12-25..2026-12-21`):** `1252` rows (`2021-12-27T14:30:00+00:00..2026-12-21T14:30:00+00:00`), `PROCEED`, `prodata`, `reached_from`, `effective_session_type=null`, `unverified_upstream_request_only`, cold `1` → subwindow hit `1` → refresh `2`, `sha=5ec6c69d960b…`, `mid=504a0524a5bd…`, `original_fetched_at_utc=2026-12-22T05:27:39.885357+00:00`, `original_provenance_preserved=true`, `dataset_version` `1 -> 1`, `4/4` cross-identity rejections `true`.
+- **Representative assets (all `PROCEED`, hit `0` extra reqs, exact replay, `original_provenance_preserved=true`):** `NASDAQ:AAPL` (`64`, `XNAS`, `USD`, `dividends`, `sha=1d055ee32af0…`, `mid=6379638dd65a…`), `COINBASE:BTCUSD` (`91`, `CRYPTO_24_7`, `USD`, `none`, `sha=5b2af8d53bfa…`, `mid=4ad01a3c1d97…`), `BINANCE:BTCUSDT` (`91`, `CRYPTO_24_7`, `USDT`, `none`, `sha=7bb12023c077…`, `mid=321dc9da93bb…`), `FX_IDC:EURUSD` (`65`, `FX_24_5`, `USD`, `dividends`, `sha=cbbe1fec9f5c…`, `mid=2d03a9a89cce…`).
+- **Completed FX weeks (`FX_IDC:EURUSD`, `5/5` replay matches `mon/tue/fri/mon_thu/full_week`, `0` unexpected reqs):** `winter_2025_01` (`sha=0916c4217e5e…`, `mid=05885c9b2fb2…`), `summer_2025_07` (`sha=823836b64ee7…`, `mid=7241444a7a7b…`).
+
+**Final Unified Readiness Verdicts (`ab4a38c`):**
+- **Path B Fresh-live (`LIVE_TV_TESTS=1 --evaluate-phase1-readiness --include-live`):** **`PASS (27/27 checks)`**, exit `0`, `live_integration_smoke="passed"`.
 - **Path A Historical-evidence (`--evaluate-phase1-readiness`):** **`PASS (27/27 checks)`**, exit `0`, `live_integration_smoke="historical_evidence_revalidated"`.
