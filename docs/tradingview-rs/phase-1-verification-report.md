@@ -90,6 +90,15 @@ Key final verified outcomes:
 
 All prior Phase 0 and Phase 1 commits were preserved unmodified (no amend, rebase, squash, reset, push, merge, or PR).
 
+### Phase 2A — D-01 Evidence Metadata Reconciliation
+
+During Phase 2A, stale metadata fields in [phase-1-evidence.json](phase-1-evidence.json) left over from documentation commit `475bcd418829fc0af2f728c5c7669e786b8cec12` were reconciled to match the independently verified execution candidate `ab4a38c44931b8d9bad3c56a4109234b6504d8e3` (tree `7d7d585457bc9af13a02813941d99d2b9e154cfa`):
+
+- Top-level `generated_at_utc`: `2026-12-22T04:46:54.601460+00:00` → `2026-12-22T05:28:40.614504+00:00` (with `d01_reconciled_at_utc` recorded separately; original historical capture timestamps preserved).
+- `evidence_metadata.candidate_execution_commit`, `evidence_metadata.live_verification_commit`, `phase_1b_live_integration.live_verification_commit`, and `evidence_metadata.production_modules_last_commit` → `ab4a38c44931b8d9bad3c56a4109234b6504d8e3` (verified that `ab4a38c` modified `tv_cache.py` and `tests/test_phase1_hardening.py`).
+- `evidence_metadata.evidence_origin_note` rewritten to reflect exact verified execution counts: **Phase 0 offline `68/68`**, **Phase 1 offline `47/47`**, **fresh live integration `7/7`**, **dual Baseline A `313/313`**, and **dual Phase 1 readiness `27/27`**. (Note: the Phase 2 prompt summary inadvertently transposed the Phase 0/Phase 1 labels as "Phase 1 68/68, Phase 0 47/47"; actual verified evidence files record Phase 0 = `68/68` and Phase 1 = `47/47`.)
+- Zero executable files modified in the D-01 commit; all fingerprints (`9bfb293b…`, `c003a447…` / 124 files, `2c4c9ce8…` / 5 files) and `11/11` protected files verified unchanged.
+
 ---
 
 ## 3. Initial and final Git states

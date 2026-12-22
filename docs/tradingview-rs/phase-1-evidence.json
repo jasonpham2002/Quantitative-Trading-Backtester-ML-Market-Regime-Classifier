@@ -1,6 +1,6 @@
 {
   "phase": "1A+1B+Hardening+FinalCorrections+R01toR05",
-  "generated_at_utc": "2026-12-22T04:46:54.601460+00:00",
+  "generated_at_utc": "2026-12-22T05:28:40.614504+00:00",
   "evidence_metadata": {
     "schema_version": 4,
     "tradingview_rs_version": "0.4.7",
@@ -14,7 +14,7 @@
     "phase_1b_initial_commit": "d50bce8f1b43726daec1138384a016217363353d",
     "previous_hardening_commit": "910a8db284f7615ad2333ef89d27503e5aad3ca8",
     "previous_final_correction_commit": "2073c0d83c3b4e344d484417aec82d22ef640f7a",
-    "candidate_execution_commit": "d818bf07a06c423a37e691faeb811948b67c9fe4",
+    "candidate_execution_commit": "ab4a38c44931b8d9bad3c56a4109234b6504d8e3",
     "candidate_git_tree_sha": "7d7d585457bc9af13a02813941d99d2b9e154cfa",
     "candidate_snapshot_fingerprint": "9bfb293b1ac24b7eb7463851e3886b4e2cb3b4364375f70ee88344744f804ea5",
     "execution_source_fingerprint": "c003a447afd1b51ad063a2f63cc023ded0025ccba8873bb999c1f0bf36c9e289",
@@ -27,8 +27,8 @@
       "Trading Strategies Backtesting System/tv_cache.py",
       "tests/test_live_tv_integration.py"
     ],
-    "production_modules_last_commit": "96fcbdf293d247d20377e886b9c07999da787199",
-    "live_verification_commit": "d818bf07a06c423a37e691faeb811948b67c9fe4",
+    "production_modules_last_commit": "ab4a38c44931b8d9bad3c56a4109234b6504d8e3",
+    "live_verification_commit": "ab4a38c44931b8d9bad3c56a4109234b6504d8e3",
     "excluded_self_referential_docs": [
       "docs/tradingview-rs/phase-1-evidence.json",
       "docs/tradingview-rs/phase-1-verification-report.md",
@@ -43,8 +43,10 @@
       "Linux aarch64",
       "Windows x86_64"
     ],
-    "evidence_origin_note": "Final offline (Phase 0 67/67, Phase 1 45/45), dual Baseline A (313/313 each), frozen-v3 WS-A/B, candidate WS-A/B, and fresh-live Path B readiness executed against execution candidate d818bf07a06c423a37e691faeb811948b67c9fe4. Fresh structured live capture executed on 4ea7424 with byte-identical production and live test files (live_verified_production_fingerprint unchanged). Phase 0 empirical matrix and Phase 1A SEC vintage corroboration revalidated from immutable records.",
+    "evidence_origin_note": "Final offline (Phase 0 offline 68/68, Phase 1 offline 47/47), dual Baseline A (313/313 each), frozen-v3 WS-A/B, candidate WS-A/B, fresh structured live capture (captured_on_commit=ab4a38c44931b8d9bad3c56a4109234b6504d8e3, 2026-12-22T05:27:44.840467+00:00), fresh unittest live integration (7/7), and both Path B fresh-live and Path A historical-evidence Phase 1 readiness evaluations (27/27 each) executed against execution candidate ab4a38c44931b8d9bad3c56a4109234b6504d8e3 (tree 7d7d585457bc9af13a02813941d99d2b9e154cfa; execution_source_fingerprint c003a447afd1b51ad063a2f63cc023ded0025ccba8873bb999c1f0bf36c9e289 across 124 files; live_verified_production_fingerprint 2c4c9ce8ac88ceef1eef3c7e10a036e3128210d162f663efc2ae8a9262394e26 across 5 files; candidate_snapshot_fingerprint 9bfb293b1ac24b7eb7463851e3886b4e2cb3b4364375f70ee88344744f804ea5). Prior checkpoints (including d818bf07, 4ea7424, and 96fcbdf) are retained strictly as historical records. Phase 0 empirical matrix and Phase 1A SEC vintage corroboration revalidated from immutable records. D-01 metadata reconciled in docs-only commit during Phase 2A.",
     "generated_at_utc": "2026-12-22T05:28:40.614504+00:00",
+    "d01_reconciled_at_utc": "2026-12-22T06:42:00+00:00",
+    "d01_previous_docs_commit": "475bcd418829fc0af2f728c5c7669e786b8cec12",
     "candidate_commit_sha": "ab4a38c44931b8d9bad3c56a4109234b6504d8e3",
     "live_verified_production_commit": "ab4a38c44931b8d9bad3c56a4109234b6504d8e3",
     "previous_checkpoint_ba0ba465": "ba0ba46589eac2aad6613034ee1d1f4f7a724e64"
@@ -1255,7 +1257,7 @@
     }
   },
   "phase_1b_live_integration": {
-    "live_verification_commit": "d818bf07a06c423a37e691faeb811948b67c9fe4",
+    "live_verification_commit": "ab4a38c44931b8d9bad3c56a4109234b6504d8e3",
     "live_verified_production_fingerprint": "2c4c9ce8ac88ceef1eef3c7e10a036e3128210d162f663efc2ae8a9262394e26",
     "unittest_live_tv_integration": {
       "status": "passed",
