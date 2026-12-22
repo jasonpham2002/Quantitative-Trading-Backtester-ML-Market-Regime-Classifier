@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 import math
 import os
 import re
@@ -40,7 +40,8 @@ from pipeline import (
     public_adjustment_label,
     to_daily_session_df,
 )
-from tv_cache import MarketDataCache
+if TYPE_CHECKING:
+    from tv_cache import MarketDataCache
 from tv_symbols import InvalidSymbolError, validate_symbol_input
 from strategy import MACrossover, RSIMeanReversion, MLHybridStrategy, PureMLStrategy
 from backtester import Backtest
@@ -248,6 +249,35 @@ def _discover_legacy_csv_datasets() -> dict[str, tuple[str, Path, str, str]]:
             ticker = stem.split("_")[0].upper() if "_" in stem else stem
             dataset_id = f"{LEGACY_CSV_PREFIX}{stem}"
             found[dataset_id] = (ticker, path, suffix.lstrip("."), "legacy_csv_local")
+
+    return found
+
+
+def _discover_dataset_paths() -> dict[str, tuple[str, Path, str]]:
+    """Read-only legacy compatibility shim for scripts/capture_legacy_baseline.py.
+
+    Returns the pre-migration flat dataset_id -> (ticker, path, format) map.
+    Never called by list_datasets(), load_dataset(), load_dataset_with_provenance(), or run_backtest().
+    """
+    found: dict[str, tuple[str, Path, str]] = {}
+
+    if LEGACY_SPY_PATH.exists() and LEGACY_SPY_PATH.is_file():
+        found["SPY"] = ("SPY", LEGACY_SPY_PATH, "csv")
+
+    if DATA_DIR.exists() and DATA_DIR.is_dir():
+        for path in sorted(DATA_DIR.iterdir()):
+            if not path.is_file() or path.name.startswith("."):
+                continue
+            suffix = path.suffix.lower()
+            if suffix not in {".csv", ".parquet"}:
+                continue
+            stem = path.stem
+            ticker = stem.split("_")[0].upper() if "_" in stem else stem.upper()
+            dataset_id = stem.upper()
+            if dataset_id == "SPY_5_YEARS":
+                dataset_id = "SPY"
+                ticker = "SPY"
+            found[dataset_id] = (ticker, path, suffix.lstrip("."))
 
     return found
 

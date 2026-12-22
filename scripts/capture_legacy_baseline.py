@@ -528,11 +528,13 @@ def compute_baseline_snapshot(
     bt_ma_ov_cached.run()
 
     # Engine-level runs in completely isolated DATA_DIR (zero touch to real data/runs.db)
+    # Use explicit LEGACY:SPY_5Y on Phase 2+ engine.py so bare "SPY" never shadows TradingView.
+    legacy_eng_dataset_id = getattr(engine, "LEGACY_SPY_ID", "SPY")
     with tempfile.TemporaryDirectory(prefix="qb_eng_") as td:
         with patch.object(engine, "DATA_DIR", Path(td)), patch.object(engine, "LEGACY_SPY_PATH", legacy_path):
             res_eng_ma = engine.run_backtest(
                 {
-                    "dataset_id": "SPY",
+                    "dataset_id": legacy_eng_dataset_id,
                     "strategy": "MACrossover",
                     "starting_capital": 100_000.0,
                     "commission_pct": 0.0,
@@ -542,7 +544,7 @@ def compute_baseline_snapshot(
             )
             res_eng_pure = engine.run_backtest(
                 {
-                    "dataset_id": "SPY",
+                    "dataset_id": legacy_eng_dataset_id,
                     "strategy": "PureMLStrategy",
                     "starting_capital": 100_000.0,
                     "params": {

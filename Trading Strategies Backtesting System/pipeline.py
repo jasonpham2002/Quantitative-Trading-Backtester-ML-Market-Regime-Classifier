@@ -3,12 +3,13 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import threading
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
-from market_calendar import get_market_calendar
-from tv_cache import CacheResult, DataProvenance, MarketDataCache
+if TYPE_CHECKING:
+    from tv_cache import CacheResult, DataProvenance, MarketDataCache
+
 from tv_provider import (
     ProviderConfig,
     TradingViewProvider,
@@ -154,6 +155,8 @@ def get_shared_cache(
     *,
     provider: TradingViewProvider | None = None,
 ) -> MarketDataCache:
+    from tv_cache import MarketDataCache
+
     root = Path(cache_root).resolve() if cache_root is not None else get_default_cache_root()
     key = str(root)
     with _SHARED_LOCK:
@@ -190,6 +193,8 @@ def to_daily_session_df(df: pd.DataFrame, *, calendar_id: str | None = None) -> 
     cal = None
     if calendar_id:
         try:
+            from market_calendar import get_market_calendar
+
             cal = get_market_calendar(calendar_id)
         except Exception:
             cal = None
