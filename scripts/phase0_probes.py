@@ -1022,7 +1022,10 @@ async def run_probe_5a_btcusd_and_cross_asset_coverage() -> dict[str, Any]:
     all_ok = (
         btc_servers.get("prodata", {}).get("status") == "ok"
         and btc_servers.get("data", {}).get("status") == "ok"
-        and all(v.get("status", "ok") != "error" for v in cross_asset.values())
+        and isinstance(btc_servers.get("prodata", {}).get("coverage_full_observed"), dict)
+        and isinstance(btc_servers.get("data", {}).get("coverage_full_observed"), dict)
+        and len(cross_asset) >= 3
+        and all(isinstance(v, dict) and v.get("status") == "ok" for v in cross_asset.values())
     )
     results.update(
         {
@@ -1146,13 +1149,21 @@ async def run_probe_5a_candidate_roundtrip() -> dict[str, Any]:
             await asyncio.sleep(0.3)
         fxcm_probe["get_historical_attempts"] = attempts
 
-    all_ok = all(
-        rt["selection"]["status"] == "ok"
-        and (rt["historical_verification"] or {}).get("status") == "ok"
-        and not hl_checks[rt["query"]]["hl0_em_in_symbol"]
-        and not hl_checks[rt["query"]]["hl0_em_in_desc"]
-        and hl_checks[rt["query"]]["hl1_em_in_symbol"]
-        for rt in roundtrips
+    fxcm_atts = fxcm_probe.get("get_historical_attempts") if isinstance(fxcm_probe.get("get_historical_attempts"), dict) else {}
+    all_ok = (
+        len(roundtrips) == len(queries)
+        and all(
+            rt["selection"]["status"] == "ok"
+            and (rt["historical_verification"] or {}).get("status") == "ok"
+            and (rt["historical_verification"] or {}).get("bars_count", 0) > 0
+            and not hl_checks[rt["query"]]["hl0_em_in_symbol"]
+            and not hl_checks[rt["query"]]["hl0_em_in_desc"]
+            and hl_checks[rt["query"]]["hl1_em_in_symbol"]
+            for rt in roundtrips
+        )
+        and fxcm_probe.get("found_candidate") is True
+        and isinstance(fxcm_atts.get("prefix_FX"), dict) and fxcm_atts["prefix_FX"].get("status") == "ok"
+        and isinstance(fxcm_atts.get("source_id_FXCM"), dict) and fxcm_atts["source_id_FXCM"].get("status") == "error"
     )
     return {
         "status": "passed" if all_ok else "failed",
@@ -1649,7 +1660,15 @@ async def run_probe_3_primary_source_corroboration() -> dict[str, Any]:
                 }
             report["instruments"][canon] = inst_out
 
-    report["status"] = "passed" if orig_corroborated > 0 else "failed"
+    sec_fetches_ok = all(
+        isinstance(v, dict)
+        and v.get("sec_fetch_status") == "ok"
+        and isinstance(v.get("metrics"), dict)
+        and len(v["metrics"]) >= 3
+        and all(isinstance(mv, dict) and mv.get("status") == "ok" for mv in v["metrics"].values())
+        for v in report["instruments"].values()
+    ) and len(report["instruments"]) == 2
+    report["status"] = "passed" if (sec_fetches_ok and orig_corroborated >= 4) else "failed"
     report["verification_method"] = "primary_source_sec_corroboration_vintage_independent"
     report["total_points_corroborated_original_within_0_5pct"] = orig_corroborated
     report["total_points_corroborated_latest_within_0_5pct"] = latest_corroborated
@@ -1711,12 +1730,20 @@ async def run_probe_5b_streaming() -> dict[str, Any]:
 
     ok = bool(
         rep["setup_error"] is None
+        and rep["runtime_error"] is None
         and not rep["stop_errors"]
+        and not rep["iter_errors"]
         and len(q_cb) > 0
         and len(q_iter) > 0
         and len(b_cb) > 0
         and len(b_iter) > 0
+        and rep.get("quote_callbacks_after_stop") == 0
+        and rep.get("bar_callbacks_after_stop") == 0
         and rep["leaked_python_tasks"] == 0
+        and cb_exc_report.get("first_exc_fired") is True
+        and cb_exc_report.get("cb_subsequent_invocations_after_exc", 0) > 0
+        and cb_exc_report.get("iter_error") is None
+        and cb_exc_report.get("leaked_python_tasks") == 0
         and cb_exc_report["stop_ok"]
     )
     return {
@@ -1745,14 +1772,106 @@ async def run_probe_5b_streaming() -> dict[str, Any]:
     }
 
 
+_KNOWN_UNSUPPORTED_TTM_IDS = frozenset({"return_on_equity", "total_debt", "total_equity"})
+_VALID_PAGINATION_STOPS = frozenset(
+    {
+        "reached_from", "reached_max_bars", "max_pages", "end_of_history",
+        "bar_limit", "no_more_data", "timeout", "connection_closed",
+    }
+)
+
+
+def evaluate_fundamentals_56_results(
+    matrix: list[dict[str, Any]],
+    *,
+    acknowledged_contract_changes: set[str] | None = None,
+) -> dict[str, Any]:
+    """Classifies all 56 unique fundamental matrix combinations honestly (H-03)."""
+    acked = set(acknowledged_contract_changes or ())
+    expected = {
+        (sym, fid, per, nb)
+        for sym in ("NASDAQ:AAPL", "NYSE:JPM")
+        for fid in FUND_IDS
+        for per in ("FQ", "TTM")
+        for nb in (2000, 5000)
+    }
+    expected_unsupported = {
+        (sym, fid, "TTM", nb)
+        for sym in ("NASDAQ:AAPL", "NYSE:JPM")
+        for fid in _KNOWN_UNSUPPORTED_TTM_IDS
+        for nb in (2000, 5000)
+    }
+    seen: set[tuple[str, str, str, int]] = set()
+    ok_count = 0
+    verified_limits: list[str] = []
+    contract_changes: list[str] = []
+    unexpected_errors: list[str] = []
+    duplicates: list[str] = []
+    unexpected_keys: list[str] = []
+
+    for row in matrix:
+        if not isinstance(row, dict):
+            unexpected_errors.append(f"non-dict row: {row!r}")
+            continue
+        sym, fid, per, nb = row.get("symbol"), row.get("fund_id"), row.get("period"), row.get("n_bars")
+        if not (isinstance(sym, str) and isinstance(fid, str) and isinstance(per, str) and isinstance(nb, int) and not isinstance(nb, bool)):
+            unexpected_errors.append(f"malformed identity: {sym!r}:{fid!r}:{per!r}:{nb!r}")
+            continue
+        key = (sym, fid, per, nb)
+        if key in seen:
+            duplicates.append(f"{sym}:{fid}:{per}:{nb}")
+            continue
+        seen.add(key)
+        if key not in expected:
+            unexpected_keys.append(f"{sym}:{fid}:{per}:{nb}")
+            continue
+        st = row.get("status")
+        pc = row.get("point_count")
+        if st == "ok" and isinstance(pc, int) and not isinstance(pc, bool) and pc > 0:
+            ok_count += 1
+            if key in expected_unsupported and f"{sym}:{fid}:{per}:{nb}" not in acked:
+                contract_changes.append(f"{sym}:{fid}:{per}:{nb}")
+        elif (
+            st == "error"
+            and key in expected_unsupported
+            and row.get("error_type") == "TradingViewError"
+            and "not found in registry" in str(row.get("error_msg", "")).lower()
+        ):
+            verified_limits.append(f"{sym}:{fid}:{per}:{nb}")
+        else:
+            unexpected_errors.append(f"{sym}:{fid}:{per}:{nb} status={st!r} points={pc!r} err={row.get('error_type')}:{row.get('error_msg')}")
+
+    missing = sorted(f"{s}:{f}:{p}:{n}" for (s, f, p, n) in (expected - seen))
+    passed = (
+        len(seen) == 56
+        and not missing
+        and not duplicates
+        and not unexpected_keys
+        and not unexpected_errors
+        and not contract_changes
+        and (ok_count + len(verified_limits) == 56)
+    )
+    return {
+        "status": "passed" if passed else "failed",
+        "total_combinations": len(matrix),
+        "unique_combinations": len(seen),
+        "succeeded": ok_count,
+        "verified_unsupported_ttm": len(verified_limits),
+        "unexpected_errors": unexpected_errors,
+        "contract_changes": contract_changes,
+        "missing_combinations": missing,
+        "duplicates": duplicates,
+        "unexpected_combinations": unexpected_keys,
+        "matrix": matrix,
+    }
+
+
 async def run_probe_3_fundamentals_56() -> dict[str, Any]:
     """Full 56-call fundamental matrix: 2 symbols x 7 lowercase fund_ids x (FQ, TTM) x (2000, 5000)."""
     require_live_opt_in()
     mod = _require_tv_runtime()
     client = mod.TradingViewClient(server=mod.DataServer.ProData)
     matrix: list[dict[str, Any]] = []
-    ok_count = 0
-    err_count = 0
     for sym, exch in (("AAPL", "NASDAQ"), ("JPM", "NYSE")):
         for fid in FUND_IDS:
             for p_name, p_enum in (("FQ", mod.FinancialPeriod.FiscalQuarter), ("TTM", mod.FinancialPeriod.TrailingTwelveMonths)):
@@ -1771,13 +1890,11 @@ async def run_probe_3_fundamentals_56() -> dict[str, Any]:
                             "last_utc": _iso(ts_list[-1]) if ts_list else None,
                             "distinct_ts": len(set(ts_list)),
                         })
-                        ok_count += 1
                     except Exception as exc:
-                        err_count += 1
                         entry.update({"status": "error", "error_type": type(exc).__name__, "error_msg": str(exc)[:240]})
                     matrix.append(entry)
                     await asyncio.sleep(0.35)
-    return {"status": "passed" if len(matrix) == 56 else "failed", "total_combinations": len(matrix), "succeeded": ok_count, "failed": err_count, "matrix": matrix}
+    return evaluate_fundamentals_56_results(matrix)
 
 
 async def run_probe_5a_ws_historical_28() -> dict[str, Any]:
@@ -1816,8 +1933,27 @@ async def run_probe_5a_ws_historical_28() -> dict[str, Any]:
                 except Exception as exc:
                     rows.append({"server": srv_name, "symbol": f"{exch}:{sym}", "interval": iv_name, "status": "error", "error_type": type(exc).__name__, "error_msg": str(exc)[:240]})
                 await asyncio.sleep(0.35)
-    ok = len(rows) == 28 and all(r.get("status") == "ok" and r.get("bars", 0) > 0 for r in rows)
-    return {"status": "passed" if ok else "failed", "depth_matrix_bounded_2pages": rows}
+    expected_28 = {
+        (srv, sym, iv)
+        for srv in ("prodata", "data")
+        for sym in ("AMEX:SPY", "COINBASE:BTCUSD")
+        for iv in ("1m", "5m", "15m", "1h", "4h", "1D", "1W")
+    }
+    seen_28 = {
+        (r.get("server"), r.get("symbol"), r.get("interval"))
+        for r in rows
+        if isinstance(r, dict)
+        and r.get("status") == "ok"
+        and isinstance(r.get("bars"), int) and not isinstance(r.get("bars"), bool) and r["bars"] > 0
+        and r.get("monotonic") is True
+        and isinstance(r.get("first_utc"), str) and bool(r.get("first_utc"))
+        and isinstance(r.get("last_utc"), str) and bool(r.get("last_utc"))
+        and (r.get("pagination_stop") is None or r.get("pagination_stop") in _VALID_PAGINATION_STOPS)
+        and isinstance(r.get("is_complete"), bool)
+        and isinstance(r.get("dropped_rows"), int) and not isinstance(r.get("dropped_rows"), bool) and r["dropped_rows"] >= 0
+    }
+    ok = len(rows) == 28 and seen_28 == expected_28
+    return {"status": "passed" if ok else "failed", "unique_valid_rows": len(seen_28), "depth_matrix_bounded_2pages": rows}
 
 
 async def run_all(out_path: Path | None, selected: list[str]) -> tuple[dict[str, Any], int]:

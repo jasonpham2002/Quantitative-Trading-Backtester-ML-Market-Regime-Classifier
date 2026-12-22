@@ -59,6 +59,7 @@ PHASE0_OFFLINE_TESTS: tuple[str, ...] = (
 )
 PHASE1_OFFLINE_TESTS: tuple[str, ...] = (
     "test_tv_provider_and_cache.py",
+    "test_phase1_hardening.py",
 )
 LIVE_TESTS: tuple[str, ...] = ("test_live_tv_integration.py",)
 STANDALONE_HARNESSES: tuple[str, ...] = (
@@ -296,6 +297,15 @@ def collect_source_provenance(
         json.dumps(fp_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
 
+    exec_fp_info = phase0_readiness.compute_execution_source_fingerprint_for_repo(
+        source_repo,
+        resolved_sha,
+        modified_files=mod_map,
+        added_files=add_map,
+        deleted_files=del_list,
+        renamed_files=ren_list,
+    )
+
     return {
         "source_mode": source_mode,
         "active_branch": active_branch,
@@ -309,7 +319,10 @@ def collect_source_provenance(
         "renamed_files": ren_list,
         "pending_file_hashes": pending_combined,
         "excluded_pending_files": list(excluded_pending or []),
+        "excluded_self_referential_docs": sorted(phase0_readiness.SELF_REFERENTIAL_DOC_EXCLUSIONS),
         "candidate_snapshot_fingerprint": snapshot_fp,
+        "execution_source_fingerprint": exec_fp_info.get("execution_source_fingerprint"),
+        "execution_file_count": exec_fp_info.get("execution_file_count", 0),
     }
 
 
@@ -356,17 +369,20 @@ def classify_regression_delta(ws_results: dict[str, Any]) -> dict[str, Any]:
             if hst == "passed":
                 continue
             if h_name in phase0_readiness.KNOWN_PREEXISTING_FAILED_HARNESSES and hst == "failed":
-                txt = f"{h_res.get('stderr_tail', '')}\n{h_res.get('stdout_tail', '')}"
+                stderr_s = str(h_res.get("stderr_tail") or "")
+                stdout_s = str(h_res.get("stdout_tail") or "")
                 if h_name == "tests/challenge_m2_harness.py":
-                    if "SyntaxError" in txt:
-                        known_hits.append(f"{ws_key}:{h_name}:SyntaxError")
+                    ok_sig, sig_msg = phase0_readiness.match_known_m2_signature(stderr_s, stdout_s)
+                    if ok_sig:
+                        known_hits.append(f"{ws_key}:{h_name}:line383_SyntaxError")
                     else:
-                        changed_signatures.append(f"{ws_key}:{h_name}: missing expected SyntaxError")
+                        changed_signatures.append(f"{ws_key}:{h_name}: {sig_msg}")
                 elif h_name == "tests/challenge_m3_harness.py":
-                    if "0.85" in txt or "ROC-AUC" in txt:
+                    ok_sig, sig_msg = phase0_readiness.match_known_m3_signature(stderr_s, stdout_s)
+                    if ok_sig:
                         known_hits.append(f"{ws_key}:{h_name}:GRU_ROC_AUC_LT_0.85")
                     else:
-                        changed_signatures.append(f"{ws_key}:{h_name}: missing expected GRU ROC-AUC < 0.85")
+                        changed_signatures.append(f"{ws_key}:{h_name}: {sig_msg}")
             else:
                 new_regressions.append(f"{ws_key}.{h_name}: status={hst!r}")
 
@@ -886,7 +902,9 @@ def main() -> int:
     parser.add_argument("--include-live", action="store_true", help="Also run LIVE_TV_TESTS=1 integration smoke tests")
     parser.add_argument("--strict-phase0", action="store_true", help="Enforce strict Phase 0 verdict")
     parser.add_argument("--evaluate-readiness", action="store_true", help="Evaluate full Phase 0 readiness against empirical evidence manifest")
-    parser.add_argument("--evidence", type=Path, default=None, help="Path to phase-0-evidence.json for --evaluate-readiness")
+    parser.add_argument("--evaluate-phase1-readiness", action="store_true", help="Evaluate complete 8-category Phase 1 readiness gate against committed manifests and live repo")
+    parser.add_argument("--evidence", type=Path, default=None, help="Path to phase-0-evidence.json for readiness evaluation")
+    parser.add_argument("--phase1-evidence", type=Path, default=None, help="Path to phase-1-evidence.json for --evaluate-phase1-readiness")
     parser.add_argument("--source-mode", choices=["candidate", "frozen-v3"], default="candidate", help="Source revision mode for isolated existing suites (default: candidate)")
     parser.add_argument("--workspace-mode", choices=["A", "B", "both"], default="B", help="Isolated dataset mode for existing suites")
     parser.add_argument("--existing-ref", type=str, default=None, help="Explicit git ref for isolated suites (candidate defaults to HEAD; frozen-v3 strictly requires 5bd22a69)")
@@ -903,19 +921,28 @@ def main() -> int:
     if args.phase1_only and (args.phase0_only or args.existing_only):
         print("ERROR: --phase1-only is mutually exclusive with --phase0-only and --existing-only.", file=sys.stderr)
         return 2
-    if args.phase1_only and (args.strict_phase0 or args.include_live or args.evaluate_readiness):
-        print("ERROR: --phase1-only cannot be combined with --strict-phase0, --include-live, or --evaluate-readiness.", file=sys.stderr)
+    if args.phase1_only and (args.strict_phase0 or args.include_live or args.evaluate_readiness or args.evaluate_phase1_readiness):
+        print("ERROR: --phase1-only cannot be combined with --strict-phase0, --include-live, --evaluate-readiness, or --evaluate-phase1-readiness.", file=sys.stderr)
         return 2
-    if args.existing_only and (args.strict_phase0 or args.include_live or args.evaluate_readiness):
-        print("ERROR: --existing-only cannot be combined with --strict-phase0, --include-live, or --evaluate-readiness.", file=sys.stderr)
+    if args.existing_only and (args.strict_phase0 or args.include_live or args.evaluate_readiness or args.evaluate_phase1_readiness):
+        print("ERROR: --existing-only cannot be combined with --strict-phase0, --include-live, --evaluate-readiness, or --evaluate-phase1-readiness.", file=sys.stderr)
+        return 2
+    if args.phase0_only and args.evaluate_phase1_readiness:
+        print("ERROR: --phase0-only cannot be combined with --evaluate-phase1-readiness.", file=sys.stderr)
+        return 2
+    if args.evaluate_readiness and args.evaluate_phase1_readiness:
+        print("ERROR: --evaluate-readiness and --evaluate-phase1-readiness are mutually exclusive.", file=sys.stderr)
         return 2
 
     cwd = args.cwd.resolve()
     dataset_source = (args.dataset_source or cwd).resolve()
     tv_rs_root = Path(os.environ.get("TV_RS_ROOT", str(DEFAULT_TV_RS_ROOT)))
 
-    run_existing = not args.phase0_only and not args.phase1_only
-    run_phase0 = not args.existing_only and not args.phase1_only
+    # Standalone --evaluate-phase1-readiness verifies the committed manifests + live repo cleanly
+    # without redundantly triggering mutation-capable suites.
+    eval_p1_standalone = bool(args.evaluate_phase1_readiness and not args.include_live)
+    run_existing = not args.phase0_only and not args.phase1_only and not eval_p1_standalone
+    run_phase0 = not args.existing_only and not args.phase1_only and not eval_p1_standalone
     run_phase1 = args.phase1_only
     live_env_enabled = os.environ.get("LIVE_TV_TESTS") == "1"
     run_live = bool(args.include_live and live_env_enabled)
@@ -1037,8 +1064,8 @@ def main() -> int:
                 timeout=args.timeout,
                 tmpdir=Path(tmp_s),
             )
-        if not args.phase0_only and all((cwd / "tests" / f).is_file() for f in PHASE1_OFFLINE_TESTS):
-            print(f"[Phase 1] Provider, calendar, symbol, concurrency & cache suite ({len(PHASE1_OFFLINE_TESTS)} file)...", flush=True)
+        if not args.phase0_only:
+            print(f"[Phase 1] Provider, calendar, symbol, concurrency, cache & hardening suites ({len(PHASE1_OFFLINE_TESTS)} files)...", flush=True)
             with tempfile.TemporaryDirectory(prefix="qb_phase1_tmp_") as tmp_s:
                 results["suites"]["phase1_offline_contracts"] = _run_unittest_group(
                     "phase1_offline_contracts",
@@ -1143,6 +1170,29 @@ def main() -> int:
         for r in readiness["blocking_failures"]:
             print(f"   ! {r}", flush=True)
         if not readiness["passed"]:
+            any_failed = True
+
+    if args.evaluate_phase1_readiness:
+        ev0_path = args.evidence or (cwd / "docs" / "tradingview-rs" / "phase-0-evidence.json")
+        ev1_path = args.phase1_evidence or (cwd / "docs" / "tradingview-rs" / "phase-1-evidence.json")
+        readiness_p1 = phase0_readiness.evaluate_phase1_readiness(
+            runner_results=results,
+            phase0_evidence_path=ev0_path,
+            phase1_evidence_path=ev1_path,
+            repo_root=cwd,
+            require_live_smoke=args.include_live,
+        )
+        results["full_phase1_readiness"] = readiness_p1
+        print(
+            f" Full Phase 1 Readiness Verdict: {readiness_p1['verdict']} "
+            f"({readiness_p1['checks_passed']}/{readiness_p1['checks_total']} checks)",
+            flush=True,
+        )
+        for cat, cst in readiness_p1["categories"].items():
+            print(f"   * {cat}: {cst}", flush=True)
+        for r in readiness_p1["blocking_failures"]:
+            print(f"   ! {r}", flush=True)
+        if not readiness_p1["passed"]:
             any_failed = True
 
     if args.json_out is not None:

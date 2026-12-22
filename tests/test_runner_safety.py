@@ -140,6 +140,17 @@ def _make_valid_runner_and_evidence() -> tuple[dict, dict]:
 
     def _ws_block(is_a: bool) -> dict:
         fails = [phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE] if is_a else []
+        m2_err = (
+            '  File "/tmp/ws/tests/challenge_m2_harness.py", line 383\n'
+            '    """predict must correctly handle threshold=0.0 (all 1s), threshold=1.0 (all 0s)."""\n'
+            'SyntaxError: invalid decimal literal\n'
+        )
+        m3_err = (
+            "FAIL: test_16_spy_benchmark_metrics_thresholds (__main__.Milestone3RecurrentChallengeHarness.test_16_spy_benchmark_metrics_thresholds)\n"
+            "AssertionError: 0.8482743164500225 not greater than or equal to 0.85 : GRU ROC-AUC 0.8483 < 0.85\n"
+            "Ran 19 tests in 2.604s\n"
+            "FAILED (failures=1)\n"
+        )
         return {
             "status": "executed", "cleaned_up": True, "missing_datasets": [], "dataset_hash_mismatches": [],
             "existing_unit_and_api": {
@@ -149,8 +160,8 @@ def _make_valid_runner_and_evidence() -> tuple[dict, dict]:
             "e2e_4tier": {"status": "passed"},
             "standalone_harnesses": {
                 "tests/challenge_m1_harness.py": {"status": "passed"},
-                "tests/challenge_m2_harness.py": {"status": "failed", "stderr_tail": "SyntaxError: invalid syntax"},
-                "tests/challenge_m3_harness.py": {"status": "failed", "stdout_tail": "GRU ROC-AUC 0.848274 < 0.85"},
+                "tests/challenge_m2_harness.py": {"status": "failed", "stderr_tail": m2_err},
+                "tests/challenge_m3_harness.py": {"status": "failed", "stderr_tail": m3_err},
                 "tests/challenge_m4_harness.py": {"status": "passed"},
                 "tests/stress_test_challenger2.py": {"status": "passed"},
             },
@@ -256,7 +267,23 @@ def _make_valid_runner_and_evidence() -> tuple[dict, dict]:
             "source_mode": "candidate",
             "resolved_commit_sha": "ed33788a2bd38ca9dd885ffb09e13d4a6b0b3fdc",
             "git_tree_sha": "1" * 40,
-            "candidate_snapshot_fingerprint": "2" * 64,
+            "modified_files": {"scripts/run_all_tests.py": "3" * 64},
+            "added_files": {},
+            "deleted_files": [],
+            "renamed_files": [],
+            "candidate_snapshot_fingerprint": hashlib.sha256(
+                json.dumps(
+                    {
+                        "added_files": {},
+                        "deleted_files": [],
+                        "git_tree_sha": "1" * 40,
+                        "modified_files": {"scripts/run_all_tests.py": "3" * 64},
+                        "renamed_files": [],
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest(),
             "has_pending_modifications": True,
             "pending_file_hashes": {"scripts/run_all_tests.py": "3" * 64},
             "isolated_workspaces": {"workspace_A": _ws_block(True), "workspace_B": _ws_block(False)},
@@ -393,6 +420,10 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
             ["--existing-only", "--strict-phase0"],
             ["--existing-only", "--include-live"],
             ["--existing-only", "--evaluate-readiness"],
+            ["--existing-only", "--evaluate-phase1-readiness"],
+            ["--phase0-only", "--evaluate-phase1-readiness"],
+            ["--phase1-only", "--evaluate-phase1-readiness"],
+            ["--evaluate-readiness", "--evaluate-phase1-readiness"],
         ):
             proc = subprocess.run([sys.executable, str(RUNNER), *bad_flags], env=_clean_env(), capture_output=True, text=True, timeout=30)
             self.assertEqual(proc.returncode, 2, f"Expected exit 2 for {bad_flags}, got {proc.returncode}")
@@ -682,6 +713,87 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
         self.assertEqual(picked["original_filing"]["val"], 100.0)
         self.assertEqual(picked["latest_reported_filing"]["form"], "10-Q/A")
         self.assertEqual(picked["latest_reported_filing"]["val"], 105.0)
+
+    def test_h01_h02_h03_hardening_negative_regressions(self) -> None:
+        """H-01, H-02, H-03: Candidate fingerprint recomputation, exact M2/M3 signatures, malformed JSON, 56-error probe."""
+        runner_res, ev = _make_valid_runner_and_evidence()
+
+        # H-03: All-56-error matrix MUST fail evaluate_fundamentals_56_results (never pass by count!)
+        all_err_56 = []
+        for sym in ("NASDAQ:AAPL", "NYSE:JPM"):
+            for fid in phase0_probes.FUND_IDS:
+                for per in ("FQ", "TTM"):
+                    for nb in (2000, 5000):
+                        all_err_56.append({"symbol": sym, "fund_id": fid, "period": per, "n_bars": nb, "status": "error", "error_type": "TimeoutError", "error_msg": "boom"})
+        eval_bad56 = phase0_probes.evaluate_fundamentals_56_results(all_err_56)
+        self.assertEqual(eval_bad56["status"], "failed")
+        self.assertEqual(eval_bad56["succeeded"], 0)
+        self.assertEqual(len(eval_bad56["unexpected_errors"]), 56)
+
+        # Exact 44 ok + 12 verified unsupported TTM passes
+        valid_56 = copy.deepcopy(ev["probe_3_fundamentals"]["matrix"])
+        eval_ok56 = phase0_probes.evaluate_fundamentals_56_results(valid_56)
+        self.assertEqual(eval_ok56["status"], "passed")
+        self.assertEqual(eval_ok56["succeeded"], 44)
+        self.assertEqual(eval_ok56["verified_unsupported_ttm"], 12)
+
+        # H-02: Exact M2 & M3 signature rejection cases
+        self.assertFalse(phase0_readiness.match_known_m2_signature("")[0])
+        self.assertFalse(phase0_readiness.match_known_m2_signature("File tests/challenge_m2_harness.py, line 99\nSyntaxError: bad")[0])
+        self.assertFalse(phase0_readiness.match_known_m2_signature("challenge_m2_harness.py line 383 SyntaxError: invalid decimal literal threshold=0.0\nSyntaxError: extra")[0])
+        self.assertFalse(phase0_readiness.match_known_m3_signature("")[0])
+        self.assertFalse(phase0_readiness.match_known_m3_signature("Ran 19 tests\nFAILED (failures=2)\nFAIL: test_16_spy_benchmark_metrics_thresholds\nGRU ROC-AUC 0.8483 < 0.85")[0])
+        self.assertFalse(phase0_readiness.match_known_m3_signature("Ran 19 tests\nFAILED (failures=1)\nFAIL: test_01_other\nGRU ROC-AUC 0.8483 < 0.85")[0])
+        self.assertFalse(phase0_readiness.match_known_m3_signature("Ran 19 tests\nFAILED (failures=1)\nFAIL: test_16_spy_benchmark_metrics_thresholds\nGRU ROC-AUC 0.5000 < 0.85")[0])
+
+        with tempfile.TemporaryDirectory() as td:
+            ep = Path(td) / "ev.json"
+            # H-02: Tampered candidate_snapshot_fingerprint & tampered pending_file_hashes MUST fail!
+            bad_fp = copy.deepcopy(ev)
+            bad_fp["candidate_regression"]["candidate_snapshot_fingerprint"] = "f" * 64
+            ep.write_text(json.dumps(bad_fp))
+            r_fp = phase0_readiness.evaluate_full_readiness(runner_results=runner_res, evidence_path=ep)
+            self.assertFalse(r_fp["passed"])
+            self.assertTrue(any("candidate_snapshot_fingerprint mismatch" in b for b in r_fp["blocking_failures"]))
+
+            bad_pfh = copy.deepcopy(ev)
+            bad_pfh["candidate_regression"]["pending_file_hashes"]["scripts/run_all_tests.py"] = "e" * 64
+            ep.write_text(json.dumps(bad_pfh))
+            self.assertFalse(phase0_readiness.evaluate_full_readiness(runner_results=runner_res, evidence_path=ep)["passed"])
+
+            # H-02: Live repo tree mismatch on valid-format unrelated commit SHA MUST fail!
+            bad_git = copy.deepcopy(ev)
+            bad_git["candidate_regression"]["resolved_commit_sha"] = "0" * 40
+            ok_live, probs_live, _ = phase0_readiness.verify_candidate_source_provenance(bad_git["candidate_regression"], repo_root=REPO_ROOT)
+            self.assertFalse(ok_live)
+            self.assertTrue(any("does not exist" in p for p in probs_live))
+
+            # H-03: Malformed nested JSON types MUST fail cleanly without raising TypeError/AttributeError!
+            mal_cases = [
+                lambda x: x["probe_3_fundamentals"]["matrix"].__setitem__(0, {"symbol": ["NASDAQ:AAPL"], "fund_id": "total_revenue", "period": "FQ", "n_bars": 2000, "status": "ok", "point_count": 8}),
+                lambda x: x["probe_5a_ws_historical"]["session_hour_verification_spy_15m"].__setitem__(0, {"session": {"bad": 1}, "status": "ok", "bars": 10}),
+                lambda x: x["probe_5a_ws_historical"]["depth_matrix_bounded_2pages"].__setitem__(0, {"server": "prodata", "symbol": "AMEX:SPY", "interval": ["1D"], "status": "ok", "bars": 10}),
+                lambda x: x.__setitem__("probe_5b_live_subscriptions", None),
+                lambda x: x["probe_5b_live_subscriptions"]["teardown_and_cleanup"].update({"resources_acquired": [["quote_sub"]]}),
+                lambda x: x["probe_5a_candidate_roundtrip"]["candidate_to_historical_roundtrips"][0].update({"expected_canonical": ["AMEX:SPY"]}),
+                lambda x: x.__setitem__("evidence_metadata", ["bad"]),
+                lambda x: x["evidence_metadata"].update({"acknowledged_contract_changes": {"bad": 1}}),
+            ]
+            for idx, mut in enumerate(mal_cases):
+                m_ev = copy.deepcopy(ev)
+                mut(m_ev)
+                ep.write_text(json.dumps(m_ev))
+                res_m = phase0_readiness.evaluate_full_readiness(runner_results=runner_res, evidence_path=ep)
+                self.assertFalse(res_m["passed"], f"Malformed case {idx} should fail cleanly")
+
+            # H-01: Default runner MUST fail (NOT silently omit) when a mandatory Phase 1 test file is missing!
+            fake_root = Path(td) / "no_p1"
+            (fake_root / "tests").mkdir(parents=True)
+            (fake_root / "tests" / "__init__.py").write_text("")
+            (fake_root / "tests" / "test_tv_contract.py").write_text("import unittest\nclass C(unittest.TestCase):\n    def test_ok(self): pass\n")
+            res_miss = run_all_tests._run_unittest_group("phase1_offline_contracts", list(run_all_tests.PHASE1_OFFLINE_TESTS), fake_root, timeout=15)
+            self.assertEqual(res_miss["status"], "failed")
+            self.assertTrue(res_miss["summary"]["missing_files"])
 
 
 if __name__ == "__main__":
