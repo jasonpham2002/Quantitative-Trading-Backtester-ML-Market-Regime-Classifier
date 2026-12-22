@@ -10,11 +10,6 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-# Establish DB & cache isolation BEFORE importing web.backend.app so production data/runs.db* is NEVER touched!
-_ISO_TMP = tempfile.TemporaryDirectory(prefix="qb_web_test_")
-os.environ.setdefault("QUANT_RUNS_DB_PATH", str(Path(_ISO_TMP.name) / "runs.db"))
-os.environ.setdefault("QUANT_TV_CACHE_ROOT", str(Path(_ISO_TMP.name) / "tv_cache"))
-
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BACKTEST_DIR = REPO_ROOT / "Trading Strategies Backtesting System"
 ML_DIR = REPO_ROOT / "Market_Regime_Prediction"
@@ -316,6 +311,7 @@ class TestFastApiEndpoints(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        cls.app.state.job_manager.shutdown(wait=True)
         cls.app.state.history_store.close()
         cls._tmp.cleanup()
 

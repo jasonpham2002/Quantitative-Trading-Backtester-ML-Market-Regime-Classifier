@@ -170,20 +170,21 @@ class TestPureMLAndEnsembles(unittest.TestCase):
 
     def test_end_to_end_api_pure_ml_ensembles_sweep_wfa_stress_portfolio(self):
         tmp_dir = tempfile.TemporaryDirectory()
-        db_path = Path(tmp_dir.name) / "runs_test.db"
-        store = RunHistoryStore(db_path=db_path)
-        jm = BacktestJobManager(max_workers=1, history_store=store)
+        iso_app = fastapi_app_mod.create_app(
+            db_path=Path(tmp_dir.name) / "runs_test.db",
+            cache_root=Path(tmp_dir.name) / "tv_cache",
+        )
+        jm = iso_app.state.job_manager
+        store = iso_app.state.history_store
         mock_loader = lambda dataset_id, **kwargs: (dataset_id.upper(), self.df.copy())
 
         try:
             with (
-                patch.object(fastapi_app_mod, "history_store", store),
-                patch.object(fastapi_app_mod, "job_manager", jm),
                 patch.object(engine, "load_dataset", side_effect=mock_loader),
                 patch.object(sweep, "load_dataset", side_effect=mock_loader),
                 patch.object(walk_forward, "load_dataset", side_effect=mock_loader),
             ):
-                client = TestClient(fastapi_app_mod.app)
+                client = TestClient(iso_app)
 
                 # 1. Strategy schemas include PureMLStrategy + ensemble classifiers
                 s_resp = client.get("/api/strategies")
@@ -340,7 +341,8 @@ class TestPureMLAndEnsembles(unittest.TestCase):
                 self.assertEqual(pst.get("status"), "completed")
                 self.assertEqual(len(pst["result"]["sleeves"]), 2)
         finally:
-            jm._executor.shutdown(wait=True)
+            jm.shutdown(wait=True)
+            store.close()
             tmp_dir.cleanup()
 
 

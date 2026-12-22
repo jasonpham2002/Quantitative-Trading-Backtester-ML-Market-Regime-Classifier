@@ -1,13 +1,9 @@
-import atexit
 import json
-import os
-import shutil
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -16,12 +12,6 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 BACKTEST_DIR = REPO_ROOT / "Trading Strategies Backtesting System"
 ML_DIR = REPO_ROOT / "Market_Regime_Prediction"
 WEB_BACKEND_DIR = REPO_ROOT / "web" / "backend"
-
-# Isolate import-time FastAPI/SQLite DB and TV cache before importing backend modules.
-_TEST_TMP_DIR = tempfile.mkdtemp(prefix="qb_v2_test_")
-atexit.register(shutil.rmtree, _TEST_TMP_DIR, ignore_errors=True)
-os.environ.setdefault("QUANT_RUNS_DB_PATH", str(Path(_TEST_TMP_DIR) / "runs.db"))
-os.environ.setdefault("QUANT_TV_CACHE_ROOT", str(Path(_TEST_TMP_DIR) / "tv_cache"))
 
 for _p in (str(REPO_ROOT), str(BACKTEST_DIR), str(ML_DIR), str(WEB_BACKEND_DIR)):
     if _p not in sys.path:
@@ -220,11 +210,12 @@ class TestParameterSweep(unittest.TestCase):
 class TestHistoryAndV2Api(unittest.TestCase):
     def test_sqlite_history_store_and_endpoints(self):
         with tempfile.TemporaryDirectory() as tmpdir:
-            temp_store = RunHistoryStore(Path(tmpdir) / "test_runs.db")
-            with patch.object(fastapi_app_mod, "history_store", temp_store), patch.object(
-                fastapi_app_mod.job_manager, "history_store", temp_store
-            ):
-                client = TestClient(fastapi_app_mod.app)
+            iso_app = fastapi_app_mod.create_app(
+                db_path=Path(tmpdir) / "test_runs.db",
+                cache_root=Path(tmpdir) / "tv_cache",
+            )
+            client = TestClient(iso_app)
+            try:
 
                 # Launch 2 runs that auto-save to temp_store
                 run_ids = []
@@ -273,6 +264,9 @@ class TestHistoryAndV2Api(unittest.TestCase):
                     "y_axis": {"name": "short_window", "type": "integer", "min": 30, "max": 40, "steps": 3},
                 })
                 self.assertEqual(r_bad_sw.status_code, 422)
+            finally:
+                iso_app.state.job_manager.shutdown(wait=True)
+                iso_app.state.history_store.close()
 
 
 if __name__ == "__main__":

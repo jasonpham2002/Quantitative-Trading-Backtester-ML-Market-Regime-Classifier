@@ -35,11 +35,6 @@ for _p in (str(REPO_ROOT), str(BACKTEST_DIR), str(ML_DIR), str(WEB_BACKEND_DIR),
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-# Guard against accidental module-level DB creation before imports
-_ISO_GUARD = tempfile.TemporaryDirectory(prefix="qb_p2_guard_")
-os.environ.setdefault("QUANT_RUNS_DB_PATH", str(Path(_ISO_GUARD.name) / "guard_runs.db"))
-os.environ.setdefault("QUANT_TV_CACHE_ROOT", str(Path(_ISO_GUARD.name) / "guard_tv_cache"))
-
 import app as fastapi_app_mod  # noqa: E402
 import engine  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402

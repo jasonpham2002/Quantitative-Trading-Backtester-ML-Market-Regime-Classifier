@@ -102,6 +102,13 @@ class BacktestJobManager:
         self.history_store = history_store
         self.cache = cache
 
+    def shutdown(self, wait: bool = True) -> None:
+        """Cleanly terminates the background worker pool without affecting completed DB state."""
+        try:
+            self._executor.shutdown(wait=wait)
+        except Exception:
+            pass
+
     def submit(self, config: dict[str, Any], kind: str = "backtest") -> str:
         run_id = uuid.uuid4().hex[:12]
         label = _build_job_label(kind, config)

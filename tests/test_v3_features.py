@@ -253,8 +253,11 @@ class TestV3JobsQueueAndFastApi(unittest.TestCase):
     def test_v3_endpoints_and_job_persistence(self):
         df = _make_ohlcv(220)
         with tempfile.TemporaryDirectory() as tmpdir:
-            store = RunHistoryStore(Path(tmpdir) / "test_v3.db")
-            mgr = BacktestJobManager(history_store=store)
+            iso_app = fastapi_app_mod.create_app(
+                db_path=Path(tmpdir) / "test_v3.db",
+                cache_root=Path(tmpdir) / "tv_cache",
+            )
+            store = iso_app.state.history_store
 
             # Seed 2 history runs directly from engine
             with patch.object(engine, "load_dataset", return_value=("SPY", df)):
@@ -263,43 +266,45 @@ class TestV3JobsQueueAndFastApi(unittest.TestCase):
             store.save_run("r1", {"dataset_id": "SPY", "strategy": "MACrossover"}, r1, label="SPY · MA")
             store.save_run("r2", {"dataset_id": "SPY", "strategy": "RSIMeanReversion"}, r2, label="SPY · RSI")
 
-            with patch.object(fastapi_app_mod, "history_store", store), patch.object(
-                fastapi_app_mod, "job_manager", mgr
-            ), patch.object(walk_forward, "load_dataset", return_value=("SPY", df)):
-                client = TestClient(fastapi_app_mod.app)
+            try:
+                with patch.object(walk_forward, "load_dataset", return_value=("SPY", df)):
+                    client = TestClient(iso_app)
 
-                # Build portfolio job
-                p_resp = client.post("/api/portfolio/build", json={"run_ids": ["r1", "r2"], "weighting": "equal"})
-                self.assertEqual(p_resp.status_code, 200)
-                pid = p_resp.json()["run_id"]
+                    # Build portfolio job
+                    p_resp = client.post("/api/portfolio/build", json={"run_ids": ["r1", "r2"], "weighting": "equal"})
+                    self.assertEqual(p_resp.status_code, 200)
+                    pid = p_resp.json()["run_id"]
 
-                # Submit WFA job
-                w_resp = client.post("/api/wfa", json={"dataset_id": "SPY", "strategy": "MACrossover", "n_folds": 3, "train_ratio": 0.5})
-                self.assertEqual(w_resp.status_code, 200)
-                wid = w_resp.json()["run_id"]
+                    # Submit WFA job
+                    w_resp = client.post("/api/wfa", json={"dataset_id": "SPY", "strategy": "MACrossover", "n_folds": 3, "train_ratio": 0.5})
+                    self.assertEqual(w_resp.status_code, 200)
+                    wid = w_resp.json()["run_id"]
 
-                # Poll completion
-                for jid in (pid, wid):
-                    for _ in range(50):
-                        st = client.get(f"/api/jobs/{jid}").json()
-                        if st["status"] == "completed":
-                            break
-                        time.sleep(0.05)
-                    self.assertEqual(st["status"], "completed")
-                    self.assertIsNotNone(st["result"])
+                    # Poll completion
+                    for jid in (pid, wid):
+                        for _ in range(50):
+                            st = client.get(f"/api/jobs/{jid}").json()
+                            if st["status"] == "completed":
+                                break
+                            time.sleep(0.05)
+                        self.assertEqual(st["status"], "completed")
+                        self.assertIsNotNone(st["result"])
 
-                jobs_list = client.get("/api/jobs").json()["jobs"]
-                self.assertGreaterEqual(len(jobs_list), 2)
+                    jobs_list = client.get("/api/jobs").json()["jobs"]
+                    self.assertGreaterEqual(len(jobs_list), 2)
 
-                # Cancel missing job -> 404
-                self.assertEqual(client.post("/api/jobs/nonexistent/cancel").status_code, 404)
+                    # Cancel missing job -> 404
+                    self.assertEqual(client.post("/api/jobs/nonexistent/cancel").status_code, 404)
 
-                # Validation 422 checks
-                bad_mc = client.post("/api/stress/monte-carlo", json={"method": "trade_bootstrap", "trade_returns": [], "daily_returns": [0.01, -0.01]})
-                self.assertEqual(bad_mc.status_code, 422)
+                    # Validation 422 checks
+                    bad_mc = client.post("/api/stress/monte-carlo", json={"method": "trade_bootstrap", "trade_returns": [], "daily_returns": [0.01, -0.01]})
+                    self.assertEqual(bad_mc.status_code, 422)
 
-                bad_port = client.post("/api/portfolio/build", json={"run_ids": ["r1", "r2"], "weighting": "custom", "custom_weights": [1.0]})
-                self.assertEqual(bad_port.status_code, 422)
+                    bad_port = client.post("/api/portfolio/build", json={"run_ids": ["r1", "r2"], "weighting": "custom", "custom_weights": [1.0]})
+                    self.assertEqual(bad_port.status_code, 422)
+            finally:
+                iso_app.state.job_manager.shutdown(wait=True)
+                iso_app.state.history_store.close()
 
 
 if __name__ == "__main__":

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import importlib.metadata
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import threading
 from urllib.parse import unquote
 
 # Set before importing torch so XGBoost/LightGBM + PyTorch coexist on macOS arm64.
@@ -407,8 +409,71 @@ def create_app(
     resolver: SymbolResolver | None = None,
     frontend_dist: Path | str | None = None,
 ) -> FastAPI:
-    """Factory creating an isolated FastAPI app instance with injectable DB, cache, and resolver."""
-    new_app = FastAPI(title="Quant Backtester API", version="3.0.0")
+    """Factory creating an isolated FastAPI app instance with injectable DB, cache, and resolver.
+
+    Explicitly injected resources always override ambient environment variables.
+    When no explicit resources are supplied, initialization is deferred until ASGI lifespan startup
+    (or first request) so importing or calling ``create_app()`` causes zero production DB writes.
+    """
+    runtime_lock = threading.Lock()
+    explicit_mode = any(v is not None for v in (db_path, cache_root, cache, resolver))
+    dist_dir = Path(frontend_dist).resolve() if frontend_dist is not None else FRONTEND_DIST
+
+    local_cache = cache if cache is not None else (get_shared_cache(cache_root) if cache_root is not None else None)
+    local_resolver = resolver if resolver is not None else (get_shared_resolver(cache_root) if cache_root is not None else None)
+    local_store = RunHistoryStore(db_path=db_path) if db_path is not None else None
+    local_jm = BacktestJobManager(history_store=local_store, cache=local_cache) if local_store is not None else None
+    if explicit_mode and local_cache is None:
+        local_cache = get_shared_cache(cache_root)
+    if explicit_mode and local_resolver is None:
+        local_resolver = get_shared_resolver(cache_root)
+    if explicit_mode and local_store is None:
+        local_store = RunHistoryStore(db_path=db_path)
+    if explicit_mode and local_jm is None:
+        local_jm = BacktestJobManager(history_store=local_store, cache=local_cache)
+
+    state_rt: dict[str, Any] = {
+        "cache": local_cache,
+        "resolver": local_resolver,
+        "store": local_store,
+        "jm": local_jm,
+        "owns_store": local_store is not None and db_path is not None,
+        "owns_jm": local_jm is not None,
+    }
+
+    def _ensure_rt() -> dict[str, Any]:
+        with runtime_lock:
+            if state_rt["cache"] is None:
+                state_rt["cache"] = get_shared_cache(cache_root)
+            if state_rt["resolver"] is None:
+                state_rt["resolver"] = get_shared_resolver(cache_root)
+            if state_rt["store"] is None:
+                state_rt["store"] = RunHistoryStore(db_path=db_path)
+                state_rt["owns_store"] = True
+            if state_rt["jm"] is None:
+                state_rt["jm"] = BacktestJobManager(history_store=state_rt["store"], cache=state_rt["cache"])
+                state_rt["owns_jm"] = True
+            new_app.state.history_store = state_rt["store"]
+            new_app.state.job_manager = state_rt["jm"]
+            new_app.state.tv_cache = state_rt["cache"]
+            new_app.state.tv_resolver = state_rt["resolver"]
+            return state_rt
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        _ensure_rt()
+        try:
+            yield
+        finally:
+            with runtime_lock:
+                jm_ref = state_rt["jm"]
+                st_ref = state_rt["store"]
+                if jm_ref is not None and state_rt["owns_jm"]:
+                    jm_ref.shutdown(wait=True)
+                if st_ref is not None and state_rt["owns_store"]:
+                    st_ref.close()
+
+    new_app = FastAPI(title="Quant Backtester API", version="3.0.0", lifespan=_lifespan)
     new_app.add_middleware(
         CORSMiddleware,
         allow_origins=[
@@ -423,11 +488,6 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    local_cache = cache if cache is not None else get_shared_cache(cache_root)
-    local_resolver = resolver if resolver is not None else get_shared_resolver(cache_root)
-    local_store = RunHistoryStore(db_path=db_path)
-    local_jm = BacktestJobManager(history_store=local_store, cache=local_cache)
-    dist_dir = Path(frontend_dist).resolve() if frontend_dist is not None else FRONTEND_DIST
 
     new_app.state.history_store = local_store
     new_app.state.job_manager = local_jm
@@ -436,17 +496,81 @@ def create_app(
 
     _configure_app_routes(
         new_app,
-        get_store=lambda: local_store,
-        get_jm=lambda: local_jm,
-        get_cache=lambda: local_cache,
-        get_resolver=lambda: local_resolver,
+        get_store=lambda: state_rt["store"] if state_rt["store"] is not None else _ensure_rt()["store"],
+        get_jm=lambda: state_rt["jm"] if state_rt["jm"] is not None else _ensure_rt()["jm"],
+        get_cache=lambda: state_rt["cache"] if state_rt["cache"] is not None else _ensure_rt()["cache"],
+        get_resolver=lambda: state_rt["resolver"] if state_rt["resolver"] is not None else _ensure_rt()["resolver"],
         dist_dir=dist_dir,
     )
     return new_app
 
 
-# Module-level default app (honors QUANT_RUNS_DB_PATH and QUANT_TV_CACHE_ROOT env vars!)
-app = FastAPI(title="Quant Backtester API", version="3.0.0")
+# Module-level default runtime placeholders — strictly lazy (ZERO DB/cache writes at import time! P2-02)
+_DEFAULT_RUNTIME_LOCK = threading.Lock()
+tv_cache: Any = None
+tv_resolver: Any = None
+history_store: Any = None
+job_manager: Any = None
+
+
+def _ensure_default_runtime() -> None:
+    global tv_cache, tv_resolver, history_store, job_manager
+    with _DEFAULT_RUNTIME_LOCK:
+        if tv_cache is None:
+            tv_cache = get_shared_cache()
+        if tv_resolver is None:
+            tv_resolver = get_shared_resolver()
+        if history_store is None:
+            history_store = RunHistoryStore()
+        if job_manager is None:
+            job_manager = BacktestJobManager(history_store=history_store, cache=tv_cache)
+
+
+def _get_default_store():
+    if history_store is not None:
+        return history_store
+    _ensure_default_runtime()
+    return history_store
+
+
+def _get_default_jm():
+    if job_manager is not None:
+        return job_manager
+    _ensure_default_runtime()
+    return job_manager
+
+
+def _get_default_cache():
+    if tv_cache is not None:
+        return tv_cache
+    _ensure_default_runtime()
+    return tv_cache
+
+
+def _get_default_resolver():
+    if tv_resolver is not None:
+        return tv_resolver
+    _ensure_default_runtime()
+    return tv_resolver
+
+
+@asynccontextmanager
+async def _default_lifespan(_app: FastAPI):
+    _ensure_default_runtime()
+    try:
+        yield
+    finally:
+        global history_store, job_manager
+        with _DEFAULT_RUNTIME_LOCK:
+            if job_manager is not None:
+                job_manager.shutdown(wait=True)
+                job_manager = None
+            if history_store is not None:
+                history_store.close()
+                history_store = None
+
+
+app = FastAPI(title="Quant Backtester API", version="3.0.0", lifespan=_default_lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -462,17 +586,12 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-tv_cache = get_shared_cache()
-tv_resolver = get_shared_resolver()
-history_store = RunHistoryStore()
-job_manager = BacktestJobManager(history_store=history_store, cache=tv_cache)
-
-# Use dynamic lookups so existing tests patching app.history_store / app.job_manager continue working.
+# Dynamic lazy lookups so tests patching app.history_store / app.job_manager keep working without touching prod DB.
 _configure_app_routes(
     app,
-    get_store=lambda: history_store,
-    get_jm=lambda: job_manager,
-    get_cache=lambda: tv_cache,
-    get_resolver=lambda: tv_resolver,
+    get_store=_get_default_store,
+    get_jm=_get_default_jm,
+    get_cache=_get_default_cache,
+    get_resolver=_get_default_resolver,
     dist_dir=FRONTEND_DIST,
 )
