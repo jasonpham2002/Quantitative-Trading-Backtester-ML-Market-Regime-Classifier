@@ -2137,6 +2137,138 @@ def _load_json_dict(path: Path | None, label: str) -> tuple[dict[str, Any] | Non
     return obj, None
 
 
+APPROVED_DB_EXCEPTION_PATHS: tuple[str, ...] = (
+    "data/runs.db",
+    "data/runs.db-wal",
+    "data/runs.db-shm",
+)
+EXPECTED_BACKUP_PATHS: tuple[str, ...] = (
+    "data/runs.db.pre_v1.20261222T071633978371Z.bak",
+    "data/runs.db.pre_v1.20261222T071633978371Z.bak-wal",
+    "data/runs.db.pre_v1.20261222T071633978371Z.bak-shm",
+)
+
+
+def validate_accepted_db_integrity_reference(
+    ref_path: Path,
+    phase0_protected: dict[str, Any],
+    repo_root: Path,
+) -> tuple[bool, list[str], dict[str, Any]]:
+    """Validates an explicit, narrowly scoped post-migration DB integrity exception reference (P2-01).
+
+    Rejects missing, malformed, broadened, or altered exception records. Enforces:
+      - Exact 3 approved exception paths: data/runs.db, data/runs.db-wal, data/runs.db-shm.
+      - Exact original Phase 0 identity correspondence.
+      - Exact 8 untouched protected files matching Phase 0 SHA-256 & byte size on disk.
+      - Exact 3 accepted post-migration DB files matching SHA-256 & byte size on disk.
+      - Exact 3 retained backup files matching SHA-256 & byte size on disk.
+      - Valid 79-record bidirectional historical parity record with zero diffs.
+    """
+    probs: list[str] = []
+    if not isinstance(ref_path, Path) or not ref_path.is_file() or ref_path.is_symlink():
+        return False, [f"db integrity reference missing or symlink: {ref_path}"], {}
+    root_res = repo_root.resolve()
+    try:
+        if not ref_path.resolve().is_relative_to(root_res):
+            return False, [f"db integrity reference escapes repo root: {ref_path}"], {}
+    except Exception as exc:
+        return False, [f"db integrity reference path error: {exc}"], {}
+    ref_obj, err = _load_json_dict(ref_path, "phase-2-db-integrity-reference.json")
+    if ref_obj is None:
+        return False, [err or "invalid db integrity reference JSON"], {}
+
+    if ref_obj.get("schema_version") != 1:
+        probs.append(f"bad schema_version: {ref_obj.get('schema_version')!r}")
+    if ref_obj.get("user_decision") != "retain_migrated_database":
+        probs.append(f"unexpected user_decision: {ref_obj.get('user_decision')!r}")
+    if ref_obj.get("migration_version") != 1:
+        probs.append(f"unexpected migration_version: {ref_obj.get('migration_version')!r}")
+    if not isinstance(ref_obj.get("incident_id"), str) or not ref_obj.get("incident_id"):
+        probs.append("missing incident_id")
+    if not isinstance(ref_obj.get("incident_timestamp_utc"), str) or not ref_obj.get("incident_timestamp_utc"):
+        probs.append("missing incident_timestamp_utc")
+
+    exc_paths = ref_obj.get("approved_exception_paths")
+    if not isinstance(exc_paths, list) or tuple(exc_paths) != APPROVED_DB_EXCEPTION_PATHS:
+        probs.append(f"approved_exception_paths must be exactly {list(APPROVED_DB_EXCEPTION_PATHS)}, got {exc_paths!r}")
+
+    def _norm_entry(m: Any, expected_keys: set[str], label: str) -> dict[str, tuple[str, int]] | None:
+        if not isinstance(m, dict) or set(m.keys()) != expected_keys:
+            probs.append(f"{label} keys mismatch")
+            return None
+        out: dict[str, tuple[str, int]] = {}
+        for rel, info in m.items():
+            if not isinstance(rel, str) or ".." in Path(rel).parts or rel.startswith("/"):
+                probs.append(f"{label} unsafe path: {rel!r}")
+                return None
+            if not isinstance(info, dict) or not _is_hex64(info.get("sha256")):
+                probs.append(f"{label} invalid sha256 for {rel!r}")
+                return None
+            sz = info.get("bytes", info.get("size_bytes"))
+            if not _is_int(sz) or sz < 0:
+                probs.append(f"{label} invalid bytes for {rel!r}")
+                return None
+            out[rel] = (info["sha256"], int(sz))
+        return out
+
+    exc_set = set(APPROVED_DB_EXCEPTION_PATHS)
+    untouched_keys = FROZEN_PROTECTED_FILES_11 - exc_set
+    p0_norm = _norm_entry(phase0_protected, FROZEN_PROTECTED_FILES_11, "phase0_protected")
+    orig3 = _norm_entry(ref_obj.get("original_phase0_identities"), exc_set, "original_phase0_identities")
+    acc3 = _norm_entry(ref_obj.get("accepted_post_migration_identities"), exc_set, "accepted_post_migration_identities")
+    bak3 = _norm_entry(ref_obj.get("retained_backup_identities"), set(EXPECTED_BACKUP_PATHS), "retained_backup_identities")
+    unt8 = _norm_entry(ref_obj.get("untouched_protected_files_8"), untouched_keys, "untouched_protected_files_8")
+
+    if p0_norm is not None and orig3 is not None:
+        for k in exc_set:
+            if orig3[k] != p0_norm[k]:
+                probs.append(f"original_phase0_identities mismatch vs Phase 0 for {k}")
+    if p0_norm is not None and unt8 is not None:
+        for k in untouched_keys:
+            if unt8[k] != p0_norm[k]:
+                probs.append(f"untouched_protected_files_8 mismatch vs Phase 0 for {k}")
+
+    parity = ref_obj.get("historical_parity_verification")
+    if not isinstance(parity, dict):
+        probs.append("missing historical_parity_verification")
+    else:
+        for bkey in ("verified_on_disposable_copies", "backup_integrity_ok", "migrated_integrity_ok", "json_columns_exact_match"):
+            if parity.get(bkey) is not True:
+                probs.append(f"historical_parity_verification.{bkey}={parity.get(bkey)!r}")
+        for ikey, exp_val in (
+            ("rows_backup", 79),
+            ("rows_migrated", 79),
+            ("original_columns_matched", 15),
+            ("row_diffs", 0),
+            ("field_diffs", 0),
+            ("legacy_unknown_count", 79),
+        ):
+            if parity.get(ikey) != exp_val:
+                probs.append(f"historical_parity_verification.{ikey}={parity.get(ikey)!r} != {exp_val!r}")
+
+    # Verify actual disk state for all 11 protected files + 3 backup files
+    def _check_disk(mapping: dict[str, tuple[str, int]] | None, label: str) -> None:
+        if mapping is None:
+            return
+        for rel, (exp_sha, exp_sz) in sorted(mapping.items()):
+            fp = repo_root / rel
+            if fp.is_symlink() or not fp.is_file():
+                probs.append(f"{label} disk missing/symlink: {rel}")
+                continue
+            if not fp.resolve().is_relative_to(root_res):
+                probs.append(f"{label} disk path escape: {rel}")
+                continue
+            raw_b = fp.read_bytes()
+            if hashlib.sha256(raw_b).hexdigest() != exp_sha or len(raw_b) != exp_sz:
+                probs.append(f"{label} disk changed: {rel}")
+
+    _check_disk(unt8, "untouched_8")
+    _check_disk(acc3, "accepted_db_3")
+    _check_disk(bak3, "retained_backup_3")
+
+    return (len(probs) == 0), probs, ref_obj
+
+
 def evaluate_phase1_readiness(
     *,
     runner_results: dict[str, Any] | None,
@@ -2144,6 +2276,7 @@ def evaluate_phase1_readiness(
     phase1_evidence_path: Path | None,
     repo_root: Path | None = None,
     require_live_smoke: bool = False,
+    db_integrity_reference_path: Path | None = None,
 ) -> dict[str, Any]:
     """Unified, reproducible Phase 1 readiness gate evaluating all 8 mandatory categories (H-01, H-02, H-03)."""
     checks: list[dict[str, Any]] = []
@@ -2247,22 +2380,33 @@ def evaluate_phase1_readiness(
         if n_frz is not None and n_post is not None and n_post != n_frz:
             pf_probs.append("phase1_post differs from frozen phase0 inventory")
         if n_frz is not None and repo_root is not None:
-            root_res = repo_root.resolve()
-            for rel, (exp_sha, exp_sz) in sorted(n_frz.items()):
-                fp = repo_root / rel
-                if fp.is_symlink() or not fp.is_file():
-                    pf_probs.append(f"disk missing/symlink: {rel}")
-                    continue
-                if not fp.resolve().is_relative_to(root_res):
-                    pf_probs.append(f"disk path escape: {rel}")
-                    continue
-                raw_b = fp.read_bytes()
-                if hashlib.sha256(raw_b).hexdigest() != exp_sha or len(raw_b) != exp_sz:
-                    pf_probs.append(f"disk changed: {rel}")
+            if db_integrity_reference_path is not None:
+                ok_ref, ref_probs, _ = validate_accepted_db_integrity_reference(
+                    db_integrity_reference_path, pf_frozen, repo_root
+                )
+                if not ok_ref:
+                    pf_probs.extend(ref_probs)
+            else:
+                root_res = repo_root.resolve()
+                for rel, (exp_sha, exp_sz) in sorted(n_frz.items()):
+                    fp = repo_root / rel
+                    if fp.is_symlink() or not fp.is_file():
+                        pf_probs.append(f"disk missing/symlink: {rel}")
+                        continue
+                    if not fp.resolve().is_relative_to(root_res):
+                        pf_probs.append(f"disk path escape: {rel}")
+                        continue
+                    raw_b = fp.read_bytes()
+                    if hashlib.sha256(raw_b).hexdigest() != exp_sha or len(raw_b) != exp_sz:
+                        pf_probs.append(f"disk changed: {rel}")
         _add(_check_entry(
             "protected_files_11_integrity",
             not pf_probs,
-            "11/11 frozen protected files match across Phase 0, Phase 1 pre/post, and disk" if not pf_probs else "; ".join(pf_probs[:5]),
+            (
+                "11/11 protected files verified under explicit accepted post-migration DB integrity reference (8 untouched + 3 accepted DB + 3 backups)"
+                if (not pf_probs and db_integrity_reference_path is not None)
+                else ("11/11 frozen protected files match across Phase 0, Phase 1 pre/post, and disk" if not pf_probs else "; ".join(pf_probs[:5]))
+            ),
             category="protected_files_and_provenance",
         ))
 

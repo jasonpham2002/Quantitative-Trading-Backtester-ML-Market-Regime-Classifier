@@ -1204,11 +1204,23 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
                 )["execution_source_fingerprint"]
 
             ev1_p.write_text(json.dumps(ev1), encoding="utf-8")
+            db_ref = REPO_ROOT / "docs" / "tradingview-rs" / "phase-2-db-integrity-reference.json"
+            # Without explicit accepted DB reference, historical Phase 0 evaluator MUST still flag the 3 DB files!
+            hist_res = phase0_readiness.evaluate_phase1_readiness(
+                runner_results=runner_results,
+                phase0_evidence_path=ev0_real,
+                phase1_evidence_path=ev1_p,
+                repo_root=REPO_ROOT,
+            )
+            self.assertEqual(hist_res["verdict"], "FAIL")
+            self.assertTrue(any("data/runs.db" in b for b in hist_res["blocking_failures"]), hist_res["blocking_failures"])
+            # With explicit accepted post-migration DB integrity reference, positive control passes cleanly
             ok_res = phase0_readiness.evaluate_phase1_readiness(
                 runner_results=runner_results,
                 phase0_evidence_path=ev0_real,
                 phase1_evidence_path=ev1_p,
                 repo_root=REPO_ROOT,
+                db_integrity_reference_path=db_ref,
             )
             self.assertEqual(ok_res["verdict"], "PASS", f"Expected PASS, got {ok_res['blocking_failures']}")
             for cat in phase0_readiness.PHASE1_MANDATORY_CATEGORIES:
@@ -1830,9 +1842,10 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
             ev1_p = Path(td) / "ev1.json"
             ev1_p.write_text(json.dumps(base_ev1))
             # Path B fresh-live passes and marks live_integration_smoke == 'passed' (newly obtained)!
+            db_ref = REPO_ROOT / "docs" / "tradingview-rs" / "phase-2-db-integrity-reference.json"
             ok_fresh = phase0_readiness.evaluate_phase1_readiness(
                 runner_results=base_rr, phase0_evidence_path=ev0_real, phase1_evidence_path=ev1_p,
-                repo_root=REPO_ROOT, require_live_smoke=True,
+                repo_root=REPO_ROOT, require_live_smoke=True, db_integrity_reference_path=db_ref,
             )
             self.assertEqual(ok_fresh["verdict"], "PASS", ok_fresh["blocking_failures"])
             self.assertEqual(ok_fresh["categories"]["live_integration_smoke"], "passed")
@@ -2165,16 +2178,17 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
             ev1_p = Path(td) / "ev1.json"
             ev1_p.write_text(json.dumps(base_ev1))
             # Both Path B & Path A pass cleanly on valid complete inventories
+            db_ref = REPO_ROOT / "docs" / "tradingview-rs" / "phase-2-db-integrity-reference.json"
             res_b = phase0_readiness.evaluate_phase1_readiness(
                 runner_results=base_rr, phase0_evidence_path=ev0_real, phase1_evidence_path=ev1_p,
-                repo_root=REPO_ROOT, require_live_smoke=True,
+                repo_root=REPO_ROOT, require_live_smoke=True, db_integrity_reference_path=db_ref,
             )
             self.assertEqual(res_b["verdict"], "PASS", res_b["blocking_failures"])
             rr_a = copy.deepcopy(base_rr)
             rr_a["suites"].pop("live_tv_integration")
             res_a = phase0_readiness.evaluate_phase1_readiness(
                 runner_results=rr_a, phase0_evidence_path=ev0_real, phase1_evidence_path=ev1_p,
-                repo_root=REPO_ROOT, require_live_smoke=False,
+                repo_root=REPO_ROOT, require_live_smoke=False, db_integrity_reference_path=db_ref,
             )
             self.assertEqual(res_a["verdict"], "PASS", res_a["blocking_failures"])
 

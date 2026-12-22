@@ -659,14 +659,37 @@ class TestPhase2SQLiteMigrationAndRetention(unittest.TestCase):
                 store.close()
 
     def test_15_production_protected_files_intact(self):
+        import phase0_readiness
+
         p0 = json.loads(PHASE0_EVIDENCE_PATH.read_text(encoding="utf-8"))
         prot = p0["protected_files_pre_phase0"]
         self.assertEqual(len(prot), 11)
-        for rel, info in prot.items():
-            fp = REPO_ROOT / rel
-            self.assertTrue(fp.exists(), f"Missing protected file: {rel}")
-            actual_sha = hashlib.sha256(fp.read_bytes()).hexdigest()
-            self.assertEqual(actual_sha, info["sha256"], f"Protected file mutated: {rel}")
+        db_ref_path = REPO_ROOT / "docs" / "tradingview-rs" / "phase-2-db-integrity-reference.json"
+        ok, probs, ref_obj = phase0_readiness.validate_accepted_db_integrity_reference(db_ref_path, prot, REPO_ROOT)
+        self.assertTrue(ok, f"Accepted DB integrity reference check failed: {probs}")
+        # Historical Phase 0 comparison MUST still expose the 3 documented data/runs.db* diffs
+        raw_diffs = [
+            rel for rel, info in prot.items()
+            if not (REPO_ROOT / rel).exists()
+            or hashlib.sha256((REPO_ROOT / rel).read_bytes()).hexdigest() != info["sha256"]
+        ]
+        self.assertEqual(sorted(raw_diffs), sorted(ref_obj["approved_exception_paths"]))
+        # Negative checks: broadened exception, missing ref, altered parity rejected
+        with tempfile.TemporaryDirectory() as tmp:
+            ok_miss, probs_miss, _ = phase0_readiness.validate_accepted_db_integrity_reference(Path(tmp) / "missing.json", prot, REPO_ROOT)
+            self.assertFalse(ok_miss)
+            self.assertTrue(probs_miss)
+            bad_ref = json.loads(json.dumps(ref_obj))
+            bad_ref["approved_exception_paths"].append("data/SPY.csv")
+            bad_p = REPO_ROOT / "docs" / "tradingview-rs" / ".tmp_bad_ref_check.json"
+            try:
+                bad_p.write_text(json.dumps(bad_ref), encoding="utf-8")
+                ok_broad, probs_broad, _ = phase0_readiness.validate_accepted_db_integrity_reference(bad_p, prot, REPO_ROOT)
+                self.assertFalse(ok_broad)
+                self.assertTrue(any("approved_exception_paths" in m for m in probs_broad))
+            finally:
+                if bad_p.exists():
+                    bad_p.unlink()
 
 
 class TestPhase2FastApiAndSpaContainment(unittest.TestCase):
