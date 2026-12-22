@@ -1948,5 +1948,172 @@ class TestC04GCContainmentAndRefCoordination(unittest.TestCase):
         asyncio.run(_event_gated_cancel())
 
 
+class TestC06PaginationMatrixAndRecovery(unittest.TestCase):
+    """C-06.1 & C-06.2 (#15, #18): Full 9-value PaginationStop behavioral matrix & recovery after failures."""
+
+    def test_all_9_pagination_stops_behavioral_outcome_matrix(self) -> None:
+        xnys = get_market_calendar("XNYS")
+        all_d = xnys.expected_sessions("2025-11-03", "2025-11-28")
+        # Build DataFrames for: complete, missing leading (3 bars), missing trailing (3 bars)
+        def _df_for(dates: list[str]) -> pd.DataFrame:
+            idx = pd.DatetimeIndex(
+                [dt.datetime.fromisoformat(d).replace(hour=14, minute=30, tzinfo=UTC) for d in dates],
+                name="timestamp_utc",
+            ).as_unit("ns")
+            c = np.linspace(100.0, 100.0 + len(dates) - 1, len(dates), dtype="float64")
+            return pd.DataFrame({"Open": c - 0.1, "High": c + 0.5, "Low": c - 0.5, "Close": c, "Volume": 1000.0}, index=idx)
+
+        df_full = _df_for(all_d)
+        df_no_lead = _df_for(all_d[3:])
+        df_no_trail = _df_for(all_d[:-3])
+        now = dt.datetime(2025, 11, 29, 12, 0, tzinfo=UTC)
+        stops = (
+            "reached_from",
+            "reached_max_bars",
+            "max_pages",
+            "end_of_history",
+            "bar_limit",
+            "no_more_data",
+            "timeout",
+            "connection_closed",
+            None,
+        )
+        transport_stops = {"timeout", "connection_closed"}
+        depth_stops = {"bar_limit", "max_pages", "no_more_data"}
+        complete_stops = {"reached_from", "reached_max_bars", "end_of_history"}
+
+        for ps in stops:
+            is_comp = (ps in complete_stops) if ps is not None else None
+
+            # 1. Complete coverage on known calendar
+            for allow_p in (False, True):
+                rep, _, _ = evaluate_coverage(
+                    df_full, calendar=xnys, requested_start_date=all_d[0], requested_end_date=all_d[-1],
+                    pagination_stop=ps, is_complete_upstream=is_comp, now_utc=now, allow_partial_history=allow_p,
+                )
+                codes = {i.code: i.severity for i in rep.issues}
+                if ps in transport_stops:
+                    self.assertEqual(codes.get("PAGINATION_TRANSPORT_INCOMPLETE"), "REJECT_OVERRIDABLE", f"ps={ps}")
+                    self.assertEqual(rep.decision, "WARN" if allow_p else "REJECT", f"ps={ps} allow={allow_p}")
+                else:
+                    self.assertNotIn("PAGINATION_TRANSPORT_INCOMPLETE", codes)
+                    self.assertNotIn("PAGINATION_DEPTH_TRUNCATED", codes)
+                    self.assertEqual(rep.decision, "PROCEED", f"complete coverage ps={ps} should PROCEED, got {rep.issues}")
+
+            # 2. Missing leading sessions (shortened start coverage)
+            for allow_p in (False, True):
+                rep, _, _ = evaluate_coverage(
+                    df_no_lead, calendar=xnys, requested_start_date=all_d[0], requested_end_date=all_d[-1],
+                    pagination_stop=ps, is_complete_upstream=is_comp, now_utc=now, allow_partial_history=allow_p,
+                )
+                codes = {i.code: i.severity for i in rep.issues}
+                self.assertEqual(codes.get("START_COVERAGE_SHORTFALL"), "REJECT_OVERRIDABLE", f"ps={ps}")
+                if ps in depth_stops:
+                    self.assertEqual(codes.get("PAGINATION_DEPTH_TRUNCATED"), "REJECT_OVERRIDABLE", f"ps={ps}")
+                else:
+                    self.assertNotIn("PAGINATION_DEPTH_TRUNCATED", codes, f"ps={ps}")
+                if ps in transport_stops:
+                    self.assertEqual(codes.get("PAGINATION_TRANSPORT_INCOMPLETE"), "REJECT_OVERRIDABLE", f"ps={ps}")
+                self.assertEqual(rep.decision, "WARN" if allow_p else "REJECT", f"no_lead ps={ps} allow={allow_p}")
+
+            # 3. Missing trailing sessions
+            for allow_p in (False, True):
+                rep, _, _ = evaluate_coverage(
+                    df_no_trail, calendar=xnys, requested_start_date=all_d[0], requested_end_date=all_d[-1],
+                    pagination_stop=ps, is_complete_upstream=is_comp, now_utc=now, allow_partial_history=allow_p,
+                )
+                codes = {i.code: i.severity for i in rep.issues}
+                self.assertEqual(codes.get("END_COVERAGE_SHORTFALL"), "REJECT_OVERRIDABLE", f"ps={ps}")
+                self.assertEqual(rep.decision, "WARN" if allow_p else "REJECT", f"no_trail ps={ps} allow={allow_p}")
+
+            # 4. Unknown calendar (calendar=None)
+            for allow_p in (False, True):
+                rep, _, _ = evaluate_coverage(
+                    df_full, calendar=None, requested_start_date=all_d[0], requested_end_date=all_d[-1],
+                    pagination_stop=ps, is_complete_upstream=is_comp, now_utc=now, allow_partial_history=allow_p,
+                )
+                codes = {i.code: i.severity for i in rep.issues}
+                self.assertEqual(codes.get("UNKNOWN_CALENDAR_COVERAGE"), "WARN", f"ps={ps}")
+                if ps in depth_stops:
+                    self.assertEqual(codes.get("PAGINATION_DEPTH_TRUNCATED"), "REJECT_OVERRIDABLE", f"ps={ps}")
+                if ps in transport_stops:
+                    self.assertEqual(codes.get("PAGINATION_TRANSPORT_INCOMPLETE"), "REJECT_OVERRIDABLE", f"ps={ps}")
+                expected_dec = ("WARN" if allow_p else "REJECT") if (ps in depth_stops or ps in transport_stops) else "WARN"
+                self.assertEqual(rep.decision, expected_dec, f"unk_cal ps={ps} allow={allow_p}")
+
+        # 5. Durable publication eligibility & prior pointer preservation across transport/depth stops!
+        mode = {"dates": all_d, "ps": "reached_from"}
+        async def _h(_m: str, _c: Any, a: tuple[Any, ...], _kw: dict[str, Any]) -> Any:
+            return _make_hs(a[0], a[1], mode["dates"], ps=mode["ps"])
+
+        with tempfile.TemporaryDirectory() as td:
+            prov = TradingViewProvider(
+                ProviderConfig(data_server="data"),
+                resolver=SymbolResolver(cache_root=td),
+                client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _h),
+            )
+            cache = MarketDataCache(td, prov, clock_fn=lambda: now)
+            r_init = cache.get_ohlcv("AMEX:SPY", start_date=all_d[0], end_date=all_d[-1])
+            orig_sha = str(r_init.provenance.snapshot_sha256)
+            meta_fp = next((Path(td) / "ohlcv").glob("*.meta.json"))
+            meta_orig = json.loads(meta_fp.read_text())
+
+            # timeout & connection_closed MUST reject durable publication even with allow_partial_history=True
+            for bad_ps in ("timeout", "connection_closed"):
+                mode["dates"] = all_d
+                mode["ps"] = bad_ps
+                r_bad = cache.get_ohlcv("AMEX:SPY", start_date=all_d[0], end_date=all_d[-1], force_refresh=True, allow_partial_history=True)
+                self.assertEqual(r_bad.coverage.decision, "REJECT", f"durable reject failed for {bad_ps}")
+                self.assertIsNone(r_bad.provenance.snapshot_sha256)
+                self.assertEqual(json.loads(meta_fp.read_text()), meta_orig)
+
+            # Successful recovery after controlled failure restores clean durable state!
+            mode["dates"] = all_d
+            mode["ps"] = "reached_from"
+            r_rec = cache.get_ohlcv("AMEX:SPY", start_date=all_d[0], end_date=all_d[-1], force_refresh=True)
+            self.assertEqual(r_rec.coverage.decision, "PROCEED")
+            self.assertEqual(r_rec.provenance.snapshot_sha256, orig_sha)
+
+    def test_recovery_after_controlled_gc_and_dispatch_failures(self) -> None:
+        dates = ["2025-11-24", "2025-11-25", "2025-11-26"]
+        fail_once = {"boom": True}
+        async def _h(_m: str, _c: Any, a: tuple[Any, ...], _kw: dict[str, Any]) -> Any:
+            return _make_hs(a[0], a[1], dates)
+        def _factory(auth_token: str | None = None, server: Any = None) -> Any:
+            if fail_once["boom"]:
+                fail_once["boom"] = False
+                raise RuntimeError("transient sync factory failure")
+            return _StrictMockClient(auth_token, server, _h)
+
+        with tempfile.TemporaryDirectory() as td:
+            b = ConnectionBudget(max_connections=1)
+            prov = TradingViewProvider(
+                ProviderConfig(data_server="data", max_outer_retries=0),
+                resolver=SymbolResolver(cache_root=td),
+                budget=b,
+                token_bucket=reset_process_token_bucket_for_tests(1000.0, 1000.0),
+                client_factory=_factory,
+            )
+            cache = MarketDataCache(td, prov, clock_fn=lambda: dt.datetime(2025, 11, 29, 12, 0, tzinfo=UTC))
+            # 1. Fail synchronously on first fetch -> zero leaked slots, immediate retry recovers cleanly!
+            with self.assertRaises(Exception):
+                cache.get_ohlcv("AMEX:SPY", start_date=dates[0], end_date=dates[-1])
+            self.assertEqual(b.snapshot()["in_use_total"], 0)
+            r_ok = cache.get_ohlcv("AMEX:SPY", start_date=dates[0], end_date=dates[-1])
+            self.assertEqual(r_ok.coverage.decision, "PROCEED")
+            self.assertEqual(len(r_ok.df), 3)
+
+            # 2. GC fails on registry error -> next GC run after registry recovers completes ok!
+            class _BoomReg:
+                def get_referenced_snapshot_shas(self, kind: str = "ohlcv") -> set[str]:
+                    raise RuntimeError("transient registry outage")
+            class _OkReg:
+                def get_referenced_snapshot_shas(self, kind: str = "ohlcv") -> set[str]:
+                    return set()
+            self.assertEqual(cache.prune_unreferenced_snapshots(_BoomReg())["status"], "aborted_reference_registry_error")
+            self.assertEqual(cache.prune_unreferenced_snapshots(_OkReg(), keep_latest_per_key=0, max_age_days=0)["status"], "ok")
+            self.assertTrue((Path(td) / "snapshots" / "ohlcv" / f"{r_ok.provenance.snapshot_sha256}.parquet").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

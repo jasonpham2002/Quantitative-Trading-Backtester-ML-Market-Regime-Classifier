@@ -317,13 +317,17 @@ class TestLivePhase1ProviderAndCache(unittest.TestCase):
                 reqs_before = provider.request_count
                 mon_r = cache.get_ohlcv("FX_IDC:EURUSD", start_date=mon, end_date=mon)
                 tue_r = cache.get_ohlcv("FX_IDC:EURUSD", start_date=tue, end_date=tue)
+                fri_r = cache.get_ohlcv("FX_IDC:EURUSD", start_date=fri, end_date=fri)
                 mth_r = cache.get_ohlcv("FX_IDC:EURUSD", start_date=mon, end_date=thu)
                 self.assertEqual(provider.request_count, reqs_before, f"{label} subwindows must hit cache")
                 self.assertEqual(len(mon_r.df), 1, f"{label} Monday-only must return 1 bar")
                 self.assertEqual(len(tue_r.df), 1, f"{label} Tuesday-only must return 1 bar")
+                self.assertEqual(len(fri_r.df), 1, f"{label} Friday-only must return 1 bar")
                 self.assertEqual(len(mth_r.df), 4, f"{label} Mon-Thu must return 4 bars")
                 rep_mon = cache.replay_snapshot(full_r.provenance.snapshot_sha256, start_date=mon, end_date=mon)
+                rep_fri = cache.replay_snapshot(full_r.provenance.snapshot_sha256, start_date=fri, end_date=fri)
                 pd.testing.assert_frame_equal(mon_r.df, rep_mon, check_freq=False)
+                pd.testing.assert_frame_equal(fri_r.df, rep_fri, check_freq=False)
 
 
 if __name__ == "__main__":
