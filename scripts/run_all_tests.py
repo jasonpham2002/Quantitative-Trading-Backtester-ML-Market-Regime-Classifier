@@ -65,6 +65,7 @@ PHASE1_OFFLINE_TESTS: tuple[str, ...] = (
 )
 PHASE2_OFFLINE_TESTS: tuple[str, ...] = (
     "test_phase2_daily_migration.py",
+    "test_phase2_hardening.py",
 )
 LIVE_TESTS: tuple[str, ...] = ("test_live_tv_integration.py",)
 STANDALONE_HARNESSES: tuple[str, ...] = (
@@ -1095,6 +1096,7 @@ def main() -> int:
     parser.add_argument("--evidence", type=Path, default=None, help="Path to phase-0-evidence.json for readiness evaluation")
     parser.add_argument("--phase1-evidence", type=Path, default=None, help="Path to phase-1-evidence.json for --evaluate-phase1-readiness")
     parser.add_argument("--phase2-evidence", type=Path, default=None, help="Path to phase-2-evidence.json for --evaluate-phase2-readiness")
+    parser.add_argument("--db-integrity-reference", type=Path, default=None, help="Optional explicit accepted post-migration DB integrity reference JSON (P2-01)")
     parser.add_argument("--source-mode", choices=["candidate", "frozen-v3"], default="candidate", help="Source revision mode for isolated existing suites (default: candidate)")
     parser.add_argument("--workspace-mode", choices=["A", "B", "both"], default="B", help="Isolated dataset mode for existing suites")
     parser.add_argument("--existing-ref", type=str, default=None, help="Explicit git ref for isolated suites (candidate defaults to HEAD; frozen-v3 strictly requires 5bd22a69)")
@@ -1131,6 +1133,7 @@ def main() -> int:
             phase2_evidence_path=ev2_path,
             repo_root=cwd,
             phase0_evidence_path=ev0_path,
+            db_integrity_reference_path=args.db_integrity_reference,
         )
         print(
             f" Full Phase 2 Readiness Verdict: {readiness_p2['verdict']} "

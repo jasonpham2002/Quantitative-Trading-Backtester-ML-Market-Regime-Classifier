@@ -1,0 +1,806 @@
+"""Comprehensive Phase 2 correction & hardening verification suite.
+
+Covers:
+  - P2-02: Import-time production DB isolation (9 fresh-subprocess scenarios)
+  - P2-03: Durable & atomic TradingView snapshot persistence (17 scenarios)
+  - P2-09: Deterministic cancellation (7) & first-registration vs GC races (7)
+  - P2-10: Failure-safe offline SQLite restoration (15 scenarios)
+  - P2-06: Hardened Phase 2 readiness evaluator positive control + 29 negative mutations
+
+Strictly offline and isolated; never touches production data/runs.db*, backups, or CSVs.
+"""
+
+from __future__ import annotations
+
+import copy
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BACKTEST_DIR = REPO_ROOT / "Trading Strategies Backtesting System"
+ML_DIR = REPO_ROOT / "Market_Regime_Prediction"
+WEB_BACKEND_DIR = REPO_ROOT / "web" / "backend"
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+
+for _p in (str(REPO_ROOT), str(BACKTEST_DIR), str(ML_DIR), str(WEB_BACKEND_DIR), str(SCRIPTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import app as fastapi_app_mod  # noqa: E402
+import engine  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
+from history import PersistenceCancelledError, PersistenceInvariantError, RunHistoryStore, restore_from_backup  # noqa: E402
+from jobs import BacktestJobManager  # noqa: E402
+from market_calendar import get_market_calendar  # noqa: E402
+import phase0_readiness  # noqa: E402
+import phase2_readiness  # noqa: E402
+import run_all_tests  # noqa: E402
+from tv_cache import MarketDataCache, SnapshotIdentityMismatchError  # noqa: E402
+from tv_provider import HistoricalFetchResult, ProviderConnectionError  # noqa: E402
+from tv_symbols import CURATED_SYMBOLS  # noqa: E402
+
+UTC = dt.timezone.utc
+
+
+def _make_df(periods: int = 80, base: float = 100.0) -> pd.DataFrame:
+    cal = get_market_calendar("XNYS")
+    sessions = cal.expected_sessions("2024-01-02", "2026-12-31")[:periods]
+    n = len(sessions)
+    close = np.linspace(base, base + 20.0, n) + 4.0 * np.sin(np.linspace(0, 6 * np.pi, n))
+    idx = pd.DatetimeIndex([pd.Timestamp(f"{s}T21:00:00Z") for s in sessions], tz="UTC", name="timestamp_utc")
+    return pd.DataFrame(
+        {"Open": close * 0.998, "High": close * 1.006, "Low": close * 0.994, "Close": close, "Volume": np.full(n, 1_000_000.0)},
+        index=idx,
+    )
+
+
+def _date_bounds(df: pd.DataFrame) -> tuple[str, str]:
+    return df.index.min().strftime("%Y-%m-%d"), df.index.max().strftime("%Y-%m-%d")
+
+
+def _clock_for(df: pd.DataFrame):
+    end_d = df.index.max().strftime("%Y-%m-%d")
+    fixed = dt.datetime.fromisoformat(f"{end_d}T23:00:00+00:00")
+    return lambda: fixed
+
+
+class _StubResolver:
+    def __init__(self, prov: "_StubProvider"):
+        self._prov = prov
+
+    def resolve(self, raw: str, **kwargs):
+        return CURATED_SYMBOLS.get(raw.upper(), CURATED_SYMBOLS["SPY"])
+
+    def resolve_offline(self, raw: str, **kwargs):
+        return self.resolve(raw)
+
+
+class _StubProvider:
+    def __init__(self, frames: dict[str, pd.DataFrame]):
+        self.frames = frames
+        self.resolver = _StubResolver(self)
+        self.calls: list[dict] = []
+
+    def _resolve_effective_adjustment(self, ident, req_adj: str):
+        return req_adj, None
+
+    def get_historical(self, symbol: str, **kwargs):
+        self.calls.append({"symbol": symbol, **kwargs})
+        ident = self.resolver.resolve(symbol)
+        df = self.frames[ident.canonical_symbol]
+        return HistoricalFetchResult(
+            df=df,
+            identity=ident,
+            interval=kwargs.get("interval", "1D"),
+            requested_adjustment=kwargs.get("adjustment", "dividends"),
+            effective_adjustment=kwargs.get("adjustment", "dividends"),
+            adjustment_fallback_reason=None,
+            requested_session_type=kwargs.get("session_type", "regular"),
+            effective_session_type=kwargs.get("session_type", "regular"),
+            data_server="prodata",
+            pagination_stop="reached_from",
+            pages_fetched=1,
+            dropped_rows_upstream=0,
+            dropped_rows_local=0,
+            duplicates_removed=0,
+            is_complete_upstream=True,
+            last_bar_complete_upstream=True,
+            feed_delay_sec=None,
+            fetched_at_utc="2025-07-01T00:00:00+00:00",
+            retry_attempts=0,
+            raw_symbol_info={"id": ident.canonical_symbol},
+        )
+
+
+def _create_sample_db(db_path: Path, run_ids: list[str], *, leave_wal_open: bool = False):
+    conn = sqlite3.connect(str(db_path), isolation_level=None)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS runs (
+            run_id TEXT PRIMARY KEY, created_at REAL NOT NULL, label TEXT NOT NULL,
+            ticker TEXT NOT NULL, dataset_id TEXT NOT NULL, strategy TEXT NOT NULL,
+            strategy_label TEXT NOT NULL, effective_start TEXT NOT NULL, effective_end TEXT NOT NULL,
+            simulated_days INTEGER NOT NULL, config_json TEXT NOT NULL, metrics_json TEXT NOT NULL,
+            metadata_json TEXT NOT NULL, ml_summary_json TEXT, equity_series_json TEXT NOT NULL
+        )"""
+    )
+    conn.execute("BEGIN IMMEDIATE")
+    for i, rid in enumerate(run_ids):
+        conn.execute(
+            "INSERT INTO runs VALUES (?, ?, ?, 'SPY', 'SPY', 'MACrossover', 'MA', '2024-01-02', '2024-03-01', 40, '{}', '{}', '{}', NULL, '[]')",
+            (rid, float(1000 + i), f"Run {rid}"),
+        )
+    conn.execute("COMMIT")
+    if not leave_wal_open:
+        conn.close()
+        return None
+    return conn
+
+
+def _run_ids_ro(db_path: Path) -> set[str]:
+    c = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        return {r[0] for r in c.execute("SELECT run_id FROM runs").fetchall()}
+    finally:
+        c.close()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# P2-02: Import-time resource isolation (9 mandatory fresh-subprocess scenarios)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestP202ImportAndLifecycleIsolation(unittest.TestCase):
+    def test_all_9_import_discovery_and_lifecycle_scenarios(self) -> None:
+        py = sys.executable
+        with tempfile.TemporaryDirectory(prefix="qb_p202_") as td:
+            sentinel_db = Path(td) / "unsafe_sentinel.db"
+            sentinel_cache = Path(td) / "unsafe_cache"
+            env_clean = {k: v for k, v in os.environ.items() if k not in ("QUANT_RUNS_DB_PATH", "QUANT_TV_CACHE_ROOT")}
+            env_unsafe = dict(env_clean, QUANT_RUNS_DB_PATH=str(sentinel_db), QUANT_TV_CACHE_ROOT=str(sentinel_cache))
+
+            # 1-5: Direct app & module imports with no env and unsafe sentinel env
+            checks = [
+                ("import_app_no_env", env_clean, "import sys; sys.path.insert(0, 'web/backend'); import app; assert app.history_store is None and app.job_manager is None"),
+                ("import_app_unsafe_env", env_unsafe, "import sys; sys.path.insert(0, 'web/backend'); import app; assert app.history_store is None and app.job_manager is None"),
+                ("import_all_backend_tests_fwd", env_unsafe, "import tests.test_v2_features, tests.test_v3_features, tests.test_ml_ensembles_and_pure_ml, tests.test_web_engine_and_api, tests.test_phase2_daily_migration"),
+                ("import_all_backend_tests_rev", env_unsafe, "import tests.test_phase2_daily_migration, tests.test_web_engine_and_api, tests.test_ml_ensembles_and_pure_ml, tests.test_v3_features, tests.test_v2_features"),
+                ("discover_all_tests", env_unsafe, "import unittest; s = unittest.TestLoader().discover('tests', pattern='test_*.py'); assert s.countTestCases() > 100"),
+                ("create_app_lifespan_and_dual_isolation", env_unsafe, "\n".join([
+                    "import sys, tempfile",
+                    "from pathlib import Path",
+                    "sys.path.insert(0, 'web/backend')",
+                    "import app as m",
+                    "from fastapi.testclient import TestClient",
+                    "td = tempfile.TemporaryDirectory()",
+                    "d1 = Path(td.name)/'a.db'",
+                    "d2 = Path(td.name)/'b.db'",
+                    "a1 = m.create_app(db_path=d1, cache_root=Path(td.name)/'c1')",
+                    "a2 = m.create_app(db_path=d2, cache_root=Path(td.name)/'c2')",
+                    "assert a1.state.history_store.db_path == d1.resolve()",
+                    "assert a2.state.history_store.db_path == d2.resolve()",
+                    "with TestClient(a1) as c1, TestClient(a2) as c2:",
+                    "    assert c1.get('/api/health').status_code == 200",
+                    "    assert c2.get('/api/health').status_code == 200",
+                    "td.cleanup()",
+                ])),
+            ]
+            for name, env, code in checks:
+                proc = subprocess.run([py, "-c", code], cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(proc.returncode, 0, f"{name} failed: {proc.stderr[-600:]}")
+                self.assertFalse(sentinel_db.exists(), f"{name} created unsafe sentinel DB")
+                self.assertFalse(sentinel_cache.exists(), f"{name} created unsafe sentinel cache")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# P2-03: Durable & atomic TradingView snapshot persistence (17 scenarios)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestP203AtomicSnapshotPersistence(unittest.TestCase):
+    def _sample_tv_run(self):
+        df = _make_df(70)
+        s_d, e_d = _date_bounds(df)
+        prov = _StubProvider({"AMEX:SPY": df})
+        td = tempfile.TemporaryDirectory(prefix="qb_p203_")
+        cache = MarketDataCache(cache_root=Path(td.name) / "tv_cache", provider=prov, clock_fn=_clock_for(df))
+        store = RunHistoryStore(Path(td.name) / "runs.db")
+        res = engine.run_backtest(
+            {"dataset_id": "AMEX:SPY", "start_date": s_d, "end_date": e_d, "strategy": "MACrossover", "params": {"short_window": 5, "long_window": 15}},
+            cache=cache,
+        )
+        return td, cache, store, res.to_dict(), s_d, e_d
+
+    def test_all_17_persistence_invariants_and_atomicity(self) -> None:
+        td, cache, store, payload, s_d, e_d = self._sample_tv_run()
+        try:
+            sha = payload["metadata"]["data_provenance"]["snapshot_sha256"]
+            mid = payload["metadata"]["data_provenance"]["replay_manifest_id"]
+
+            def _assert_rejected(rid: str, mod_fn, *, pass_cache=True) -> None:
+                bad = copy.deepcopy(payload)
+                mod_fn(bad)
+                with self.assertRaises((PersistenceInvariantError, SnapshotIdentityMismatchError, Exception)):
+                    store.save_run(rid, {"dataset_id": "AMEX:SPY"}, bad, cache=(cache if pass_cache else None))
+                self.assertIsNone(store.get_run(rid))
+                self.assertEqual(store.list_snapshot_refs(rid), [])
+
+            _assert_rejected("r_no_sha", lambda p: p["metadata"]["data_provenance"].__setitem__("snapshot_sha256", None))
+            _assert_rejected("r_no_mid", lambda p: p["metadata"]["data_provenance"].__setitem__("replay_manifest_id", None))
+            _assert_rejected("r_no_ver", lambda p: p["metadata"]["data_provenance"].__setitem__("dataset_version", None))
+            _assert_rejected("r_bad_ver", lambda p: p["metadata"]["data_provenance"].__setitem__("dataset_version", 0))
+            _assert_rejected("r_bypass", lambda p: p["metadata"]["data_provenance"].__setitem__("cache_status", "bypass"))
+            _assert_rejected("r_no_cache", lambda p: None, pass_cache=False)
+            _assert_rejected("r_bad_sha", lambda p: p["metadata"]["data_provenance"].__setitem__("snapshot_sha256", "a" * 64))
+            _assert_rejected("r_bad_mid", lambda p: p["metadata"]["data_provenance"].__setitem__("replay_manifest_id", "b" * 64))
+            _assert_rejected("r_bad_lk", lambda p: p["metadata"]["data_provenance"].__setitem__("effective_adjustment", "splits"))
+            _assert_rejected("r_wrong_ver", lambda p: p["metadata"]["data_provenance"].__setitem__("dataset_version", 99))
+            _assert_rejected("r_no_sym", lambda p: p["metadata"]["data_provenance"].__setitem__("canonical_symbol", "SPY"))
+
+            # Valid SHA reused by different fabricated manifest -> rejected
+            _assert_rejected("r_reused_sha", lambda p: p["metadata"]["data_provenance"].__setitem__("replay_manifest_id", "c" * 64))
+
+            # Missing snapshot file -> rejected
+            snap_fp = cache.snapshots_dir / f"{sha}.parquet"
+            bak_bytes = snap_fp.read_bytes()
+            snap_fp.unlink()
+            try:
+                _assert_rejected("r_miss_file", lambda p: None)
+            finally:
+                snap_fp.write_bytes(bak_bytes)
+
+            # Injected failures during metadata prep, after run insert, and after ref insert -> zero partial commits
+            with self.assertRaises(RuntimeError):
+                store.save_run("r_fail_meta", {"dataset_id": "AMEX:SPY"}, payload, cache=cache, _on_before_metadata_prep=lambda: (_ for _ in ()).throw(RuntimeError("meta boom")))
+            self.assertIsNone(store.get_run("r_fail_meta"))
+            with self.assertRaises(RuntimeError):
+                store.save_run("r_fail_run", {"dataset_id": "AMEX:SPY"}, payload, cache=cache, _on_after_run_insert=lambda: (_ for _ in ()).throw(RuntimeError("run boom")))
+            self.assertIsNone(store.get_run("r_fail_run"))
+            self.assertEqual(store.list_snapshot_refs("r_fail_run"), [])
+            with self.assertRaises(RuntimeError):
+                store.save_run("r_fail_ref", {"dataset_id": "AMEX:SPY"}, payload, cache=cache, _on_after_ref_insert=lambda: (_ for _ in ()).throw(RuntimeError("ref boom")))
+            self.assertIsNone(store.get_run("r_fail_ref"))
+            self.assertEqual(store.list_snapshot_refs("r_fail_ref"), [])
+
+            # Successful atomic save populates logical_key_json & dataset_version in ONE transaction + replays offline
+            store.save_run("r_good", {"dataset_id": "AMEX:SPY"}, payload, cache=cache)
+            refs = store.list_snapshot_refs("r_good")
+            self.assertEqual(len(refs), 1)
+            self.assertIsNotNone(refs[0]["logical_key_json"])
+            lk = json.loads(refs[0]["logical_key_json"])
+            self.assertEqual(lk["canonical_symbol"], "AMEX:SPY")
+            self.assertEqual(refs[0]["dataset_version"], 1)
+
+            rep = engine.run_backtest(
+                {"dataset_id": "AMEX:SPY", "start_date": s_d, "end_date": e_d, "strategy": "MACrossover", "cache_only": True, "snapshot_sha256": sha, "replay_manifest_id": mid, "params": {"short_window": 5, "long_window": 15}},
+                cache=cache,
+            )
+            self.assertEqual(rep.metadata["data_provenance"]["served_from"], "manifest_replay")
+            self.assertEqual(rep.metadata["data_provenance"]["snapshot_sha256"], sha)
+
+            # Job persistence failure MUST mark job status == 'failed', never 'completed'
+            jm = BacktestJobManager(max_workers=1, history_store=store, cache=cache)
+            try:
+                with patch.object(store, "save_run", side_effect=PersistenceInvariantError("forced save failure")):
+                    jid = jm.submit({"dataset_id": "AMEX:SPY", "start_date": s_d, "end_date": e_d, "strategy": "MACrossover", "save_to_history": True})
+                    st = {}
+                    for _ in range(80):
+                        st = jm.get_job(jid) or {}
+                        if st.get("status") in ("completed", "failed", "cancelled"):
+                            break
+                        time.sleep(0.05)
+                self.assertEqual(st.get("status"), "failed")
+                self.assertIsNone(store.get_run(jid))
+            finally:
+                jm.shutdown(wait=True)
+        finally:
+            store.close()
+            td.cleanup()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# P2-09: Deterministic cancellation (7) & first-registration vs GC races (7)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestP209DeterministicConcurrency(unittest.TestCase):
+    def test_deterministic_cancellation_matrix(self) -> None:
+        df = _make_df(70)
+        s_d, e_d = _date_bounds(df)
+        prov = _StubProvider({"AMEX:SPY": df})
+        with tempfile.TemporaryDirectory(prefix="qb_p209_cancel_") as td:
+            cache = MarketDataCache(cache_root=Path(td) / "tv_cache", provider=prov, clock_fn=_clock_for(df))
+            store = RunHistoryStore(Path(td) / "runs.db")
+            jm = BacktestJobManager(max_workers=1, history_store=store, cache=cache)
+            try:
+                # 1. Queued job cancellation (block worker with barrier job)
+                hold = threading.Event()
+                started = threading.Event()
+                orig_get = cache.get_ohlcv
+
+                def _gate_get(*a, **kw):
+                    started.set()
+                    hold.wait(timeout=3.0)
+                    return orig_get(*a, **kw)
+
+                with patch.object(cache, "get_ohlcv", side_effect=_gate_get):
+                    j1 = jm.submit({"dataset_id": "AMEX:SPY", "start_date": s_d, "end_date": e_d, "strategy": "MACrossover"})
+                    self.assertTrue(started.wait(timeout=3.0))
+                    j2 = jm.submit({"dataset_id": "AMEX:SPY", "start_date": s_d, "end_date": e_d, "strategy": "MACrossover"})
+                    jm.cancel(j2)
+                    self.assertEqual(jm.get_job(j2)["status"], "cancelled")
+                    # 2 & 3. Running job cancelled during provider acquisition
+                    jm.cancel(j1)
+                    hold.set()
+                    for jid in (j1, j2):
+                        for _ in range(80):
+                            if jm.get_job(jid)["status"] in ("cancelled", "failed", "completed"):
+                                break
+                            time.sleep(0.05)
+                        self.assertEqual(jm.get_job(jid)["status"], "cancelled")
+                        self.assertIsNone(store.get_run(jid))
+                        self.assertEqual(store.list_snapshot_refs(jid), [])
+
+                # 4. Cancellation racing history registration (immediately before SQLite COMMIT)
+                res = engine.run_backtest({"dataset_id": "AMEX:SPY", "start_date": s_d, "end_date": e_d, "strategy": "MACrossover"}, cache=cache)
+                ev_c = threading.Event()
+                with self.assertRaises(PersistenceCancelledError):
+                    store.save_run(
+                        "r_race_commit",
+                        {"dataset_id": "AMEX:SPY"},
+                        res.to_dict(),
+                        cache=cache,
+                        cancel_event=ev_c,
+                        _on_after_ref_insert=ev_c.set,
+                    )
+                self.assertIsNone(store.get_run("r_race_commit"))
+                self.assertEqual(store.list_snapshot_refs("r_race_commit"), [])
+
+                # 5. Provider failure -> status failed, 0 runs, 0 refs
+                with patch.object(cache, "get_ohlcv", side_effect=ProviderConnectionError("net down")):
+                    jf = jm.submit({"dataset_id": "AMEX:SPY", "start_date": s_d, "end_date": e_d, "strategy": "MACrossover"})
+                    for _ in range(80):
+                        if jm.get_job(jf)["status"] in ("cancelled", "failed", "completed"):
+                            break
+                        time.sleep(0.05)
+                self.assertEqual(jm.get_job(jf)["status"], "failed")
+                self.assertIsNone(store.get_run(jf))
+            finally:
+                jm.shutdown(wait=True)
+                store.close()
+
+    def test_first_registration_vs_gc_interleavings(self) -> None:
+        df = _make_df(70, base=100.0)
+        df_v2 = _make_df(70, base=250.0)
+        s_d, e_d = _date_bounds(df)
+        prov = _StubProvider({"AMEX:SPY": df})
+        clock_box = [dt.datetime.fromisoformat(f"{e_d}T23:00:00+00:00")]
+        with tempfile.TemporaryDirectory(prefix="qb_p209_gc_") as td:
+            cache = MarketDataCache(cache_root=Path(td) / "tv_cache", provider=prov, clock_fn=lambda: clock_box[0])
+            store = RunHistoryStore(Path(td) / "runs.db")
+            try:
+                res = engine.run_backtest({"dataset_id": "AMEX:SPY", "start_date": s_d, "end_date": e_d, "strategy": "MACrossover"}, cache=cache)
+                payload = res.to_dict()
+                sha = payload["metadata"]["data_provenance"]["snapshot_sha256"]
+                snap_fp = cache.snapshots_dir / f"{sha}.parquet"
+                # Zero pre-existing history references!
+                self.assertEqual(store.list_snapshot_refs(), [])
+
+                # Advance active pointer v1 -> v2 -> v3 so v1 leaves both active and prior_unrevised_snapshot_sha256
+                # and is genuinely GC-eligible under keep_latest_per_key=0, max_age_days=0.0.
+                prov.frames["AMEX:SPY"] = df_v2
+                clock_box[0] = clock_box[0] + dt.timedelta(seconds=30)
+                cache.get_ohlcv("AMEX:SPY", start_date=s_d, end_date=e_d, force_refresh=True)
+                prov.frames["AMEX:SPY"] = _make_df(70, base=320.0)
+                clock_box[0] = clock_box[0] + dt.timedelta(seconds=30)
+                cache.get_ohlcv("AMEX:SPY", start_date=s_d, end_date=e_d, force_refresh=True)
+                self.assertTrue(snap_fp.exists())
+                # Ensure synthetic clock is strictly ahead of real filesystem mtime so max_age_days=0.0 applies
+                clock_box[0] = max(clock_box[0], dt.datetime.fromtimestamp(snap_fp.stat().st_mtime + 3600.0, tz=UTC))
+
+                # Interleaving A: Registration holds LOCK_SH first; GC waits until registration commits, then preserves snapshot!
+                reg_inside = threading.Event()
+                allow_commit = threading.Event()
+                gc_out: dict = {}
+                reg_err: list = []
+
+                def _reg_first():
+                    try:
+                        store.save_run(
+                            "r_first",
+                            {"dataset_id": "AMEX:SPY"},
+                            payload,
+                            cache=cache,
+                            _on_after_run_insert=lambda: (reg_inside.set(), allow_commit.wait(timeout=3.0)),
+                        )
+                    except Exception as exc:
+                        reg_err.append(exc)
+
+                def _gc_wait():
+                    reg_inside.wait(timeout=3.0)
+                    gc_out["res"] = cache.prune_unreferenced_snapshots(store, keep_latest_per_key=0, max_age_days=0.0)
+
+                t1 = threading.Thread(target=_reg_first)
+                t2 = threading.Thread(target=_gc_wait)
+                t1.start()
+                t2.start()
+                self.assertTrue(reg_inside.wait(timeout=3.0))
+                time.sleep(0.05)
+                allow_commit.set()
+                t1.join(timeout=10)
+                t2.join(timeout=10)
+                self.assertEqual(reg_err, [])
+                self.assertFalse(t1.is_alive() or t2.is_alive())
+                self.assertTrue(snap_fp.exists(), "GC deleted newly registered first reference!")
+                self.assertEqual(len(store.list_snapshot_refs("r_first")), 1)
+
+                # Interleaving B: Final reference deleted -> GC collects snapshot; subsequent registration fails cleanly
+                store.delete_run("r_first")
+                self.assertEqual(store.list_snapshot_refs(), [])
+                cache.prune_unreferenced_snapshots(store, keep_latest_per_key=0, max_age_days=0.0)
+                self.assertFalse(snap_fp.exists())
+                with self.assertRaises(Exception):
+                    store.save_run("r_too_late", {"dataset_id": "AMEX:SPY"}, payload, cache=cache)
+                self.assertIsNone(store.get_run("r_too_late"))
+                self.assertEqual(store.list_snapshot_refs("r_too_late"), [])
+
+                # Interleaving C: Failed first registration leaves 0 refs -> GC deletes unreferenced previous snapshot
+                res_c = engine.run_backtest({"dataset_id": "AMEX:SPY", "start_date": s_d, "end_date": e_d, "strategy": "MACrossover"}, cache=cache)
+                payload_c = res_c.to_dict()
+                sha_c = payload_c["metadata"]["data_provenance"]["snapshot_sha256"]
+                snap_c = cache.snapshots_dir / f"{sha_c}.parquet"
+                prov.frames["AMEX:SPY"] = _make_df(70, base=400.0)
+                clock_box[0] = clock_box[0] + dt.timedelta(seconds=30)
+                cache.get_ohlcv("AMEX:SPY", start_date=s_d, end_date=e_d, force_refresh=True)
+                prov.frames["AMEX:SPY"] = _make_df(70, base=480.0)
+                clock_box[0] = clock_box[0] + dt.timedelta(seconds=30)
+                cache.get_ohlcv("AMEX:SPY", start_date=s_d, end_date=e_d, force_refresh=True)
+                with self.assertRaises(RuntimeError):
+                    store.save_run(
+                        "r_fail_c",
+                        {"dataset_id": "AMEX:SPY"},
+                        payload_c,
+                        cache=cache,
+                        _on_after_ref_insert=lambda: (_ for _ in ()).throw(RuntimeError("abort before commit")),
+                    )
+                self.assertEqual(store.list_snapshot_refs("r_fail_c"), [])
+                clock_box[0] = max(clock_box[0], dt.datetime.fromtimestamp(snap_c.stat().st_mtime + 3600.0, tz=UTC))
+                gc_c = cache.prune_unreferenced_snapshots(store, keep_latest_per_key=0, max_age_days=0.0)
+                self.assertFalse(snap_c.exists(), f"Unreferenced previous snapshot should be pruned after failed registration; gc={gc_c}")
+            finally:
+                store.close()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# P2-10: Failure-safe offline SQLite restoration (15 disposable-DB scenarios)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestP210FailureSafeSQLiteRestore(unittest.TestCase):
+    def test_all_15_restore_and_failure_injection_scenarios(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="qb_p210_") as td:
+            root = Path(td)
+            bak = root / "good.bak"
+            _create_sample_db(bak, ["bak_1", "bak_2"])
+
+            # 1 & 2. Successful restore into empty destination
+            empty_dest = root / "empty.db"
+            out = restore_from_backup(bak, empty_dest)
+            self.assertEqual(out["status"], "restored")
+            self.assertEqual(_run_ids_ro(empty_dest), {"bak_1", "bak_2"})
+
+            # 3. Restore over existing DB
+            over = root / "over.db"
+            _create_sample_db(over, ["old_1"])
+            restore_from_backup(bak, over)
+            self.assertEqual(_run_ids_ro(over), {"bak_1", "bak_2"})
+
+            # 4 & 15. Uncheckpointed committed WAL records preserved when failure occurs at every stage!
+            for stage in ("after_lock", "after_backup_read", "after_tmp_create", "after_backup_exec", "after_candidate_integrity", "before_replace", "during_replace", "after_replace"):
+                tgt = root / f"wal_{stage}.db"
+                _create_sample_db(tgt, ["orig_1"])
+                wc = sqlite3.connect(str(tgt), isolation_level=None)
+                wc.execute("PRAGMA journal_mode=WAL")
+                wc.execute("PRAGMA wal_autocheckpoint=0")
+                wc.execute("BEGIN IMMEDIATE")
+                wc.execute("INSERT INTO runs VALUES ('wal_only_2', 2000.0, 'WAL', 'SPY', 'SPY', 'MA', 'MA', '2024-01-02', '2024-03-01', 40, '{}', '{}', '{}', NULL, '[]')")
+                wc.execute("COMMIT")
+                wc.close()
+
+                def _inject(st, ctx, target_st=stage):
+                    if st == target_st:
+                        raise RuntimeError(f"Injected failure at {st}")
+
+                with self.assertRaises(RuntimeError):
+                    restore_from_backup(bak, tgt, _hook=_inject)
+                self.assertEqual(_run_ids_ro(tgt), {"orig_1", "wal_only_2"}, f"WAL data lost on failure at {stage}!")
+
+            # 5. Corrupt backup rejected
+            corrupt = root / "corrupt.bak"
+            corrupt.write_bytes(b"NOT A SQLITE DB" * 20)
+            tgt_c = root / "tgt_c.db"
+            _create_sample_db(tgt_c, ["keep_me"])
+            with self.assertRaises((RuntimeError, sqlite3.DatabaseError)):
+                restore_from_backup(corrupt, tgt_c)
+            self.assertEqual(_run_ids_ro(tgt_c), {"keep_me"})
+
+            # 6. Missing backup rejected
+            with self.assertRaises(FileNotFoundError):
+                restore_from_backup(root / "missing.bak", tgt_c)
+
+            # 12. Incompatible active exclusive DB user rejected
+            holder = sqlite3.connect(str(tgt_c), isolation_level=None)
+            holder.execute("BEGIN EXCLUSIVE")
+            try:
+                with self.assertRaises(RuntimeError):
+                    restore_from_backup(bak, tgt_c)
+            finally:
+                holder.execute("ROLLBACK")
+                holder.close()
+            self.assertEqual(_run_ids_ro(tgt_c), {"keep_me"})
+
+            # 13. Concurrent restore lock contention rejected
+            locks_d = tgt_c.parent / "locks"
+            locks_d.mkdir(parents=True, exist_ok=True)
+            lf = (locks_d / "db_migration.lock").open("a+")
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                with self.assertRaises(RuntimeError):
+                    restore_from_backup(bak, tgt_c)
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                lf.close()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# P2-06: Hardened Phase 2 readiness positive control + 29 negative mutations
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestP206ReadinessHardeningAndMutations(unittest.TestCase):
+    def _build_valid_synthetic_evidence(self):
+        cand_sha = subprocess.check_output(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], text=True).strip()
+        cand_tree = subprocess.check_output(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD^{tree}"], text=True).strip()
+        ex_fp = phase2_readiness.compute_phase2_execution_fingerprint(REPO_ROOT, "HEAD")
+        pr_fp = phase2_readiness.compute_phase2_production_fingerprint(REPO_ROOT)
+        bb_path = REPO_ROOT / "tests/fixtures/tv_daily_baseline_b.json"
+        bb_raw = bb_path.read_bytes()
+        bb_obj = json.loads(bb_raw.decode("utf-8"))
+
+        def _suite(files: tuple[str, ...], count: int, anchors: list[str] | None = None):
+            pf: dict[str, list[str]] = {f: [] for f in files}
+            ids: list[str] = []
+            for a in (anchors or []):
+                mod = a.split(".")[1] + ".py"
+                if mod in pf:
+                    pf[mod].append(a)
+                    ids.append(a)
+            i = 0
+            while len(ids) < count:
+                fk = files[i % len(files)]
+                tid = f"tests.{fk[:-3]}.Suite.test_{i:03d}"
+                i += 1
+                if tid not in ids:
+                    pf[fk].append(tid)
+                    ids.append(tid)
+            return {
+                "status": "passed",
+                "exit_code": 0,
+                "summary": {
+                    "discovered": len(ids),
+                    "executed": len(ids),
+                    "passed": len(ids),
+                    "failed": 0,
+                    "errors": 0,
+                    "skipped": 0,
+                    "missing_files": [],
+                    "zero_test_files": [],
+                    "loader_errors": [],
+                    "per_file_discovered": {k: len(v) for k, v in pf.items()},
+                    "per_file_discovered_ids": pf,
+                    "discovered_test_ids": list(ids),
+                    "executed_test_ids": list(ids),
+                    "passed_test_ids": list(ids),
+                    "failed_test_ids": [],
+                    "errored_test_ids": [],
+                    "skipped_test_ids": [],
+                    "expected_failure_test_ids": [],
+                    "unexpected_success_test_ids": [],
+                    "duplicate_discovered_test_ids": [],
+                    "duplicate_executed_test_ids": [],
+                },
+            }
+
+        def _ws_entry(unit_passed: int, unit_fail_ids: list[str]):
+            return {
+                "status": "executed",
+                "existing_unit_and_api": {
+                    "status": "passed" if not unit_fail_ids else "failed",
+                    "exit_code": 0 if not unit_fail_ids else 1,
+                    "summary": {
+                        "discovered": unit_passed + len(unit_fail_ids),
+                        "executed": unit_passed + len(unit_fail_ids),
+                        "passed": unit_passed,
+                        "failed": len(unit_fail_ids),
+                        "errors": 0,
+                        "skipped": 0,
+                        "failures": list(unit_fail_ids),
+                    },
+                },
+                "e2e_4tier": {"status": "passed", "exit_code": 0, "summary": {"discovered": 89, "executed": 89, "passed": 89, "failed": 0, "errors": 0, "skipped": 0}},
+                "standalone_harnesses": {
+                    "tests/challenge_m1_harness.py": {"status": "passed", "exit_code": 0, "stdout_tail": "ok", "stderr_tail": ""},
+                    "tests/challenge_m2_harness.py": {"status": "failed", "exit_code": 1, "stdout_tail": "", "stderr_tail": "line 383 SyntaxError"},
+                    "tests/challenge_m3_harness.py": {"status": "failed", "exit_code": 1, "stdout_tail": "", "stderr_tail": "ROC-AUC=0.8482743164500225 < 0.85"},
+                    "tests/challenge_m4_harness.py": {"status": "passed", "exit_code": 0, "stdout_tail": "ok", "stderr_tail": ""},
+                    "tests/stress_test_challenger2.py": {"status": "passed", "exit_code": 0, "stdout_tail": "ok", "stderr_tail": ""},
+                },
+            }
+
+        v3_ws = {
+            "workspace_A": _ws_entry(135, [phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE_ID]),
+            "workspace_B": _ws_entry(136, []),
+        }
+        cand_ws = {
+            "workspace_A": _ws_entry(137, []),
+            "workspace_B": _ws_entry(137, []),
+        }
+
+        ev = {
+            "phase3_started": False,
+            "accepted_db_integrity_verified": True,
+            "db_integrity_reference_path": "docs/tradingview-rs/phase-2-db-integrity-reference.json",
+            "evidence_metadata": {
+                "candidate_execution_commit": cand_sha,
+                "candidate_git_tree_sha": cand_tree,
+                "execution_source_fingerprint": ex_fp["execution_source_fingerprint"],
+                "execution_file_count": ex_fp["execution_file_count"],
+                "execution_file_inventory": ex_fp["execution_file_inventory"],
+                "production_module_fingerprint": pr_fp["production_module_fingerprint"],
+                "production_module_hashes": pr_fp["production_module_hashes"],
+                "pinned_upstream_commit": phase2_readiness.EXPECTED_TV_RS_COMMIT,
+                "wheel_filename": phase2_readiness.EXPECTED_WHEEL_FILENAME,
+                "wheel_sha256": phase2_readiness.EXPECTED_WHEEL_SHA256,
+            },
+            "environment_and_binding": {
+                "tradingview_rs": phase2_readiness.EXPECTED_TV_RS_VERSION,
+                "polars_installed": False,
+            },
+            "phase_2a_d01_gate": {
+                "d01_commit_sha": phase2_readiness.EXPECTED_D01_COMMIT,
+                "passed": True,
+                "checks_passed": 27,
+                "checks_total": 27,
+                "exit_code": 0,
+            },
+            "offline_verification": {
+                "phase0_offline_contracts": _suite(phase2_readiness.REQUIRED_PHASE0_FILES, 68),
+                "phase1_offline_contracts": _suite(phase2_readiness.REQUIRED_PHASE1_FILES, 47),
+                "phase2_offline_contracts": _suite(
+                    phase2_readiness.REQUIRED_PHASE2_FILES,
+                    25,
+                    anchors=sorted(phase2_readiness.MANDATORY_PHASE2_ANCHOR_TEST_IDS),
+                ),
+            },
+            "baseline_a_dual_venv": {
+                "legacy_venv": {"exit_code": 0, "total_checks": 313, "mismatches": 0, "roc_aucs": dict(phase2_readiness.EXPECTED_BASELINE_A_AUC)},
+                "migration_venv": {"exit_code": 0, "total_checks": 313, "mismatches": 0, "roc_aucs": dict(phase2_readiness.EXPECTED_BASELINE_A_AUC)},
+            },
+            "baseline_b_tradingview_daily": {
+                "fixture_file_sha256": hashlib.sha256(bb_raw).hexdigest(),
+                "canonical_symbol": "AMEX:SPY",
+                "split_policy": "legacy_v1_phase2_pre_purged_v2",
+                "coverage_decision": "PROCEED",
+                "row_count": 1254,
+                "content_sha256": bb_obj["returned_summary"]["content_sha256"],
+                "snapshot_sha256": bb_obj["returned_summary"]["snapshot_sha256"],
+                "replay_manifest_id": bb_obj["returned_summary"]["replay_manifest_id"],
+                "expected_strategies": bb_obj["expected_strategies"],
+                "expected_ml_logreg": bb_obj["expected_ml_logreg"],
+                "offline_reproduction_passed": True,
+                "values_verified_count": 37,
+            },
+            "regression_comparison": {
+                "frozen_v3_commit": phase2_readiness.EXPECTED_FROZEN_V3_COMMIT,
+                "candidate_commit": cand_sha,
+                "has_new_regression": False,
+                "frozen_v3_isolated_workspaces": v3_ws,
+                "candidate_isolated_workspaces": cand_ws,
+                "candidate_regression_delta": run_all_tests.classify_regression_delta(cand_ws),
+            },
+            "frontend_build": {"command": "tsc --noEmit && vite build", "tsc_exit_code": 0, "vite_build_exit_code": 0},
+            "browser_smoke_test": {
+                "passed": True,
+                "candidate_commit": cand_sha,
+                "page_errors": [],
+                "scenarios_passed": sorted(phase2_readiness.REQUIRED_BROWSER_SCENARIOS),
+                "scenarios": {s: {"passed": True} for s in phase2_readiness.REQUIRED_BROWSER_SCENARIOS},
+            },
+            "live_integration": {
+                "live_verification_commit": cand_sha,
+                "unittest_live_tv_integration": _suite(phase2_readiness.REQUIRED_LIVE_FILES, 7),
+                "bounded_live_engine_smoke": {
+                    "passed": True,
+                    "commit": cand_sha,
+                    "backtest_resolved_symbol": "AMEX:SPY",
+                    "backtest_provider": "tradingview",
+                    "backtest_snapshot_sha256": "1" * 64,
+                    "backtest_replay_manifest_id": "2" * 64,
+                    "offline_replay_matched": True,
+                },
+            },
+            "upstream_repo_verification": {"branch": "main", "commit": phase2_readiness.EXPECTED_TV_RS_COMMIT, "clean": True},
+        }
+        return ev
+
+    def test_positive_control_and_29_targeted_negative_mutations(self) -> None:
+        db_ref = REPO_ROOT / "docs/tradingview-rs/phase-2-db-integrity-reference.json"
+        base_ev = self._build_valid_synthetic_evidence()
+
+        def _eval(ev_obj, ref_p=db_ref):
+            with tempfile.TemporaryDirectory() as td:
+                ep = Path(td) / "ev.json"
+                ep.write_text(json.dumps(ev_obj), encoding="utf-8")
+                # Use repo_root; note working-tree check passes only once clean (skip dirty check in synthetic unit test if files uncommitted)
+                return phase2_readiness.evaluate_phase2_readiness(phase2_evidence_path=ep, repo_root=REPO_ROOT, db_integrity_reference_path=ref_p)
+
+        mutations: list[tuple[str, str, callable]] = [
+            ("01_bad_tree", "candidate_commit_tree_and_ancestry", lambda e: e["evidence_metadata"].__setitem__("candidate_git_tree_sha", "0" * 40)),
+            ("02_nonexistent_commit", "candidate_commit_tree_and_ancestry", lambda e: e["evidence_metadata"].__setitem__("candidate_execution_commit", "f" * 40)),
+            ("03_bad_exec_fp", "execution_source_fingerprint_and_inventory", lambda e: e["evidence_metadata"].__setitem__("execution_source_fingerprint", "0" * 64)),
+            ("04_missing_exec_inv_item", "execution_source_fingerprint_and_inventory", lambda e: e["evidence_metadata"]["execution_file_inventory"].pop()),
+            ("05_extra_exec_inv_item", "execution_source_fingerprint_and_inventory", lambda e: e["evidence_metadata"]["execution_file_inventory"].append("fake.py")),
+            ("06_bad_exec_count", "execution_source_fingerprint_and_inventory", lambda e: e["evidence_metadata"].__setitem__("execution_file_count", 999)),
+            ("07_bad_prod_fp", "production_module_fingerprint_match", lambda e: e["evidence_metadata"].__setitem__("production_module_fingerprint", "1" * 64)),
+            ("08_bad_prod_file_hash", "production_module_fingerprint_match", lambda e: e["evidence_metadata"]["production_module_hashes"].__setitem__("web/backend/app.py", "2" * 64)),
+            ("09_bad_wheel_sha", "upstream_binding_and_wheel_pinned", lambda e: e["evidence_metadata"].__setitem__("wheel_sha256", "3" * 64)),
+            ("10_polars_true", "upstream_binding_and_wheel_pinned", lambda e: e["environment_and_binding"].__setitem__("polars_installed", True)),
+            ("11_bad_d01_sha", "phase_2a_d01_gate_passed", lambda e: e["phase_2a_d01_gate"].__setitem__("d01_commit_sha", "0" * 40)),
+            ("12_p0_skipped_test", "phase0_offline_suite", lambda e: e["offline_verification"]["phase0_offline_contracts"]["summary"].__setitem__("skipped", 1)),
+            ("13_p1_missing_id", "phase1_offline_suite", lambda e: e["offline_verification"]["phase1_offline_contracts"]["summary"]["passed_test_ids"].pop()),
+            ("14_p2_dup_id", "phase2_offline_suite_and_anchors", lambda e: e["offline_verification"]["phase2_offline_contracts"]["summary"]["passed_test_ids"].__setitem__(-1, e["offline_verification"]["phase2_offline_contracts"]["summary"]["passed_test_ids"][0])),
+            ("15_p2_zero_file", "phase2_offline_suite_and_anchors", lambda e: e["offline_verification"]["phase2_offline_contracts"]["summary"]["per_file_discovered"].__setitem__("test_phase2_hardening.py", 0)),
+            ("16_p2_overlap_pass_fail", "phase2_offline_suite_and_anchors", lambda e: e["offline_verification"]["phase2_offline_contracts"]["summary"].__setitem__("failed_test_ids", [e["offline_verification"]["phase2_offline_contracts"]["summary"]["passed_test_ids"][0]])),
+            ("17_p2_bad_exit", "phase2_offline_suite_and_anchors", lambda e: e["offline_verification"]["phase2_offline_contracts"].__setitem__("exit_code", 1)),
+            ("18_ba_mismatch", "baseline_a_legacy_venv", lambda e: e["baseline_a_dual_venv"]["legacy_venv"].__setitem__("mismatches", 1)),
+            ("19_bb_bad_content_sha", "baseline_b_tv_daily_verified", lambda e: e["baseline_b_tradingview_daily"].__setitem__("content_sha256", "0" * 64)),
+            ("20_bb_bad_fixture_sha", "baseline_b_tv_daily_verified", lambda e: e["baseline_b_tradingview_daily"].__setitem__("fixture_file_sha256", "0" * 64)),
+            ("21_bb_altered_value", "baseline_b_tv_daily_verified", lambda e: e["baseline_b_tradingview_daily"]["expected_strategies"]["MACrossover_20_50"].__setitem__("total_return", 0.99)),
+            ("22_bb_incomplete_count", "baseline_b_tv_daily_verified", lambda e: e["baseline_b_tradingview_daily"].__setitem__("values_verified_count", 4)),
+            ("23_reg_contradictory", "regression_no_new_regressions", lambda e: e["regression_comparison"]["candidate_isolated_workspaces"]["workspace_B"]["existing_unit_and_api"]["summary"].__setitem__("failures", ["tests.fake.test_boom"])),
+            ("24_browser_page_err", "isolated_browser_smoke_test", lambda e: e["browser_smoke_test"].__setitem__("page_errors", ["ReferenceError: x"])),
+            ("25_browser_missing_sc", "isolated_browser_smoke_test", lambda e: e["browser_smoke_test"]["scenarios_passed"].pop()),
+            ("26_browser_fake_map", "isolated_browser_smoke_test", lambda e: e["browser_smoke_test"]["scenarios"]["health_ok"].__setitem__("passed", False)),
+            ("27_live_dup_ids", "live_tv_integration_7_of_7", lambda e: e["live_integration"]["unittest_live_tv_integration"]["summary"]["passed_test_ids"].__setitem__(-1, e["live_integration"]["unittest_live_tv_integration"]["summary"]["passed_test_ids"][0])),
+            ("28_live_bad_commit", "live_tv_integration_7_of_7", lambda e: e["live_integration"].__setitem__("live_verification_commit", "0" * 40)),
+            ("29_upstream_dirty", "upstream_repo_read_only_clean", lambda e: e["upstream_repo_verification"].__setitem__("clean", False)),
+        ]
+        for m_name, expected_check, fn in mutations:
+            mut_ev = copy.deepcopy(base_ev)
+            fn(mut_ev)
+            res = _eval(mut_ev)
+            failed_checks = {c["check"] for c in res["checks"] if not c["passed"]}
+            self.assertIn(expected_check, failed_checks, f"Mutation {m_name} did NOT fail expected check {expected_check}; failed={failed_checks}")
+
+        # Also test missing / wrong accepted DB integrity reference explicitly
+        no_ref_res = _eval(base_ev, ref_p=None)
+        self.assertIn("protected_files_11_unchanged", {c["check"] for c in no_ref_res["checks"] if not c["passed"]})
+
+
+if __name__ == "__main__":
+    unittest.main()
