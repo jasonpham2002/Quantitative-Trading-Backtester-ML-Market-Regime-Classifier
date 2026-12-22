@@ -20,7 +20,7 @@ from portfolio import run_portfolio_simulation
 from stress import run_friction_stress, run_monte_carlo
 from sweep import run_parameter_sweep
 from walk_forward import run_walk_forward_analysis
-from history import PersistenceCancelledError, RunHistoryStore
+from history import PersistenceCancelledError, PersistenceInvariantError, RunHistoryStore
 
 
 def _build_job_label(kind: str, config: dict[str, Any]) -> str:
@@ -64,6 +64,8 @@ class BacktestJob:
     result: dict[str, Any] | None = None
     error: str | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    commit_lock: threading.Lock = field(default_factory=threading.Lock)
+    committed: bool = False
     _last_global_emit_ts: float = 0.0
     _last_global_emit_pct: int = -1
 
@@ -204,27 +206,39 @@ class BacktestJobManager:
             self._broadcast_global("job_update", emit_global)
 
     def cancel(self, job_id: str) -> dict[str, Any] | None:
-        summary: dict[str, Any] | None = None
-        push_err = False
         with self._lock:
             job = self._jobs.get(job_id)
             if job is None:
                 return None
-            if job.status in {"completed", "failed", "cancelled"}:
-                return job.to_summary()
-            job.cancel_event.set()
-            if job.status == "queued":
-                job.status = "cancelled"
-                job.error = "Cancelled by user."
-                job.message = "Cancelled by user."
-                job.finished_at = time.time()
-                job.progress_pct = 100
-                push_err = True
-            else:
-                job.message = "Cancelling..."
-            summary = job.to_summary()
-            self._persist_job(job)
+            c_lock = job.commit_lock
 
+        summary: dict[str, Any] | None = None
+        push_err = False
+        accepted = False
+        # Strictly acyclic lock ordering: job.commit_lock -> self._lock; NEVER call _persist_job under commit_lock!
+        with c_lock:
+            with self._lock:
+                job = self._jobs.get(job_id)
+                if job is None:
+                    return None
+                if job.committed or job.status in {"completed", "failed", "cancelled"}:
+                    return {"cancel_accepted": False, **job.to_summary()}
+                accepted = True
+                job.cancel_event.set()
+                if job.status == "queued":
+                    job.status = "cancelled"
+                    job.error = "Cancelled by user."
+                    job.message = "Cancelled by user."
+                    job.finished_at = time.time()
+                    job.progress_pct = 100
+                    push_err = True
+                else:
+                    job.message = "Cancelling..."
+                summary = job.to_summary()
+                persist_snapshot = job
+
+        if persist_snapshot is not None:
+            self._persist_job(persist_snapshot)
         if push_err:
             self._push_event(
                 job_id,
@@ -233,7 +247,7 @@ class BacktestJobManager:
             )
         elif summary is not None:
             self._broadcast_global("job_update", summary)
-        return summary
+        return {"cancel_accepted": accepted, **(summary or {})}
 
     def _execute(self, run_id: str) -> None:
         with self._lock:
@@ -299,6 +313,14 @@ class BacktestJobManager:
                 if cancel_ev.is_set():
                     raise JobCancelledError("Job cancelled by user.")
                 if self.history_store is not None and config.get("save_to_history", True):
+                    with self._lock:
+                        _j_ref = self._jobs.get(run_id)
+                        _j_clock = _j_ref.commit_lock if _j_ref is not None else None
+
+                    def _mark_committed() -> None:
+                        if _j_ref is not None:
+                            _j_ref.committed = True
+
                     history_id = self.history_store.save_run(
                         run_id=run_id,
                         config=config,
@@ -306,13 +328,16 @@ class BacktestJobManager:
                         label=config.get("run_label"),
                         cache=self.cache,
                         cancel_event=cancel_ev,
+                        commit_lock=_j_clock,
+                        on_committed=_mark_committed,
                     )
 
             with self._lock:
                 job = self._jobs.get(run_id)
                 if job is not None:
-                    if cancel_ev.is_set() and history_id is None:
+                    if cancel_ev.is_set() and not job.committed and history_id is None:
                         raise JobCancelledError("Cancelled by user.")
+                    job.committed = True
                     job.status = "completed"
                     job.finished_at = time.time()
                     job.progress_pct = 100
@@ -332,7 +357,10 @@ class BacktestJobManager:
                 },
             )
         except Exception as exc:
-            is_cancelled = isinstance(exc, (JobCancelledError, PersistenceCancelledError)) or cancel_ev.is_set()
+            if isinstance(exc, PersistenceInvariantError):
+                is_cancelled = False
+            else:
+                is_cancelled = isinstance(exc, (JobCancelledError, PersistenceCancelledError)) or cancel_ev.is_set()
             err_msg = "Cancelled by user." if is_cancelled else str(exc)
             new_status = "cancelled" if is_cancelled else "failed"
 

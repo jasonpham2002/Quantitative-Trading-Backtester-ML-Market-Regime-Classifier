@@ -652,171 +652,303 @@ class TestP203AtomicSnapshotPersistence(unittest.TestCase):
 
 
 class TestP209DeterministicConcurrency(unittest.TestCase):
-    def test_deterministic_cancellation_matrix(self) -> None:
+    """P2-09A: deterministic barrier GC sync (4 interleavings x 5) & real BacktestJobManager commit-cancel boundaries."""
+
+    def _wait_terminal(self, jm: BacktestJobManager, jid: str, max_loops: int = 120) -> dict:
+        st = {}
+        for _ in range(max_loops):
+            st = jm.get_job(jid) or {}
+            if st.get("status") in ("completed", "failed", "cancelled"):
+                return st
+            time.sleep(0.025)
+        self.fail(f"Job {jid} did not reach terminal state; last={st}")
+
+    def _assert_no_contradictory_events(self, jm: BacktestJobManager, jid: str) -> list[str]:
+        with jm._lock:
+            types = [e.get("type") for e in jm._jobs[jid].events]
+        self.assertFalse("complete" in types and "error" in types, f"Contradictory complete+error events: {types}")
+        return types
+
+    def test_real_job_manager_cancellation_and_commit_boundaries(self) -> None:
         df = _make_df(70)
         s_d, e_d = _date_bounds(df)
         prov = _StubProvider({"AMEX:SPY": df})
-        with tempfile.TemporaryDirectory(prefix="qb_p209_cancel_") as td:
+        with tempfile.TemporaryDirectory(prefix="qb_p209a_cancel_") as td:
             cache = MarketDataCache(cache_root=Path(td) / "tv_cache", provider=prov, clock_fn=_clock_for(df))
             store = RunHistoryStore(Path(td) / "runs.db")
             jm = BacktestJobManager(max_workers=1, history_store=store, cache=cache)
             try:
-                # 1. Queued job cancellation (block worker with barrier job)
+                base_cfg = {"dataset_id": "AMEX:SPY", "start_date": s_d, "end_date": e_d, "strategy": "MACrossover", "params": {"short_window": 5, "long_window": 15}}
+
+                # 1 & 2. Queued cancel + Running cancel during provider acquisition
                 hold = threading.Event()
                 started = threading.Event()
                 orig_get = cache.get_ohlcv
 
                 def _gate_get(*a, **kw):
                     started.set()
-                    hold.wait(timeout=3.0)
+                    hold.wait(timeout=5.0)
                     return orig_get(*a, **kw)
 
                 with patch.object(cache, "get_ohlcv", side_effect=_gate_get):
-                    j1 = jm.submit({"dataset_id": "AMEX:SPY", "start_date": s_d, "end_date": e_d, "strategy": "MACrossover"})
-                    self.assertTrue(started.wait(timeout=3.0))
-                    j2 = jm.submit({"dataset_id": "AMEX:SPY", "start_date": s_d, "end_date": e_d, "strategy": "MACrossover"})
-                    jm.cancel(j2)
-                    self.assertEqual(jm.get_job(j2)["status"], "cancelled")
-                    # 2 & 3. Running job cancelled during provider acquisition
-                    jm.cancel(j1)
+                    j_run = jm.submit(dict(base_cfg))
+                    self.assertTrue(started.wait(timeout=5.0))
+                    j_q = jm.submit(dict(base_cfg))
+                    ack_q = jm.cancel(j_q)
+                    self.assertTrue(ack_q["cancel_accepted"])
+                    self.assertEqual(ack_q["status"], "cancelled")
+                    ack_r = jm.cancel(j_run)
+                    self.assertTrue(ack_r["cancel_accepted"])
                     hold.set()
-                    for jid in (j1, j2):
-                        for _ in range(80):
-                            if jm.get_job(jid)["status"] in ("cancelled", "failed", "completed"):
-                                break
-                            time.sleep(0.05)
-                        self.assertEqual(jm.get_job(jid)["status"], "cancelled")
+                    for jid in (j_run, j_q):
+                        st = self._wait_terminal(jm, jid)
+                        self.assertEqual(st["status"], "cancelled")
                         self.assertIsNone(store.get_run(jid))
                         self.assertEqual(store.list_snapshot_refs(jid), [])
+                        self._assert_no_contradictory_events(jm, jid)
 
-                # 4. Cancellation racing history registration (immediately before SQLite COMMIT)
-                res = engine.run_backtest({"dataset_id": "AMEX:SPY", "start_date": s_d, "end_date": e_d, "strategy": "MACrossover"}, cache=cache)
-                ev_c = threading.Event()
-                with self.assertRaises(PersistenceCancelledError):
-                    store.save_run(
-                        "r_race_commit",
-                        {"dataset_id": "AMEX:SPY"},
-                        res.to_dict(),
-                        cache=cache,
-                        cancel_event=ev_c,
-                        _on_after_ref_insert=ev_c.set,
-                    )
-                self.assertIsNone(store.get_run("r_race_commit"))
-                self.assertEqual(store.list_snapshot_refs("r_race_commit"), [])
+                # 3. Cancel after computation, before persistence (via save_run hook)
+                # 4. Cancel during metadata prep
+                # 5. Cancel immediately before SQLite COMMIT (after ref insert!)
+                for mode in ("after_compute_before_save", "during_meta_prep", "before_commit"):
+                    with self.subTest(mode=mode):
+                        entered = threading.Event()
+                        proceed = threading.Event()
+                        orig_save = store.save_run
+                        cancel_ack: dict = {}
 
-                # 5. Provider failure -> status failed, 0 runs, 0 refs
+                        def _wrapped_save(run_id, *a, **kw):
+                            if mode == "after_compute_before_save":
+                                entered.set()
+                                proceed.wait(timeout=5.0)
+                            elif mode == "during_meta_prep":
+                                kw["_on_before_metadata_prep"] = lambda: (entered.set(), proceed.wait(timeout=5.0))
+                            elif mode == "before_commit":
+                                kw["_on_after_ref_insert"] = lambda: (entered.set(), proceed.wait(timeout=5.0))
+                            return orig_save(run_id, *a, **kw)
+
+                        with patch.object(store, "save_run", side_effect=_wrapped_save):
+                            jid = jm.submit(dict(base_cfg))
+                            self.assertTrue(entered.wait(timeout=5.0))
+                            cancel_ack.update(jm.cancel(jid))
+                            proceed.set()
+                            st = self._wait_terminal(jm, jid)
+                        self.assertTrue(cancel_ack["cancel_accepted"])
+                        self.assertEqual(st["status"], "cancelled")
+                        self.assertIsNone(store.get_run(jid))
+                        self.assertEqual(store.list_snapshot_refs(jid), [])
+                        types = self._assert_no_contradictory_events(jm, jid)
+                        self.assertIn("error", types)
+
+                # 6. Cancel AFTER already committed result -> cancel_accepted=False, committed row & ref preserved!
+                j_done = jm.submit(dict(base_cfg))
+                st_done = self._wait_terminal(jm, j_done)
+                self.assertEqual(st_done["status"], "completed")
+                late_ack = jm.cancel(j_done)
+                self.assertFalse(late_ack["cancel_accepted"])
+                self.assertEqual(late_ack["status"], "completed")
+                self.assertIsNotNone(store.get_run(j_done))
+                self.assertEqual(len(store.list_snapshot_refs(j_done)), 1)
+                types_done = self._assert_no_contradictory_events(jm, j_done)
+                self.assertIn("complete", types_done)
+
+                # 7. Cancel racing COMMIT (commit_lock held during COMMIT -> late cancel returns cancel_accepted=False!)
+                committed_ev = threading.Event()
+                orig_save2 = store.save_run
+                race_ack: dict = {}
+
+                def _save_notify_after_commit(run_id, *a, **kw):
+                    orig_on_c = kw.get("on_committed")
+                    def _on_c():
+                        if orig_on_c is not None:
+                            orig_on_c()
+                        committed_ev.set()
+                    kw["on_committed"] = _on_c
+                    return orig_save2(run_id, *a, **kw)
+
+                with patch.object(store, "save_run", side_effect=_save_notify_after_commit):
+                    j_rc = jm.submit(dict(base_cfg))
+                    self.assertTrue(committed_ev.wait(timeout=5.0))
+                    race_ack.update(jm.cancel(j_rc))
+                    st_rc = self._wait_terminal(jm, j_rc)
+                self.assertFalse(race_ack["cancel_accepted"], "Cancel after COMMIT must NOT be accepted!")
+                self.assertEqual(st_rc["status"], "completed")
+                self.assertIsNotNone(store.get_run(j_rc))
+                self.assertEqual(len(store.list_snapshot_refs(j_rc)), 1)
+                self._assert_no_contradictory_events(jm, j_rc)
+
+                # 8. Provider failure -> failed, 0 rows, 0 refs
                 with patch.object(cache, "get_ohlcv", side_effect=ProviderConnectionError("net down")):
-                    jf = jm.submit({"dataset_id": "AMEX:SPY", "start_date": s_d, "end_date": e_d, "strategy": "MACrossover"})
-                    for _ in range(80):
-                        if jm.get_job(jf)["status"] in ("cancelled", "failed", "completed"):
-                            break
-                        time.sleep(0.05)
-                self.assertEqual(jm.get_job(jf)["status"], "failed")
+                    jf = jm.submit(dict(base_cfg))
+                    stf = self._wait_terminal(jm, jf)
+                self.assertEqual(stf["status"], "failed")
                 self.assertIsNone(store.get_run(jf))
+                self.assertEqual(store.list_snapshot_refs(jf), [])
+                self._assert_no_contradictory_events(jm, jf)
+
+                # 9. Persistence failure (PersistenceInvariantError) -> failed (never masked as cancelled!)
+                with patch.object(store, "save_run", side_effect=PersistenceInvariantError("bad prov")):
+                    jp = jm.submit(dict(base_cfg))
+                    stp = self._wait_terminal(jm, jp)
+                self.assertEqual(stp["status"], "failed")
+                self.assertIsNone(store.get_run(jp))
+                self.assertEqual(store.list_snapshot_refs(jp), [])
+                self._assert_no_contradictory_events(jm, jp)
             finally:
                 jm.shutdown(wait=True)
                 store.close()
 
     def test_first_registration_vs_gc_interleavings(self) -> None:
-        df = _make_df(70, base=100.0)
-        df_v2 = _make_df(70, base=250.0)
-        s_d, e_d = _date_bounds(df)
-        prov = _StubProvider({"AMEX:SPY": df})
-        clock_box = [dt.datetime.fromisoformat(f"{e_d}T23:00:00+00:00")]
-        with tempfile.TemporaryDirectory(prefix="qb_p209_gc_") as td:
-            cache = MarketDataCache(cache_root=Path(td) / "tv_cache", provider=prov, clock_fn=lambda: clock_box[0])
-            store = RunHistoryStore(Path(td) / "runs.db")
-            try:
-                res = engine.run_backtest({"dataset_id": "AMEX:SPY", "start_date": s_d, "end_date": e_d, "strategy": "MACrossover"}, cache=cache)
-                payload = res.to_dict()
-                sha = payload["metadata"]["data_provenance"]["snapshot_sha256"]
-                snap_fp = cache.snapshots_dir / f"{sha}.parquet"
-                # Zero pre-existing history references!
-                self.assertEqual(store.list_snapshot_refs(), [])
+        s_d, e_d = _date_bounds(_make_df(70, base=100.0))
+        gc_lock_rel = Path("locks") / "_snapshots_gc.lock"
 
-                # Advance active pointer v1 -> v2 -> v3 so v1 leaves both active and prior_unrevised_snapshot_sha256
-                # and is genuinely GC-eligible under keep_latest_per_key=0, max_age_days=0.0.
-                prov.frames["AMEX:SPY"] = df_v2
-                clock_box[0] = clock_box[0] + dt.timedelta(seconds=30)
-                cache.get_ohlcv("AMEX:SPY", start_date=s_d, end_date=e_d, force_refresh=True)
-                prov.frames["AMEX:SPY"] = _make_df(70, base=320.0)
-                clock_box[0] = clock_box[0] + dt.timedelta(seconds=30)
-                cache.get_ohlcv("AMEX:SPY", start_date=s_d, end_date=e_d, force_refresh=True)
-                self.assertTrue(snap_fp.exists())
-                # Ensure synthetic clock is strictly ahead of real filesystem mtime so max_age_days=0.0 applies
-                clock_box[0] = max(clock_box[0], dt.datetime.fromtimestamp(snap_fp.stat().st_mtime + 3600.0, tz=UTC))
+        def _make_eligible_snapshot(cache_root: Path, store: RunHistoryStore, base0: float):
+            df0 = _make_df(70, base=base0)
+            prov = _StubProvider({"AMEX:SPY": df0})
+            cbox = [dt.datetime.fromisoformat(f"{e_d}T23:00:00+00:00")]
+            cache = MarketDataCache(cache_root=cache_root, provider=prov, clock_fn=lambda: cbox[0])
+            res = engine.run_backtest({"dataset_id": "AMEX:SPY", "start_date": s_d, "end_date": e_d, "strategy": "MACrossover"}, cache=cache)
+            payload = res.to_dict()
+            sha = payload["metadata"]["data_provenance"]["snapshot_sha256"]
+            snap_fp = cache.snapshots_dir / f"{sha}.parquet"
+            # Advance v1 -> v2 -> v3 so v1 leaves both active and prior_unrevised_snapshot_sha256
+            prov.frames["AMEX:SPY"] = _make_df(70, base=base0 + 150.0)
+            cbox[0] = cbox[0] + dt.timedelta(seconds=30)
+            cache.get_ohlcv("AMEX:SPY", start_date=s_d, end_date=e_d, force_refresh=True)
+            prov.frames["AMEX:SPY"] = _make_df(70, base=base0 + 230.0)
+            cbox[0] = cbox[0] + dt.timedelta(seconds=30)
+            cache.get_ohlcv("AMEX:SPY", start_date=s_d, end_date=e_d, force_refresh=True)
+            cbox[0] = max(cbox[0], dt.datetime.fromtimestamp(snap_fp.stat().st_mtime + 3600.0, tz=UTC))
+            self.assertEqual(store.list_snapshot_refs(), [])
+            self.assertTrue(snap_fp.exists())
+            return cache, payload, sha, snap_fp, cbox
 
-                # Interleaving A: Registration holds LOCK_SH first; GC waits until registration commits, then preserves snapshot!
-                reg_inside = threading.Event()
-                allow_commit = threading.Event()
-                gc_out: dict = {}
-                reg_err: list = []
+        for it in range(5):
+            with tempfile.TemporaryDirectory(prefix=f"qb_p209a_gc_{it}_") as td:
+                root = Path(td)
+                store = RunHistoryStore(root / "runs.db")
+                try:
+                    # Interleaving A: Reg holds LOCK_SH first; GC hits _on_before_gc_lock & PHYSICALLY BLOCKS
+                    # until LOCK_SH is released (proven via non-blocking flock probe!).
+                    cache, payload, sha, snap_fp, cbox = _make_eligible_snapshot(root / "cA", store, 100.0 + it)
+                    reg_holding_sh = threading.Event()
+                    gc_about_to_lock = threading.Event()
+                    gc_acquired_ex = threading.Event()
+                    allow_commit = threading.Event()
+                    reg_err: list = []
 
-                def _reg_first():
-                    try:
-                        store.save_run(
-                            "r_first",
-                            {"dataset_id": "AMEX:SPY"},
-                            payload,
-                            cache=cache,
-                            _on_after_run_insert=lambda: (reg_inside.set(), allow_commit.wait(timeout=3.0)),
+                    def _reg_a():
+                        try:
+                            store.save_run(
+                                "r_first",
+                                {"dataset_id": "AMEX:SPY"},
+                                payload,
+                                cache=cache,
+                                _on_after_run_insert=lambda: (reg_holding_sh.set(), allow_commit.wait(timeout=5.0)),
+                            )
+                        except Exception as exc:
+                            reg_err.append(exc)
+
+                    def _gc_a():
+                        gc_out = cache.prune_unreferenced_snapshots(
+                            store,
+                            keep_latest_per_key=0,
+                            max_age_days=0.0,
+                            _on_before_gc_lock=gc_about_to_lock.set,
+                            _on_after_gc_lock=gc_acquired_ex.set,
                         )
-                    except Exception as exc:
-                        reg_err.append(exc)
+                        return gc_out
 
-                def _gc_wait():
-                    reg_inside.wait(timeout=3.0)
-                    gc_out["res"] = cache.prune_unreferenced_snapshots(store, keep_latest_per_key=0, max_age_days=0.0)
+                    t1 = threading.Thread(target=_reg_a)
+                    t1.start()
+                    self.assertTrue(reg_holding_sh.wait(timeout=5.0))
+                    # Physically prove _snapshots_gc.lock is held LOCK_SH (non-blocking LOCK_EX MUST raise BlockingIOError!)
+                    probe_fh = (cache.cache_root / gc_lock_rel).open("a+")
+                    try:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(probe_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    finally:
+                        probe_fh.close()
+                    t2 = threading.Thread(target=_gc_a)
+                    t2.start()
+                    self.assertTrue(gc_about_to_lock.wait(timeout=5.0))
+                    # While registration holds LOCK_SH, GC MUST NOT acquire LOCK_EX!
+                    self.assertFalse(gc_acquired_ex.wait(timeout=0.08), "GC bypassed registration's LOCK_SH!")
+                    allow_commit.set()
+                    t1.join(timeout=10)
+                    t2.join(timeout=10)
+                    self.assertTrue(gc_acquired_ex.is_set())
+                    self.assertEqual(reg_err, [])
+                    self.assertFalse(t1.is_alive() or t2.is_alive())
+                    self.assertTrue(snap_fp.exists(), "GC deleted newly registered first reference!")
+                    self.assertEqual(len(store.list_snapshot_refs("r_first")), 1)
 
-                t1 = threading.Thread(target=_reg_first)
-                t2 = threading.Thread(target=_gc_wait)
-                t1.start()
-                t2.start()
-                self.assertTrue(reg_inside.wait(timeout=3.0))
-                time.sleep(0.05)
-                allow_commit.set()
-                t1.join(timeout=10)
-                t2.join(timeout=10)
-                self.assertEqual(reg_err, [])
-                self.assertFalse(t1.is_alive() or t2.is_alive())
-                self.assertTrue(snap_fp.exists(), "GC deleted newly registered first reference!")
-                self.assertEqual(len(store.list_snapshot_refs("r_first")), 1)
+                    # Interleaving B: Final reference deleted -> GC collects v1; late reg fails cleanly
+                    store.delete_run("r_first")
+                    self.assertEqual(store.list_snapshot_refs(), [])
+                    cache.prune_unreferenced_snapshots(store, keep_latest_per_key=0, max_age_days=0.0)
+                    self.assertFalse(snap_fp.exists())
+                    with self.assertRaises(Exception):
+                        store.save_run("r_too_late", {"dataset_id": "AMEX:SPY"}, payload, cache=cache)
+                    self.assertIsNone(store.get_run("r_too_late"))
+                    self.assertEqual(store.list_snapshot_refs("r_too_late"), [])
 
-                # Interleaving B: Final reference deleted -> GC collects snapshot; subsequent registration fails cleanly
-                store.delete_run("r_first")
-                self.assertEqual(store.list_snapshot_refs(), [])
-                cache.prune_unreferenced_snapshots(store, keep_latest_per_key=0, max_age_days=0.0)
-                self.assertFalse(snap_fp.exists())
-                with self.assertRaises(Exception):
-                    store.save_run("r_too_late", {"dataset_id": "AMEX:SPY"}, payload, cache=cache)
-                self.assertIsNone(store.get_run("r_too_late"))
-                self.assertEqual(store.list_snapshot_refs("r_too_late"), [])
+                    # Interleaving C: GC acquires LOCK_EX FIRST -> reg blocks until GC finishes deleting -> reg fails cleanly
+                    cache_c, payload_c, _sha_c, snap_c, _ = _make_eligible_snapshot(root / "cC", store, 500.0 + it)
+                    gc_holding_ex = threading.Event()
+                    allow_gc_finish = threading.Event()
+                    reg_c_err: list = []
 
-                # Interleaving C: Failed first registration leaves 0 refs -> GC deletes unreferenced previous snapshot
-                res_c = engine.run_backtest({"dataset_id": "AMEX:SPY", "start_date": s_d, "end_date": e_d, "strategy": "MACrossover"}, cache=cache)
-                payload_c = res_c.to_dict()
-                sha_c = payload_c["metadata"]["data_provenance"]["snapshot_sha256"]
-                snap_c = cache.snapshots_dir / f"{sha_c}.parquet"
-                prov.frames["AMEX:SPY"] = _make_df(70, base=400.0)
-                clock_box[0] = clock_box[0] + dt.timedelta(seconds=30)
-                cache.get_ohlcv("AMEX:SPY", start_date=s_d, end_date=e_d, force_refresh=True)
-                prov.frames["AMEX:SPY"] = _make_df(70, base=480.0)
-                clock_box[0] = clock_box[0] + dt.timedelta(seconds=30)
-                cache.get_ohlcv("AMEX:SPY", start_date=s_d, end_date=e_d, force_refresh=True)
-                with self.assertRaises(RuntimeError):
-                    store.save_run(
-                        "r_fail_c",
-                        {"dataset_id": "AMEX:SPY"},
-                        payload_c,
-                        cache=cache,
-                        _on_after_ref_insert=lambda: (_ for _ in ()).throw(RuntimeError("abort before commit")),
-                    )
-                self.assertEqual(store.list_snapshot_refs("r_fail_c"), [])
-                clock_box[0] = max(clock_box[0], dt.datetime.fromtimestamp(snap_c.stat().st_mtime + 3600.0, tz=UTC))
-                gc_c = cache.prune_unreferenced_snapshots(store, keep_latest_per_key=0, max_age_days=0.0)
-                self.assertFalse(snap_c.exists(), f"Unreferenced previous snapshot should be pruned after failed registration; gc={gc_c}")
-            finally:
-                store.close()
+                    def _gc_first():
+                        cache_c.prune_unreferenced_snapshots(
+                            store,
+                            keep_latest_per_key=0,
+                            max_age_days=0.0,
+                            _on_after_gc_lock=lambda: (gc_holding_ex.set(), allow_gc_finish.wait(timeout=5.0)),
+                        )
+
+                    def _reg_blocked():
+                        try:
+                            store.save_run("r_after_gc", {"dataset_id": "AMEX:SPY"}, payload_c, cache=cache_c)
+                        except Exception as exc:
+                            reg_c_err.append(exc)
+
+                    tg = threading.Thread(target=_gc_first)
+                    tg.start()
+                    self.assertTrue(gc_holding_ex.wait(timeout=5.0))
+                    # Physically prove LOCK_EX is held (non-blocking LOCK_SH MUST raise BlockingIOError!)
+                    probe_sh = (cache_c.cache_root / gc_lock_rel).open("a+")
+                    try:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(probe_sh.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    finally:
+                        probe_sh.close()
+                    tr = threading.Thread(target=_reg_blocked)
+                    tr.start()
+                    allow_gc_finish.set()
+                    tg.join(timeout=10)
+                    tr.join(timeout=10)
+                    self.assertFalse(tg.is_alive() or tr.is_alive())
+                    self.assertFalse(snap_c.exists())
+                    self.assertEqual(len(reg_c_err), 1)
+                    self.assertIsNone(store.get_run("r_after_gc"))
+                    self.assertEqual(store.list_snapshot_refs("r_after_gc"), [])
+
+                    # Interleaving D: Failed first registration leaves 0 refs -> GC deletes unreferenced snapshot
+                    cache_d, payload_d, _sha_d, snap_d, _ = _make_eligible_snapshot(root / "cD", store, 800.0 + it)
+                    with self.assertRaises(RuntimeError):
+                        store.save_run(
+                            "r_fail_d",
+                            {"dataset_id": "AMEX:SPY"},
+                            payload_d,
+                            cache=cache_d,
+                            _on_after_ref_insert=lambda: (_ for _ in ()).throw(RuntimeError("abort before commit")),
+                        )
+                    self.assertEqual(store.list_snapshot_refs("r_fail_d"), [])
+                    gc_d = cache_d.prune_unreferenced_snapshots(store, keep_latest_per_key=0, max_age_days=0.0)
+                    self.assertFalse(snap_d.exists(), f"Failed reg snapshot should be pruned; gc={gc_d}")
+                finally:
+                    store.close()
 
 
 # ─────────────────────────────────────────────────────────────────────────────

@@ -3256,6 +3256,8 @@ class MarketDataCache:
         keep_latest_per_key: int = 2,
         max_age_days: float = 90.0,
         dry_run: bool = False,
+        _on_before_gc_lock: Callable[[], None] | None = None,
+        _on_after_gc_lock: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Reference-aware GC holding Level 2 ``_snapshots_gc.lock (LOCK_EX)`` (deadlock-free).
 
@@ -3278,7 +3280,11 @@ class MarketDataCache:
             self._ensure_safe_dir(self.snapshots_dir)
             self._ensure_safe_dir(self.manifests_dir)
             self._ensure_safe_dir(self.corrupt_dir)
+            if _on_before_gc_lock is not None:
+                _on_before_gc_lock()
             gc_fh = self._open_gc_lock(fcntl.LOCK_EX)
+            if _on_after_gc_lock is not None:
+                _on_after_gc_lock()
         except CacheCorruptionError as exc:
             return {
                 "status": "aborted_unsafe_cache_directory",

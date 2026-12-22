@@ -1041,6 +1041,8 @@ class RunHistoryStore:
         on_after_run_insert: Callable[[], None] | None = None,
         on_after_ref_insert: Callable[[], None] | None = None,
         cancel_event: threading.Event | None = None,
+        commit_lock: threading.Lock | None = None,
+        on_committed: Callable[[], None] | None = None,
     ) -> None:
         provider = str(prov.get("provider") or "legacy_unknown") if prov else "legacy_unknown"
         canonical_symbol = prov.get("canonical_symbol") if prov else None
@@ -1127,9 +1129,19 @@ class RunHistoryStore:
                     )
                     if on_after_ref_insert is not None:
                         on_after_ref_insert()
-                if cancel_event is not None and cancel_event.is_set():
-                    raise PersistenceCancelledError("Cancelled immediately prior to SQLite COMMIT.")
-                self._conn.execute("COMMIT")
+                if commit_lock is not None:
+                    with commit_lock:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise PersistenceCancelledError("Cancelled immediately prior to SQLite COMMIT.")
+                        self._conn.execute("COMMIT")
+                        if on_committed is not None:
+                            on_committed()
+                else:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise PersistenceCancelledError("Cancelled immediately prior to SQLite COMMIT.")
+                    self._conn.execute("COMMIT")
+                    if on_committed is not None:
+                        on_committed()
             except Exception:
                 try:
                     self._conn.execute("ROLLBACK")
@@ -1146,6 +1158,8 @@ class RunHistoryStore:
         *,
         cache: Any = None,
         cancel_event: threading.Event | None = None,
+        commit_lock: threading.Lock | None = None,
+        on_committed: Callable[[], None] | None = None,
         _on_before_metadata_prep: Callable[[], None] | None = None,
         _on_after_run_insert: Callable[[], None] | None = None,
         _on_after_ref_insert: Callable[[], None] | None = None,
@@ -1296,6 +1310,8 @@ class RunHistoryStore:
                     on_after_run_insert=_on_after_run_insert,
                     on_after_ref_insert=_on_after_ref_insert,
                     cancel_event=cancel_event,
+                    commit_lock=commit_lock,
+                    on_committed=on_committed,
                 )
                 return run_id
 
@@ -1333,6 +1349,8 @@ class RunHistoryStore:
             on_after_run_insert=_on_after_run_insert,
             on_after_ref_insert=_on_after_ref_insert,
             cancel_event=cancel_event,
+            commit_lock=commit_lock,
+            on_committed=on_committed,
         )
         return run_id
 
