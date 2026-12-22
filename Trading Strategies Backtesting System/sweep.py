@@ -21,7 +21,9 @@ from engine import (
     _sanitize_value,
     _validate_ml_strategy_params,
     load_dataset,
+    load_dataset_with_provenance,
 )
+from tv_cache import MarketDataCache
 from preprocessing_pipeline import Pipeline
 
 
@@ -117,6 +119,8 @@ def run_parameter_sweep(
     config: dict[str, Any],
     progress_cb: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
+    *,
+    cache: MarketDataCache | None = None,
 ) -> dict[str, Any]:
     """
     Executes a 2D grid search across two strategy parameters and returns a matrix + top combinations.
@@ -149,7 +153,24 @@ def run_parameter_sweep(
         raise ValueError(f"Grid size ({total_cells} cells) exceeds maximum 144.")
 
     _emit(progress_cb, {"stage": "loading", "percent": 6, "message": f"Resolving {dataset_id} market data..."})
-    ticker, full_df = load_dataset(dataset_id, start_date=start_date, end_date=end_date, progress_cb=progress_cb)
+    ticker, full_df, data_provenance = load_dataset_with_provenance(
+        dataset_id,
+        start_date=start_date,
+        end_date=end_date,
+        progress_cb=progress_cb,
+        loader_fn=load_dataset,
+        interval=str(config.get("interval", "1D")),
+        adjustment=str(config.get("adjustment", "dividends")),
+        session_type=str(config.get("session_type", "regular")),
+        drop_incomplete_last_bar=bool(config.get("drop_incomplete_last_bar", True)),
+        allow_partial_history=bool(config.get("allow_partial_history", False)),
+        force_refresh=bool(config.get("force_refresh", False)),
+        cache_only=bool(config.get("cache_only", False)),
+        snapshot_sha256=config.get("snapshot_sha256"),
+        replay_manifest_id=config.get("replay_manifest_id"),
+        expected_dataset_version=config.get("expected_dataset_version"),
+        cache=cache,
+    )
     _check_cancel(cancel_event)
 
     window_df = full_df.copy()
@@ -323,6 +344,7 @@ def run_parameter_sweep(
             "valid_cells": len(valid_cells),
             "runtime_ms": runtime_ms,
             "base_params": base_params,
+            "data_provenance": data_provenance,
         },
         "x_axis": {"name": x_axis["name"], "label": x_axis.get("label", x_axis["name"]), "values": x_vals},
         "y_axis": {"name": y_axis["name"], "label": y_axis.get("label", y_axis["name"]), "values": y_vals},

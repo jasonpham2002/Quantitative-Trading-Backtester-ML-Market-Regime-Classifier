@@ -21,7 +21,9 @@ from engine import (
     _sanitize_value,
     _validate_ml_strategy_params,
     load_dataset,
+    load_dataset_with_provenance,
 )
+from tv_cache import MarketDataCache
 from preprocessing_pipeline import Pipeline
 
 
@@ -76,6 +78,8 @@ def run_walk_forward_analysis(
     config: dict[str, Any],
     progress_cb: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
+    *,
+    cache: MarketDataCache | None = None,
 ) -> dict[str, Any]:
     """
     Runs chronological Walk-Forward Analysis with rolling or expanding In-Sample (IS) windows,
@@ -115,7 +119,24 @@ def run_walk_forward_analysis(
         raise ValueError(f"Unsupported optimize_metric '{optimize_metric}'.")
 
     _emit(progress_cb, {"stage": "loading", "percent": 6, "message": f"Loading {dataset_id} for Walk-Forward Analysis..."})
-    ticker, full_df = load_dataset(dataset_id, start_date=start_date, end_date=end_date, progress_cb=progress_cb)
+    ticker, full_df, data_provenance = load_dataset_with_provenance(
+        dataset_id,
+        start_date=start_date,
+        end_date=end_date,
+        progress_cb=progress_cb,
+        loader_fn=load_dataset,
+        interval=str(config.get("interval", "1D")),
+        adjustment=str(config.get("adjustment", "dividends")),
+        session_type=str(config.get("session_type", "regular")),
+        drop_incomplete_last_bar=bool(config.get("drop_incomplete_last_bar", True)),
+        allow_partial_history=bool(config.get("allow_partial_history", False)),
+        force_refresh=bool(config.get("force_refresh", False)),
+        cache_only=bool(config.get("cache_only", False)),
+        snapshot_sha256=config.get("snapshot_sha256"),
+        replay_manifest_id=config.get("replay_manifest_id"),
+        expected_dataset_version=config.get("expected_dataset_version"),
+        cache=cache,
+    )
     _check_cancel(cancel_event)
 
     window_df = full_df.copy()
@@ -411,6 +432,7 @@ def run_walk_forward_analysis(
             "commission_pct": commission_pct,
             "slippage_bps": slippage_bps,
             "runtime_ms": runtime_ms,
+            "data_provenance": data_provenance,
         },
         "stitched_metrics": {
             "total_return": stitched_return,
