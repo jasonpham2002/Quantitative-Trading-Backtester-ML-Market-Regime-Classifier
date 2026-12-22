@@ -1,4 +1,7 @@
+import atexit
 import json
+import os
+import shutil
 import sys
 import tempfile
 import time
@@ -13,6 +16,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 BACKTEST_DIR = REPO_ROOT / "Trading Strategies Backtesting System"
 ML_DIR = REPO_ROOT / "Market_Regime_Prediction"
 WEB_BACKEND_DIR = REPO_ROOT / "web" / "backend"
+
+# Isolate import-time FastAPI/SQLite DB and TV cache before importing backend modules.
+_TEST_TMP_DIR = tempfile.mkdtemp(prefix="qb_v2_test_")
+atexit.register(shutil.rmtree, _TEST_TMP_DIR, ignore_errors=True)
+os.environ.setdefault("QUANT_RUNS_DB_PATH", str(Path(_TEST_TMP_DIR) / "runs.db"))
+os.environ.setdefault("QUANT_TV_CACHE_ROOT", str(Path(_TEST_TMP_DIR) / "tv_cache"))
 
 for _p in (str(REPO_ROOT), str(BACKTEST_DIR), str(ML_DIR), str(WEB_BACKEND_DIR)):
     if _p not in sys.path:
@@ -139,9 +148,9 @@ class TestPyTorchHpoAndEngineV2(unittest.TestCase):
         self.assertLessEqual(res_lstm["trials"][0]["score"], res_lstm["trials"][1]["score"])
 
     def test_engine_cv_and_pytorch_hpo_json_safe(self):
-        # NumPy Logistic Regression + Walk-Forward CV on SPY
+        # NumPy Logistic Regression + Walk-Forward CV on explicit LEGACY:SPY_5Y
         res_cv = engine.run_backtest({
-            "dataset_id": "SPY",
+            "dataset_id": "LEGACY:SPY_5Y",
             "strategy": "MLHybridStrategy",
             "params": {
                 "base_strategy": "MACrossover",
@@ -163,7 +172,7 @@ class TestPyTorchHpoAndEngineV2(unittest.TestCase):
 
         # PyTorch MLP with HPO enabled on separated set
         res_hpo = engine.run_backtest({
-            "dataset_id": "SPY",
+            "dataset_id": "LEGACY:SPY_5Y",
             "strategy": "MLHybridStrategy",
             "params": {
                 "base_strategy": "MACrossover",
@@ -186,7 +195,7 @@ class TestPyTorchHpoAndEngineV2(unittest.TestCase):
 class TestParameterSweep(unittest.TestCase):
     def test_macrossover_and_mlhybrid_sweeps(self):
         res_ma = sweep.run_parameter_sweep({
-            "dataset_id": "SPY",
+            "dataset_id": "LEGACY:SPY_5Y",
             "strategy": "MACrossover",
             "x_axis": {"name": "short_window", "label": "Short SMA", "type": "integer", "min": 10, "max": 40, "steps": 3},
             "y_axis": {"name": "long_window", "label": "Long SMA", "type": "integer", "min": 25, "max": 55, "steps": 3},
@@ -198,7 +207,7 @@ class TestParameterSweep(unittest.TestCase):
         self.assertGreater(len(res_ma["top_combos"]), 0)
 
         res_ml = sweep.run_parameter_sweep({
-            "dataset_id": "SPY",
+            "dataset_id": "LEGACY:SPY_5Y",
             "strategy": "MLHybridStrategy",
             "params": {"model_type": "logistic_regression", "feature_set": "basic", "n_epochs": 150},
             "x_axis": {"name": "threshold", "label": "Threshold", "type": "number", "min": 0.2, "max": 0.5, "steps": 3},
@@ -221,7 +230,7 @@ class TestHistoryAndV2Api(unittest.TestCase):
                 run_ids = []
                 for sw in (10, 20):
                     r = client.post("/api/runs", json={
-                        "dataset_id": "SPY",
+                        "dataset_id": "LEGACY:SPY_5Y",
                         "strategy": "MACrossover",
                         "params": {"short_window": sw, "long_window": 50},
                         "save_to_history": True,
@@ -258,7 +267,7 @@ class TestHistoryAndV2Api(unittest.TestCase):
                 r_sch = client.get("/api/sweeps/schemas")
                 self.assertEqual(r_sch.status_code, 200)
                 r_bad_sw = client.post("/api/sweeps", json={
-                    "dataset_id": "SPY",
+                    "dataset_id": "LEGACY:SPY_5Y",
                     "strategy": "MACrossover",
                     "x_axis": {"name": "short_window", "type": "integer", "min": 10, "max": 20, "steps": 3},
                     "y_axis": {"name": "short_window", "type": "integer", "min": 30, "max": 40, "steps": 3},

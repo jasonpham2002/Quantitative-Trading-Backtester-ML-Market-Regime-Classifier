@@ -361,7 +361,8 @@ def evaluate_phase2_readiness(
             and reg.get("frozen_v3_ws_b_passed") == 136
             and isinstance(reg.get("candidate_ws_a_passed"), int)
             and reg.get("candidate_ws_a_passed", 0) >= 135
-            and reg.get("candidate_ws_b_passed") == 136
+            and isinstance(reg.get("candidate_ws_b_passed"), int)
+            and reg.get("candidate_ws_b_passed", 0) >= 136
             and reg.get("candidate_e2e_ws_a_passed") == 89
             and reg.get("candidate_e2e_ws_b_passed") == 89
         ),

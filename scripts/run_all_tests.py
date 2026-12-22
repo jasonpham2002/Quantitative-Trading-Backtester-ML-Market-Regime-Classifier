@@ -750,7 +750,7 @@ def _discover_existing_unit_patterns(cwd: Path) -> list[str]:
     tests_dir = cwd / "tests"
     if not tests_dir.exists():
         return []
-    excluded = set(PHASE0_OFFLINE_TESTS) | set(PHASE1_OFFLINE_TESTS) | set(LIVE_TESTS)
+    excluded = set(PHASE0_OFFLINE_TESTS) | set(PHASE1_OFFLINE_TESTS) | set(PHASE2_OFFLINE_TESTS) | set(LIVE_TESTS)
     return sorted(
         p.name
         for p in tests_dir.glob("test_*.py")
