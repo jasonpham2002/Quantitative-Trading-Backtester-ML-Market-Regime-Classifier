@@ -28,7 +28,20 @@ for _p in (str(THIS_DIR), str(ML_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from pipeline import DataPipeline
+from pipeline import (
+    DataPipeline,
+    LEGACY_CSV_PREFIX,
+    LEGACY_SPY_ID,
+    _ffill_prices_preserve_volume,
+    get_shared_cache,
+    normalize_daily_interval,
+    normalize_phase2_adjustment,
+    normalize_phase2_session,
+    public_adjustment_label,
+    to_daily_session_df,
+)
+from tv_cache import MarketDataCache
+from tv_symbols import InvalidSymbolError, validate_symbol_input
 from strategy import MACrossover, RSIMeanReversion, MLHybridStrategy, PureMLStrategy
 from backtester import Backtest
 from regimes import compute_regime_breakdown
@@ -63,34 +76,51 @@ def _check_cancel(cancel_event: threading.Event | None) -> None:
 ProgressCallback = Callable[[dict[str, Any]], None]
 
 WATCHLIST_TICKERS: list[tuple[str, str]] = [
-    ("SPY", "SPDR S&P 500 ETF"),
-    ("QQQ", "Invesco QQQ Trust (Nasdaq-100)"),
-    ("IWM", "iShares Russell 2000 ETF"),
-    ("AAPL", "Apple Inc."),
-    ("MSFT", "Microsoft Corp."),
-    ("NVDA", "NVIDIA Corp."),
-    ("AMZN", "Amazon.com Inc."),
-    ("GOOGL", "Alphabet Inc."),
-    ("META", "Meta Platforms Inc."),
-    ("TLT", "iShares 20+ Year Treasury Bond ETF"),
-    ("GLD", "SPDR Gold Shares"),
+    ("AMEX:SPY", "SPDR S&P 500 ETF"),
+    ("NASDAQ:QQQ", "Invesco QQQ Trust (Nasdaq-100)"),
+    ("AMEX:IWM", "iShares Russell 2000 ETF"),
+    ("NASDAQ:AAPL", "Apple Inc."),
+    ("NASDAQ:MSFT", "Microsoft Corp."),
+    ("NASDAQ:NVDA", "NVIDIA Corp."),
+    ("NASDAQ:AMZN", "Amazon.com Inc."),
+    ("NASDAQ:GOOGL", "Alphabet Inc."),
+    ("NASDAQ:META", "Meta Platforms Inc."),
+    ("NASDAQ:TSLA", "Tesla Inc."),
+    ("NASDAQ:TLT", "iShares 20+ Year Treasury Bond ETF"),
+    ("AMEX:GLD", "SPDR Gold Shares"),
+    ("COINBASE:BTCUSD", "Bitcoin / USD (Coinbase)"),
+    ("FX_IDC:EURUSD", "EUR / USD (FX_IDC)"),
 ]
-_WATCHLIST_MAP = dict(WATCHLIST_TICKERS)
-_TICKER_RE = re.compile(r"^[A-Z0-9.\-^=]{1,20}$")
+_WATCHLIST_MAP = {cid: label for cid, label in WATCHLIST_TICKERS}
+for _cid, _label in list(_WATCHLIST_MAP.items()):
+    if ":" in _cid:
+        _WATCHLIST_MAP.setdefault(_cid.split(":", 1)[1], _label)
+
+_LEGACY_STEM_RE = re.compile(r"^[A-Z0-9._-]{1,20}$")
+_SHA64_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
+_PROVENANCE_CTX = threading.local()
 
 
 def normalize_ticker(raw: str | None) -> str:
-    """Validates and normalizes a single ticker or dataset ID."""
+    """Validates and normalizes a dataset ID (LEGACY:SPY_5Y, LEGACY_CSV:<STEM>, or canonical/bare TV symbol)."""
     if raw is None:
         raise ValueError("Ticker symbol cannot be empty.")
     cleaned = str(raw).strip().upper()
     if not cleaned:
         raise ValueError("Ticker symbol cannot be empty.")
-    if not _TICKER_RE.fullmatch(cleaned):
+    if cleaned == LEGACY_SPY_ID:
+        return LEGACY_SPY_ID
+    if cleaned.startswith(LEGACY_CSV_PREFIX):
+        stem = cleaned[len(LEGACY_CSV_PREFIX):]
+        if not stem or ".." in stem or not _LEGACY_STEM_RE.fullmatch(stem):
+            raise ValueError(f"Invalid legacy CSV dataset ID '{raw}'.")
+        return f"{LEGACY_CSV_PREFIX}{stem}"
+    try:
+        return validate_symbol_input(cleaned)
+    except InvalidSymbolError as exc:
         raise ValueError(
-            f"Invalid ticker symbol '{raw}'. Use a single symbol such as SPY, AAPL, or BRK-B."
-        )
-    return cleaned
+            f"Invalid ticker symbol '{raw}': {exc}"
+        ) from exc
 
 
 def _sanitize_value(val: Any) -> Any:
@@ -191,16 +221,19 @@ def _read_parquet_df(file_path: Path) -> pd.DataFrame:
     elif not isinstance(df.index, pd.DatetimeIndex):
         df.index = pd.to_datetime(df.index)
 
-    df = df.sort_index().ffill().dropna(how="all")
+    df = _ffill_prices_preserve_volume(df.sort_index())
     return df
 
 
-def _discover_dataset_paths() -> dict[str, tuple[str, Path, str]]:
-    """Maps dataset_id -> (ticker, path, format)."""
-    found: dict[str, tuple[str, Path, str]] = {}
+def _discover_legacy_csv_datasets() -> dict[str, tuple[str, Path, str, str]]:
+    """Maps distinct legacy dataset ID -> (display_ticker, path, format, provider).
+
+    Never shadows canonical TradingView symbols (e.g. 'SPY' or 'AMEX:SPY').
+    """
+    found: dict[str, tuple[str, Path, str, str]] = {}
 
     if LEGACY_SPY_PATH.exists() and LEGACY_SPY_PATH.is_file():
-        found["SPY"] = ("SPY", LEGACY_SPY_PATH, "csv")
+        found[LEGACY_SPY_ID] = ("SPY", LEGACY_SPY_PATH, "csv", "legacy_csv")
 
     if DATA_DIR.exists() and DATA_DIR.is_dir():
         for path in sorted(DATA_DIR.iterdir()):
@@ -209,15 +242,65 @@ def _discover_dataset_paths() -> dict[str, tuple[str, Path, str]]:
             suffix = path.suffix.lower()
             if suffix not in {".csv", ".parquet"}:
                 continue
-            stem = path.stem
-            ticker = stem.split("_")[0].upper() if "_" in stem else stem.upper()
-            dataset_id = stem.upper()
-            if dataset_id == "SPY_5_YEARS":
-                dataset_id = "SPY"
-                ticker = "SPY"
-            found[dataset_id] = (ticker, path, suffix.lstrip("."))
+            stem = path.stem.upper()
+            if not _LEGACY_STEM_RE.fullmatch(stem):
+                continue
+            ticker = stem.split("_")[0].upper() if "_" in stem else stem
+            dataset_id = f"{LEGACY_CSV_PREFIX}{stem}"
+            found[dataset_id] = (ticker, path, suffix.lstrip("."), "legacy_csv_local")
 
     return found
+
+
+def _discover_cached_tv_datasets(cache: MarketDataCache | None = None) -> list[dict[str, Any]]:
+    """Lists locally cached daily TradingView snapshots from MarketDataCache metadata (zero network)."""
+    c = cache if cache is not None else get_shared_cache()
+    meta_dir = c.meta_dir
+    if not meta_dir.exists() or not meta_dir.is_dir():
+        return []
+    import json as _json
+
+    out: list[dict[str, Any]] = []
+    seen_canon: set[str] = set()
+    for mf in sorted(meta_dir.glob("*.meta.json")):
+        try:
+            meta = _json.loads(mf.read_text(encoding="utf-8"))
+            if not isinstance(meta, dict):
+                continue
+            lk = meta.get("logical_key") or {}
+            if str(lk.get("interval", "")) != "1D":
+                continue
+            inst = meta.get("instrument") or {}
+            canon = str(inst.get("canonical_symbol") or "").strip().upper()
+            if not canon or ":" not in canon or canon in seen_canon:
+                continue
+            seen_canon.add(canon)
+            first_u = str(meta.get("first_bar_utc") or "")
+            last_u = str(meta.get("last_finalized_bar_utc") or "")
+            start_d = first_u[:10] if len(first_u) >= 10 else None
+            end_d = last_u[:10] if len(last_u) >= 10 else None
+            label = _WATCHLIST_MAP.get(canon) or _WATCHLIST_MAP.get(canon.split(":", 1)[1])
+            display_name = f"{canon} — {label}" if label else canon
+            out.append({
+                "id": canon,
+                "ticker": canon,
+                "canonical_symbol": canon,
+                "name": display_name,
+                "filename": None,
+                "format": "parquet",
+                "cached": True,
+                "source": "tradingview",
+                "dataset_kind": "tradingview_cached",
+                "rows": int(meta.get("row_count") or 0),
+                "start_date": start_d,
+                "end_date": end_d,
+                "snapshot_sha256": meta.get("active_snapshot_sha256"),
+                "replay_manifest_id": meta.get("active_manifest_id"),
+                "dataset_version": meta.get("dataset_version"),
+            })
+        except Exception:
+            continue
+    return out
 
 
 def _load_df_from_path(ticker: str, path: Path, fmt: str) -> pd.DataFrame:
@@ -235,27 +318,33 @@ def _load_df_from_path(ticker: str, path: Path, fmt: str) -> pd.DataFrame:
     return df
 
 
-def list_datasets() -> list[dict[str, Any]]:
-    """Lists locally cached CSV/Parquet datasets followed by uncached Yahoo Finance watchlist tickers."""
+def list_datasets(*, cache: MarketDataCache | None = None) -> list[dict[str, Any]]:
+    """Lists distinct dataset identities: LEGACY:SPY_5Y, LEGACY_CSV:*, cached TradingView, and watchlist."""
     datasets: list[dict[str, Any]] = []
-    cached_tickers: set[str] = set()
 
-    for dataset_id, (ticker, path, fmt) in _discover_dataset_paths().items():
+    # 1. Explicit legacy CSV datasets (never merged with TradingView symbols)
+    for dataset_id, (ticker, path, fmt, provider_name) in _discover_legacy_csv_datasets().items():
         try:
             df = _load_df_from_path(ticker, path, fmt)
             if df.empty:
                 continue
-            cached_tickers.add(ticker.upper())
             label = _WATCHLIST_MAP.get(ticker.upper())
-            display_name = f"{ticker} — {label}" if label else f"{ticker} ({path.name})"
+            if dataset_id == LEGACY_SPY_ID:
+                display_name = f"LEGACY:SPY_5Y — Frozen 5Y SPY Baseline ({path.name})"
+                kind = "legacy_spy_5y"
+            else:
+                display_name = f"{dataset_id} — {label} ({path.name})" if label else f"{dataset_id} ({path.name})"
+                kind = "legacy_csv"
             datasets.append({
                 "id": dataset_id,
                 "ticker": ticker,
+                "canonical_symbol": None,
                 "name": display_name,
                 "filename": path.name,
                 "format": fmt,
                 "cached": True,
-                "source": "local",
+                "source": provider_name,
+                "dataset_kind": kind,
                 "rows": int(len(df)),
                 "start_date": df.index.min().strftime("%Y-%m-%d"),
                 "end_date": df.index.max().strftime("%Y-%m-%d"),
@@ -263,17 +352,26 @@ def list_datasets() -> list[dict[str, Any]]:
         except Exception:
             continue
 
-    for ticker, label in WATCHLIST_TICKERS:
-        if ticker.upper() in cached_tickers:
+    # 2. Cached TradingView daily datasets
+    cached_tv_ids: set[str] = set()
+    for item in _discover_cached_tv_datasets(cache=cache):
+        cached_tv_ids.add(item["id"])
+        datasets.append(item)
+
+    # 3. Curated TradingView watchlist (on-demand via tradingview-rs)
+    for canon, label in WATCHLIST_TICKERS:
+        if canon in cached_tv_ids:
             continue
         datasets.append({
-            "id": ticker,
-            "ticker": ticker,
-            "name": f"{ticker} — {label}",
+            "id": canon,
+            "ticker": canon,
+            "canonical_symbol": canon,
+            "name": f"{canon} — {label}",
             "filename": None,
-            "format": "yfinance",
+            "format": "tradingview",
             "cached": False,
-            "source": "yfinance",
+            "source": "tradingview",
+            "dataset_kind": "tradingview_watchlist",
             "rows": None,
             "start_date": None,
             "end_date": None,
@@ -294,44 +392,172 @@ def _parse_optional_date(raw: str | None, field_name: str) -> pd.Timestamp | Non
         raise ValueError(f"Invalid {field_name} '{raw}'. Expected YYYY-MM-DD.") from exc
 
 
-def _fetch_and_cache_ticker(
+def _build_legacy_provenance(
+    *,
+    dataset_id: str,
     ticker: str,
-    fetch_start: pd.Timestamp,
-    fetch_end_incl: pd.Timestamp,
-    cache_path: Path,
+    provider_name: str,
+    path: Path,
+    df: pd.DataFrame,
+    requested_start: str | None,
+    requested_end: str | None,
+) -> dict[str, Any]:
+    import hashlib as _hashlib
+
+    file_sha = None
+    try:
+        file_sha = _hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        pass
+    first_d = df.index.min().strftime("%Y-%m-%d") if not df.empty else None
+    last_d = df.index.max().strftime("%Y-%m-%d") if not df.empty else None
+    return {
+        "provider": provider_name,
+        "provider_version": "local_csv",
+        "dataset_id": dataset_id,
+        "canonical_symbol": None,
+        "requested_symbol": dataset_id,
+        "effective_symbol": ticker,
+        "requested_adjustment": "legacy_adjusted_close",
+        "effective_adjustment": "legacy_adjusted_close",
+        "adjustment_fallback_reason": None,
+        "requested_session_type": "regular",
+        "sent_session_type": "regular",
+        "effective_session_type": "regular",
+        "session_verification_status": "legacy_static_csv",
+        "interval": "1D",
+        "requested_start_utc": requested_start,
+        "requested_end_utc": requested_end,
+        "effective_first_utc": first_d,
+        "effective_last_utc": last_d,
+        "calendar_id": None,
+        "exchange_timezone": None,
+        "data_server": "local_file",
+        "feed_delay_sec": None,
+        "row_count": int(len(df)),
+        "cache_status": "local_file",
+        "served_from": "legacy_csv",
+        "snapshot_sha256": file_sha,
+        "replay_manifest_id": None,
+        "dataset_version": None,
+        "finalized_only": True,
+        "fetched_at_utc": None,
+        "accessed_at_utc": pd.Timestamp.now(tz="UTC").isoformat(),
+        "coverage_report": None,
+        "warnings": [],
+        "source_path": path.name,
+    }
+
+
+def _enrich_tv_provenance(prov_dict: dict[str, Any], *, dataset_id: str) -> dict[str, Any]:
+    out = dict(prov_dict)
+    out["dataset_id"] = dataset_id
+    out["provider"] = "tradingview"
+    out["requested_adjustment_public"] = public_adjustment_label(out.get("requested_adjustment"))
+    out["effective_adjustment_public"] = public_adjustment_label(out.get("effective_adjustment"))
+    return out
+
+
+def _load_dataset_impl(
+    dataset_id: str,
+    start_date: str | None = None,
+    end_date: str | None = None,
     progress_cb: ProgressCallback | None = None,
-) -> pd.DataFrame:
-    start_str = fetch_start.strftime("%Y-%m-%d")
-    end_incl_str = fetch_end_incl.strftime("%Y-%m-%d")
-    # yfinance `end` is exclusive; add 1 day so the user's chosen end date is included
-    end_excl_str = (fetch_end_incl + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    *,
+    interval: str = "1D",
+    adjustment: str = "dividends",
+    session_type: str = "regular",
+    drop_incomplete_last_bar: bool = True,
+    allow_partial_history: bool = False,
+    force_refresh: bool = False,
+    cache_only: bool = False,
+    snapshot_sha256: str | None = None,
+    replay_manifest_id: str | None = None,
+    expected_dataset_version: int | None = None,
+    cache: MarketDataCache | None = None,
+) -> tuple[str, pd.DataFrame, dict[str, Any]]:
+    key = normalize_ticker(dataset_id)
+    req_start = _parse_optional_date(start_date, "start_date")
+    req_end = _parse_optional_date(end_date, "end_date")
+    if req_start is not None and req_end is not None and req_end < req_start:
+        raise ValueError("End date must be on or after Start date.")
+    canon_interval = normalize_daily_interval(interval)
+    canon_adj = normalize_phase2_adjustment(adjustment)
+    canon_sess = normalize_phase2_session(session_type)
+
+    if snapshot_sha256 is not None and not _SHA64_RE.fullmatch(str(snapshot_sha256)):
+        raise ValueError(f"Invalid snapshot_sha256: expected exact 64 lowercase hex characters.")
+    if replay_manifest_id is not None and not _SHA64_RE.fullmatch(str(replay_manifest_id)):
+        raise ValueError(f"Invalid replay_manifest_id: expected exact 64 lowercase hex characters.")
+
+    # Explicit legacy CSV paths ONLY — never shadow canonical TradingView requests!
+    if key == LEGACY_SPY_ID or key.startswith(LEGACY_CSV_PREFIX):
+        legacy_catalog = _discover_legacy_csv_datasets()
+        matched = legacy_catalog.get(key)
+        if matched is None:
+            raise ValueError(f"Legacy dataset '{key}' was not found on disk.")
+        if snapshot_sha256 or replay_manifest_id:
+            raise ValueError(
+                f"TradingView snapshot replay options cannot be used with legacy CSV dataset '{key}'."
+            )
+        ticker, path, fmt, provider_name = matched
+        df = _load_df_from_path(ticker, path, fmt)
+        prov = _build_legacy_provenance(
+            dataset_id=key,
+            ticker=ticker,
+            provider_name=provider_name,
+            path=path,
+            df=df,
+            requested_start=start_date,
+            requested_end=end_date,
+        )
+        return ticker, df, prov
+
+    # Route ALL canonical & bare symbols exclusively through shared MarketDataCache (zero yfinance fallback)
+    start_s = req_start.strftime("%Y-%m-%d") if req_start is not None else None
+    end_s = req_end.strftime("%Y-%m-%d") if req_end is not None else None
+    tv_cache = cache if cache is not None else get_shared_cache()
+
+    is_replay = bool(snapshot_sha256 or replay_manifest_id)
+    if is_replay and force_refresh:
+        raise ValueError("Cannot combine explicit snapshot replay with force_refresh=True.")
 
     _emit(progress_cb, {
-        "stage": "fetching",
+        "stage": "fetching" if not is_replay else "loading",
         "percent": 10,
-        "message": f"Fetching {ticker} ({start_str} → {end_incl_str}) via yfinance...",
+        "message": (
+            f"Replaying pinned snapshot for {key}..."
+            if is_replay
+            else f"Loading {key} ({canon_interval}, {public_adjustment_label(canon_adj)}, {canon_sess}) via TradingView..."
+        ),
     })
 
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    dp = DataPipeline(
-        start_date=start_str,
-        end_date=end_excl_str,
-        intervals="1d",
-        ticker=ticker,
+    cache_res = tv_cache.get_ohlcv(
+        key,
+        interval=canon_interval,
+        start_date=start_s,
+        end_date=end_s,
+        adjustment=canon_adj,
+        session_type=canon_sess,
+        drop_incomplete_last_bar=bool(drop_incomplete_last_bar),
+        allow_partial_history=bool(allow_partial_history),
+        force_refresh=bool(force_refresh),
+        cache_only=bool(cache_only or is_replay),
+        snapshot_sha256=snapshot_sha256,
+        replay_manifest_id=replay_manifest_id,
+        expected_dataset_version=expected_dataset_version,
     )
-    try:
-        df = dp.download_data(output_path=cache_path, save_csv=True)
-    except ValueError:
-        raise
-    except Exception as exc:
-        raise ValueError(f"Unable to fetch market data for ticker '{ticker}': {exc}") from exc
-
+    df = to_daily_session_df(cache_res.df, calendar_id=cache_res.provenance.calendar_id)
+    if df.empty or "Close" not in df.columns or df["Close"].dropna().empty:
+        raise ValueError(f"No valid Close price data returned for '{key}'.")
+    canon_sym = cache_res.provenance.canonical_symbol
+    prov = _enrich_tv_provenance(cache_res.provenance.to_dict(), dataset_id=key)
     _emit(progress_cb, {
         "stage": "loading",
         "percent": 16,
-        "message": f"Cached {len(df)} bars for {ticker} in data/{cache_path.name}",
+        "message": f"Loaded {len(df)} bars for {canon_sym} ({prov.get('served_from')}, {prov.get('cache_status')}).",
     })
-    return df
+    return canon_sym, df, prov
 
 
 def load_dataset(
@@ -339,76 +565,127 @@ def load_dataset(
     start_date: str | None = None,
     end_date: str | None = None,
     progress_cb: ProgressCallback | None = None,
+    *,
+    interval: str = "1D",
+    adjustment: str = "dividends",
+    session_type: str = "regular",
+    drop_incomplete_last_bar: bool = True,
+    allow_partial_history: bool = False,
+    force_refresh: bool = False,
+    cache_only: bool = False,
+    snapshot_sha256: str | None = None,
+    replay_manifest_id: str | None = None,
+    expected_dataset_version: int | None = None,
+    cache: MarketDataCache | None = None,
 ) -> tuple[str, pd.DataFrame]:
+    """Loads a daily dataset (LEGACY:SPY_5Y, LEGACY_CSV:*, or TradingView EXCHANGE:SYMBOL / bare ticker).
+
+    Returns ``(ticker, df)`` for backward compatibility with existing callers and tests.
+    Use ``load_dataset_with_provenance()`` to also receive full ``DataProvenance``.
     """
-    Loads a local dataset by ID or ticker. If the ticker is uncached or the requested
-    date range falls outside the cached bounds, fetches split-adjusted data via DataPipeline
-    (yfinance) and caches the cleaned CSV under data/.
+    ticker, df, prov = _load_dataset_impl(
+        dataset_id,
+        start_date=start_date,
+        end_date=end_date,
+        progress_cb=progress_cb,
+        interval=interval,
+        adjustment=adjustment,
+        session_type=session_type,
+        drop_incomplete_last_bar=drop_incomplete_last_bar,
+        allow_partial_history=allow_partial_history,
+        force_refresh=force_refresh,
+        cache_only=cache_only,
+        snapshot_sha256=snapshot_sha256,
+        replay_manifest_id=replay_manifest_id,
+        expected_dataset_version=expected_dataset_version,
+        cache=cache,
+    )
+    _PROVENANCE_CTX.last = prov
+    return ticker, df
+
+
+_ORIG_LOAD_DATASET = load_dataset
+
+
+def load_dataset_with_provenance(
+    dataset_id: str,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    progress_cb: ProgressCallback | None = None,
+    *,
+    loader_fn: Callable[..., tuple[str, pd.DataFrame]] | None = None,
+    interval: str = "1D",
+    adjustment: str = "dividends",
+    session_type: str = "regular",
+    drop_incomplete_last_bar: bool = True,
+    allow_partial_history: bool = False,
+    force_refresh: bool = False,
+    cache_only: bool = False,
+    snapshot_sha256: str | None = None,
+    replay_manifest_id: str | None = None,
+    expected_dataset_version: int | None = None,
+    cache: MarketDataCache | None = None,
+) -> tuple[str, pd.DataFrame, dict[str, Any]]:
+    """Acquires and pins a daily dataset ONCE, returning ``(ticker, df, provenance_dict)``.
+
+    Preserves monkeypatching of ``engine.load_dataset`` / ``sweep.load_dataset`` /
+    ``walk_forward.load_dataset`` in existing unit tests.
     """
-    key = normalize_ticker(dataset_id)
-    req_start = _parse_optional_date(start_date, "start_date")
-    req_end = _parse_optional_date(end_date, "end_date")
-    if req_start is not None and req_end is not None and req_end < req_start:
-        raise ValueError("End date must be on or after Start date.")
-
-    catalog = _discover_dataset_paths()
-    matched: tuple[str, Path, str] | None = catalog.get(key)
-    if matched is None:
-        for _, (tkr, path, fmt) in catalog.items():
-            if tkr.upper() == key:
-                matched = (tkr, path, fmt)
-                break
-
-    today = pd.Timestamp.today().normalize()
-
-    if matched is not None:
-        ticker, path, fmt = matched
-        df = _load_df_from_path(ticker, path, fmt)
-        cached_start = df.index.min().normalize()
-        cached_end = df.index.max().normalize()
-
-        tolerance = pd.Timedelta(days=5)
-        needs_earlier = req_start is not None and req_start < (cached_start - tolerance)
-        needs_later = req_end is not None and min(req_end, today) > (cached_end + tolerance)
-
-        if not needs_earlier and not needs_later:
-            return ticker, df
-
-        fetch_start = min(req_start, cached_start) if req_start is not None else cached_start
-        fetch_end_incl = max(min(req_end, today), cached_end) if req_end is not None else cached_end
-        target_path = path if (path.parent == DATA_DIR and fmt == "csv") else (DATA_DIR / f"{ticker.upper()}.csv")
-        expanded_df = _fetch_and_cache_ticker(
-            ticker=ticker,
-            fetch_start=fetch_start,
-            fetch_end_incl=fetch_end_incl,
-            cache_path=target_path,
+    effective_loader = loader_fn if loader_fn is not None else load_dataset
+    if effective_loader is _ORIG_LOAD_DATASET:
+        ticker, df, prov = _load_dataset_impl(
+            dataset_id,
+            start_date=start_date,
+            end_date=end_date,
             progress_cb=progress_cb,
+            interval=interval,
+            adjustment=adjustment,
+            session_type=session_type,
+            drop_incomplete_last_bar=drop_incomplete_last_bar,
+            allow_partial_history=allow_partial_history,
+            force_refresh=force_refresh,
+            cache_only=cache_only,
+            snapshot_sha256=snapshot_sha256,
+            replay_manifest_id=replay_manifest_id,
+            expected_dataset_version=expected_dataset_version,
+            cache=cache,
         )
-        return ticker, expanded_df
+        _PROVENANCE_CTX.last = prov
+        return ticker, df, prov
 
-    # Uncached watchlist ticker or custom ticker symbol
-    if req_start is not None and req_end is not None:
-        fetch_start = req_start
-        fetch_end_incl = req_end
-    elif req_start is not None:
-        fetch_start = req_start
-        fetch_end_incl = today
-    elif req_end is not None:
-        fetch_end_incl = req_end
-        fetch_start = fetch_end_incl - pd.DateOffset(years=5)
-    else:
-        fetch_end_incl = today
-        fetch_start = fetch_end_incl - pd.DateOffset(years=5)
-
-    cache_path = DATA_DIR / f"{key}.csv"
-    df = _fetch_and_cache_ticker(
-        ticker=key,
-        fetch_start=fetch_start,
-        fetch_end_incl=fetch_end_incl,
-        cache_path=cache_path,
+    # Monkeypatched loader (unit test mock returning (ticker, df))
+    ticker, df = effective_loader(
+        dataset_id,
+        start_date=start_date,
+        end_date=end_date,
         progress_cb=progress_cb,
     )
-    return key, df
+    first_d = df.index.min().strftime("%Y-%m-%d") if not df.empty and hasattr(df.index.min(), "strftime") else None
+    last_d = df.index.max().strftime("%Y-%m-%d") if not df.empty and hasattr(df.index.max(), "strftime") else None
+    prov = {
+        "provider": "mocked_loader",
+        "dataset_id": str(dataset_id),
+        "canonical_symbol": None,
+        "requested_symbol": str(dataset_id),
+        "effective_symbol": str(ticker),
+        "interval": normalize_daily_interval(interval),
+        "requested_adjustment": normalize_phase2_adjustment(adjustment),
+        "effective_adjustment": normalize_phase2_adjustment(adjustment),
+        "requested_session_type": normalize_phase2_session(session_type),
+        "effective_session_type": None,
+        "session_verification_status": "mocked_loader",
+        "effective_first_utc": first_d,
+        "effective_last_utc": last_d,
+        "row_count": int(len(df)),
+        "cache_status": "mocked",
+        "served_from": "mocked_loader",
+        "snapshot_sha256": None,
+        "replay_manifest_id": None,
+        "dataset_version": None,
+        "fetched_at_utc": None,
+        "warnings": [],
+    }
+    return ticker, df, prov
 
 
 def get_strategy_schemas() -> list[dict[str, Any]]:
@@ -1927,6 +2204,8 @@ def run_backtest(
     config: dict[str, Any],
     progress_cb: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
+    *,
+    cache: MarketDataCache | None = None,
 ) -> BacktestResult:
     """
     Main decoupled entrypoint from UI/API config dict -> structured BacktestResult.
@@ -1943,6 +2222,17 @@ def run_backtest(
     slippage_bps = float(config.get("slippage_bps", 0.0))
     params = dict(config.get("params") or {})
 
+    interval = str(config.get("interval", "1D"))
+    adjustment = str(config.get("adjustment", "dividends"))
+    session_type = str(config.get("session_type", "regular"))
+    drop_incomplete_last_bar = bool(config.get("drop_incomplete_last_bar", True))
+    allow_partial_history = bool(config.get("allow_partial_history", False))
+    force_refresh = bool(config.get("force_refresh", False))
+    cache_only = bool(config.get("cache_only", False))
+    snapshot_sha256 = config.get("snapshot_sha256")
+    replay_manifest_id = config.get("replay_manifest_id")
+    expected_dataset_version = config.get("expected_dataset_version")
+
     if starting_capital <= 0:
         raise ValueError("Starting capital must be greater than $0.")
     if commission_pct < 0 or slippage_bps < 0:
@@ -1951,11 +2241,23 @@ def run_backtest(
         raise ValueError(f"Unsupported strategy '{strategy_id}'.")
 
     _emit(progress_cb, {"stage": "loading", "percent": 6, "message": f"Resolving {dataset_id} market data..."})
-    ticker, full_df = load_dataset(
+    ticker, full_df, data_provenance = load_dataset_with_provenance(
         dataset_id,
         start_date=start_date,
         end_date=end_date,
         progress_cb=progress_cb,
+        loader_fn=load_dataset,
+        interval=interval,
+        adjustment=adjustment,
+        session_type=session_type,
+        drop_incomplete_last_bar=drop_incomplete_last_bar,
+        allow_partial_history=allow_partial_history,
+        force_refresh=force_refresh,
+        cache_only=cache_only,
+        snapshot_sha256=snapshot_sha256,
+        replay_manifest_id=replay_manifest_id,
+        expected_dataset_version=expected_dataset_version,
+        cache=cache,
     )
     _check_cancel(cancel_event)
 
@@ -2184,6 +2486,7 @@ def run_backtest(
         "slippage_bps": slippage_bps,
         "params": resolved_params,
         "runtime_ms": runtime_ms,
+        "data_provenance": data_provenance,
     }
 
     _emit(progress_cb, {"stage": "complete", "percent": 100, "message": f"Completed in {runtime_ms:.0f} ms"})
