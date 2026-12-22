@@ -2347,12 +2347,18 @@ class MarketDataCache:
                         fcntl.flock(gc_fh.fileno(), fcntl.LOCK_UN)
                         gc_fh.close()
 
+                tail_fetch_end_dt = (
+                    (cal.date_range_to_utc_half_open_bounds(end_date, end_date)[1] - dt.timedelta(microseconds=1))
+                    if (end_date and cal is not None)
+                    else None
+                )
                 ov_idx = max(0, len(base_df) - self.overlap_bars)
                 ov_start = base_df.index[ov_idx].to_pydatetime()
                 tail_res = self.provider.get_historical(
                     ident.canonical_symbol,
                     interval=norm_iv,
                     start_utc=ov_start,
+                    end_utc=tail_fetch_end_dt,
                     adjustment=req_adj,
                     session_type=req_sess,
                     drop_incomplete_last_bar=drop_incomplete_last_bar,
@@ -2382,6 +2388,7 @@ class MarketDataCache:
                         ident.canonical_symbol,
                         interval=norm_iv,
                         start_utc=full_start,
+                        end_utc=tail_fetch_end_dt,
                         adjustment=req_adj,
                         session_type=req_sess,
                         drop_incomplete_last_bar=drop_incomplete_last_bar,

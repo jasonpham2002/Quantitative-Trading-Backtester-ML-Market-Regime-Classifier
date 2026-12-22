@@ -628,6 +628,41 @@ class TestH06FXDateWindowsAndCoverage(unittest.TestCase):
         with self.assertRaises(ValueError):
             fx.utc_to_session_date(dt.datetime(2025, 11, 24, 22, 0))
 
+        # Regression: extending an earlier cached FX week (Jan) to a later bounded week (Jul)
+        # when open-ended tail refresh returns through `now` MUST NOT falsely reject post-end_date bars!
+        now_fx = dt.datetime(2025, 7, 15, 12, 0, tzinfo=UTC)
+        jan_sess = ["2025-01-06", "2025-01-07", "2025-01-08", "2025-01-09", "2025-01-10"]
+        jul_sess = ["2025-07-07", "2025-07-08", "2025-07-09", "2025-07-10", "2025-07-11"]
+        jan_bar_dates = [(dt.date.fromisoformat(d) - dt.timedelta(days=1)).isoformat() for d in jan_sess]
+        all_fx_bar_dates = [
+            (d.date() - dt.timedelta(days=1)).isoformat()
+            for d in pd.bdate_range("2025-01-06", "2025-07-14")
+        ]
+
+        async def _fx_ext_h(_m: str, _c: Any, a: tuple[Any, ...], kw: dict[str, Any]) -> Any:
+            end_arg = kw.get("to") if "to" in kw else (a[3] if len(a) > 3 else None)
+            if end_arg is None:
+                return _make_hs(a[0], a[1], all_fx_bar_dates, hour=22, minute=0)
+            end_iso = end_arg.strftime("%Y-%m-%d") if isinstance(end_arg, dt.datetime) else str(end_arg)[:10]
+            if end_iso <= jan_sess[-1]:
+                return _make_hs(a[0], a[1], jan_bar_dates, hour=22, minute=0)
+            return _make_hs(a[0], a[1], [d for d in all_fx_bar_dates if d <= end_iso], hour=22, minute=0)
+
+        with tempfile.TemporaryDirectory() as td_fx2:
+            prov_fx2 = TradingViewProvider(
+                ProviderConfig(data_server="data"),
+                resolver=SymbolResolver(cache_root=td_fx2),
+                client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _fx_ext_h),
+            )
+            cache_fx2 = MarketDataCache(td_fx2, prov_fx2, clock_fn=lambda: now_fx)
+            w_jan = cache_fx2.get_ohlcv("FX_IDC:EURUSD", start_date=jan_sess[0], end_date=jan_sess[-1])
+            self.assertEqual(len(w_jan.df), 5)
+            self.assertEqual(w_jan.coverage.decision, "PROCEED")
+            w_jul = cache_fx2.get_ohlcv("FX_IDC:EURUSD", start_date=jul_sess[0], end_date=jul_sess[-1])
+            self.assertEqual(len(w_jul.df), 5)
+            self.assertEqual(w_jul.coverage.decision, "PROCEED")
+            self.assertEqual([fx.utc_to_session_date(pd.Timestamp(t)) for t in w_jul.df.index], jul_sess)
+
     def test_stale_no_end_unexpected_sessions_unknown_calendar_and_full_coverage_boundaries(self) -> None:
         cal = get_market_calendar("CRYPTO_24_7")
         d1000 = pd.date_range("2022-01-01", periods=1000, freq="D", tz="UTC")
