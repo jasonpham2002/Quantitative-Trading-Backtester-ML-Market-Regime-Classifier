@@ -1753,9 +1753,10 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
                 )
                 self.assertEqual(res["verdict"], "FAIL", f"Mutation {name} unexpectedly passed!")
                 self.assertTrue(res["blocking_failures"], f"Mutation {name} lacked diagnostic")
-                # Also confirm classify_regression_delta never raises on malformed workspace dicts
+                # Also confirm classify_regression_delta never raises and catches the mutation on the affected block
                 if name in ("10_list_existing_unit_and_api", "11_dict_failure_member", "13_malformed_e2e_summary", "14_malformed_harness_object"):
-                    delta = run_all_tests.classify_regression_delta(ev_m["phase_1b_regression_comparison"]["frozen_v3"]["isolated_workspaces"])
+                    target_key = "candidate" if name == "13_malformed_e2e_summary" else "frozen_v3"
+                    delta = run_all_tests.classify_regression_delta(ev_m["phase_1b_regression_comparison"][target_key]["isolated_workspaces"])
                     self.assertTrue(delta["has_new_regression"], f"classify_regression_delta missed {name}")
 
 
