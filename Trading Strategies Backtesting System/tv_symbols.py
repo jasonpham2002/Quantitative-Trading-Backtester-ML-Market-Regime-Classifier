@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import threading
 import time
 from typing import Any, Callable
 
@@ -49,6 +50,30 @@ class InvalidSymbolError(ValueError):
 
 class SymbolResolutionError(RuntimeError):
     """Raised when symbol resolution fails due to transport or missing symbol."""
+
+
+class OfflineSymbolUnavailableError(SymbolResolutionError):
+    """Raised by ``resolve_offline`` when a bare symbol cannot be resolved without network (H-07)."""
+
+
+def _redact_http_text(text: str) -> str:
+    return re.sub(
+        r"(session(?:_signature|_hash)?|auth_token|device_token|token|password|cookie|authorization)\s*[=:]\s*['\"]?[^'\"\s,;}{]+",
+        lambda m: f"{m.group(1)}=[REDACTED]",
+        str(text or ""),
+        flags=re.IGNORECASE,
+    )
+
+
+def _fsync_dir(dir_path: Path) -> None:
+    try:
+        fd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
 
 
 class AmbiguousSymbolError(SymbolResolutionError):
@@ -373,16 +398,31 @@ class SymbolResolver:
         sync_client: httpx.Client | None = None,
         clock_fn: Callable[[], float] | None = None,
         search_url: str = SEARCH_URL,
+        budget: Any = None,
+        token_bucket: Any = None,
     ) -> None:
         self.cache_root = Path(cache_root) if cache_root is not None else None
         self.ttl_sec = float(ttl_sec)
         self.timeout_sec = float(timeout_sec)
         self._injected_async_client = async_client
         self._injected_async_loop_id = async_client_loop_id
+        self._async_loop_lock = threading.Lock()
         self._injected_sync_client = sync_client
         self._owned_sync_client: httpx.Client | None = None
         self._clock_fn = clock_fn or time.time
         self.search_url = search_url
+        self._budget = budget
+        self._token_bucket = token_bucket
+
+    def _ensure_safe_cache_path(self, path: Path) -> Path:
+        assert self.cache_root is not None
+        root_res = self.cache_root.resolve()
+        if path.is_symlink():
+            raise SymbolResolutionError(f"Refusing symlink inside symbol cache: {path}")
+        resolved = path.resolve()
+        if not resolved.is_relative_to(root_res):
+            raise SymbolResolutionError(f"Symbol cache path escapes cache root: {path}")
+        return resolved
 
     def _cache_paths(self) -> tuple[Path, Path, Path] | None:
         if self.cache_root is None:
@@ -393,13 +433,21 @@ class SymbolResolver:
             self.cache_root / ".corrupt",
         )
 
-    def _read_cache_entry(self, key: str) -> InstrumentIdentity | None:
+    def _read_cache_entry_with_status(self, key: str) -> tuple[InstrumentIdentity | None, str]:
         paths = self._cache_paths()
         if paths is None:
-            return None
+            return None, "missing_cache_root"
         cache_file, lock_file, corrupt_dir = paths
+        try:
+            cache_file = self._ensure_safe_cache_path(cache_file)
+            lock_file = self._ensure_safe_cache_path(lock_file)
+            corrupt_dir = self._ensure_safe_cache_path(corrupt_dir)
+        except SymbolResolutionError:
+            return None, "unsafe_path"
         if not cache_file.exists():
-            return None
+            return None, "missing"
+        if cache_file.is_dir():
+            return None, "corrupt"
         lock_file.parent.mkdir(parents=True, exist_ok=True)
         with lock_file.open("a+b") as lfh:
             fcntl.flock(lfh.fileno(), fcntl.LOCK_SH)
@@ -416,37 +464,43 @@ class SymbolResolver:
                     shutil.move(str(cache_file), str(q_path))
                 except OSError:
                     pass
-                return None
+                return None, "corrupt"
             finally:
                 fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
 
         entry = data.get(key)
         if not isinstance(entry, dict):
-            return None
+            return None, "missing"
         saved_at = entry.get("cached_at")
         ident_raw = entry.get("identity")
-        if not isinstance(saved_at, (int, float)) or not isinstance(ident_raw, dict):
-            return None
+        if not isinstance(saved_at, (int, float)) or isinstance(saved_at, bool) or not isinstance(ident_raw, dict):
+            return None, "corrupt"
         if (self._clock_fn() - float(saved_at)) > self.ttl_sec:
-            return None
+            return None, "expired"
         try:
             ident = InstrumentIdentity.from_dict(ident_raw)
-            return InstrumentIdentity(**{**ident.to_dict(), "resolution_source": "cache"})
+            return InstrumentIdentity(**{**ident.to_dict(), "resolution_source": "cache"}), "hit"
         except Exception:
-            return None
+            return None, "corrupt"
+
+    def _read_cache_entry(self, key: str) -> InstrumentIdentity | None:
+        ident, _status = self._read_cache_entry_with_status(key)
+        return ident
 
     def _write_cache_entry(self, key: str, identity: InstrumentIdentity) -> None:
         paths = self._cache_paths()
         if paths is None:
             return
         cache_file, lock_file, _corrupt_dir = paths
+        cache_file = self._ensure_safe_cache_path(cache_file)
+        lock_file = self._ensure_safe_cache_path(lock_file)
         cache_file.parent.mkdir(parents=True, exist_ok=True)
         lock_file.parent.mkdir(parents=True, exist_ok=True)
         with lock_file.open("a+b") as lfh:
             fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
             try:
                 existing: dict[str, Any] = {}
-                if cache_file.exists():
+                if cache_file.exists() and not cache_file.is_dir():
                     try:
                         loaded = json.loads(cache_file.read_text(encoding="utf-8"))
                         if isinstance(loaded, dict):
@@ -463,6 +517,7 @@ class SymbolResolver:
                     fh.flush()
                     os.fsync(fh.fileno())
                 os.replace(tmp, cache_file)
+                _fsync_dir(cache_file.parent)
             finally:
                 fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
 
@@ -539,6 +594,11 @@ class SymbolResolver:
         raise AmbiguousSymbolError(query, [c.to_dict() for c in sym_matches])
 
     def _search_sync(self, query: str, *, exchange: str = "", limit: int = 15) -> list[dict[str, Any]]:
+        if self._token_bucket is not None:
+            self._token_bucket.acquire(1.0, timeout=self.timeout_sec)
+        lease = None
+        if self._budget is not None:
+            lease = self._budget.acquire_slots(1, category="search", timeout=self.timeout_sec)
         client, should_close = self._get_sync_client()
         try:
             resp = client.get(
@@ -552,20 +612,31 @@ class SymbolResolver:
             if not isinstance(syms, list):
                 raise SymbolResolutionError(f"Malformed symbol_search/v3 response for {query!r}")
             return syms[: max(1, int(limit))]
+        except SymbolResolutionError:
+            raise
         except httpx.HTTPError as exc:
-            raise SymbolResolutionError(f"symbol_search/v3 HTTP error for {query!r}: {exc}") from exc
+            raise SymbolResolutionError(f"symbol_search/v3 HTTP error for {query!r}: {_redact_http_text(str(exc))}") from None
         except ValueError as exc:
-            raise SymbolResolutionError(f"symbol_search/v3 invalid JSON for {query!r}: {exc}") from exc
+            raise SymbolResolutionError(f"symbol_search/v3 invalid JSON for {query!r}: {_redact_http_text(str(exc))}") from None
         finally:
             if should_close:
                 client.close()
+            if lease is not None:
+                lease.release()
 
     async def _search_async(self, query: str, *, exchange: str = "", limit: int = 15) -> list[dict[str, Any]]:
         cur_loop_id = id(asyncio.get_running_loop())
-        use_injected = (
-            self._injected_async_client is not None
-            and (self._injected_async_loop_id is None or self._injected_async_loop_id == cur_loop_id)
-        )
+        use_injected = False
+        if self._injected_async_client is not None:
+            with self._async_loop_lock:
+                if self._injected_async_loop_id is None:
+                    self._injected_async_loop_id = cur_loop_id
+                use_injected = (self._injected_async_loop_id == cur_loop_id)
+        if self._token_bucket is not None:
+            await self._token_bucket.async_acquire(1.0, timeout=self.timeout_sec)
+        lease = None
+        if self._budget is not None:
+            lease = await self._budget.async_acquire_slots(1, category="search", timeout=self.timeout_sec)
         try:
             if use_injected:
                 assert self._injected_async_client is not None
@@ -587,10 +658,15 @@ class SymbolResolver:
             if not isinstance(syms, list):
                 raise SymbolResolutionError(f"Malformed symbol_search/v3 response for {query!r}")
             return syms[: max(1, int(limit))]
+        except SymbolResolutionError:
+            raise
         except httpx.HTTPError as exc:
-            raise SymbolResolutionError(f"symbol_search/v3 HTTP error for {query!r}: {exc}") from exc
+            raise SymbolResolutionError(f"symbol_search/v3 HTTP error for {query!r}: {_redact_http_text(str(exc))}") from None
         except ValueError as exc:
-            raise SymbolResolutionError(f"symbol_search/v3 invalid JSON for {query!r}: {exc}") from exc
+            raise SymbolResolutionError(f"symbol_search/v3 invalid JSON for {query!r}: {_redact_http_text(str(exc))}") from None
+        finally:
+            if lease is not None:
+                lease.release()
 
     def search(self, query: str, *, exchange: str = "", limit: int = 15) -> list[InstrumentIdentity]:
         clean = validate_symbol_input(query)
@@ -613,6 +689,29 @@ class SymbolResolver:
             except InvalidSymbolError:
                 continue
         return out
+
+    def resolve_offline(
+        self,
+        raw_symbol: str,
+        *,
+        expected_type: str | None = None,
+    ) -> InstrumentIdentity:
+        """Strictly zero-network symbol resolution for ``cache_only=True`` and replay (H-07)."""
+        norm = validate_symbol_input(raw_symbol)
+        if ":" in norm:
+            return self._explicit_identity(norm)
+        if norm in CURATED_SYMBOLS:
+            cur = CURATED_SYMBOLS[norm]
+            if expected_type is None or (cur.instrument_type or "").lower() == expected_type.lower():
+                return cur
+        cache_key = f"{norm}|type={expected_type or ''}"
+        cached, status = self._read_cache_entry_with_status(cache_key)
+        if cached is not None:
+            return cached
+        raise OfflineSymbolUnavailableError(
+            f"Cannot resolve bare symbol '{norm}' offline (symbol_cache status={status}); "
+            "use canonical EXCHANGE:SYMBOL or disable cache_only."
+        )
 
     def resolve(
         self,

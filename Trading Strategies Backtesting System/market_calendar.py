@@ -80,10 +80,10 @@ def _ensure_utc(ts: dt.datetime | pd.Timestamp | int | float) -> dt.datetime:
         return dt.datetime.fromtimestamp(float(ts), tz=UTC)
     if isinstance(ts, pd.Timestamp):
         if ts.tzinfo is None:
-            return ts.tz_localize("UTC").to_pydatetime()
+            raise ValueError(f"Timezone-aware timestamp required; got naive Timestamp {ts!r}")
         return ts.tz_convert("UTC").to_pydatetime()
     if ts.tzinfo is None:
-        return ts.replace(tzinfo=UTC)
+        raise ValueError(f"Timezone-aware datetime required; got naive datetime {ts!r}")
     return ts.astimezone(UTC)
 
 
@@ -290,28 +290,72 @@ class MarketCalendar:
             return local_et.date().isoformat()
         return local_et.date().isoformat()
 
-    def date_range_to_utc_bounds(
+    def date_range_to_utc_half_open_bounds(
         self,
         start_date: str | dt.date | dt.datetime,
         end_date: str | dt.date | dt.datetime,
     ) -> tuple[dt.datetime, dt.datetime]:
-        """Expands date-only [start_date, end_date] inclusively in exchange timezone -> UTC."""
+        """Returns half-open ``[start_inclusive_utc, end_exclusive_utc)`` for logical dates.
+
+        For ``FX_24_5``, Monday-only ``2025-11-24..2025-11-24`` returns
+        ``[2025-11-23T22:00Z, 2025-11-24T22:00Z)``, strictly excluding Tuesday's opening bar.
+        """
         start_d = _parse_iso_date(start_date)
         end_d = _parse_iso_date(end_date)
         self._validate_range(start_d, end_d)
+        next_d = end_d + dt.timedelta(days=1)
         if self.calendar_id == "CRYPTO_24_7":
             s_utc = dt.datetime(start_d.year, start_d.month, start_d.day, 0, 0, 0, tzinfo=UTC)
-            e_utc = dt.datetime(end_d.year, end_d.month, end_d.day, 23, 59, 59, tzinfo=UTC)
+            e_utc = dt.datetime(next_d.year, next_d.month, next_d.day, 0, 0, 0, tzinfo=UTC)
             return s_utc, e_utc
-        # Exchange-local inclusive bounds (handles FX Sunday open when start_date is Monday)
         if self.calendar_id == "FX_24_5":
             prev_s = start_d - dt.timedelta(days=1)
             s_local = dt.datetime(prev_s.year, prev_s.month, prev_s.day, 17, 0, 0, tzinfo=ET)
             e_local = dt.datetime(end_d.year, end_d.month, end_d.day, 17, 0, 0, tzinfo=ET)
             return s_local.astimezone(UTC), e_local.astimezone(UTC)
         s_local = dt.datetime(start_d.year, start_d.month, start_d.day, 0, 0, 0, tzinfo=ET)
-        e_local = dt.datetime(end_d.year, end_d.month, end_d.day, 23, 59, 59, tzinfo=ET)
+        e_local = dt.datetime(next_d.year, next_d.month, next_d.day, 0, 0, 0, tzinfo=ET)
         return s_local.astimezone(UTC), e_local.astimezone(UTC)
+
+    def date_range_to_utc_bounds(
+        self,
+        start_date: str | dt.date | dt.datetime,
+        end_date: str | dt.date | dt.datetime,
+    ) -> tuple[dt.datetime, dt.datetime]:
+        """Half-open ``[start_inclusive_utc, end_exclusive_utc)`` alias (H-06)."""
+        return self.date_range_to_utc_half_open_bounds(start_date, end_date)
+
+    def filter_df_by_session_dates(
+        self,
+        df: pd.DataFrame,
+        start_date: str | dt.date | dt.datetime | None = None,
+        end_date: str | dt.date | dt.datetime | None = None,
+        *,
+        provider_hint: str | None = None,
+    ) -> pd.DataFrame:
+        """Filters a UTC-indexed OHLCV DataFrame strictly by logical trading session dates.
+
+        Supports two-sided, start-only, end-only, single-day, and DST-spanning windows
+        consistently across ``XNYS``, ``XNAS``, ``CRYPTO_24_7``, and ``FX_24_5`` (H-06).
+        """
+        start_d = _parse_iso_date(start_date) if start_date is not None else None
+        end_d = _parse_iso_date(end_date) if end_date is not None else None
+        if start_d is not None and end_d is not None and end_d < start_d:
+            raise CalendarRangeError(f"end_date {end_d} precedes start_date {start_d}")
+        if df.empty or (start_d is None and end_d is None):
+            return df.copy()
+        s_str = start_d.isoformat() if start_d is not None else None
+        e_str = end_d.isoformat() if end_d is not None else None
+        mask: list[bool] = []
+        for ts in df.index:
+            sd = self.utc_to_session_date(ts, provider_hint=provider_hint)
+            ok = True
+            if s_str is not None and sd < s_str:
+                ok = False
+            if e_str is not None and sd > e_str:
+                ok = False
+            mask.append(ok)
+        return df.loc[mask].copy()
 
     def latest_expected_finalized_session(
         self,
