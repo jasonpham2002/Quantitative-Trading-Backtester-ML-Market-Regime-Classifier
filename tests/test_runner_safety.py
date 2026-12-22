@@ -18,6 +18,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from typing import Any, Callable
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -833,6 +834,22 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
             "AssertionError: 0.8482743164500225 not greater than or equal to 0.85 : GRU ROC-AUC 0.8483 < 0.85\n"
         )
 
+        def _make_ids(prefix: str, count: int, anchors: list[str] | None = None) -> list[str]:
+            base = list(anchors or [])
+            i = 0
+            while len(base) < count:
+                cand = f"{prefix}.test_case_{i:03d}"
+                i += 1
+                if cand not in base:
+                    base.append(cand)
+            return base[:count]
+
+        unit_ids_136 = _make_ids("tests.test_existing.T", 136, [phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE_ID])
+        e2e_ids_89 = _make_ids("tests.e2e.test_tier1_features.T", 89)
+        p0_ids_63 = _make_ids("tests.test_p0.T", 63, sorted(phase0_readiness.MANDATORY_PHASE0_ANCHOR_TEST_IDS))
+        p1_ids_28 = _make_ids("tests.test_p1.T", 28, sorted(phase0_readiness.MANDATORY_PHASE1_ANCHOR_TEST_IDS))
+        live_ids_7 = sorted(phase0_readiness.MANDATORY_LIVE_TEST_IDS)
+
         def _make_ws_block(sha: str, is_cand: bool) -> dict[str, Any]:
             harnesses = {
                 h: ({"status": "failed", "stderr_tail": m2_err, "stdout_tail": ""} if h == "tests/challenge_m2_harness.py"
@@ -843,15 +860,61 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
             ws_a = {
                 "status": "executed",
                 "meta": {"cleaned_up": True, "missing_datasets": [], "dataset_hash_mismatches": []},
-                "existing_unit_and_api": {"status": "failed", "summary": {"discovered": 136, "executed": 136, "passed": 135, "failed": 1, "errors": 0, "skipped": 0, "failures": [phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE]}},
-                "e2e_4tier": {"status": "passed", "summary": {"discovered": 89, "executed": 89, "passed": 89, "skipped": 0, "failed": 0, "errors": 0}},
+                "existing_unit_and_api": {
+                    "status": "failed",
+                    "summary": {
+                        "discovered": 136, "executed": 136, "passed": 135, "failed": 1, "errors": 0, "skipped": 0,
+                        "failures": [phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE_ID],
+                        "discovered_test_ids": list(unit_ids_136),
+                        "executed_test_ids": list(unit_ids_136),
+                        "passed_test_ids": [x for x in unit_ids_136 if x != phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE_ID],
+                        "failed_test_ids": [phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE_ID],
+                        "errored_test_ids": [],
+                        "skipped_test_ids": [],
+                        "duplicate_discovered_test_ids": [],
+                        "duplicate_executed_test_ids": [],
+                    },
+                },
+                "e2e_4tier": {
+                    "status": "passed",
+                    "summary": {
+                        "discovered": 89, "executed": 89, "passed": 89, "skipped": 0, "failed": 0, "errors": 0,
+                        "discovered_test_ids": list(e2e_ids_89),
+                        "executed_test_ids": list(e2e_ids_89),
+                        "duplicate_discovered_test_ids": [],
+                        "duplicate_executed_test_ids": [],
+                    },
+                },
                 "standalone_harnesses": copy.deepcopy(harnesses),
             }
             ws_b = {
                 "status": "executed",
                 "meta": {"cleaned_up": True, "missing_datasets": [], "dataset_hash_mismatches": []},
-                "existing_unit_and_api": {"status": "passed", "summary": {"discovered": 136, "executed": 136, "passed": 136, "failed": 0, "errors": 0, "skipped": 0, "failures": []}},
-                "e2e_4tier": {"status": "passed", "summary": {"discovered": 89, "executed": 89, "passed": 89, "skipped": 0, "failed": 0, "errors": 0}},
+                "existing_unit_and_api": {
+                    "status": "passed",
+                    "summary": {
+                        "discovered": 136, "executed": 136, "passed": 136, "failed": 0, "errors": 0, "skipped": 0,
+                        "failures": [],
+                        "discovered_test_ids": list(unit_ids_136),
+                        "executed_test_ids": list(unit_ids_136),
+                        "passed_test_ids": list(unit_ids_136),
+                        "failed_test_ids": [],
+                        "errored_test_ids": [],
+                        "skipped_test_ids": [],
+                        "duplicate_discovered_test_ids": [],
+                        "duplicate_executed_test_ids": [],
+                    },
+                },
+                "e2e_4tier": {
+                    "status": "passed",
+                    "summary": {
+                        "discovered": 89, "executed": 89, "passed": 89, "skipped": 0, "failed": 0, "errors": 0,
+                        "discovered_test_ids": list(e2e_ids_89),
+                        "executed_test_ids": list(e2e_ids_89),
+                        "duplicate_discovered_test_ids": [],
+                        "duplicate_executed_test_ids": [],
+                    },
+                },
                 "standalone_harnesses": copy.deepcopy(harnesses),
             }
             blk: dict[str, Any] = {
@@ -888,8 +951,15 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
             pf_map[rel] = {"sha256": hashlib.sha256(raw).hexdigest(), "size_bytes": len(raw)}
 
         p0_sum = {
-            "discovered": 63, "passed": 63, "failed": 0, "errors": 0, "skipped": 0,
-            "missing_files": [], "zero_test_files": [],
+            "discovered": 63, "executed": 63, "passed": 63, "failed": 0, "errors": 0, "skipped": 0,
+            "unexpected_successes": 0, "failures": [],
+            "missing_files": [], "zero_test_files": [], "loader_errors": [],
+            "duplicate_discovered_test_ids": [], "duplicate_executed_test_ids": [],
+            "discovered_test_ids": list(p0_ids_63),
+            "executed_test_ids": list(p0_ids_63),
+            "passed_test_ids": list(p0_ids_63),
+            "failed_test_ids": [], "errored_test_ids": [], "skipped_test_ids": [],
+            "test_names": list(p0_ids_63),
             "per_file_discovered": {
                 "test_tv_contract.py": 10,
                 "test_legacy_regression_baselines.py": 10,
@@ -898,8 +968,15 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
             },
         }
         p1_sum = {
-            "discovered": 28, "passed": 28, "failed": 0, "errors": 0, "skipped": 0,
-            "missing_files": [], "zero_test_files": [],
+            "discovered": 28, "executed": 28, "passed": 28, "failed": 0, "errors": 0, "skipped": 0,
+            "unexpected_successes": 0, "failures": [],
+            "missing_files": [], "zero_test_files": [], "loader_errors": [],
+            "duplicate_discovered_test_ids": [], "duplicate_executed_test_ids": [],
+            "discovered_test_ids": list(p1_ids_28),
+            "executed_test_ids": list(p1_ids_28),
+            "passed_test_ids": list(p1_ids_28),
+            "failed_test_ids": [], "errored_test_ids": [], "skipped_test_ids": [],
+            "test_names": list(p1_ids_28),
             "per_file_discovered": {
                 "test_tv_provider_and_cache.py": 16,
                 "test_phase1_hardening.py": 12,
@@ -949,7 +1026,14 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
                 "unittest_live_tv_integration": {
                     "status": "passed",
                     "discovered": 7, "executed": 7, "passed": 7, "skipped": 0, "failed": 0, "errors": 0,
-                    "test_names": sorted(phase0_readiness.MANDATORY_LIVE_TEST_NAMES),
+                    "unexpected_successes": 0, "failures": [],
+                    "missing_files": [], "zero_test_files": [], "loader_errors": [],
+                    "duplicate_discovered_test_ids": [], "duplicate_executed_test_ids": [],
+                    "discovered_test_ids": list(live_ids_7),
+                    "executed_test_ids": list(live_ids_7),
+                    "passed_test_ids": list(live_ids_7),
+                    "failed_test_ids": [], "errored_test_ids": [], "skipped_test_ids": [],
+                    "test_names": list(live_ids_7),
                 },
                 "structured_spy_and_representative_assets": {
                     "spy_5y": {
@@ -1145,7 +1229,8 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
             # C-01.2: Live completeness & production fingerprint binding
             _assert_ev1_fails(lambda x: x["phase_1b_live_integration"]["unittest_live_tv_integration"].update({"discovered": 6, "executed": 6, "passed": 6}), "live 6 tests")
             _assert_ev1_fails(lambda x: x["phase_1b_live_integration"]["unittest_live_tv_integration"].update({"skipped": 1, "passed": 6}), "live skipped=1")
-            _assert_ev1_fails(lambda x: x["phase_1b_live_integration"]["unittest_live_tv_integration"]["test_names"].remove("test_live_fx_completed_week_boundaries"), "missing FX live test name")
+            _assert_ev1_fails(lambda x: x["phase_1b_live_integration"]["unittest_live_tv_integration"]["executed_test_ids"].remove("tests.test_live_tv_integration.TestLivePhase1ProviderAndCache.test_live_fx_completed_week_boundaries"), "missing FX live test ID")
+            _assert_ev1_fails(lambda x: x["phase_1b_live_integration"]["unittest_live_tv_integration"].update({"discovered_test_ids": x["phase_1b_live_integration"]["unittest_live_tv_integration"]["discovered_test_ids"][:-1] + ["tests.test_live_tv_integration.Fake.test_sub"], "executed_test_ids": x["phase_1b_live_integration"]["unittest_live_tv_integration"]["executed_test_ids"][:-1] + ["tests.test_live_tv_integration.Fake.test_sub"]}), "substituted live test ID")
             _assert_ev1_fails(lambda x: x["evidence_metadata"].update({"live_verified_production_fingerprint": "f" * 64}), "stale live prod fingerprint")
             _assert_ev1_fails(lambda x: x["phase_1b_live_integration"]["structured_spy_and_representative_assets"]["spy_5y"]["cross_identity_rejection_details"].update({"cross_interval_1W": False}), "SPY cross_interval_1W False")
             _assert_ev1_fails(lambda x: x["phase_1b_live_integration"]["structured_spy_and_representative_assets"]["fx_completed_week_boundaries"]["seasons"]["winter_2025_01"].pop("friday_only_sessions"), "FX missing friday_only_sessions")
@@ -1277,6 +1362,401 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
             spaced.unlink()
             # 7. Clean again -> passes!
             self.assertTrue(phase0_readiness.verify_candidate_source_provenance(blk, repo_root=rdir)[0])
+
+    def test_r01_test_identity_collection_all_10_scenarios(self) -> None:
+        """R-01.3: Isolated tests for all 10 unittest identity collection & reconciliation scenarios."""
+        def _run_loader(files: dict[str, str], patterns: list[str]) -> tuple[int, dict[str, Any]]:
+            with tempfile.TemporaryDirectory(prefix="qb_r01_") as td:
+                r = Path(td)
+                (r / "tests").mkdir()
+                (r / "tests" / "__init__.py").write_text("")
+                for name, code in files.items():
+                    (r / "tests" / name).write_text(code)
+                env = dict(os.environ, QB_TEST_PATTERNS=json.dumps(patterns))
+                proc = subprocess.run(
+                    [sys.executable, "-c", run_all_tests._UNIT_LOADER_SNIPPET],
+                    cwd=str(r), env=env, capture_output=True, text=True,
+                )
+                sm: dict[str, Any] = {}
+                for line in proc.stdout.splitlines():
+                    if line.startswith("JSON_SUMMARY:"):
+                        sm = json.loads(line[len("JSON_SUMMARY:"):])
+                return proc.returncode, sm
+
+        # 1. Normal successful suite
+        rc, sm = _run_loader(
+            {"test_ok.py": "import unittest\nclass A(unittest.TestCase):\n    def test_one(self): pass\n    def test_two(self): pass\n"},
+            ["test_ok.py"],
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(sm["discovered"], 2)
+        self.assertEqual(sm["executed"], 2)
+        self.assertEqual(sm["discovered_test_ids"], ["tests.test_ok.A.test_one", "tests.test_ok.A.test_two"])
+        self.assertEqual(sm["executed_test_ids"], sm["discovered_test_ids"])
+        self.assertEqual(sm["test_names"], sm["discovered_test_ids"])
+        self.assertEqual(sm["per_file_discovered_ids"]["test_ok.py"], sm["discovered_test_ids"])
+
+        # 2. Nested test suites via load_tests
+        rc, sm = _run_loader(
+            {"test_nested.py": (
+                "import unittest\n"
+                "class Inner(unittest.TestCase):\n"
+                "    def test_x(self): pass\n"
+                "    def test_y(self): pass\n"
+                "def load_tests(loader, tests, pattern):\n"
+                "    outer = unittest.TestSuite()\n"
+                "    inner = unittest.TestSuite([loader.loadTestsFromTestCase(Inner)])\n"
+                "    outer.addTest(inner)\n"
+                "    return outer\n"
+            )},
+            ["test_nested.py"],
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(sm["discovered_test_ids"], ["tests.test_nested.Inner.test_x", "tests.test_nested.Inner.test_y"])
+        self.assertEqual(sm["executed_test_ids"], sm["discovered_test_ids"])
+
+        # 3. Two classes with identical method names (must NOT collapse!)
+        rc, sm = _run_loader(
+            {"test_same_method.py": (
+                "import unittest\n"
+                "class C1(unittest.TestCase):\n"
+                "    def test_run(self): pass\n"
+                "class C2(unittest.TestCase):\n"
+                "    def test_run(self): pass\n"
+            )},
+            ["test_same_method.py"],
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(sm["discovered"], 2)
+        self.assertEqual(set(sm["executed_test_ids"]), {"tests.test_same_method.C1.test_run", "tests.test_same_method.C2.test_run"})
+
+        # 4. Duplicate discovery of same test identity -> detected & nonzero exit!
+        rc, sm = _run_loader(
+            {"test_dup.py": "import unittest\nclass D(unittest.TestCase):\n    def test_a(self): pass\n"},
+            ["test_dup.py", "test_dup.py"],
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(sm["discovered"], 2)
+        self.assertEqual(sm["duplicate_discovered_test_ids"], ["tests.test_dup.D.test_a"])
+        self.assertEqual(sm["duplicate_executed_test_ids"], ["tests.test_dup.D.test_a"])
+
+        # 5. Same-count test substitution detected by reconciler!
+        sm_sub = copy.deepcopy(sm)
+        sm_sub.update({
+            "discovered": 2, "executed": 2, "passed": 2, "failed": 0, "errors": 0, "skipped": 0,
+            "discovered_test_ids": ["tests.test_ok.A.test_one", "tests.test_ok.A.test_fake"],
+            "executed_test_ids": ["tests.test_ok.A.test_one", "tests.test_ok.A.test_fake"],
+            "passed_test_ids": ["tests.test_ok.A.test_one", "tests.test_ok.A.test_fake"],
+            "duplicate_discovered_test_ids": [], "duplicate_executed_test_ids": [],
+            "per_file_discovered": {"test_ok.py": 2},
+        })
+        ok_sub, sub_probs, _ = phase0_readiness._reconcile_unit_summary(
+            sm_sub, "passed", label="sub", min_files=("test_ok.py",),
+            mandatory_ids=frozenset({"tests.test_ok.A.test_one", "tests.test_ok.A.test_two"}),
+            min_discovered=2, require_identities=True,
+        )
+        self.assertFalse(ok_sub)
+        self.assertTrue(any("missing mandatory test ID" in p for p in sub_probs), sub_probs)
+
+        # 6. Intentionally failing test
+        rc, sm = _run_loader(
+            {"test_fail.py": "import unittest\nclass F(unittest.TestCase):\n    def test_bad(self): self.fail('boom')\n"},
+            ["test_fail.py"],
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(sm["failed_test_ids"], ["tests.test_fail.F.test_bad"])
+        self.assertEqual(sm["failures"], ["tests.test_fail.F.test_bad"])
+
+        # 7. Intentionally skipped test
+        rc, sm = _run_loader(
+            {"test_skip.py": "import unittest\nclass S(unittest.TestCase):\n    @unittest.skip('reason')\n    def test_sk(self): pass\n"},
+            ["test_skip.py"],
+        )
+        self.assertEqual(sm["skipped"], 1)
+        self.assertEqual(sm["skipped_test_ids"], ["tests.test_skip.S.test_sk"])
+
+        # 8. Intentional loader/import error
+        rc, sm = _run_loader(
+            {"test_broken.py": "import nonexistent_module_xyz_12345\n"},
+            ["test_broken.py"],
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(len(sm["loader_errors"]) >= 1)
+
+        # 9. Malformed identity inventory rejected cleanly
+        ok_bad_id, bad_id_probs, _ = phase0_readiness._reconcile_unit_summary(
+            {
+                "discovered": 1, "executed": 1, "passed": 1, "failed": 0, "errors": 0, "skipped": 0,
+                "discovered_test_ids": [{"not": "str"}], "executed_test_ids": ["a.b.c"],
+                "per_file_discovered": {"test_ok.py": 1},
+            },
+            "passed", label="bad_id", min_files=("test_ok.py",), require_identities=True,
+        )
+        self.assertFalse(ok_bad_id)
+        self.assertTrue(any("non-empty str" in p for p in bad_id_probs), bad_id_probs)
+
+        # 10. Verify Python unittest.TestSuite._cleanup=True genuinely clears post-run slots
+        class _Probe(unittest.TestCase):
+            def test_p(self) -> None:
+                pass
+        s = unittest.TestSuite([_Probe("test_p")])
+        self.assertTrue(s._cleanup)
+        with open(os.devnull, "w", encoding="utf-8") as devnull:
+            unittest.TextTestRunner(stream=devnull).run(s)
+        self.assertEqual(list(s), [None])
+
+    def test_r01_4_and_r02_4_fresh_live_and_18_negative_mutations(self) -> None:
+        """R-01.4 (Path B fresh-live) & R-02.4 (all 18 required negative readiness mutations)."""
+        ev0_real = REPO_ROOT / "docs" / "tradingview-rs" / "phase-0-evidence.json"
+        ev0_obj = json.loads(ev0_real.read_text(encoding="utf-8"))
+        head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
+        head_tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=REPO_ROOT, text=True).strip()
+
+        def _ids(prefix: str, count: int, anchors: list[str] | None = None) -> list[str]:
+            out = list(anchors or [])
+            i = 0
+            while len(out) < count:
+                c = f"{prefix}.test_{i:03d}"
+                i += 1
+                if c not in out:
+                    out.append(c)
+            return out[:count]
+
+        unit_ids = _ids("tests.test_existing.T", 136, [phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE_ID])
+        e2e_ids = _ids("tests.e2e.test_t.T", 89)
+        p0_ids = _ids("tests.test_p0.T", 65, sorted(phase0_readiness.MANDATORY_PHASE0_ANCHOR_TEST_IDS))
+        p1_ids = _ids("tests.test_p1.T", 41, sorted(phase0_readiness.MANDATORY_PHASE1_ANCHOR_TEST_IDS))
+        live_ids = sorted(phase0_readiness.MANDATORY_LIVE_TEST_IDS)
+
+        m2_err = '  File "tests/challenge_m2_harness.py", line 383\n    threshold=0.0 (all 1s), threshold=1.0 (all 0s)\nSyntaxError: invalid decimal literal\n'
+        m3_err = "Ran 19 tests in 1.2s\nFAILED (failures=1)\nFAIL: test_16_spy_benchmark_metrics_thresholds (__main__.Milestone3RecurrentChallengeHarness.test_16_spy_benchmark_metrics_thresholds)\nAssertionError: 0.8482743164500225 not greater than or equal to 0.85 : GRU ROC-AUC 0.8483 < 0.85\n"
+
+        def _ws_pair(sha: str, is_cand: bool) -> dict[str, Any]:
+            harnesses = {
+                h: ({"status": "failed", "stderr_tail": m2_err, "stdout_tail": ""} if h == "tests/challenge_m2_harness.py"
+                    else {"status": "failed", "stderr_tail": m3_err, "stdout_tail": ""} if h == "tests/challenge_m3_harness.py"
+                    else {"status": "passed", "stderr_tail": "", "stdout_tail": ""})
+                for h in phase0_readiness.EXPECTED_STANDALONE_HARNESSES
+            }
+            def _one(is_a: bool) -> dict[str, Any]:
+                fails = [phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE_ID] if is_a else []
+                return {
+                    "status": "executed",
+                    "meta": {"cleaned_up": True, "missing_datasets": [], "dataset_hash_mismatches": []},
+                    "existing_unit_and_api": {
+                        "status": "failed" if is_a else "passed",
+                        "summary": {
+                            "discovered": 136, "executed": 136, "passed": 135 if is_a else 136, "failed": 1 if is_a else 0,
+                            "errors": 0, "skipped": 0, "unexpected_successes": 0, "failures": fails,
+                            "discovered_test_ids": list(unit_ids), "executed_test_ids": list(unit_ids),
+                            "passed_test_ids": [x for x in unit_ids if x not in fails],
+                            "failed_test_ids": list(fails), "errored_test_ids": [], "skipped_test_ids": [],
+                            "duplicate_discovered_test_ids": [], "duplicate_executed_test_ids": [],
+                        },
+                    },
+                    "e2e_4tier": {
+                        "status": "passed",
+                        "summary": {
+                            "discovered": 89, "executed": 89, "passed": 89, "skipped": 0, "failed": 0, "errors": 0,
+                            "discovered_test_ids": list(e2e_ids), "executed_test_ids": list(e2e_ids),
+                            "duplicate_discovered_test_ids": [], "duplicate_executed_test_ids": [],
+                        },
+                    },
+                    "standalone_harnesses": copy.deepcopy(harnesses),
+                }
+            blk: dict[str, Any] = {
+                "provenance_stage": "newly_obtained_final_pass",
+                "resolved_commit_sha": sha,
+                "regression_delta": {"has_new_regression": False},
+                "isolated_workspaces": {"workspace_A": _one(True), "workspace_B": _one(False)},
+            }
+            if is_cand:
+                st_raw = subprocess.run(["git", "status", "--porcelain=v1", "-z"], cwd=REPO_ROOT, capture_output=True).stdout
+                st_tokens = [t.decode("utf-8", errors="replace") for t in st_raw.split(b"\0") if t]
+                mod_m: dict[str, str] = {}
+                add_m: dict[str, str] = {}
+                _ti = 0
+                while _ti < len(st_tokens):
+                    _tok = st_tokens[_ti]
+                    _xy = _tok[:2]
+                    _rp = _tok[3:]
+                    if ("R" in _xy or "C" in _xy) and _ti + 1 < len(st_tokens):
+                        _rp = st_tokens[_ti + 1]
+                        _ti += 2
+                    else:
+                        _ti += 1
+                    if _rp and _rp not in phase0_readiness.SELF_REFERENTIAL_DOC_EXCLUSIONS:
+                        fp = REPO_ROOT / _rp
+                        if fp.is_file():
+                            h = hashlib.sha256(fp.read_bytes()).hexdigest()
+                            tracked = subprocess.run(["git", "ls-files", "--error-unmatch", _rp], cwd=REPO_ROOT, capture_output=True).returncode == 0
+                            (mod_m if tracked else add_m)[_rp] = h
+                exec_fp_c = phase0_readiness.compute_execution_source_fingerprint_for_repo(
+                    REPO_ROOT, sha, modified_files=mod_m, added_files=add_m
+                )["execution_source_fingerprint"]
+                blk["source_mode"] = "candidate"
+                blk["source_provenance"] = {
+                    "source_mode": "candidate", "resolved_commit_sha": sha, "git_tree_sha": head_tree,
+                    "has_pending_modifications": bool(mod_m or add_m),
+                    "modified_files": mod_m,
+                    "added_files": add_m,
+                    "deleted_files": [],
+                    "renamed_files": [],
+                    "pending_file_hashes": {**mod_m, **add_m},
+                    "candidate_snapshot_fingerprint": hashlib.sha256(json.dumps({
+                        "git_tree_sha": head_tree, "modified_files": dict(sorted(mod_m.items())),
+                        "added_files": dict(sorted(add_m.items())), "deleted_files": [],
+                        "renamed_files": [],
+                    }, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+                    "execution_source_fingerprint": exec_fp_c,
+                }
+            return blk
+
+        p0_sum = {
+            "discovered": 65, "executed": 65, "passed": 65, "failed": 0, "errors": 0, "skipped": 0,
+            "unexpected_successes": 0, "failures": [], "missing_files": [], "zero_test_files": [], "loader_errors": [],
+            "duplicate_discovered_test_ids": [], "duplicate_executed_test_ids": [],
+            "discovered_test_ids": list(p0_ids), "executed_test_ids": list(p0_ids),
+            "per_file_discovered": {"test_tv_contract.py": 31, "test_legacy_regression_baselines.py": 6, "test_runner_safety.py": 17, "test_streaming_failure_paths.py": 11},
+        }
+        p1_sum = {
+            "discovered": 41, "executed": 41, "passed": 41, "failed": 0, "errors": 0, "skipped": 0,
+            "unexpected_successes": 0, "failures": [], "missing_files": [], "zero_test_files": [], "loader_errors": [],
+            "duplicate_discovered_test_ids": [], "duplicate_executed_test_ids": [],
+            "discovered_test_ids": list(p1_ids), "executed_test_ids": list(p1_ids),
+            "per_file_discovered": {"test_tv_provider_and_cache.py": 16, "test_phase1_hardening.py": 25},
+        }
+        live_sum = {
+            "discovered": 7, "executed": 7, "passed": 7, "failed": 0, "errors": 0, "skipped": 0,
+            "unexpected_successes": 0, "failures": [], "missing_files": [], "zero_test_files": [], "loader_errors": [],
+            "duplicate_discovered_test_ids": [], "duplicate_executed_test_ids": [],
+            "discovered_test_ids": list(live_ids), "executed_test_ids": list(live_ids),
+            "per_file_discovered": {"test_live_tv_integration.py": 7},
+        }
+        base_rr: dict[str, Any] = {
+            "preflight": {
+                "tradingview": {"status": "installed_ok", "version": phase0_readiness.EXPECTED_TV_RS_VERSION, "polars_installed": False},
+                "upstream_source": {"exists": True, "matches_pin": True, "head_commit": phase0_readiness.EXPECTED_TV_RS_COMMIT},
+            },
+            "suites": {
+                "phase0_offline_contracts": {"status": "passed", "summary": copy.deepcopy(p0_sum)},
+                "phase1_offline_contracts": {"status": "passed", "summary": copy.deepcopy(p1_sum)},
+                "live_tv_integration": {"status": "passed", "summary": copy.deepcopy(live_sum)},
+            },
+        }
+        live_fp_cur = phase0_readiness.compute_live_verified_production_fingerprint(REPO_ROOT)["live_verified_production_fingerprint"]
+        base_ev1: dict[str, Any] = {
+            "evidence_metadata": {
+                "schema_version": 4, "tradingview_rs_version": phase0_readiness.EXPECTED_TV_RS_VERSION,
+                "pinned_upstream_commit": phase0_readiness.EXPECTED_TV_RS_COMMIT,
+                "frozen_v3_commit": phase0_readiness.EXPECTED_FROZEN_V3_COMMIT,
+                "checkpoint_0fd45694": phase0_readiness.EXPECTED_CHECKPOINT_0FD45694,
+                "checkpoint_edf7f6f": phase0_readiness.EXPECTED_CHECKPOINT_EDF7F6F,
+                "checkpoint_ed33788a": phase0_readiness.EXPECTED_CHECKPOINT_ED33788A,
+                "phase_1a_commit": phase0_readiness.EXPECTED_CHECKPOINT_1C2DB8F,
+                "live_verified_production_fingerprint": live_fp_cur,
+            },
+            "protected_files_pre_phase1b_original": copy.deepcopy(ev0_obj["protected_files_pre_phase0"]),
+            "protected_files_post_phase1b": copy.deepcopy(ev0_obj["protected_files_pre_phase0"]),
+            "protected_files_all_identical": True,
+            "phase_1a_summary": {"sec_vintage_independent_corroboration": {"status": "passed", "total_original_corroborated": 34, "total_latest_corroborated": 34}},
+            "phase_1b_offline_verification": {
+                "phase0_offline_contracts": {"summary": copy.deepcopy(p0_sum)},
+                "phase1_offline_contracts": {"summary": copy.deepcopy(p1_sum)},
+                "baseline_a_dual_venv": {
+                    "original_venv": {"passed": True, "checks": 313, "mismatches": 0},
+                    "migration_venv": {"passed": True, "checks": 313, "mismatches": 0},
+                    "roc_auc_values": dict(phase0_readiness.EXPECTED_BASELINE_A_AUC),
+                },
+            },
+            "phase_1b_live_integration": {
+                "unittest_live_tv_integration": {"status": "passed", **copy.deepcopy(live_sum)},
+                "structured_spy_and_representative_assets": {
+                    "spy_5y": {
+                        "canonical_symbol": "AMEX:SPY", "requested_start_date": "2021-12-23", "requested_end_date": "2026-12-20",
+                        "rows": 1252, "requests_after_cold_miss": 1, "requests_after_subwindow_hit": 1, "requests_after_force_refresh": 2,
+                        "replay_exact_match": True, "disk_sha256_matches": True, "snapshot_sha256": "a" * 64, "replay_manifest_id": "b" * 64,
+                        "original_provenance_preserved": True, "original_fetched_at_utc": "2026-12-22T01:00:00+00:00",
+                        "dataset_version_cold": 1, "dataset_version_after_refresh": 1,
+                        "coverage_decision_cold": "PROCEED", "refresh_coverage_decision": "PROCEED",
+                        "cross_identity_replay_rejected": True,
+                        "cross_identity_rejection_details": {"cross_symbol_aapl": True, "cross_adjustment_none": True, "cross_session_extended": True, "cross_interval_1W": True},
+                    },
+                    "representative_assets": [
+                        {"canonical_symbol": s, "matches_expected": True, "rows": 62, "coverage_decision": "PROCEED",
+                         "cache_hit_zero_extra_reqs": True, "replay_exact_match": True,
+                         "effective_adjustment": ("none" if "BTC" in s else "dividends"),
+                         "snapshot_sha256": "c" * 64, "replay_manifest_id": "d" * 64,
+                         "original_provenance_preserved": True, "original_fetched_at_utc": "2026-12-22T01:00:00+00:00"}
+                        for s in ("NASDAQ:AAPL", "COINBASE:BTCUSD", "BINANCE:BTCUSDT", "FX_IDC:EURUSD")
+                    ],
+                    "fx_completed_week_boundaries": {
+                        "status": "passed", "winter_passed": True, "summer_passed": True,
+                        "seasons": {
+                            "winter_2025_01": {"passed": True, "coverage_decision": "PROCEED", "cache_hit_zero_extra_reqs": True, "full_week_bars": [{}] * 5,
+                                               "monday_only_sessions": ["2025-01-06"], "tuesday_only_sessions": ["2025-01-07"], "friday_only_sessions": ["2025-01-10"],
+                                               "mon_thu_sessions": ["2025-01-06", "2025-01-07", "2025-01-08", "2025-01-09"],
+                                               "replay_matches": {"mon": True, "tue": True, "fri": True, "mon_thu": True, "full_week": True}},
+                            "summer_2025_07": {"passed": True, "coverage_decision": "PROCEED", "cache_hit_zero_extra_reqs": True, "full_week_bars": [{}] * 5,
+                                               "monday_only_sessions": ["2025-07-07"], "tuesday_only_sessions": ["2025-07-08"], "friday_only_sessions": ["2025-07-11"],
+                                               "mon_thu_sessions": ["2025-07-07", "2025-07-08", "2025-07-09", "2025-07-10"],
+                                               "replay_matches": {"mon": True, "tue": True, "fri": True, "mon_thu": True, "full_week": True}},
+                        },
+                    },
+                },
+            },
+            "phase_1b_regression_comparison": {
+                "frozen_v3": _ws_pair(phase0_readiness.EXPECTED_FROZEN_V3_COMMIT, False),
+                "candidate": _ws_pair(head_sha, True),
+            },
+        }
+
+        with tempfile.TemporaryDirectory(prefix="qb_r02_mut_") as td:
+            ev1_p = Path(td) / "ev1.json"
+            ev1_p.write_text(json.dumps(base_ev1))
+            # Path B fresh-live passes and marks live_integration_smoke == 'passed' (newly obtained)!
+            ok_fresh = phase0_readiness.evaluate_phase1_readiness(
+                runner_results=base_rr, phase0_evidence_path=ev0_real, phase1_evidence_path=ev1_p,
+                repo_root=REPO_ROOT, require_live_smoke=True,
+            )
+            self.assertEqual(ok_fresh["verdict"], "PASS", ok_fresh["blocking_failures"])
+            self.assertEqual(ok_fresh["categories"]["live_integration_smoke"], "passed")
+
+            mutations: list[tuple[str, Callable[[dict[str, Any], dict[str, Any]], None]]] = [
+                ("01_missing_discovered_ids", lambda r, e: r["suites"]["phase0_offline_contracts"]["summary"].pop("discovered_test_ids")),
+                ("02_empty_executed_ids", lambda r, e: r["suites"]["phase1_offline_contracts"]["summary"].__setitem__("executed_test_ids", [])),
+                ("03_same_count_replacement", lambda r, e: e["phase_1b_regression_comparison"]["candidate"]["isolated_workspaces"]["workspace_B"]["existing_unit_and_api"]["summary"]["executed_test_ids"].__setitem__(-1, "tests.fake.Replacement.test_x")),
+                ("04_duplicate_test_id", lambda r, e: r["suites"]["phase1_offline_contracts"]["summary"]["discovered_test_ids"].__setitem__(-1, r["suites"]["phase1_offline_contracts"]["summary"]["discovered_test_ids"][0])),
+                ("05_bad_per_file_sum", lambda r, e: r["suites"]["phase0_offline_contracts"]["summary"]["per_file_discovered"].__setitem__("test_tv_contract.py", 30)),
+                ("06_bad_executed_count", lambda r, e: r["suites"]["phase0_offline_contracts"]["summary"].__setitem__("executed", 64)),
+                ("07_contradictory_suite_status", lambda r, e: r["suites"]["phase1_offline_contracts"].__setitem__("status", "failed")),
+                ("08_missing_known_failure_id", lambda r, e: e["phase_1b_regression_comparison"]["candidate"]["isolated_workspaces"]["workspace_A"]["existing_unit_and_api"]["summary"].update({"failed": 0, "passed": 136, "failures": []})),
+                ("09_unexpected_failure", lambda r, e: e["phase_1b_regression_comparison"]["candidate"]["isolated_workspaces"]["workspace_B"]["existing_unit_and_api"]["summary"].update({"failed": 1, "passed": 135, "failures": ["tests.bad.test_new"]})),
+                ("10_list_existing_unit_and_api", lambda r, e: e["phase_1b_regression_comparison"]["frozen_v3"]["isolated_workspaces"]["workspace_A"].__setitem__("existing_unit_and_api", ["bad"])),
+                ("11_dict_failure_member", lambda r, e: e["phase_1b_regression_comparison"]["frozen_v3"]["isolated_workspaces"]["workspace_A"]["existing_unit_and_api"]["summary"].__setitem__("failures", [{"bad": 1}])),
+                ("12_list_failure_member", lambda r, e: e["phase_1b_regression_comparison"]["candidate"]["isolated_workspaces"]["workspace_A"]["existing_unit_and_api"]["summary"].__setitem__("failures", [["bad"]])),
+                ("13_malformed_e2e_summary", lambda r, e: e["phase_1b_regression_comparison"]["candidate"]["isolated_workspaces"]["workspace_B"]["e2e_4tier"].__setitem__("summary", ["bad"])),
+                ("14_malformed_harness_object", lambda r, e: e["phase_1b_regression_comparison"]["frozen_v3"]["isolated_workspaces"]["workspace_A"]["standalone_harnesses"].__setitem__("tests/challenge_m1_harness.py", ["bad"])),
+                ("15_missing_mandatory_live_id", lambda r, e: r["suites"]["live_tv_integration"]["summary"]["executed_test_ids"].__setitem__(0, "tests.test_live_tv_integration.Fake.test_other")),
+                ("16_duplicate_live_id", lambda r, e: r["suites"]["live_tv_integration"]["summary"]["discovered_test_ids"].__setitem__(-1, r["suites"]["live_tv_integration"]["summary"]["discovered_test_ids"][0])),
+                ("17_missing_historical_workspace", lambda r, e: e["phase_1b_regression_comparison"]["frozen_v3"]["isolated_workspaces"].pop("workspace_B")),
+                ("18_extra_failing_harness", lambda r, e: e["phase_1b_regression_comparison"]["candidate"]["isolated_workspaces"]["workspace_B"]["standalone_harnesses"].__setitem__("tests/rogue_harness.py", {"status": "failed"})),
+            ]
+            for name, mut in mutations:
+                rr_m = copy.deepcopy(base_rr)
+                ev_m = copy.deepcopy(base_ev1)
+                mut(rr_m, ev_m)
+                ev1_p.write_text(json.dumps(ev_m))
+                res = phase0_readiness.evaluate_phase1_readiness(
+                    runner_results=rr_m, phase0_evidence_path=ev0_real, phase1_evidence_path=ev1_p,
+                    repo_root=REPO_ROOT, require_live_smoke=True,
+                )
+                self.assertEqual(res["verdict"], "FAIL", f"Mutation {name} unexpectedly passed!")
+                self.assertTrue(res["blocking_failures"], f"Mutation {name} lacked diagnostic")
+                # Also confirm classify_regression_delta never raises on malformed workspace dicts
+                if name in ("10_list_existing_unit_and_api", "11_dict_failure_member", "13_malformed_e2e_summary", "14_malformed_harness_object"):
+                    delta = run_all_tests.classify_regression_delta(ev_m["phase_1b_regression_comparison"]["frozen_v3"]["isolated_workspaces"])
+                    self.assertTrue(delta["has_new_regression"], f"classify_regression_delta missed {name}")
 
 
 if __name__ == "__main__":

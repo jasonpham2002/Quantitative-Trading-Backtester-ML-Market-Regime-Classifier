@@ -65,6 +65,31 @@ PRODUCTION_LIVE_FP_FILES: tuple[str, ...] = (
     "tests/test_live_tv_integration.py",
 )
 EXPECTED_LIVE_TEST_MIN = 7
+MANDATORY_LIVE_TEST_IDS: frozenset[str] = frozenset(
+    {
+        "tests.test_live_tv_integration.TestLivePhase1ProviderAndCache.test_live_fx_completed_week_boundaries",
+        "tests.test_live_tv_integration.TestLivePhase1ProviderAndCache.test_live_phase1_spy_5y_and_representative_assets",
+        "tests.test_live_tv_integration.TestLiveSymbolSearchV3.test_symbol_search_v3_hl0_clean_vs_hl1_markup",
+        "tests.test_live_tv_integration.TestLiveTradingViewBindings.test_probe_3_fundamentals_all_7_ids_aapl_and_jpm",
+        "tests.test_live_tv_integration.TestLiveTradingViewBindings.test_probe_4_economic_calendar_us_non_empty_1y",
+        "tests.test_live_tv_integration.TestLiveTradingViewBindings.test_probe_5a_historical_tiers_adjustments_sessions_and_polling",
+        "tests.test_live_tv_integration.TestLiveTradingViewBindings.test_probe_5b_subscribe_quotes_and_bars_with_companion_iterators",
+    }
+)
+MANDATORY_PHASE0_ANCHOR_TEST_IDS: frozenset[str] = frozenset(
+    {
+        "tests.test_tv_contract.TestSymbolSearchIdentityVerification.test_01_wrong_exchange_pair_rejected",
+        "tests.test_legacy_regression_baselines.TestLegacyBaselineAEnforcement.test_all_frozen_legacy_baseline_checks_pass",
+        "tests.test_runner_safety.TestUnifiedRunnerSafety.test_c01_5_doc_dirty_candidate_and_live_source_drift",
+        "tests.test_streaming_failure_paths.TestStreamingFailurePaths.test_01_bar_setup_raises_cleans_up_quote_sub",
+    }
+)
+MANDATORY_PHASE1_ANCHOR_TEST_IDS: frozenset[str] = frozenset(
+    {
+        "tests.test_tv_provider_and_cache.TestCacheIntegrityCorporateActionsAndGC.test_all_10_corporate_action_and_50k_to_15k_depth_protection_cases",
+        "tests.test_phase1_hardening.TestC02C03OwnershipDepthAndProvenance.test_cross_symbol_pointer_swap_missing_manifest_and_foreign_snapshot_preserved",
+    }
+)
 MANDATORY_LIVE_TEST_NAMES: frozenset[str] = frozenset(
     {
         "test_live_fx_completed_week_boundaries",
@@ -184,6 +209,12 @@ KNOWN_PREEXISTING_WSA_FAILURE = (
     "test_run_backtest_macrossover_spy_baseline "
     "(tests.test_web_engine_and_api.TestEngineFacade.test_run_backtest_macrossover_spy_baseline)"
 )
+KNOWN_PREEXISTING_WSA_FAILURE_ID = (
+    "tests.test_web_engine_and_api.TestEngineFacade.test_run_backtest_macrossover_spy_baseline"
+)
+KNOWN_PREEXISTING_WSA_FAILURE_ACCEPTED: frozenset[str] = frozenset(
+    {KNOWN_PREEXISTING_WSA_FAILURE, KNOWN_PREEXISTING_WSA_FAILURE_ID}
+)
 KNOWN_PREEXISTING_FAILED_HARNESSES: frozenset[str] = frozenset(
     {"tests/challenge_m2_harness.py", "tests/challenge_m3_harness.py"}
 )
@@ -193,6 +224,198 @@ _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 def _is_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_nonneg_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def _validate_test_id_list(
+    val: Any,
+    label: str,
+    probs: list[str],
+    *,
+    allow_empty: bool = False,
+    reject_duplicates: bool = True,
+) -> list[str] | None:
+    if not isinstance(val, list):
+        probs.append(f"{label} must be list of str, got {type(val).__name__}")
+        return None
+    out: list[str] = []
+    for idx, item in enumerate(val):
+        if not isinstance(item, str) or not item.strip():
+            probs.append(f"{label}[{idx}] must be non-empty str, got {type(item).__name__}")
+            return None
+        out.append(item)
+    if not allow_empty and len(out) == 0:
+        probs.append(f"{label} must not be empty")
+        return None
+    if reject_duplicates and len(set(out)) != len(out):
+        seen: set[str] = set()
+        dups: list[str] = []
+        for x in out:
+            if x in seen and x not in dups:
+                dups.append(x)
+            seen.add(x)
+        probs.append(f"{label} contains duplicate test IDs: {dups[:5]}")
+        return None
+    return out
+
+
+def _reconcile_unit_summary(
+    sm: Any,
+    status: Any,
+    *,
+    label: str,
+    min_files: tuple[str, ...] | None = None,
+    mandatory_ids: frozenset[str] | None = None,
+    min_discovered: int = 1,
+    allow_failures: bool = False,
+    expected_failure_set: frozenset[str] | None = None,
+    require_identities: bool = True,
+    require_per_file: bool = True,
+) -> tuple[bool, list[str], dict[str, list[str]]]:
+    """Strictly reconciles counts, per-file discovery, failures, and test IDs without unsafe ops (R-01, R-02)."""
+    probs: list[str] = []
+    ids_out: dict[str, list[str]] = {}
+    if not isinstance(sm, dict):
+        return False, [f"{label} summary must be dict, got {type(sm).__name__}"], ids_out
+
+    disc = sm.get("discovered")
+    exec_c = sm.get("executed")
+    pas_c = sm.get("passed")
+    fld_c = sm.get("failed")
+    err_c = sm.get("errors")
+    skp_c = sm.get("skipped")
+    for k_name, v_val in (
+        ("discovered", disc),
+        ("executed", exec_c),
+        ("passed", pas_c),
+        ("failed", fld_c),
+        ("errors", err_c),
+        ("skipped", skp_c),
+    ):
+        if not _is_nonneg_int(v_val):
+            probs.append(f"{label}.{k_name} must be non-negative int (not bool), got {v_val!r}")
+    if probs:
+        return False, probs, ids_out
+
+    assert isinstance(disc, int) and isinstance(exec_c, int) and isinstance(pas_c, int)
+    assert isinstance(fld_c, int) and isinstance(err_c, int) and isinstance(skp_c, int)
+
+    if disc < min_discovered:
+        probs.append(f"{label}.discovered={disc} < {min_discovered}")
+    if exec_c != disc:
+        probs.append(f"{label}.executed={exec_c} != discovered={disc}")
+    if pas_c + fld_c + err_c + skp_c != exec_c:
+        probs.append(f"{label} count mismatch: {pas_c}+{fld_c}+{err_c}+{skp_c} != {exec_c}")
+    if err_c != 0:
+        probs.append(f"{label}.errors={err_c} (must be 0)")
+    if skp_c != 0:
+        probs.append(f"{label}.skipped={skp_c} (must be 0)")
+    if "unexpected_successes" in sm:
+        unexp = sm.get("unexpected_successes")
+        if not _is_nonneg_int(unexp) or unexp != 0:
+            probs.append(f"{label}.unexpected_successes={unexp!r} (must be 0)")
+
+    for list_k in ("missing_files", "zero_test_files", "loader_errors", "duplicate_discovered_test_ids", "duplicate_executed_test_ids"):
+        if list_k in sm:
+            lv = sm.get(list_k)
+            if not isinstance(lv, list):
+                probs.append(f"{label}.{list_k} must be list, got {type(lv).__name__}")
+            elif lv:
+                probs.append(f"{label}.{list_k} non-empty: {lv[:5]}")
+
+    if require_per_file or min_files is not None or "per_file_discovered" in sm:
+        pf = sm.get("per_file_discovered")
+        if not isinstance(pf, dict):
+            probs.append(f"{label}.per_file_discovered must be dict, got {type(pf).__name__}")
+        else:
+            pf_total = 0
+            pf_ok = True
+            for fk, fv in pf.items():
+                if not isinstance(fk, str) or not _is_nonneg_int(fv):
+                    probs.append(f"{label}.per_file_discovered[{fk!r}]={fv!r} invalid")
+                    pf_ok = False
+                elif fv == 0:
+                    probs.append(f"{label}.per_file_discovered[{fk!r}] discovered 0 tests")
+                    pf_ok = False
+                else:
+                    pf_total += fv
+            if min_files is not None:
+                absent = [mf for mf in min_files if not (_is_nonneg_int(pf.get(mf)) and pf[mf] > 0)]
+                if absent:
+                    probs.append(f"{label} missing mandatory test file(s): {absent}")
+            if pf_ok and pf_total != disc:
+                probs.append(f"{label}.per_file_discovered sum={pf_total} != discovered={disc}")
+
+    fails = sm.get("failures", [])
+    if not isinstance(fails, list):
+        probs.append(f"{label}.failures must be list, got {type(fails).__name__}")
+    else:
+        bad_f = [i for i, x in enumerate(fails) if not isinstance(x, str) or not x.strip()]
+        if bad_f:
+            probs.append(f"{label}.failures contains non-string entry at index {bad_f[:3]}")
+        elif len(fails) != fld_c:
+            probs.append(f"{label}.failures len={len(fails)} != failed={fld_c}")
+        elif allow_failures:
+            if expected_failure_set is not None:
+                unexpected = [f for f in fails if f not in expected_failure_set]
+                if unexpected:
+                    probs.append(f"{label} unexpected failure(s): {unexpected[:5]}")
+                if fld_c != 1 or len(fails) != 1:
+                    probs.append(f"{label} expected exactly 1 known failure, got {fld_c}")
+        elif fld_c != 0 or fails:
+            probs.append(f"{label} unexpected failures: {fails[:5]}")
+
+    if allow_failures:
+        if fld_c == 0 and status != "passed":
+            probs.append(f"{label} status={status!r} contradicts failed=0")
+        if fld_c > 0 and status != "failed":
+            probs.append(f"{label} status={status!r} contradicts failed={fld_c}")
+    elif status != "passed":
+        probs.append(f"{label} status={status!r} (expected 'passed')")
+
+    if require_identities:
+        d_ids = _validate_test_id_list(sm.get("discovered_test_ids"), f"{label}.discovered_test_ids", probs)
+        e_ids = _validate_test_id_list(sm.get("executed_test_ids"), f"{label}.executed_test_ids", probs)
+        if d_ids is not None:
+            ids_out["discovered_test_ids"] = d_ids
+            if len(d_ids) != disc:
+                probs.append(f"{label}.discovered_test_ids len={len(d_ids)} != discovered={disc}")
+        if e_ids is not None:
+            ids_out["executed_test_ids"] = e_ids
+            if len(e_ids) != exec_c:
+                probs.append(f"{label}.executed_test_ids len={len(e_ids)} != executed={exec_c}")
+        if d_ids is not None and e_ids is not None:
+            sd, se = set(d_ids), set(e_ids)
+            if sd != se:
+                missing_e = sorted(sd - se)[:5]
+                extra_e = sorted(se - sd)[:5]
+                probs.append(f"{label} discovered/executed ID mismatch: missing={missing_e} extra={extra_e}")
+            if mandatory_ids is not None:
+                missing_m = sorted(mandatory_ids - se)
+                if missing_m:
+                    probs.append(f"{label} missing mandatory test ID(s): {missing_m[:5]}")
+        # Optional outcome identity reconciliation when present
+        if "passed_test_ids" in sm:
+            p_ids = _validate_test_id_list(sm.get("passed_test_ids"), f"{label}.passed_test_ids", probs, allow_empty=(pas_c == 0))
+            if p_ids is not None and len(p_ids) != pas_c:
+                probs.append(f"{label}.passed_test_ids len={len(p_ids)} != passed={pas_c}")
+        if "failed_test_ids" in sm:
+            f_ids = _validate_test_id_list(sm.get("failed_test_ids"), f"{label}.failed_test_ids", probs, allow_empty=(fld_c == 0))
+            if f_ids is not None and len(f_ids) != fld_c:
+                probs.append(f"{label}.failed_test_ids len={len(f_ids)} != failed={fld_c}")
+        if "errored_test_ids" in sm:
+            er_ids = _validate_test_id_list(sm.get("errored_test_ids"), f"{label}.errored_test_ids", probs, allow_empty=(err_c == 0))
+            if er_ids is not None and len(er_ids) != err_c:
+                probs.append(f"{label}.errored_test_ids len={len(er_ids)} != errors={err_c}")
+        if "skipped_test_ids" in sm:
+            sk_ids = _validate_test_id_list(sm.get("skipped_test_ids"), f"{label}.skipped_test_ids", probs, allow_empty=(skp_c == 0))
+            if sk_ids is not None and len(sk_ids) != skp_c:
+                probs.append(f"{label}.skipped_test_ids len={len(sk_ids)} != skipped={skp_c}")
+
+    return (len(probs) == 0), probs, ids_out
 
 
 def _is_hex40(val: Any) -> bool:
@@ -1164,43 +1387,57 @@ def _evaluate_regression_block(
 
         unit = ws.get("existing_unit_and_api")
         if not isinstance(unit, dict):
-            problems.append(f"{ws_key} missing existing_unit_and_api")
+            problems.append(f"{ws_key} missing or malformed existing_unit_and_api ({type(unit).__name__})")
         else:
             sm = unit.get("summary") if isinstance(unit.get("summary"), dict) else unit
-            disc = sm.get("discovered")
-            exec_c = sm.get("executed", disc)
-            pas_c = sm.get("passed")
-            fld_c = sm.get("failed")
-            err_c = sm.get("errors")
-            skp_c = sm.get("skipped", 0)
-            if not (_is_int(disc) and disc >= 136):
-                problems.append(f"{ws_key} unit discovered={disc!r} (< 136)")
-            if not (_is_int(exec_c) and exec_c == disc):
-                problems.append(f"{ws_key} unit executed={exec_c!r} != discovered={disc!r}")
-            if not (_is_int(pas_c) and _is_int(fld_c) and _is_int(err_c) and _is_int(skp_c)):
-                problems.append(f"{ws_key} unit counts must be ints")
+            if require_exact_signatures:
+                ok_u, u_probs, _u_ids = _reconcile_unit_summary(
+                    sm,
+                    unit.get("status"),
+                    label=f"{ws_key}.existing_unit_and_api",
+                    min_discovered=136,
+                    allow_failures=(ws_key == "workspace_A"),
+                    expected_failure_set=KNOWN_PREEXISTING_WSA_FAILURE_ACCEPTED if ws_key == "workspace_A" else None,
+                    require_identities=True,
+                    require_per_file=False,
+                )
+                if not ok_u:
+                    problems.extend(u_probs)
             else:
-                if pas_c + fld_c + err_c + skp_c != exec_c:
-                    problems.append(f"{ws_key} unit count mismatch: {pas_c}+{fld_c}+{err_c}+{skp_c} != {exec_c}")
-                if err_c != 0:
-                    problems.append(f"{ws_key} unit errors={err_c!r}")
-                if skp_c != 0:
-                    problems.append(f"{ws_key} unit skipped={skp_c!r}")
-            fails = sm.get("failures")
-            if not isinstance(fails, list):
-                problems.append(f"{ws_key} unit failures must be a list")
-            elif ws_key == "workspace_B":
-                if unit.get("status") != "passed" or fld_c != 0 or len(fails) != 0:
-                    problems.append(f"workspace_B unit status={unit.get('status')!r} failed={fld_c!r}")
-            else:
-                if fails:
-                    unexpected_wsa = [f for f in fails if not isinstance(f, str) or f != KNOWN_PREEXISTING_WSA_FAILURE]
-                    if unexpected_wsa:
-                        problems.append(f"workspace_A unexpected failure(s): {unexpected_wsa}")
-                    if len(fails) != 1 or fld_c != 1:
-                        problems.append(f"workspace_A expected 1 known failure, got len={len(fails)} failed={fld_c!r}")
-                elif unit.get("status") != "passed":
-                    problems.append(f"workspace_A unit status={unit.get('status')!r} without known failure detail")
+                disc = sm.get("discovered")
+                exec_c = sm.get("executed", disc)
+                pas_c = sm.get("passed")
+                fld_c = sm.get("failed")
+                err_c = sm.get("errors")
+                skp_c = sm.get("skipped", 0)
+                if not (_is_int(disc) and disc >= 136):
+                    problems.append(f"{ws_key} unit discovered={disc!r} (< 136)")
+                if not (_is_int(exec_c) and exec_c == disc):
+                    problems.append(f"{ws_key} unit executed={exec_c!r} != discovered={disc!r}")
+                if not (_is_int(pas_c) and _is_int(fld_c) and _is_int(err_c) and _is_int(skp_c)):
+                    problems.append(f"{ws_key} unit counts must be ints")
+                else:
+                    if pas_c + fld_c + err_c + skp_c != exec_c:
+                        problems.append(f"{ws_key} unit count mismatch: {pas_c}+{fld_c}+{err_c}+{skp_c} != {exec_c}")
+                    if err_c != 0:
+                        problems.append(f"{ws_key} unit errors={err_c!r}")
+                    if skp_c != 0:
+                        problems.append(f"{ws_key} unit skipped={skp_c!r}")
+                fails = sm.get("failures")
+                if not isinstance(fails, list):
+                    problems.append(f"{ws_key} unit failures must be a list")
+                elif ws_key == "workspace_B":
+                    if unit.get("status") != "passed" or fld_c != 0 or len(fails) != 0:
+                        problems.append(f"workspace_B unit status={unit.get('status')!r} failed={fld_c!r}")
+                else:
+                    if fails:
+                        unexpected_wsa = [f for f in fails if not isinstance(f, str) or f not in KNOWN_PREEXISTING_WSA_FAILURE_ACCEPTED]
+                        if unexpected_wsa:
+                            problems.append(f"workspace_A unexpected failure(s): {unexpected_wsa}")
+                        if len(fails) != 1 or fld_c != 1:
+                            problems.append(f"workspace_A expected 1 known failure, got len={len(fails)} failed={fld_c!r}")
+                    elif unit.get("status") != "passed":
+                        problems.append(f"workspace_A unit status={unit.get('status')!r} without known failure detail")
 
         e2e = ws.get("e2e_4tier")
         if not (isinstance(e2e, dict) and e2e.get("status") == "passed"):
@@ -1208,13 +1445,25 @@ def _evaluate_regression_block(
         elif require_exact_signatures:
             esm = e2e.get("summary")
             if not isinstance(esm, dict):
-                problems.append(f"{ws_key} e2e_4tier missing summary counts")
+                problems.append(f"{ws_key} e2e_4tier missing or malformed summary counts")
             else:
                 ed, ee, ep, es, ef, er = (esm.get(k) for k in ("discovered", "executed", "passed", "skipped", "failed", "errors"))
-                if not all(_is_int(x) for x in (ed, ee, ep, es, ef, er)):
-                    problems.append(f"{ws_key} e2e_4tier summary counts must be ints")
+                if not all(_is_nonneg_int(x) for x in (ed, ee, ep, es, ef, er)):
+                    problems.append(f"{ws_key} e2e_4tier summary counts must be non-negative ints")
                 elif ed < EXPECTED_E2E_MIN_TESTS or ee != ed or ep != ed or es != 0 or ef != 0 or er != 0:
                     problems.append(f"{ws_key} e2e_4tier reconciliation failed: {esm}")
+                else:
+                    e_probs: list[str] = []
+                    e_disc_ids = _validate_test_id_list(esm.get("discovered_test_ids"), f"{ws_key}.e2e_4tier.discovered_test_ids", e_probs)
+                    e_exec_ids = _validate_test_id_list(esm.get("executed_test_ids"), f"{ws_key}.e2e_4tier.executed_test_ids", e_probs)
+                    if e_disc_ids is not None and len(e_disc_ids) != ed:
+                        e_probs.append(f"{ws_key}.e2e_4tier.discovered_test_ids len={len(e_disc_ids)} != {ed}")
+                    if e_exec_ids is not None and len(e_exec_ids) != ee:
+                        e_probs.append(f"{ws_key}.e2e_4tier.executed_test_ids len={len(e_exec_ids)} != {ee}")
+                    if e_disc_ids is not None and e_exec_ids is not None and set(e_disc_ids) != set(e_exec_ids):
+                        e_probs.append(f"{ws_key}.e2e_4tier discovered/executed ID mismatch")
+                    if e_probs:
+                        problems.extend(e_probs)
 
         harnesses = ws.get("standalone_harnesses")
         if not isinstance(harnesses, dict):
@@ -1254,8 +1503,9 @@ def _evaluate_regression_block(
         if not isinstance(rd, dict) or rd.get("has_new_regression") is not False:
             problems.append(f"regression_delta.has_new_regression must be False, got {rd!r}")
 
-    wsb_raw = (ws_map.get("workspace_B") or {}).get("existing_unit_and_api") or {}
-    wsb_sm = wsb_raw.get("summary") if isinstance(wsb_raw.get("summary"), dict) else wsb_raw
+    wsb_entry = ws_map.get("workspace_B")
+    wsb_raw = wsb_entry.get("existing_unit_and_api") if isinstance(wsb_entry, dict) else None
+    wsb_sm = (wsb_raw.get("summary") if isinstance(wsb_raw.get("summary"), dict) else wsb_raw) if isinstance(wsb_raw, dict) else {}
     return _check_entry(
         req_id,
         not problems,
@@ -1857,38 +2107,45 @@ def evaluate_phase1_readiness(
     p1_off_ev = (ev1 or {}).get("phase_1b_offline_verification") if isinstance(ev1, dict) else {}
     p1_off_ev = p1_off_ev if isinstance(p1_off_ev, dict) else {}
 
-    def _eval_unit_suite(suite_key: str, ev_block: Any, req_id: str, cat: str, min_files: tuple[str, ...]) -> None:
+    def _eval_unit_suite(
+        suite_key: str,
+        ev_block: Any,
+        req_id: str,
+        cat: str,
+        min_files: tuple[str, ...],
+        mandatory_ids: frozenset[str],
+    ) -> None:
         live_s = suites.get(suite_key)
         is_hist = False
         if isinstance(live_s, dict) and live_s.get("status") not in (None, "skipped"):
-            sm = live_s.get("summary") if isinstance(live_s.get("summary"), dict) else {}
+            sm = live_s.get("summary")
             st = live_s.get("status")
         elif isinstance(ev_block, dict):
             sm = ev_block.get("summary") if isinstance(ev_block.get("summary"), dict) else ev_block
-            st = "passed" if (sm.get("failed", 1) == 0 and sm.get("errors", 1) == 0 and sm.get("skipped", 1) == 0 and _is_int(sm.get("passed")) and sm["passed"] > 0) else "failed"
+            st = ev_block.get("status")
+            if st is None and isinstance(sm, dict):
+                st = "passed" if (sm.get("failed") == 0 and sm.get("errors") == 0 and sm.get("skipped") == 0 and _is_int(sm.get("passed")) and sm["passed"] > 0) else "failed"
             is_hist = True
         else:
             _add(_check_entry(req_id, False, f"Missing suite {suite_key}", category=cat))
             return
-        per_file = sm.get("per_file_discovered") if isinstance(sm.get("per_file_discovered"), dict) else {}
-        missing_f = sm.get("missing_files") if isinstance(sm.get("missing_files"), list) else []
-        zero_f = sm.get("zero_test_files") if isinstance(sm.get("zero_test_files"), list) else []
-        absent_mand = [mf for mf in min_files if not (_is_int(per_file.get(mf)) and per_file[mf] > 0)]
-        ok = (
-            st == "passed"
-            and not missing_f
-            and not zero_f
-            and not absent_mand
-            and _is_int(sm.get("discovered")) and sm["discovered"] > 0
-            and _is_int(sm.get("passed")) and sm["passed"] == sm["discovered"]
-            and sm.get("failed", 0) == 0
-            and sm.get("errors", 0) == 0
-            and sm.get("skipped", 0) == 0
+        ok, u_probs, _ids = _reconcile_unit_summary(
+            sm,
+            st,
+            label=suite_key,
+            min_files=min_files,
+            mandatory_ids=mandatory_ids,
+            min_discovered=len(min_files),
+            allow_failures=False,
+            require_identities=True,
+            require_per_file=True,
         )
+        sm_d = sm if isinstance(sm, dict) else {}
         _add(_check_entry(
             req_id, ok,
-            f"status={st!r} pass={sm.get('passed')}/{sm.get('discovered')} skip={sm.get('skipped')} "
-            f"missing={missing_f} zero={zero_f} absent_mand={absent_mand}",
+            f"status={st!r} pass={sm_d.get('passed')}/{sm_d.get('discovered')} skip={sm_d.get('skipped')} ids={len(_ids.get('executed_test_ids', []))}"
+            if ok
+            else "; ".join(u_probs[:5]),
             category=cat,
             provenance_stage="historical_evidence_revalidated" if is_hist else "newly_obtained_final_pass",
             historical_revalidated=is_hist,
@@ -1900,6 +2157,7 @@ def evaluate_phase1_readiness(
         "phase0_offline_suite",
         "phase0_offline_contracts",
         ("test_tv_contract.py", "test_legacy_regression_baselines.py", "test_runner_safety.py", "test_streaming_failure_paths.py"),
+        MANDATORY_PHASE0_ANCHOR_TEST_IDS,
     )
     _eval_unit_suite(
         "phase1_offline_contracts",
@@ -1907,9 +2165,10 @@ def evaluate_phase1_readiness(
         "phase1_offline_suite",
         "phase1_offline_contracts",
         ("test_tv_provider_and_cache.py", "test_phase1_hardening.py"),
+        MANDATORY_PHASE1_ANCHOR_TEST_IDS,
     )
 
-    # ── Category 5: Live Integration Smoke (C-01.2: 7+ mandatory tests, exact names, prod fingerprint) ──
+    # ── Category 5: Live Integration Smoke (R-01.4: Path A historical + Path B fresh-live, exact TestCase IDs) ──
     live_entry = suites.get("live_tv_integration")
     p1_live_ev = (ev1 or {}).get("phase_1b_live_integration") if isinstance(ev1, dict) else {}
     p1_live_ev = p1_live_ev if isinstance(p1_live_ev, dict) else {}
@@ -1924,53 +2183,67 @@ def evaluate_phase1_readiness(
             live_fp_note = f" live_verified_production_fingerprint mismatch (recorded={str(rec_lfp)[:12]} current={str(cur_lfp_res.get('live_verified_production_fingerprint'))[:12]})"
 
     if require_live_smoke or (isinstance(live_entry, dict) and live_entry.get("status") not in (None, "skipped")):
-        lsm = (live_entry or {}).get("summary") if isinstance(live_entry, dict) and isinstance(live_entry.get("summary"), dict) else {}
-        ld, le, lp, ls, lf, ler = (lsm.get(k) for k in ("discovered", "executed", "passed", "skipped", "failed", "errors"))
-        fresh_names = lsm.get("test_names")
-        fresh_names_ok = (fresh_names is None) or (_is_str_list(fresh_names) and MANDATORY_LIVE_TEST_NAMES.issubset(set(fresh_names)))
-        if fresh_names is None:
-            fresh_names_ok = False
-        ok_ls = (
-            isinstance(live_entry, dict)
-            and live_entry.get("status") == "passed"
-            and not (lsm.get("missing_files") or [])
-            and not (lsm.get("zero_test_files") or [])
-            and all(_is_int(x) for x in (ld, le, lp, ls, lf, ler))
-            and ld >= EXPECTED_LIVE_TEST_MIN
-            and le == ld and lp == ld and ls == 0 and lf == 0 and ler == 0
-            and fresh_names_ok
-        )
-        _add(_check_entry(
-            "live_integration_smoke", ok_ls,
-            f"status={None if not isinstance(live_entry, dict) else live_entry.get('status')!r} pass={lp}/{ld} skip={ls} names_ok={fresh_names_ok}",
-            category="live_integration_smoke",
-            provenance_stage="newly_obtained_final_pass" if ok_ls else None,
-        ))
+        if not isinstance(live_entry, dict):
+            _add(_check_entry(
+                "live_integration_smoke", False,
+                "live_tv_integration entry missing or not dict",
+                category="live_integration_smoke",
+            ))
+        else:
+            lsm = live_entry.get("summary")
+            ok_ls, ls_probs, ls_ids = _reconcile_unit_summary(
+                lsm,
+                live_entry.get("status"),
+                label="live_tv_integration",
+                min_files=("test_live_tv_integration.py",),
+                mandatory_ids=MANDATORY_LIVE_TEST_IDS,
+                min_discovered=EXPECTED_LIVE_TEST_MIN,
+                allow_failures=False,
+                require_identities=True,
+                require_per_file=True,
+            )
+            lsm_d = lsm if isinstance(lsm, dict) else {}
+            _add(_check_entry(
+                "live_integration_smoke", ok_ls,
+                f"fresh live: status={live_entry.get('status')!r} pass={lsm_d.get('passed')}/{lsm_d.get('discovered')} "
+                f"skip={lsm_d.get('skipped')} ids={len(ls_ids.get('executed_test_ids', []))}"
+                if ok_ls
+                else "; ".join(ls_probs[:5]),
+                category="live_integration_smoke",
+                provenance_stage="newly_obtained_final_pass" if ok_ls else None,
+            ))
     else:
-        ut_live = p1_live_ev.get("unittest_live_tv_integration") if isinstance(p1_live_ev.get("unittest_live_tv_integration"), dict) else {}
-        ld = ut_live.get("discovered", ut_live.get("tests_run"))
-        le = ut_live.get("executed", ut_live.get("tests_run"))
-        lp = ut_live.get("passed", ut_live.get("tests_run"))
-        ls = ut_live.get("skipped")
-        lf = ut_live.get("failed")
-        ler = ut_live.get("errors")
-        names = ut_live.get("test_names")
-        names_ok = _is_str_list(names) and MANDATORY_LIVE_TEST_NAMES.issubset(set(names))
-        ok_lh = (
-            ut_live.get("status") == "passed"
-            and all(_is_int(x) for x in (ld, le, lp, ls, lf, ler))
-            and ld >= EXPECTED_LIVE_TEST_MIN
-            and le == ld and lp == ld and ls == 0 and lf == 0 and ler == 0
-            and names_ok
-            and live_fp_ok
-        )
-        _add(_check_entry(
-            "live_integration_smoke", ok_lh,
-            f"revalidated live manifest: status={ut_live.get('status')!r} pass={lp}/{ld} skip={ls} names_ok={names_ok}{live_fp_note}",
-            category="live_integration_smoke",
-            provenance_stage="historical_evidence_revalidated" if ok_lh else None,
-            historical_revalidated=ok_lh,
-        ))
+        ut_live = p1_live_ev.get("unittest_live_tv_integration")
+        if not isinstance(ut_live, dict):
+            _add(_check_entry(
+                "live_integration_smoke", False,
+                "historical unittest_live_tv_integration missing or not dict",
+                category="live_integration_smoke",
+            ))
+        else:
+            ok_lh, lh_probs, lh_ids = _reconcile_unit_summary(
+                ut_live,
+                ut_live.get("status"),
+                label="unittest_live_tv_integration",
+                mandatory_ids=MANDATORY_LIVE_TEST_IDS,
+                min_discovered=EXPECTED_LIVE_TEST_MIN,
+                allow_failures=False,
+                require_identities=True,
+                require_per_file=False,
+            )
+            if not live_fp_ok:
+                ok_lh = False
+                lh_probs.append(live_fp_note.strip())
+            _add(_check_entry(
+                "live_integration_smoke", ok_lh,
+                f"revalidated live manifest: status={ut_live.get('status')!r} pass={ut_live.get('passed')}/{ut_live.get('discovered')} "
+                f"skip={ut_live.get('skipped')} ids={len(lh_ids.get('executed_test_ids', []))}{live_fp_note}"
+                if ok_lh
+                else "; ".join(lh_probs[:5]),
+                category="live_integration_smoke",
+                provenance_stage="historical_evidence_revalidated" if ok_lh else None,
+                historical_revalidated=ok_lh,
+            ))
 
     # ── Category 7: Phase 1 Live Assets, FX Boundaries, Replay Rejection, SEC & Baseline A (C-01.1, C-01.2) ──
     if isinstance(ev1, dict):
@@ -2175,31 +2448,80 @@ def evaluate_phase1_readiness(
             repo_root=repo_root,
             require_exact_signatures=True,
         ))
-        # Explicit cross-comparison parity check between frozen v3 and candidate
+        # Explicit cross-comparison parity check between frozen v3 and candidate (R-02.1, R-02.3: fully type-safe!)
         parity_probs: list[str] = []
         if isinstance(fv3, dict) and isinstance(cand_b, dict):
-            fw = fv3.get("isolated_workspaces") if isinstance(fv3.get("isolated_workspaces"), dict) else {}
-            cw = cand_b.get("isolated_workspaces") if isinstance(cand_b.get("isolated_workspaces"), dict) else {}
-            for wk in ("workspace_A", "workspace_B"):
-                f_ws, c_ws = fw.get(wk), cw.get(wk)
-                if not isinstance(f_ws, dict) or not isinstance(c_ws, dict):
-                    parity_probs.append(f"{wk} missing from parity comparison")
-                    continue
-                fu = (f_ws.get("existing_unit_and_api") or {}).get("summary") or f_ws.get("existing_unit_and_api") or {}
-                cu = (c_ws.get("existing_unit_and_api") or {}).get("summary") or c_ws.get("existing_unit_and_api") or {}
-                if _is_int(fu.get("passed")) and _is_int(cu.get("passed")) and cu["passed"] < fu["passed"]:
-                    parity_probs.append(f"{wk} candidate unit passed {cu['passed']} < frozen {fu['passed']}")
-                if set(cu.get("failures") or []) - set(fu.get("failures") or []):
-                    parity_probs.append(f"{wk} candidate introduced new unit failure(s)")
-                fe = (f_ws.get("e2e_4tier") or {}).get("summary") or {}
-                ce = (c_ws.get("e2e_4tier") or {}).get("summary") or {}
-                if _is_int(fe.get("passed")) and _is_int(ce.get("passed")) and ce["passed"] < fe["passed"]:
-                    parity_probs.append(f"{wk} candidate E2E passed {ce['passed']} < frozen {fe['passed']}")
-                fh = f_ws.get("standalone_harnesses") if isinstance(f_ws.get("standalone_harnesses"), dict) else {}
-                ch = c_ws.get("standalone_harnesses") if isinstance(c_ws.get("standalone_harnesses"), dict) else {}
-                for hn in EXPECTED_STANDALONE_HARNESSES:
-                    if (fh.get(hn) or {}).get("status") == "passed" and (ch.get(hn) or {}).get("status") != "passed":
-                        parity_probs.append(f"{wk} {hn} regressed from passed")
+            fw = fv3.get("isolated_workspaces")
+            cw = cand_b.get("isolated_workspaces")
+            if not isinstance(fw, dict):
+                parity_probs.append("frozen_v3.isolated_workspaces must be dict")
+            if not isinstance(cw, dict):
+                parity_probs.append("candidate.isolated_workspaces must be dict")
+            if isinstance(fw, dict) and isinstance(cw, dict):
+                for wk in ("workspace_A", "workspace_B"):
+                    f_ws, c_ws = fw.get(wk), cw.get(wk)
+                    if not isinstance(f_ws, dict) or not isinstance(c_ws, dict):
+                        parity_probs.append(f"{wk} missing or not dict in parity comparison")
+                        continue
+                    f_unit = f_ws.get("existing_unit_and_api")
+                    c_unit = c_ws.get("existing_unit_and_api")
+                    if not isinstance(f_unit, dict) or not isinstance(c_unit, dict):
+                        parity_probs.append(f"{wk} existing_unit_and_api must be dict")
+                        continue
+                    fu = f_unit.get("summary") if isinstance(f_unit.get("summary"), dict) else f_unit
+                    cu = c_unit.get("summary") if isinstance(c_unit.get("summary"), dict) else c_unit
+                    if not isinstance(fu, dict) or not isinstance(cu, dict):
+                        parity_probs.append(f"{wk} existing_unit_and_api.summary must be dict")
+                        continue
+                    if _is_nonneg_int(fu.get("passed")) and _is_nonneg_int(cu.get("passed")) and cu["passed"] < fu["passed"]:
+                        parity_probs.append(f"{wk} candidate unit passed {cu['passed']} < frozen {fu['passed']}")
+                    ff_list = _validate_test_id_list(fu.get("failures", []), f"{wk}.frozen.failures", parity_probs, allow_empty=True, reject_duplicates=False)
+                    cf_list = _validate_test_id_list(cu.get("failures", []), f"{wk}.candidate.failures", parity_probs, allow_empty=True, reject_duplicates=False)
+                    if ff_list is not None and cf_list is not None:
+                        new_f = sorted(set(cf_list) - set(ff_list))
+                        if new_f:
+                            parity_probs.append(f"{wk} candidate introduced new unit failure(s): {new_f[:5]}")
+                    f_disc = _validate_test_id_list(fu.get("discovered_test_ids"), f"{wk}.frozen.discovered_test_ids", parity_probs)
+                    c_disc = _validate_test_id_list(cu.get("discovered_test_ids"), f"{wk}.candidate.discovered_test_ids", parity_probs)
+                    if f_disc is not None and c_disc is not None and set(c_disc) != set(f_disc):
+                        parity_probs.append(f"{wk} unit discovered_test_ids mismatch vs frozen (missing={sorted(set(f_disc)-set(c_disc))[:3]} extra={sorted(set(c_disc)-set(f_disc))[:3]})")
+                    f_exec = _validate_test_id_list(fu.get("executed_test_ids"), f"{wk}.frozen.executed_test_ids", parity_probs)
+                    c_exec = _validate_test_id_list(cu.get("executed_test_ids"), f"{wk}.candidate.executed_test_ids", parity_probs)
+                    if f_exec is not None and c_exec is not None and set(c_exec) != set(f_exec):
+                        parity_probs.append(f"{wk} unit executed_test_ids mismatch vs frozen")
+
+                    f_e2e = f_ws.get("e2e_4tier")
+                    c_e2e = c_ws.get("e2e_4tier")
+                    if not isinstance(f_e2e, dict) or not isinstance(c_e2e, dict):
+                        parity_probs.append(f"{wk} e2e_4tier must be dict")
+                    else:
+                        fe = f_e2e.get("summary")
+                        ce = c_e2e.get("summary")
+                        if not isinstance(fe, dict) or not isinstance(ce, dict):
+                            parity_probs.append(f"{wk} e2e_4tier.summary must be dict")
+                        else:
+                            if _is_nonneg_int(fe.get("passed")) and _is_nonneg_int(ce.get("passed")) and ce["passed"] < fe["passed"]:
+                                parity_probs.append(f"{wk} candidate E2E passed {ce['passed']} < frozen {fe['passed']}")
+                            fe_ids = _validate_test_id_list(fe.get("executed_test_ids"), f"{wk}.frozen.e2e.executed_test_ids", parity_probs)
+                            ce_ids = _validate_test_id_list(ce.get("executed_test_ids"), f"{wk}.candidate.e2e.executed_test_ids", parity_probs)
+                            if fe_ids is not None and ce_ids is not None and set(ce_ids) != set(fe_ids):
+                                parity_probs.append(f"{wk} E2E executed_test_ids mismatch vs frozen")
+
+                    fh = f_ws.get("standalone_harnesses")
+                    ch = c_ws.get("standalone_harnesses")
+                    if not isinstance(fh, dict) or not isinstance(ch, dict):
+                        parity_probs.append(f"{wk} standalone_harnesses must be dict")
+                    else:
+                        extra_ch = sorted(set(ch.keys()) - set(EXPECTED_STANDALONE_HARNESSES))
+                        if extra_ch:
+                            parity_probs.append(f"{wk} candidate unexpected harness(es): {extra_ch}")
+                        for hn in EXPECTED_STANDALONE_HARNESSES:
+                            fh_e, ch_e = fh.get(hn), ch.get(hn)
+                            if not isinstance(fh_e, dict) or not isinstance(ch_e, dict):
+                                parity_probs.append(f"{wk} harness {hn} must be dict")
+                                continue
+                            if fh_e.get("status") == "passed" and ch_e.get("status") != "passed":
+                                parity_probs.append(f"{wk} {hn} regressed from passed to {ch_e.get('status')!r}")
         else:
             parity_probs.append("frozen_v3 or candidate block missing")
         _add(_check_entry(

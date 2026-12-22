@@ -98,6 +98,72 @@ _EXCLUDED_OVERLAY_SUFFIXES: tuple[str, ...] = (".db", ".db-wal", ".db-shm", ".cs
 
 _UNIT_LOADER_SNIPPET = r"""
 import json, os, pathlib, sys, time, unittest
+from collections import Counter
+
+def _test_id(test):
+    if hasattr(test, "id"):
+        try:
+            tid = test.id()
+            if isinstance(tid, str) and tid:
+                return tid
+        except Exception:
+            pass
+    return str(test)
+
+def _collect_discovered_ids(suite_obj):
+    ids = []
+    loader_errs = []
+    for item in suite_obj:
+        if isinstance(item, unittest.TestSuite):
+            sub_ids, sub_errs = _collect_discovered_ids(item)
+            ids.extend(sub_ids)
+            loader_errs.extend(sub_errs)
+        else:
+            tid = _test_id(item)
+            ids.append(tid)
+            if type(item).__name__ == "_FailedTest" or tid.startswith("unittest.loader._FailedTest."):
+                loader_errs.append(tid)
+    return ids, loader_errs
+
+class _TrackingTextTestResult(unittest.TextTestResult):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.executed_test_ids = []
+        self.passed_test_ids = []
+        self.failed_test_ids = []
+        self.errored_test_ids = []
+        self.skipped_test_ids = []
+        self.expected_failure_test_ids = []
+        self.unexpected_success_test_ids = []
+
+    def startTest(self, test):
+        self.executed_test_ids.append(_test_id(test))
+        super().startTest(test)
+
+    def addSuccess(self, test):
+        self.passed_test_ids.append(_test_id(test))
+        super().addSuccess(test)
+
+    def addFailure(self, test, err):
+        self.failed_test_ids.append(_test_id(test))
+        super().addFailure(test, err)
+
+    def addError(self, test, err):
+        self.errored_test_ids.append(_test_id(test))
+        super().addError(test, err)
+
+    def addSkip(self, test, reason):
+        self.skipped_test_ids.append(_test_id(test))
+        super().addSkip(test, reason)
+
+    def addExpectedFailure(self, test, err):
+        self.expected_failure_test_ids.append(_test_id(test))
+        super().addExpectedFailure(test, err)
+
+    def addUnexpectedSuccess(self, test):
+        self.unexpected_success_test_ids.append(_test_id(test))
+        super().addUnexpectedSuccess(test)
+
 patterns = json.loads(os.environ["QB_TEST_PATTERNS"])
 cwd = pathlib.Path(os.getcwd())
 for p in (cwd, cwd / "Trading Strategies Backtesting System", cwd / "Market_Regime_Prediction"):
@@ -106,54 +172,77 @@ for p in (cwd, cwd / "Trading Strategies Backtesting System", cwd / "Market_Regi
 loader = unittest.TestLoader()
 suite = unittest.TestSuite()
 per_file = {}
+per_file_ids = {}
 missing_files = []
 zero_test_files = []
+discovered_test_ids = []
+loader_errors = []
 for pat in patterns:
     fp = cwd / "tests" / pat
     if not fp.exists():
         per_file[pat] = None
+        per_file_ids[pat] = []
         missing_files.append(pat)
         continue
     s = loader.discover(start_dir=str(cwd / "tests"), pattern=pat, top_level_dir=str(cwd))
-    cnt = s.countTestCases()
+    f_ids, f_errs = _collect_discovered_ids(s)
+    cnt = len(f_ids)
     per_file[pat] = cnt
+    per_file_ids[pat] = f_ids
+    discovered_test_ids.extend(f_ids)
+    loader_errors.extend(f_errs)
     if cnt == 0:
         zero_test_files.append(pat)
     suite.addTest(s)
+if getattr(loader, "errors", None):
+    loader_errors.extend(str(e) for e in loader.errors)
+duplicate_discovered_test_ids = sorted(k for k, v in Counter(discovered_test_ids).items() if v > 1)
 t0 = time.perf_counter()
-runner = unittest.TextTestRunner(stream=sys.stderr, verbosity=2)
+runner = unittest.TextTestRunner(stream=sys.stderr, verbosity=2, resultclass=_TrackingTextTestResult)
 res = runner.run(suite)
 dt = round(time.perf_counter() - t0, 3)
-def _iter_test_method_names(suite_obj):
-    names = []
-    for item in suite_obj:
-        if isinstance(item, unittest.TestSuite):
-            names.extend(_iter_test_method_names(item))
-        else:
-            m = getattr(item, "_testMethodName", None)
-            if isinstance(m, str):
-                names.append(m)
-    return names
+duplicate_executed_test_ids = sorted(k for k, v in Counter(res.executed_test_ids).items() if v > 1)
 summary = {
     "per_file_discovered": per_file,
+    "per_file_discovered_ids": per_file_ids,
     "missing_files": missing_files,
     "zero_test_files": zero_test_files,
-    "test_names": sorted(set(_iter_test_method_names(suite))),
-    "discovered": suite.countTestCases(),
+    "loader_errors": loader_errors,
+    "discovered_test_ids": discovered_test_ids,
+    "executed_test_ids": res.executed_test_ids,
+    "passed_test_ids": res.passed_test_ids,
+    "failed_test_ids": res.failed_test_ids,
+    "errored_test_ids": res.errored_test_ids,
+    "skipped_test_ids": res.skipped_test_ids,
+    "expected_failure_test_ids": res.expected_failure_test_ids,
+    "unexpected_success_test_ids": res.unexpected_success_test_ids,
+    "duplicate_discovered_test_ids": duplicate_discovered_test_ids,
+    "duplicate_executed_test_ids": duplicate_executed_test_ids,
+    "test_names": list(discovered_test_ids),
+    "discovered": len(discovered_test_ids),
     "executed": res.testsRun,
-    "passed": res.testsRun - len(res.failures) - len(res.errors) - len(res.skipped),
+    "passed": len(res.passed_test_ids),
     "failed": len(res.failures),
     "errors": len(res.errors),
     "skipped": len(res.skipped),
+    "unexpected_successes": len(res.unexpectedSuccesses),
     "elapsed_sec": dt,
-    "failures": [str(t) for t, _ in res.failures],
-    "failures_detail": [(str(t), tb) for t, tb in res.failures],
-    "errors_list": [str(t) for t, _ in res.errors],
-    "errors_detail": [(str(t), tb) for t, tb in res.errors],
-    "skipped_list": [(str(t), r) for t, r in res.skipped],
+    "failures": [_test_id(t) for t, _ in res.failures],
+    "failures_detail": [(_test_id(t), tb) for t, tb in res.failures],
+    "errors_list": [_test_id(t) for t, _ in res.errors],
+    "errors_detail": [(_test_id(t), tb) for t, tb in res.errors],
+    "skipped_list": [(_test_id(t), r) for t, r in res.skipped],
 }
 print("JSON_SUMMARY:" + json.dumps(summary))
-sys.exit(0 if res.wasSuccessful() and not missing_files and not zero_test_files else 1)
+ok_all = (
+    res.wasSuccessful()
+    and not missing_files
+    and not zero_test_files
+    and not loader_errors
+    and not duplicate_discovered_test_ids
+    and not duplicate_executed_test_ids
+)
+sys.exit(0 if ok_all else 1)
 """
 
 _PREFLIGHT_TV_SNIPPET = r"""
@@ -339,36 +428,59 @@ def collect_source_provenance(
 
 
 def classify_regression_delta(ws_results: dict[str, Any]) -> dict[str, Any]:
-    """Separates raw regression outcomes from known pre-existing v3 failure signatures (A-06)."""
+    """Separates raw regression outcomes from known pre-existing v3 failure signatures (A-06, R-02.1)."""
     known_hits: list[str] = []
     new_regressions: list[str] = []
     changed_signatures: list[str] = []
     reduced_discovery: list[str] = []
 
+    if not isinstance(ws_results, dict):
+        return {
+            "known_preexisting_failures": [],
+            "new_regressions": [f"ws_results must be dict, got {type(ws_results).__name__}"],
+            "changed_signatures": [],
+            "reduced_discovery": [],
+            "has_new_regression": True,
+        }
+
     for ws_key, ws_entry in sorted(ws_results.items()):
-        if not isinstance(ws_entry, dict) or ws_entry.get("status") != "executed":
+        if not isinstance(ws_entry, dict):
+            new_regressions.append(f"{ws_key}: malformed workspace entry ({type(ws_entry).__name__})")
+            continue
+        if ws_entry.get("status") != "executed":
             new_regressions.append(f"{ws_key}: did not execute (status={ws_entry.get('status')!r})")
             continue
-        unit = ws_entry.get("existing_unit_and_api") or {}
-        sm = unit.get("summary") or {}
-        disc = sm.get("discovered", 0)
-        if disc < 136:
-            reduced_discovery.append(f"{ws_key}.existing_unit_and_api: discovered {disc} < 136")
-        if sm.get("errors", 0) > 0:
-            new_regressions.append(f"{ws_key}.existing_unit_and_api: {sm.get('errors')} error(s)")
-        fails = sm.get("failures") or []
-        if ws_key == "workspace_A":
-            for f in fails:
-                if f == phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE:
-                    known_hits.append(f"workspace_A:{f}")
-                else:
-                    new_regressions.append(f"workspace_A unexpected failure: {f}")
+        unit = ws_entry.get("existing_unit_and_api")
+        if not isinstance(unit, dict):
+            new_regressions.append(f"{ws_key}.existing_unit_and_api: must be dict, got {type(unit).__name__}")
         else:
-            for f in fails:
-                new_regressions.append(f"{ws_key} unexpected failure: {f}")
+            sm = unit.get("summary")
+            if not isinstance(sm, dict):
+                new_regressions.append(f"{ws_key}.existing_unit_and_api.summary: must be dict, got {type(sm).__name__}")
+            else:
+                disc = sm.get("discovered")
+                if not isinstance(disc, int) or isinstance(disc, bool) or disc < 136:
+                    reduced_discovery.append(f"{ws_key}.existing_unit_and_api: discovered {disc!r} < 136")
+                errs = sm.get("errors", 0)
+                if not isinstance(errs, int) or isinstance(errs, bool) or errs > 0:
+                    new_regressions.append(f"{ws_key}.existing_unit_and_api: errors={errs!r}")
+                fails = sm.get("failures", [])
+                if not isinstance(fails, list):
+                    new_regressions.append(f"{ws_key}.existing_unit_and_api.summary.failures: must be list")
+                elif ws_key == "workspace_A":
+                    for f in fails:
+                        if isinstance(f, str) and f == phase0_readiness.KNOWN_PREEXISTING_WSA_FAILURE:
+                            known_hits.append(f"workspace_A:{f}")
+                        else:
+                            new_regressions.append(f"workspace_A unexpected failure: {f!r}")
+                else:
+                    for f in fails:
+                        new_regressions.append(f"{ws_key} unexpected failure: {f!r}")
 
-        e2e = ws_entry.get("e2e_4tier") or {}
-        if e2e.get("status") != "passed":
+        e2e = ws_entry.get("e2e_4tier")
+        if not isinstance(e2e, dict):
+            new_regressions.append(f"{ws_key}.e2e_4tier: must be dict, got {type(e2e).__name__}")
+        elif e2e.get("status") != "passed":
             new_regressions.append(f"{ws_key}.e2e_4tier: status={e2e.get('status')!r}")
         else:
             esm = e2e.get("summary")
@@ -383,11 +495,14 @@ def classify_regression_delta(ws_results: dict[str, Any]) -> dict[str, Any]:
                 elif ed < phase0_readiness.EXPECTED_E2E_MIN_TESTS or ee != ed or ep != ed or es != 0 or ef != 0 or er != 0:
                     new_regressions.append(f"{ws_key}.e2e_4tier: summary reconciliation failed {esm!r}")
 
-        harnesses = ws_entry.get("standalone_harnesses") or {}
+        harnesses = ws_entry.get("standalone_harnesses")
+        if not isinstance(harnesses, dict):
+            new_regressions.append(f"{ws_key}.standalone_harnesses: must be dict, got {type(harnesses).__name__}")
+            continue
         for h_name in STANDALONE_HARNESSES:
             h_res = harnesses.get(h_name)
             if not isinstance(h_res, dict):
-                new_regressions.append(f"{ws_key}.{h_name}: missing")
+                new_regressions.append(f"{ws_key}.{h_name}: missing or malformed")
                 continue
             hst = h_res.get("status")
             if hst == "passed":
@@ -516,7 +631,10 @@ def _run_unittest_group(
             summary = json.loads(line[len("JSON_SUMMARY:"):])
 
     zero_files = summary.get("zero_test_files") or []
-    if missing_before or summary.get("missing_files") or zero_files:
+    loader_errs = summary.get("loader_errors") or []
+    dup_disc = summary.get("duplicate_discovered_test_ids") or []
+    dup_exec = summary.get("duplicate_executed_test_ids") or []
+    if missing_before or summary.get("missing_files") or zero_files or loader_errs or dup_disc or dup_exec:
         status = "failed"
     elif summary.get("discovered", 0) == 0:
         status = "unavailable"
@@ -578,6 +696,26 @@ def _run_subprocess_suite(
             )
             if m_e2e:
                 tot, pas, skp, fld, err = (int(x) for x in m_e2e.groups())
+                exec_ids: list[str] = []
+                for m_tid in re.finditer(r"^(test_\w+)\s+\((tests\.e2e\.[^\s)]+)\)", proc.stdout, flags=re.MULTILINE):
+                    method_name, qual = m_tid.groups()
+                    exec_ids.append(qual if qual.endswith(f".{method_name}") else f"{qual}.{method_name}")
+                disc_ids: list[str] = []
+                try:
+                    list_proc = subprocess.run(
+                        [sys.executable, "tests/e2e/run_tests.py", "--tier", "all", "--list"],
+                        cwd=str(cwd),
+                        env=_base_env(cwd, tmpdir=tmpdir),
+                        capture_output=True,
+                        text=True,
+                        timeout=min(timeout, 60),
+                    )
+                    if list_proc.returncode == 0:
+                        disc_ids = re.findall(r"^\s+(tests\.e2e\.\S+)\s*$", list_proc.stdout, flags=re.MULTILINE)
+                except Exception:
+                    disc_ids = []
+                dup_d = sorted({x for x in disc_ids if disc_ids.count(x) > 1})
+                dup_e = sorted({x for x in exec_ids if exec_ids.count(x) > 1})
                 res_d["summary"] = {
                     "discovered": tot,
                     "executed": tot,
@@ -585,6 +723,10 @@ def _run_subprocess_suite(
                     "skipped": skp,
                     "failed": fld,
                     "errors": err,
+                    "discovered_test_ids": disc_ids,
+                    "executed_test_ids": exec_ids,
+                    "duplicate_discovered_test_ids": dup_d,
+                    "duplicate_executed_test_ids": dup_e,
                 }
         return res_d
     except subprocess.TimeoutExpired as exc:
@@ -1019,6 +1161,7 @@ def main() -> int:
             "include_live": args.include_live,
             "strict_phase0": args.strict_phase0,
             "evaluate_readiness": args.evaluate_readiness,
+            "evaluate_phase1_readiness": args.evaluate_phase1_readiness,
             "source_mode": args.source_mode,
             "workspace_mode": args.workspace_mode,
             "no_isolate": args.no_isolate,
@@ -1141,7 +1284,7 @@ def main() -> int:
         else:
             results["suites"]["live_tv_integration"] = {
                 "label": "live_tv_integration",
-                "status": "failed" if args.strict_phase0 else "skipped",
+                "status": "failed" if (args.strict_phase0 or args.evaluate_phase1_readiness) else "skipped",
                 "exit_code": None,
                 "reason": "--include-live requires LIVE_TV_TESTS=1 in environment",
             }
