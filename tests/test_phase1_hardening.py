@@ -1530,5 +1530,246 @@ class TestC02C03OwnershipDepthAndProvenance(unittest.TestCase):
             self.assertEqual(r.session_verification_status, "unverified_upstream_request_only")
 
 
+def _read_file_registry(reg_path: Path) -> set[str]:
+    if not reg_path.exists():
+        return set()
+    lock_p = reg_path.with_suffix(".lock")
+    with lock_p.open("a+b") as lfh:
+        import fcntl
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_SH)
+        try:
+            if not reg_path.exists():
+                return set()
+            return set(json.loads(reg_path.read_text(encoding="utf-8")))
+        finally:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+
+def _append_file_registry(reg_path: Path, sha: str, mid: str) -> bool:
+    lock_p = reg_path.with_suffix(".lock")
+    with lock_p.open("a+b") as lfh:
+        import fcntl
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        try:
+            cur = set(json.loads(reg_path.read_text(encoding="utf-8"))) if reg_path.exists() else set()
+            cur.add(sha)
+            cur.add(mid)
+            tmp = reg_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(sorted(cur)), encoding="utf-8")
+            os.replace(tmp, reg_path)
+            return True
+        finally:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+
+def _mp_c04_register(td: str, reg_file: str, sha: str, mid: str, barrier: Any, out_q: Any) -> None:
+    try:
+        reg_p = Path(reg_file)
+        cache = MarketDataCache(td, provider=None, clock_fn=lambda: dt.datetime(2027, 1, 1, tzinfo=UTC))
+        barrier.wait(timeout=10)
+        res = cache.register_snapshot_reference(
+            snapshot_sha256=sha,
+            replay_manifest_id=mid,
+            register_fn=lambda s, m: _append_file_registry(reg_p, s, m),
+        )
+        out_q.put({"ok": res["status"] == "registered", "role": "registrar"})
+    except BaseException as exc:
+        out_q.put({"ok": False, "role": "registrar", "error": f"{type(exc).__name__}: {exc}"})
+
+
+class _MpFileRef:
+    def __init__(self, reg_file: str) -> None:
+        self._reg_p = Path(reg_file)
+
+    def get_referenced_snapshot_shas(self, kind: str = "ohlcv") -> set[str]:
+        return _read_file_registry(self._reg_p)
+
+
+def _mp_c04_gc(td: str, reg_file: str, barrier: Any, out_q: Any) -> None:
+    try:
+        cache = MarketDataCache(td, provider=None, clock_fn=lambda: dt.datetime(2027, 1, 1, tzinfo=UTC))
+        barrier.wait(timeout=10)
+        st = cache.prune_unreferenced_snapshots(_MpFileRef(reg_file), keep_latest_per_key=0, max_age_days=0)
+        out_q.put({"ok": st.get("status") == "ok", "role": "gc", "deleted": st.get("deleted", []), "deleted_manifests": st.get("deleted_manifests", [])})
+    except BaseException as exc:
+        out_q.put({"ok": False, "role": "gc", "error": f"{type(exc).__name__}: {exc}"})
+
+
+class TestC04GCContainmentAndRefCoordination(unittest.TestCase):
+    """C-04 (F-05): Zero-retention deletion, bidirectional closure, symlink containment, register_snapshot_reference."""
+
+    def test_zero_retention_deletion_and_bidirectional_pinning(self) -> None:
+        dates = ["2025-11-17", "2025-11-18", "2025-11-19"]
+        state = {"factor": 1.0}
+        async def _h(_m: str, _c: Any, a: tuple[Any, ...], _kw: dict[str, Any]) -> Any:
+            return _make_hs(a[0], a[1], dates, factor=state["factor"])
+
+        with tempfile.TemporaryDirectory() as td:
+            prov = TradingViewProvider(
+                ProviderConfig(data_server="data"),
+                resolver=SymbolResolver(cache_root=td),
+                client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _h),
+            )
+            now_box = [dt.datetime(2025, 11, 22, 12, 0, tzinfo=UTC)]
+            cache = MarketDataCache(td, prov, clock_fn=lambda: now_box[0])
+
+            # v1 -> v2 -> v3 so v1 is in previous_snapshots (not active, not prior_unrevised!)
+            r1 = cache.get_ohlcv("AMEX:SPY", start_date=dates[0], end_date=dates[-1])
+            state["factor"] = 2.0
+            r2 = cache.get_ohlcv("AMEX:SPY", start_date=dates[0], end_date=dates[-1], force_refresh=True)
+            state["factor"] = 3.0
+            r3 = cache.get_ohlcv("AMEX:SPY", start_date=dates[0], end_date=dates[-1], force_refresh=True)
+            # Also create shared-bytes QQQ matching SPY v1 bytes -> test content-only conservative pinning
+            state["factor"] = 1.0
+            qqq = cache.get_ohlcv("NASDAQ:QQQ", start_date=dates[0], end_date=dates[-1])
+            self.assertEqual(qqq.provenance.snapshot_sha256, r1.provenance.snapshot_sha256)
+            self.assertNotEqual(qqq.provenance.replay_manifest_id, r1.provenance.replay_manifest_id)
+
+            # Set old mtimes on v1 snapshot & manifest so age filter passes
+            old_ts = dt.datetime(2020, 1, 1, tzinfo=UTC).timestamp()
+            v1_snap = Path(td) / "snapshots" / "ohlcv" / f"{r1.provenance.snapshot_sha256}.parquet"
+            v1_mf = Path(td) / "snapshots" / "manifests" / f"{r1.provenance.replay_manifest_id}.json"
+            os.utime(v1_snap, (old_ts, old_ts))
+            os.utime(v1_mf, (old_ts, old_ts))
+            now_box[0] = dt.datetime(2027, 1, 1, tzinfo=UTC)
+
+            class _EmptyRef:
+                def get_referenced_snapshot_shas(self, kind: str = "ohlcv") -> set[str]:
+                    return set()
+
+            # 1. Content-only pin on shared SHA retains BOTH SPY v1 manifest AND QQQ manifest conservatively!
+            class _ContentOnlyPin:
+                def get_referenced_snapshot_shas(self, kind: str = "ohlcv") -> set[str]:
+                    return {str(r1.provenance.snapshot_sha256)}
+            res_cp = cache.prune_unreferenced_snapshots(_ContentOnlyPin(), keep_latest_per_key=0, max_age_days=0)
+            self.assertEqual(res_cp["status"], "ok")
+            self.assertTrue(v1_snap.is_file())
+            self.assertTrue(v1_mf.is_file())
+            self.assertTrue((Path(td) / "snapshots" / "manifests" / f"{qqq.provenance.replay_manifest_id}.json").is_file())
+
+            # 2. Remove QQQ pointer so v1 becomes genuinely unreferenced; keep_latest=0, dry_run=True deletes NOTHING
+            for p in (Path(td) / "ohlcv").glob("*QQQ*.meta.json"):
+                p.unlink()
+            res_dry = cache.prune_unreferenced_snapshots(_EmptyRef(), keep_latest_per_key=0, max_age_days=0, dry_run=True)
+            self.assertEqual(res_dry["status"], "ok")
+            self.assertIn(r1.provenance.snapshot_sha256, res_dry["deleted"])
+            self.assertTrue(v1_snap.is_file())
+
+            # 3. Real zero-retention GC (keep_latest_per_key=0, max_age_days=0) ACTUALLY deletes v1 snapshot + both manifests!
+            res_del = cache.prune_unreferenced_snapshots(_EmptyRef(), keep_latest_per_key=0, max_age_days=0)
+            self.assertEqual(res_del["status"], "ok")
+            self.assertIn(r1.provenance.snapshot_sha256, res_del["deleted"])
+            self.assertIn(r1.provenance.replay_manifest_id, res_del["deleted_manifests"])
+            self.assertIn(qqq.provenance.replay_manifest_id, res_del["deleted_manifests"])
+            self.assertFalse(v1_snap.exists())
+            self.assertFalse(v1_mf.exists())
+            # Active v3 and prior_unrevised v2 remain preserved!
+            self.assertTrue((Path(td) / "snapshots" / "ohlcv" / f"{r2.provenance.snapshot_sha256}.parquet").is_file())
+            self.assertTrue((Path(td) / "snapshots" / "ohlcv" / f"{r3.provenance.snapshot_sha256}.parquet").is_file())
+
+            # 4. Negative keep_latest_per_key rejected loudly
+            with self.assertRaises(ValueError):
+                cache.prune_unreferenced_snapshots(_EmptyRef(), keep_latest_per_key=-1)
+
+            # 5. Content-dedup reuse refreshes mtime on existing snapshot!
+            old_ts2 = dt.datetime(2020, 1, 1, tzinfo=UTC).timestamp()
+            v3_snap = Path(td) / "snapshots" / "ohlcv" / f"{r3.provenance.snapshot_sha256}.parquet"
+            os.utime(v3_snap, (old_ts2, old_ts2))
+            cache._write_snapshot_atomic(r3.df)
+            self.assertGreater(v3_snap.stat().st_mtime, old_ts2 + 1000)
+
+    def test_symlink_parent_containment_external_sentinels_untouched(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ext_dir = Path(td) / "external"
+            ext_dir.mkdir()
+            sentinel_sha = "e" * 64
+            sentinel_pq = ext_dir / f"{sentinel_sha}.parquet"
+            sentinel_pq.write_bytes(b"DO_NOT_DELETE_EXTERNAL")
+            sentinel_mf = ext_dir / f"{sentinel_sha}.json"
+            sentinel_mf.write_text('{"sentinel": true}')
+            old_ts = dt.datetime(2020, 1, 1, tzinfo=UTC).timestamp()
+            os.utime(sentinel_pq, (old_ts, old_ts))
+            os.utime(sentinel_mf, (old_ts, old_ts))
+
+            class _EmptyRef:
+                def get_referenced_snapshot_shas(self, kind: str = "ohlcv") -> set[str]:
+                    return set()
+
+            for link_rel in ("snapshots/ohlcv", "snapshots/manifests", "snapshots"):
+                croot = Path(td) / f"cache_{link_rel.replace('/', '_')}"
+                croot.mkdir()
+                link_p = croot / link_rel
+                link_p.parent.mkdir(parents=True, exist_ok=True)
+                link_p.symlink_to(ext_dir)
+                cache = MarketDataCache(croot, clock_fn=lambda: dt.datetime(2026, 12, 22, tzinfo=UTC))
+                res = cache.prune_unreferenced_snapshots(_EmptyRef(), keep_latest_per_key=0, max_age_days=0)
+                self.assertEqual(res["status"], "aborted_unsafe_cache_directory", f"{link_rel}: {res}")
+                self.assertEqual(res["deleted"], [])
+                self.assertEqual(res["deleted_manifests"], [])
+                self.assertTrue(sentinel_pq.is_file(), f"External parquet deleted via {link_rel}!")
+                self.assertTrue(sentinel_mf.is_file(), f"External manifest deleted via {link_rel}!")
+
+    def test_concurrent_register_snapshot_reference_and_gc_multiprocess(self) -> None:
+        dates = ["2025-11-17", "2025-11-18", "2025-11-19"]
+        state = {"factor": 1.0}
+        async def _h(_m: str, _c: Any, a: tuple[Any, ...], _kw: dict[str, Any]) -> Any:
+            return _make_hs(a[0], a[1], dates, factor=state["factor"])
+
+        with tempfile.TemporaryDirectory() as td:
+            prov = TradingViewProvider(
+                ProviderConfig(data_server="data"),
+                resolver=SymbolResolver(cache_root=td),
+                client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _h),
+            )
+            cache = MarketDataCache(td, prov, clock_fn=lambda: dt.datetime(2026, 12, 22, tzinfo=UTC))
+            r1 = cache.get_ohlcv("AMEX:SPY", start_date=dates[0], end_date=dates[-1])
+            state["factor"] = 2.0
+            cache.get_ohlcv("AMEX:SPY", start_date=dates[0], end_date=dates[-1], force_refresh=True)
+            state["factor"] = 3.0
+            cache.get_ohlcv("AMEX:SPY", start_date=dates[0], end_date=dates[-1], force_refresh=True)
+            # Also plant an old unreferenced orphan that GC MUST genuinely delete!
+            orphan_sha = "9" * 64
+            orphan_fp = Path(td) / "snapshots" / "ohlcv" / f"{orphan_sha}.parquet"
+            orphan_fp.write_bytes(b"old_orphan")
+            old_ts = dt.datetime(2020, 1, 1, tzinfo=UTC).timestamp()
+            os.utime(orphan_fp, (old_ts, old_ts))
+
+            # Registration error propagates cleanly without leaving lock held!
+            def _boom(_s: str, _m: str) -> None:
+                raise RuntimeError("sqlite busy during register")
+            with self.assertRaises(RuntimeError):
+                cache.register_snapshot_reference(
+                    snapshot_sha256=str(r1.provenance.snapshot_sha256),
+                    replay_manifest_id=str(r1.provenance.replay_manifest_id),
+                    register_fn=_boom,
+                )
+
+            # Multiprocess spawn race: 1 registrar pins r1 while 2 GCs run aggressively with keep=0, age=0!
+            # Use a file-backed flock registry mirroring Phase 2 SQLite snapshot_refs (sandbox-safe, no sockets).
+            reg_file = str(Path(td) / "fake_refs.json")
+            ctx = multiprocessing.get_context("spawn")
+            barrier = ctx.Barrier(3)
+            q: Any = ctx.Queue()
+            procs = [
+                ctx.Process(target=_mp_c04_register, args=(td, reg_file, str(r1.provenance.snapshot_sha256), str(r1.provenance.replay_manifest_id), barrier, q)),
+                ctx.Process(target=_mp_c04_gc, args=(td, reg_file, barrier, q)),
+                ctx.Process(target=_mp_c04_gc, args=(td, reg_file, barrier, q)),
+            ]
+            for p in procs:
+                p.start()
+            for p in procs:
+                p.join(timeout=20)
+                self.assertEqual(p.exitcode, 0)
+            msgs = [q.get(timeout=5) for _ in range(3)]
+            self.assertEqual([m for m in msgs if not m.get("ok")], [], msgs)
+            gc_deleted = [d for m in msgs if m.get("role") == "gc" for d in m.get("deleted", [])]
+            self.assertIn(orphan_sha, gc_deleted, "Expected GC to genuinely delete orphan!")
+            self.assertFalse(orphan_fp.exists())
+            # If registrar won lock first, r1 is guaranteed intact; verify invariant!
+            if str(r1.provenance.snapshot_sha256) in _read_file_registry(Path(reg_file)):
+                self.assertTrue((Path(td) / "snapshots" / "ohlcv" / f"{r1.provenance.snapshot_sha256}.parquet").is_file())
+                self.assertEqual(len(cache.replay_snapshot(replay_manifest_id=str(r1.provenance.replay_manifest_id))), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

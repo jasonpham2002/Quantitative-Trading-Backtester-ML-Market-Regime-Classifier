@@ -981,6 +981,8 @@ class MarketDataCache:
         return f"{_safe_slug(logical_key)}__{self._key_hash_fn(logical_key)}"
 
     def _ensure_within_root(self, path: Path) -> Path:
+        if self.cache_root.is_symlink():
+            raise CacheCorruptionError(f"Refusing symlinked cache root: {self.cache_root}")
         root_res = self.cache_root.resolve()
         # Reject symlinks anywhere at or below cache_root!
         cur = path
@@ -993,6 +995,28 @@ class MarketDataCache:
             raise CacheCorruptionError(f"Cache path {p_res} escapes cache root {root_res}")
         return p_res
 
+    def _ensure_safe_dir(self, dir_path: Path, *, create: bool = False) -> Path:
+        if self.cache_root.is_symlink():
+            raise CacheCorruptionError(f"Refusing symlinked cache root: {self.cache_root}")
+        root_res = self.cache_root.resolve()
+        # Check every ancestor from dir_path up to cache_root (even before mkdir!)
+        cur = dir_path
+        while cur != self.cache_root and cur != cur.parent:
+            if cur.is_symlink():
+                raise CacheCorruptionError(f"Refusing symlinked cache directory: {cur}")
+            if cur.exists() and not cur.is_dir():
+                raise CacheCorruptionError(f"Expected directory inside cache, found non-directory: {cur}")
+            cur = cur.parent
+        p_res = dir_path.resolve()
+        if not p_res.is_relative_to(root_res):
+            raise CacheCorruptionError(f"Cache directory {p_res} escapes cache root {root_res}")
+        if create:
+            p_res.mkdir(parents=True, exist_ok=True)
+            # Re-verify after creation
+            if dir_path.is_symlink() or not p_res.is_dir():
+                raise CacheCorruptionError(f"Cache directory unsafe after creation: {dir_path}")
+        return p_res
+
     def _ensure_safe_file(self, path: Path) -> Path:
         safe = self._ensure_within_root(path)
         if safe.exists() and safe.is_dir():
@@ -1000,10 +1024,11 @@ class MarketDataCache:
         return safe
 
     def _lock_path(self, logical_key: dict[str, str]) -> Path:
+        self._ensure_safe_dir(self.locks_dir, create=True)
         return self._ensure_safe_file(self.locks_dir / f"{self._base_stem(logical_key)}.lock")
 
     def _open_gc_lock(self, mode: int) -> Any:
-        self.locks_dir.mkdir(parents=True, exist_ok=True)
+        self._ensure_safe_dir(self.locks_dir, create=True)
         gp = self._ensure_safe_file(self.gc_lock_path)
         fh = gp.open("a+b")
         try:
@@ -1047,12 +1072,16 @@ class MarketDataCache:
     def _quarantine(self, path: Path, reason: str) -> Path | None:
         if not path.exists() or path.is_symlink():
             return None
-        self.corrupt_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            self._ensure_within_root(path)
+            safe_cdir = self._ensure_safe_dir(self.corrupt_dir, create=True)
+        except CacheCorruptionError:
+            return None
         safe_reason = _SAFE_SLUG_RE.sub("_", reason)[:40]
-        dst = self._ensure_within_root(self.corrupt_dir / f"{path.name}.{int(time.time())}.{os.getpid()}.{safe_reason}")
+        dst = self._ensure_within_root(safe_cdir / f"{path.name}.{int(time.time())}.{os.getpid()}.{safe_reason}")
         try:
             shutil.move(str(path), str(dst))
-            _fsync_dir(self.corrupt_dir)
+            _fsync_dir(safe_cdir)
             _fsync_dir(path.parent)
             return dst
         except OSError:
@@ -1061,7 +1090,7 @@ class MarketDataCache:
     # ── Atomic Snapshot & Immutable Manifest Writers/Readers (H-04, H-12) ──
 
     def _write_snapshot_atomic(self, finalized_df: pd.DataFrame) -> str:
-        self.snapshots_dir.mkdir(parents=True, exist_ok=True)
+        self._ensure_safe_dir(self.snapshots_dir, create=True)
         if finalized_df.empty:
             raise CacheError("Refusing to persist empty OHLCV snapshot")
         idx_utc = pd.DatetimeIndex(finalized_df.index)
@@ -1089,6 +1118,12 @@ class MarketDataCache:
             if target.exists():
                 if _sha256_file(target) == sha:
                     tmp_path.unlink(missing_ok=True)
+                    # C-04.2: Refresh mtime on content-dedup reuse so age-based GC won't immediately collect reused bytes
+                    try:
+                        now_ts = self._now_utc().timestamp()
+                        os.utime(target, (now_ts, now_ts))
+                    except OSError:
+                        pass
                     return sha
                 self._quarantine(target, "dedup_hash_mismatch")
             os.replace(tmp_path, target)
@@ -1174,7 +1209,7 @@ class MarketDataCache:
         }
 
     def _write_manifest_atomic(self, body: dict[str, Any]) -> str:
-        self.manifests_dir.mkdir(parents=True, exist_ok=True)
+        self._ensure_safe_dir(self.manifests_dir, create=True)
         manifest_id = _sha256_json(body)
         envelope = {
             "manifest_schema_version": MANIFEST_SCHEMA_VERSION,
@@ -1186,6 +1221,11 @@ class MarketDataCache:
             try:
                 existing = self._read_and_validate_manifest(manifest_id)
                 if existing == body:
+                    try:
+                        now_ts = self._now_utc().timestamp()
+                        os.utime(target, (now_ts, now_ts))
+                    except OSError:
+                        pass
                     return manifest_id
             except CacheCorruptionError:
                 self._quarantine(target, "corrupt_manifest_dedup")
@@ -2204,8 +2244,8 @@ class MarketDataCache:
             return CacheResult(df=fin_df, coverage=cov, provenance=prov, provisional_df=prov_df)
 
         # Level 1 per-key lock (never touch provider under cache_only!)
-        self.locks_dir.mkdir(parents=True, exist_ok=True)
-        self.meta_dir.mkdir(parents=True, exist_ok=True)
+        self._ensure_safe_dir(self.locks_dir, create=True)
+        self._ensure_safe_dir(self.meta_dir, create=True)
         lock_file = self._lock_path(logical_key)
 
         with lock_file.open("a+b") as lfh:
@@ -3081,7 +3121,75 @@ class MarketDataCache:
         """Runs blocking flock/Parquet I/O off the active asyncio event loop."""
         return await asyncio.to_thread(self.get_ohlcv, symbol, **kwargs)
 
-    # ── Coordinated Cross-Process Safe Garbage Collection (H-08) ──
+    # ── Phase 1 Reference Registration Coordination Contract (C-04.4) ──
+
+    def register_snapshot_reference(
+        self,
+        *,
+        snapshot_sha256: str,
+        replay_manifest_id: str,
+        register_fn: Callable[[str, str], Any],
+        logical_key: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically validates and registers a durable snapshot+manifest reference against GC races.
+
+        Locking contract (deadlock-free):
+          - Acquires ONLY Level 2 ``_snapshots_gc.lock (LOCK_SH)`` (never acquires Level 1 per-key locks).
+          - Verifies directory containment, manifest integrity & identity, content SHA-256 & Parquet schema.
+          - Refreshes ``mtime`` on both artifacts (best-effort) before invoking ``register_fn(sha, mid)``
+            so a concurrent GC waiting for ``LOCK_EX`` observes the newly registered reference.
+          - If ``register_fn`` raises, the exception propagates cleanly and the shared lock is released.
+          - Phase 2 consumes this by passing its SQLite ``snapshot_refs`` upsert inside ``register_fn``.
+        """
+        if not _is_sha64(snapshot_sha256):
+            raise CacheCorruptionError(f"Invalid snapshot_sha256: {snapshot_sha256!r}")
+        if not _is_sha64(replay_manifest_id):
+            raise CacheCorruptionError(f"Invalid replay_manifest_id: {replay_manifest_id!r}")
+        self._ensure_safe_dir(self.cache_root / "snapshots")
+        self._ensure_safe_dir(self.snapshots_dir)
+        self._ensure_safe_dir(self.manifests_dir)
+
+        gc_fh = self._open_gc_lock(fcntl.LOCK_SH)
+        try:
+            body = self._read_and_validate_manifest(replay_manifest_id)
+            if body["content_sha256"] != snapshot_sha256:
+                raise SnapshotIdentityMismatchError(
+                    f"Manifest {replay_manifest_id} binds content {body['content_sha256']}, not {snapshot_sha256}"
+                )
+            if logical_key is not None and body["logical_key"] != logical_key:
+                raise SnapshotIdentityMismatchError(
+                    f"Manifest logical_key {body['logical_key']} != requested {logical_key}"
+                )
+            self._read_and_validate_snapshot(
+                snapshot_sha256,
+                expected_row_count=body["row_count"],
+                expected_first_utc=body["first_bar_utc"],
+                expected_last_utc=body["last_finalized_bar_utc"],
+                quarantine_on_corrupt=False,
+            )
+            now_ts = self._now_utc().timestamp()
+            for fp in (
+                self.snapshots_dir / f"{snapshot_sha256}.parquet",
+                self.manifests_dir / f"{replay_manifest_id}.json",
+            ):
+                try:
+                    os.utime(fp, (now_ts, now_ts))
+                except OSError:
+                    pass
+            reg_result = register_fn(snapshot_sha256, replay_manifest_id)
+            return {
+                "status": "registered",
+                "snapshot_sha256": snapshot_sha256,
+                "replay_manifest_id": replay_manifest_id,
+                "dataset_version": int(body["dataset_version"]),
+                "logical_key": dict(body["logical_key"]),
+                "register_result": reg_result,
+            }
+        finally:
+            fcntl.flock(gc_fh.fileno(), fcntl.LOCK_UN)
+            gc_fh.close()
+
+    # ── Coordinated Cross-Process Safe Garbage Collection (H-08, C-04) ──
 
     def prune_unreferenced_snapshots(
         self,
@@ -3093,14 +3201,49 @@ class MarketDataCache:
     ) -> dict[str, Any]:
         """Reference-aware GC holding Level 2 ``_snapshots_gc.lock (LOCK_EX)`` (deadlock-free).
 
-        NEVER acquires Level 1 per-key locks. Aborts safely on missing/failing reference registry,
-        unreadable metadata, or unreadable manifest. Protects BOTH Parquet snapshots AND manifests!
+        NEVER acquires Level 1 per-key locks. Aborts safely on unsafe symlinked/escaping dirs,
+        missing/failing reference registry, unreadable metadata, or unreadable manifest.
+        Uses bidirectional fixed-point closure across content SHA-256 <-> acquisition manifests.
         """
+        if not _is_int(keep_latest_per_key) or keep_latest_per_key < 0:
+            raise ValueError(f"keep_latest_per_key must be non-negative int, got {keep_latest_per_key!r}")
+        keep_n = int(keep_latest_per_key)
+
         if ref_provider is None:
             return {"status": "aborted_no_reference_registry", "deleted": [], "deleted_manifests": [], "preserved_reason": "ref_provider is None"}
 
-        gc_fh = self._open_gc_lock(fcntl.LOCK_EX)
+        # C-04.3: Validate ALL cache directory hierarchies BEFORE opening locks, enumerating, or deleting!
         try:
+            self._ensure_safe_dir(self.locks_dir)
+            self._ensure_safe_dir(self.meta_dir)
+            self._ensure_safe_dir(self.cache_root / "snapshots")
+            self._ensure_safe_dir(self.snapshots_dir)
+            self._ensure_safe_dir(self.manifests_dir)
+            self._ensure_safe_dir(self.corrupt_dir)
+            gc_fh = self._open_gc_lock(fcntl.LOCK_EX)
+        except CacheCorruptionError as exc:
+            return {
+                "status": "aborted_unsafe_cache_directory",
+                "deleted": [],
+                "deleted_manifests": [],
+                "error": redact_secrets(str(exc)),
+            }
+
+        try:
+            # Re-verify containment after acquiring LOCK_EX
+            try:
+                self._ensure_safe_dir(self.meta_dir)
+                self._ensure_safe_dir(self.cache_root / "snapshots")
+                self._ensure_safe_dir(self.snapshots_dir)
+                self._ensure_safe_dir(self.manifests_dir)
+            except CacheCorruptionError as exc:
+                return {
+                    "status": "aborted_unsafe_cache_directory",
+                    "deleted": [],
+                    "deleted_manifests": [],
+                    "error": redact_secrets(str(exc)),
+                }
+
             try:
                 pinned_raw = set(ref_provider.get_referenced_snapshot_shas("ohlcv"))
             except Exception as exc:
@@ -3111,21 +3254,19 @@ class MarketDataCache:
                     "error": redact_secrets(f"{type(exc).__name__}: {exc}"),
                 }
 
-            protected_snaps: set[str] = set(pinned_raw)
-            protected_manifests: set[str] = set(pinned_raw)
+            protected_snaps: set[str] = {s for s in pinned_raw if _is_sha64(s)}
+            protected_manifests: set[str] = {m for m in pinned_raw if _is_sha64(m)}
+            manifest_bodies: dict[str, dict[str, Any]] = {}
 
-            # Resolve manifest IDs -> content_sha256 so pinned manifests protect their Parquet bytes!
             if self.manifests_dir.exists():
                 for mf in self.manifests_dir.glob("*.json"):
                     if mf.is_symlink() or mf.is_dir():
                         return {"status": "aborted_unsafe_manifest_entry", "deleted": [], "deleted_manifests": [], "manifest_file": mf.name}
                     mid = mf.stem
                     try:
-                        body = self._read_and_validate_manifest(mid)
+                        manifest_bodies[mid] = self._read_and_validate_manifest(mid)
                     except Exception:
                         return {"status": "aborted_unreadable_manifest", "deleted": [], "deleted_manifests": [], "manifest_file": mf.name}
-                    if mid in pinned_raw:
-                        protected_snaps.add(body["content_sha256"])
 
             if self.meta_dir.exists():
                 for mf in self.meta_dir.glob("*.meta.json"):
@@ -3138,28 +3279,36 @@ class MarketDataCache:
                     except Exception:
                         return {"status": "aborted_unreadable_meta", "deleted": [], "deleted_manifests": [], "meta_file": mf.name}
                     for sk in ("active_snapshot_sha256", "prior_unrevised_snapshot_sha256", "truncated_snapshot_sha256"):
-                        if meta.get(sk):
+                        if _is_sha64(meta.get(sk)):
                             protected_snaps.add(meta[sk])
                     for mk in ("active_manifest_id", "prior_unrevised_manifest_id", "truncated_manifest_id"):
-                        if meta.get(mk):
+                        if _is_sha64(meta.get(mk)):
                             protected_manifests.add(meta[mk])
                     prevs = meta.get("previous_snapshots") or []
-                    for p in prevs[-max(0, int(keep_latest_per_key)):]:
+                    if not isinstance(prevs, list):
+                        return {"status": "aborted_unreadable_meta", "deleted": [], "deleted_manifests": [], "meta_file": mf.name}
+                    # C-04.1: Fix prevs[-0:] bug! keep_n == 0 retains ZERO previous snapshots via retention policy.
+                    kept_prevs = prevs[-keep_n:] if keep_n > 0 else []
+                    for p in kept_prevs:
                         if isinstance(p, dict):
-                            if p.get("snapshot_sha256"):
+                            if _is_sha64(p.get("snapshot_sha256")):
                                 protected_snaps.add(p["snapshot_sha256"])
-                            if p.get("manifest_id"):
+                            if _is_sha64(p.get("manifest_id")):
                                 protected_manifests.add(p["manifest_id"])
 
-            # Also protect snapshots referenced by any protected manifest!
-            if self.manifests_dir.exists():
-                for mid in list(protected_manifests):
-                    if _SHA256_RE.match(mid) and (self.manifests_dir / f"{mid}.json").is_file():
-                        try:
-                            body = self._read_and_validate_manifest(mid)
-                            protected_snaps.add(body["content_sha256"])
-                        except Exception:
-                            return {"status": "aborted_unreadable_manifest", "deleted": [], "deleted_manifests": [], "manifest_file": f"{mid}.json"}
+            # C-04.2: Bidirectional fixed-point closure (manifest <-> content_sha256).
+            # Conservatively retains all manifests claiming a protected content-only SHA so replay stays valid!
+            changed = True
+            while changed:
+                changed = False
+                for mid, body in manifest_bodies.items():
+                    csha = body["content_sha256"]
+                    if mid in protected_manifests and csha not in protected_snaps:
+                        protected_snaps.add(csha)
+                        changed = True
+                    if csha in protected_snaps and mid not in protected_manifests:
+                        protected_manifests.add(mid)
+                        changed = True
 
             now_ts = self._now_utc().timestamp()
             min_age_sec = max(0.0, float(max_age_days)) * 86400.0
