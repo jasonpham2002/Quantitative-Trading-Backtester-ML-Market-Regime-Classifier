@@ -1014,15 +1014,87 @@ class TestH09H10BatchAuthStarvationPacingAndCancel(unittest.TestCase):
             ["AMEX:SPY", "AMEX:SPY", "NASDAQ:AAPL", "NYSE:BADSYM", "NASDAQ:MYST"]
         )
         self.assertEqual(state["refresh_calls"], 1)
-        self.assertEqual(sorted(ok_map.keys()), ["AMEX:SPY", "NASDAQ:AAPL"])
+        # C-05.1: Auth renewal is bounded & separate (1 expired + 1 post-auth prodata + 1 data fallback = 3 dispatches,
+        # strictly 1 ordinary retry); NO 4th attempt for transient NASDAQ:AAPL!
+        self.assertEqual(sorted(ok_map.keys()), ["AMEX:SPY"])
+        self.assertIn("NASDAQ:AAPL", fail_map)
         self.assertIn("NYSE:BADSYM", fail_map)
         self.assertIn("NASDAQ:MYST", fail_map)
-        # SPY succeeded in batch -> NEVER refetched individually!
         self.assertNotIn("AMEX:SPY", state["ind_calls"])
-        self.assertEqual(state["ind_calls"]["NASDAQ:AAPL"], 1)
+        self.assertNotIn("NASDAQ:AAPL", state["ind_calls"])
+        self.assertEqual(prov.last_batch_diagnostics["per_symbol_dispatches"]["NASDAQ:AAPL"], 3)
+        self.assertEqual(prov.last_batch_diagnostics["per_symbol_ordinary_retries"]["NASDAQ:AAPL"], 1)
+        self.assertEqual(prov.last_batch_diagnostics["auth_refreshes"], 1)
+        self.assertEqual(prov.last_batch_diagnostics["symbol_retries"], 0)
         self.assertTrue(prov.last_batch_diagnostics["fallback_used"])
         self.assertEqual(prov.last_batch_diagnostics["duplicates_deduped"], 1)
         self.assertEqual(prov.last_batch_diagnostics["unknown_returned"], ["NYSE:UNKNOWN"])
+
+        # Explicit non-auth C-05.1 regression: ProData ConnectionError -> Data fallback succeeds SPY, returns AAPL transient .failed
+        # Total dispatches MUST be strictly 2 (NO 3rd ordinary attempt)!
+        fb_calls: list[str] = []
+        async def _fb_only_handler(method: str, client: Any, a: tuple[Any, ...], _kw: dict[str, Any]) -> Any:
+            if method == "get_historical_batch":
+                fb_calls.append(f"batch:{str(client.server).lower()}")
+                if client.server == tv.DataServer.ProData:
+                    raise tv.ConnectionError("prodata down")
+                return tv.HistoricalBatch(
+                    {"AMEX:SPY": _make_hs("SPY", "AMEX", dates)},
+                    failed={"NASDAQ:AAPL": "ConnectionError: transient on fallback"},
+                )
+            fb_calls.append(f"ind:{a[1]}:{a[0]}")
+            return _make_hs(a[0], a[1], dates)
+        prov_fb = TradingViewProvider(
+            ProviderConfig(data_server="prodata", max_outer_retries=1, retry_base_backoff_sec=0.001),
+            budget=ConnectionBudget(4),
+            token_bucket=reset_process_token_bucket_for_tests(1000.0, 1000.0),
+            client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _fb_only_handler),
+        )
+        ok_fb, fail_fb = prov_fb.get_historical_batch(["AMEX:SPY", "NASDAQ:AAPL"])
+        self.assertEqual(sorted(ok_fb.keys()), ["AMEX:SPY"])
+        self.assertIn("NASDAQ:AAPL", fail_fb)
+        self.assertEqual(len(fb_calls), 2, f"Expected strictly 2 dispatches, got {fb_calls}")
+        self.assertEqual(prov_fb.last_batch_diagnostics["per_symbol_dispatches"]["NASDAQ:AAPL"], 2)
+        self.assertEqual(prov_fb.last_batch_diagnostics["per_symbol_ordinary_retries"]["NASDAQ:AAPL"], 1)
+        self.assertEqual(prov_fb.last_batch_diagnostics["symbol_retries"], 0)
+
+        # Separate case: NO fallback on wave 1 -> partial transient failure gets 1 selective retry and succeeds!
+        p2_calls: dict[str, int] = {}
+        async def _partial_only_handler(method: str, _client: Any, a: tuple[Any, ...], _kw: dict[str, Any]) -> Any:
+            if method == "get_historical_batch":
+                return tv.HistoricalBatch(
+                    {"AMEX:SPY": _make_hs("SPY", "AMEX", dates)},
+                    failed={"NASDAQ:AAPL": "ConnectionError: transient blip"},
+                )
+            k = f"{a[1]}:{a[0]}"
+            p2_calls[k] = p2_calls.get(k, 0) + 1
+            return _make_hs(a[0], a[1], dates)
+        prov_p2 = TradingViewProvider(
+            ProviderConfig(data_server="data", max_outer_retries=1, retry_base_backoff_sec=0.001),
+            budget=ConnectionBudget(4),
+            token_bucket=reset_process_token_bucket_for_tests(1000.0, 1000.0),
+            client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _partial_only_handler),
+        )
+        ok_p2, fail_p2 = prov_p2.get_historical_batch(["AMEX:SPY", "NASDAQ:AAPL"])
+        self.assertEqual(sorted(ok_p2.keys()), ["AMEX:SPY", "NASDAQ:AAPL"])
+        self.assertEqual(fail_p2, {})
+        self.assertNotIn("AMEX:SPY", p2_calls)
+        self.assertEqual(p2_calls["NASDAQ:AAPL"], 1)
+        self.assertEqual(prov_p2.last_batch_diagnostics["per_symbol_dispatches"]["AMEX:SPY"], 1)
+        self.assertEqual(prov_p2.last_batch_diagnostics["per_symbol_dispatches"]["NASDAQ:AAPL"], 2)
+
+        # max_outer_retries=0 -> strictly 1 wave dispatch, zero selective retries
+        prov_r0 = TradingViewProvider(
+            ProviderConfig(data_server="data", max_outer_retries=0, retry_base_backoff_sec=0.001),
+            budget=ConnectionBudget(4),
+            token_bucket=reset_process_token_bucket_for_tests(1000.0, 1000.0),
+            client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _partial_only_handler),
+        )
+        ok_r0, fail_r0 = prov_r0.get_historical_batch(["AMEX:SPY", "NASDAQ:AAPL"])
+        self.assertEqual(sorted(ok_r0.keys()), ["AMEX:SPY"])
+        self.assertIn("NASDAQ:AAPL", fail_r0)
+        self.assertEqual(prov_r0.last_batch_diagnostics["symbol_retries"], 0)
+        self.assertEqual(prov_r0.last_batch_diagnostics["total_dispatches"], 1)
 
     def test_elastic_batch_progress_with_stream_max1_shared_pacing_and_cancellation(self) -> None:
         dates = ["2025-11-24", "2025-11-25"]
@@ -1769,6 +1841,111 @@ class TestC04GCContainmentAndRefCoordination(unittest.TestCase):
             if str(r1.provenance.snapshot_sha256) in _read_file_registry(Path(reg_file)):
                 self.assertTrue((Path(td) / "snapshots" / "ohlcv" / f"{r1.provenance.snapshot_sha256}.parquet").is_file())
                 self.assertEqual(len(cache.replay_snapshot(replay_manifest_id=str(r1.provenance.replay_manifest_id))), 3)
+
+
+    def test_c05_sync_dispatch_failure_and_deterministic_event_cancellation(self) -> None:
+        """C-05.2 & C-05.3 (F-07): Zero leaked slots on sync failure & Event-gated cleanup ownership."""
+        # 1. client_factory raises synchronously right after acquiring slot (single + batch)
+        b_sync = ConnectionBudget(max_connections=1)
+        def _boom_factory(auth_token: str | None = None, server: Any = None) -> Any:
+            raise RuntimeError("sync boom inside client_factory")
+        prov_boom = TradingViewProvider(
+            ProviderConfig(data_server="data", max_outer_retries=0),
+            budget=b_sync,
+            token_bucket=reset_process_token_bucket_for_tests(1000.0, 1000.0),
+            client_factory=_boom_factory,
+        )
+        with self.assertRaises(Exception):
+            prov_boom.get_historical("AMEX:SPY")
+        self.assertEqual(b_sync.snapshot()["in_use_total"], 0)
+        ok_b, fail_b = prov_boom.get_historical_batch(["AMEX:SPY"])
+        self.assertEqual(ok_b, {})
+        self.assertIn("AMEX:SPY", fail_b)
+        self.assertEqual(b_sync.snapshot()["in_use_total"], 0)
+
+        # 2. Method invocation raises synchronously (before coroutine returned)
+        class _SyncMethodFailClient:
+            def __init__(self, *_a: Any, **_kw: Any) -> None:
+                pass
+            def get_historical(self, *_a: Any, **_kw: Any) -> Any:
+                raise ValueError("bad sync arg")
+            def get_historical_batch(self, *_a: Any, **_kw: Any) -> Any:
+                raise ValueError("bad sync batch arg")
+        prov_m = TradingViewProvider(
+            ProviderConfig(data_server="data", max_outer_retries=0),
+            budget=b_sync,
+            token_bucket=reset_process_token_bucket_for_tests(1000.0, 1000.0),
+            client_factory=lambda auth_token=None, server=None: _SyncMethodFailClient(),
+        )
+        with self.assertRaises(Exception):
+            prov_m.get_historical("AMEX:SPY")
+        self.assertEqual(b_sync.snapshot()["in_use_total"], 0)
+        prov_m.get_historical_batch(["AMEX:SPY"])
+        self.assertEqual(b_sync.snapshot()["in_use_total"], 0)
+
+        # 3. ensure_future raises synchronously -> unscheduled coro closed & lease released once!
+        dates = ["2025-11-24", "2025-11-25"]
+        async def _ok_h(_m: str, _c: Any, a: tuple[Any, ...], _kw: dict[str, Any]) -> Any:
+            return _make_hs(a[0], a[1], dates)
+        prov_ef = TradingViewProvider(
+            ProviderConfig(data_server="data", max_outer_retries=0),
+            budget=b_sync,
+            token_bucket=reset_process_token_bucket_for_tests(1000.0, 1000.0),
+            client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _ok_h),
+        )
+        orig_ef = asyncio.ensure_future
+        def _boom_ef(coro: Any, **_kw: Any) -> Any:
+            raise RuntimeError("sync boom inside ensure_future")
+        asyncio.ensure_future = _boom_ef  # type: ignore[assignment]
+        try:
+            with self.assertRaises(Exception):
+                prov_ef.get_historical("AMEX:SPY")
+        finally:
+            asyncio.ensure_future = orig_ef  # type: ignore[assignment]
+        self.assertEqual(b_sync.snapshot()["in_use_total"], 0)
+        # Full budget reacquirable immediately (zero leaks, zero negative counters!)
+        l_re = b_sync.acquire_slots(1, category="historical", timeout=0.1)
+        l_re.release()
+        self.assertEqual(b_sync.snapshot()["in_use_total"], 0)
+
+        # 4. Deterministic asyncio.Event-gated cancellation lifetime (no blind sleeps!)
+        async def _event_gated_cancel() -> None:
+            b_ev = ConnectionBudget(max_connections=1)
+            started = asyncio.Event()
+            in_cleanup = asyncio.Event()
+            cleanup_gate = asyncio.Event()
+            async def _gated_h(_m: str, _c: Any, a: tuple[Any, ...], _kw: dict[str, Any]) -> Any:
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    in_cleanup.set()
+                    await cleanup_gate.wait()
+                    raise
+                return _make_hs(a[0], a[1], dates)
+            prov_g = TradingViewProvider(
+                ProviderConfig(data_server="data", max_outer_retries=0),
+                budget=b_ev,
+                token_bucket=reset_process_token_bucket_for_tests(1000.0, 1000.0),
+                client_factory=lambda auth_token=None, server=None: _StrictMockClient(auth_token, server, _gated_h),
+            )
+            t = asyncio.create_task(prov_g.async_get_historical("AMEX:SPY"))
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+            self.assertEqual(b_ev.snapshot()["in_use_total"], 1)
+            t.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await t
+            await asyncio.wait_for(in_cleanup.wait(), timeout=2.0)
+            # Slot MUST remain occupied while cleanup is held behind cleanup_gate!
+            self.assertEqual(b_ev.snapshot()["in_use_total"], 1)
+            with self.assertRaises(ProviderTimeoutError):
+                b_ev.acquire_slots(1, category="historical", timeout=0.05)
+            cleanup_gate.set()
+            # Releasing gate completes cleanup and returns slot immediately!
+            l_after = await asyncio.wait_for(b_ev.async_acquire_slots(1, category="historical", timeout=2.0), timeout=2.0)
+            l_after.release()
+            self.assertEqual(b_ev.snapshot()["in_use_total"], 0)
+        asyncio.run(_event_gated_cancel())
 
 
 if __name__ == "__main__":

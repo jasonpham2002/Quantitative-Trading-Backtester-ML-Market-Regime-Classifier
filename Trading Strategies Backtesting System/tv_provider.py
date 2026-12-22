@@ -15,6 +15,13 @@ Design invariants:
   - Auth-preserving ``DataServer.ProData -> DataServer.Data`` fallback & cookie-to-token refresh
     constructing a fresh ``TradingViewClient(auth_token=..., server=...)``.
   - Secrets are strictly redacted from repr, logs, exceptions, and diagnostics.
+  - Native cancellation boundary (verified in ``pyo3-async-runtimes 0.29.0``
+    ``src/generic.rs:618-685``): Python ``future_into_py_with_locals`` wraps the Tokio
+    future in ``Cancellable::new_with_cancel_rx(fut, cancel_rx)`` triggered by
+    ``PyDoneCallback`` on ``py_fut.cancel()``. Python cancellation resolves immediately
+    and drops the Tokio future asynchronously; Python cannot synchronously await native
+    Tokio socket-drop completion. ``_dispatch_leased`` keeps the ``ConnectionBudget``
+    lease held until the Python coroutine/task finishes cleanly.
 """
 
 from __future__ import annotations
@@ -722,14 +729,37 @@ def reset_process_token_bucket_for_tests(
         return _PROCESS_BUCKET
 
 
-async def _run_leased_coro(coro: Coroutine[Any, Any, T], lease: SlotLease, timeout_sec: float) -> T:
-    """Runs an upstream coroutine and releases ``lease`` ONLY after the coroutine actually finishes (H-10)."""
-    op_task = asyncio.ensure_future(coro)
+async def _dispatch_leased(
+    lease: SlotLease,
+    coro_factory: Callable[[], Coroutine[Any, Any, T]],
+    timeout_sec: float,
+) -> T:
+    """Runs an upstream coroutine created by ``coro_factory`` with exception-safe lease ownership (C-05.2).
+
+    Guarantees ``lease`` is released EXACTLY ONCE:
+      - If ``coro_factory()`` or ``asyncio.ensure_future()`` raises synchronously after slot
+        acquisition, any unscheduled coroutine is closed and ``lease`` is released immediately.
+      - On async timeout or cancellation, ``lease`` stays held until ``op_task`` finishes.
+
+    Note on native boundary: ``pyo3-async-runtimes 0.29.0`` cancels Tokio futures asynchronously
+    via ``Cancellable::new_with_cancel_rx``; Python task completion bounds Python coroutine
+    cleanup rather than synchronous native socket-drop completion.
+    """
+    coro: Coroutine[Any, Any, T] | None = None
+    op_task: asyncio.Future[T] | None = None
     deferred_release = False
     try:
+        coro = coro_factory()
+        op_task = asyncio.ensure_future(coro)
+        coro = None  # Owned by op_task now
         return await asyncio.wait_for(asyncio.shield(op_task), timeout=timeout_sec)
     except BaseException:
-        if not op_task.done():
+        if coro is not None:
+            try:
+                coro.close()
+            except BaseException:
+                pass
+        if op_task is not None and not op_task.done():
             op_task.cancel()
             deferred_release = True
             def _release_on_done(t: asyncio.Future[Any]) -> None:
@@ -744,6 +774,11 @@ async def _run_leased_coro(coro: Coroutine[Any, Any, T], lease: SlotLease, timeo
     finally:
         if not deferred_release:
             lease.release()
+
+
+async def _run_leased_coro(coro: Coroutine[Any, Any, T], lease: SlotLease, timeout_sec: float) -> T:
+    """Backward-compatible wrapper around ``_dispatch_leased``."""
+    return await _dispatch_leased(lease, lambda: coro, timeout_sec)
 
 
 class TokenBucket:
@@ -1125,19 +1160,21 @@ class TradingViewProvider:
         mod = _tv_module(self._tv_mod)
         srv_enum = _server_to_enum(server, mod)
         try:
-            if self._cookie_client is None:
-                self._cookie_client = mod.TradingViewClient.from_cookies(
-                    self.config.cookies_json, server=srv_enum
-                )
             await self.token_bucket.async_acquire(
                 1.0, timeout=self.config.request_timeout_sec, cancel_event=cancel_event
             )
             lease = await self.budget.async_acquire_slots(
                 1, category="auth", timeout=self.config.request_timeout_sec, cancel_event=cancel_event
             )
-            new_tok = await _run_leased_coro(
-                self._cookie_client.get_tradingview_token(),
+            def _start_refresh() -> Coroutine[Any, Any, Any]:
+                if self._cookie_client is None:
+                    self._cookie_client = mod.TradingViewClient.from_cookies(
+                        self.config.cookies_json, server=srv_enum
+                    )
+                return self._cookie_client.get_tradingview_token()
+            new_tok = await _dispatch_leased(
                 lease,
+                _start_refresh,
                 self.config.request_timeout_sec,
             )
             if not new_tok or not isinstance(new_tok, str):
@@ -1207,6 +1244,7 @@ class TradingViewProvider:
         cancel_event: threading.Event | None = None,
         category: str = "historical",
         _max_outer_retries_override: int | None = None,
+        _allow_auth_refresh: bool = True,
     ) -> HistoricalFetchResult:
         """Fetches daily historical OHLCV for one symbol with unified bounded retry, single-flight auth & fallback."""
         start_utc = _ensure_aware_utc(start_utc, "start_utc")
@@ -1250,27 +1288,6 @@ class TradingViewProvider:
                 await self._refresh_token_from_cookies(srv_name, cancel_event=cancel_event)
 
             tok_ver_used = self._token_version
-            client = self._make_client(srv_name)
-            srv_enum = _server_to_enum(srv_name, mod)
-            kwargs: dict[str, Any] = {
-                "interval": iv_enum,
-                "n_bars": n_bars,
-                "as_dataframe": False,
-                "server": srv_enum,
-                "adjustment": adj_enum,
-                "session_type": sess_enum,
-                "allow_partial": bool(allow_partial),
-                "drop_incomplete_last_bar": bool(drop_incomplete_last_bar),
-            }
-            if from_ts is not None:
-                kwargs["from_timestamp"] = from_ts
-            if max_bars is not None:
-                kwargs["max_bars"] = int(max_bars)
-            if eff_max_pages is not None:
-                kwargs["max_pages"] = int(eff_max_pages)
-                kwargs["page_size"] = int(self.config.page_size)
-                kwargs["page_delay"] = float(self.config.page_delay_sec)
-
             total_attempts += 1
             try:
                 # Acquire pacing token BEFORE holding a connection slot (H-10)!
@@ -1281,9 +1298,31 @@ class TradingViewProvider:
                     1, category=category, timeout=self.config.request_timeout_sec, cancel_event=cancel_event
                 )
                 self.request_count += 1
-                series = await _run_leased_coro(
-                    client.get_historical(prov_sym, prov_exch, **kwargs),
+                def _start_hist() -> Coroutine[Any, Any, Any]:
+                    client = self._make_client(srv_name)
+                    srv_enum = _server_to_enum(srv_name, mod)
+                    kwargs: dict[str, Any] = {
+                        "interval": iv_enum,
+                        "n_bars": n_bars,
+                        "as_dataframe": False,
+                        "server": srv_enum,
+                        "adjustment": adj_enum,
+                        "session_type": sess_enum,
+                        "allow_partial": bool(allow_partial),
+                        "drop_incomplete_last_bar": bool(drop_incomplete_last_bar),
+                    }
+                    if from_ts is not None:
+                        kwargs["from_timestamp"] = from_ts
+                    if max_bars is not None:
+                        kwargs["max_bars"] = int(max_bars)
+                    if eff_max_pages is not None:
+                        kwargs["max_pages"] = int(eff_max_pages)
+                        kwargs["page_size"] = int(self.config.page_size)
+                        kwargs["page_delay"] = float(self.config.page_delay_sec)
+                    return client.get_historical(prov_sym, prov_exch, **kwargs)
+                series = await _dispatch_leased(
                     lease,
+                    _start_hist,
                     self.config.request_timeout_sec,
                 )
             except ProviderCancelledError:
@@ -1291,7 +1330,7 @@ class TradingViewProvider:
             except Exception as exc:
                 mapped = _map_binding_error(exc, mod, self._secrets())
                 last_err = mapped
-                if isinstance(mapped, ExpiredCredentialsError) and self.config.cookies_json and not refreshed_once:
+                if _allow_auth_refresh and isinstance(mapped, ExpiredCredentialsError) and self.config.cookies_json and not refreshed_once:
                     refreshed_once = True
                     await self._refresh_token_from_cookies(
                         srv_name, failed_token_version=tok_ver_used, cancel_event=cancel_event
@@ -1376,6 +1415,8 @@ class TradingViewProvider:
         req_adj = normalize_adjustment(adjustment)
         req_sess = normalize_session(session_type)
         eff_sess, sess_status = self._session_provenance(req_sess)
+        per_symbol_dispatches: dict[str, int] = {}
+        per_symbol_ordinary_retries: dict[str, int] = {}
         diag: dict[str, Any] = {
             "wave_dispatches": 0,
             "symbol_retries": 0,
@@ -1384,6 +1425,9 @@ class TradingViewProvider:
             "unknown_returned": [],
             "missing_returned": [],
             "duplicates_deduped": 0,
+            "per_symbol_dispatches": per_symbol_dispatches,
+            "per_symbol_ordinary_retries": per_symbol_ordinary_retries,
+            "total_dispatches": 0,
         }
         self.last_batch_diagnostics = diag
         if not symbols:
@@ -1446,86 +1490,95 @@ class TradingViewProvider:
                 batch: Any = None
                 wave_err: ProviderError | None = None
                 active_lease: SlotLease | None = lease
-
-                while wave_srv_idx < len(servers):
-                    srv_name = servers[wave_srv_idx]
-                    if self.config.cookies_json and not self._active_token and not wave_refreshed:
-                        if active_lease is not None:
-                            active_lease.release()
-                            active_lease = None
-                        wave_refreshed = True
-                        diag["auth_refreshes"] += 1
-                        await self._refresh_token_from_cookies(srv_name, cancel_event=cancel_event)
-                    if active_lease is None:
-                        await self.token_bucket.async_acquire(
-                            1.0, timeout=self.config.request_timeout_sec, cancel_event=cancel_event
-                        )
-                        active_lease = await self.budget.async_acquire_up_to(
-                            len(wave), 1, category="historical",
-                            timeout=self.config.request_timeout_sec, cancel_event=cancel_event,
-                        )
-                    tok_ver_used = self._token_version
-                    client = self._make_client(srv_name)
-                    srv_enum = _server_to_enum(srv_name, mod)
-                    kwargs: dict[str, Any] = {
-                        "interval": iv_enum,
-                        "n_bars": n_bars,
-                        "max_concurrency": min(active_lease.slots, len(wave)),
-                        "as_dataframe": False,
-                        "server": srv_enum,
-                        "adjustment": adj_enum,
-                        "session_type": sess_enum,
-                        "allow_partial": bool(allow_partial),
-                        "drop_incomplete_last_bar": bool(drop_incomplete_last_bar),
-                    }
-                    if from_ts is not None:
-                        kwargs["from_timestamp"] = from_ts
-                    if max_bars is not None:
-                        kwargs["max_bars"] = int(max_bars)
-                    if eff_max_pages is not None:
-                        kwargs["max_pages"] = int(eff_max_pages)
-                        kwargs["page_size"] = int(self.config.page_size)
-                        kwargs["page_delay"] = float(self.config.page_delay_sec)
-
-                    self.request_count += 1
-                    diag["wave_dispatches"] += 1
-                    cur_lease = active_lease
-                    active_lease = None
-                    try:
-                        batch = await _run_leased_coro(
-                            client.get_historical_batch(sym_tuples, **kwargs),
-                            cur_lease,
-                            self.config.request_timeout_sec * max(1, len(wave)),
-                        )
-                        wave_err = None
-                        break
-                    except ProviderCancelledError:
-                        raise
-                    except Exception as exc:
-                        mapped = _map_binding_error(exc, mod, self._secrets())
-                        wave_err = mapped
-                        if isinstance(mapped, ExpiredCredentialsError) and self.config.cookies_json and not wave_refreshed:
+                try:
+                    while wave_srv_idx < len(servers):
+                        srv_name = servers[wave_srv_idx]
+                        if self.config.cookies_json and not self._active_token and not wave_refreshed:
+                            if active_lease is not None:
+                                active_lease.release()
+                                active_lease = None
                             wave_refreshed = True
                             diag["auth_refreshes"] += 1
-                            await self._refresh_token_from_cookies(
-                                srv_name, failed_token_version=tok_ver_used, cancel_event=cancel_event
+                            await self._refresh_token_from_cookies(srv_name, cancel_event=cancel_event)
+                        if active_lease is None:
+                            await self.token_bucket.async_acquire(
+                                1.0, timeout=self.config.request_timeout_sec, cancel_event=cancel_event
                             )
-                            continue
-                        if wave_retries_used < self.config.max_outer_retries:
-                            if wave_srv_idx + 1 < len(servers) and _is_fallback_eligible(mapped):
-                                wave_retries_used += 1
-                                diag["fallback_used"] = True
-                                wave_srv_idx += 1
+                            active_lease = await self.budget.async_acquire_up_to(
+                                len(wave), 1, category="historical",
+                                timeout=self.config.request_timeout_sec, cancel_event=cancel_event,
+                            )
+                        tok_ver_used = self._token_version
+                        self.request_count += 1
+                        diag["wave_dispatches"] += 1
+                        diag["total_dispatches"] += 1
+                        for c_sym in ident_by_canon:
+                            per_symbol_dispatches[c_sym] = per_symbol_dispatches.get(c_sym, 0) + 1
+                        cur_lease = active_lease
+                        active_lease = None
+                        def _start_batch(_srv_name: str = srv_name, _slots: int = cur_lease.slots) -> Coroutine[Any, Any, Any]:
+                            client = self._make_client(_srv_name)
+                            srv_enum = _server_to_enum(_srv_name, mod)
+                            kwargs: dict[str, Any] = {
+                                "interval": iv_enum,
+                                "n_bars": n_bars,
+                                "max_concurrency": min(_slots, len(wave)),
+                                "as_dataframe": False,
+                                "server": srv_enum,
+                                "adjustment": adj_enum,
+                                "session_type": sess_enum,
+                                "allow_partial": bool(allow_partial),
+                                "drop_incomplete_last_bar": bool(drop_incomplete_last_bar),
+                            }
+                            if from_ts is not None:
+                                kwargs["from_timestamp"] = from_ts
+                            if max_bars is not None:
+                                kwargs["max_bars"] = int(max_bars)
+                            if eff_max_pages is not None:
+                                kwargs["max_pages"] = int(eff_max_pages)
+                                kwargs["page_size"] = int(self.config.page_size)
+                                kwargs["page_delay"] = float(self.config.page_delay_sec)
+                            return client.get_historical_batch(sym_tuples, **kwargs)
+                        try:
+                            batch = await _dispatch_leased(
+                                cur_lease,
+                                _start_batch,
+                                self.config.request_timeout_sec * max(1, len(wave)),
+                            )
+                            wave_err = None
+                            break
+                        except ProviderCancelledError:
+                            raise
+                        except Exception as exc:
+                            mapped = _map_binding_error(exc, mod, self._secrets())
+                            wave_err = mapped
+                            if isinstance(mapped, ExpiredCredentialsError) and self.config.cookies_json and not wave_refreshed:
+                                wave_refreshed = True
+                                diag["auth_refreshes"] += 1
+                                await self._refresh_token_from_cookies(
+                                    srv_name, failed_token_version=tok_ver_used, cancel_event=cancel_event
+                                )
                                 continue
-                            if _is_retryable_transient(mapped):
-                                wave_retries_used += 1
-                                backoff = min(self.config.retry_max_backoff_sec, self.config.retry_base_backoff_sec)
-                                await self._sleep_async(backoff + random.uniform(0.0, 0.05))
-                                continue
-                        break
-
-                if active_lease is not None:
-                    active_lease.release()
+                            if wave_retries_used < self.config.max_outer_retries:
+                                if wave_srv_idx + 1 < len(servers) and _is_fallback_eligible(mapped):
+                                    wave_retries_used += 1
+                                    for c_sym in ident_by_canon:
+                                        per_symbol_ordinary_retries[c_sym] = per_symbol_ordinary_retries.get(c_sym, 0) + 1
+                                    diag["fallback_used"] = True
+                                    wave_srv_idx += 1
+                                    continue
+                                if _is_retryable_transient(mapped):
+                                    wave_retries_used += 1
+                                    for c_sym in ident_by_canon:
+                                        per_symbol_ordinary_retries[c_sym] = per_symbol_ordinary_retries.get(c_sym, 0) + 1
+                                    backoff = min(self.config.retry_max_backoff_sec, self.config.retry_base_backoff_sec)
+                                    await self._sleep_async(backoff + random.uniform(0.0, 0.05))
+                                    continue
+                            break
+                finally:
+                    if active_lease is not None:
+                        active_lease.release()
+                        active_lease = None
 
                 if wave_err is not None or batch is None:
                     msg = redact_secrets(str(wave_err), self._secrets())
@@ -1542,7 +1595,11 @@ class TradingViewProvider:
                         diag["unknown_returned"].append(canon)
                         continue
                     cls_kind = _classify_batch_failure_message(clean_err)
-                    if cls_kind in ("transient_connection", "transient_rate_limit", "auth_expired") and self.config.max_outer_retries >= 1:
+                    # C-05.1: Unified per-symbol outer retry budget!
+                    # If wave fallback/retry already spent max_outer_retries, NEVER dispatch a 3rd ordinary attempt.
+                    if cls_kind == "auth_expired" and not wave_refreshed and self.config.cookies_json:
+                        retry_queue.append((canon, ident_by_canon[canon][0], cls_kind))
+                    elif cls_kind in ("transient_connection", "transient_rate_limit") and wave_retries_used < self.config.max_outer_retries:
                         retry_queue.append((canon, ident_by_canon[canon][0], cls_kind))
                     else:
                         failed[canon] = clean_err
@@ -1610,6 +1667,10 @@ class TradingViewProvider:
                         diag["auth_refreshes"] += 1
                         await self._refresh_token_from_cookies(servers[0], cancel_event=cancel_event)
                 diag["symbol_retries"] += 1
+                diag["total_dispatches"] += 1
+                per_symbol_dispatches[canon] = per_symbol_dispatches.get(canon, 0) + 1
+                if kind in ("transient_connection", "transient_rate_limit"):
+                    per_symbol_ordinary_retries[canon] = per_symbol_ordinary_retries.get(canon, 0) + 1
                 res_ind = await self.async_get_historical(
                     canon,
                     interval=norm_iv,
@@ -1624,6 +1685,7 @@ class TradingViewProvider:
                     allow_partial=allow_partial,
                     cancel_event=cancel_event,
                     _max_outer_retries_override=0,  # Already spent the 1 allowed retry!
+                    _allow_auth_refresh=False,      # Auth recovery never resets ordinary retry budgets!
                 )
                 results[canon] = res_ind
                 failed.pop(canon, None)
