@@ -46,6 +46,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import phase0_readiness  # noqa: E402
+import phase2_readiness  # noqa: E402
 
 DEFAULT_TV_RS_ROOT = Path("/Users/jasonpham/tradingview-rs/tradingview-rs")
 EXPECTED_TV_RS_COMMIT = "5794fe4a6f0cfc94383d588f59a389b2ab193389"
@@ -61,6 +62,9 @@ PHASE0_OFFLINE_TESTS: tuple[str, ...] = (
 PHASE1_OFFLINE_TESTS: tuple[str, ...] = (
     "test_tv_provider_and_cache.py",
     "test_phase1_hardening.py",
+)
+PHASE2_OFFLINE_TESTS: tuple[str, ...] = (
+    "test_phase2_daily_migration.py",
 )
 LIVE_TESTS: tuple[str, ...] = ("test_live_tv_integration.py",)
 STANDALONE_HARNESSES: tuple[str, ...] = (
@@ -1078,15 +1082,19 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(description="QuantBacktester unified isolation-safe test runner")
     parser.add_argument("--cwd", type=Path, default=REPO_ROOT, help="Repository root containing source/tests")
+    parser.add_argument("--phase2-only", action="store_true", help="Run only Phase 2 offline daily migration & SQLite tests")
     parser.add_argument("--phase1-only", action="store_true", help="Run only Phase 1 offline provider/cache/calendar/concurrency tests")
     parser.add_argument("--phase0-only", action="store_true", help="Run only Phase 0 offline contract & baseline suites")
+    parser.add_argument("--live-only", action="store_true", help="Run only opt-in LIVE_TV_TESTS=1 integration tests")
     parser.add_argument("--existing-only", action="store_true", help="Run only pre-existing unit/API, E2E, and harnesses")
     parser.add_argument("--include-live", action="store_true", help="Also run LIVE_TV_TESTS=1 integration smoke tests")
     parser.add_argument("--strict-phase0", action="store_true", help="Enforce strict Phase 0 verdict")
     parser.add_argument("--evaluate-readiness", action="store_true", help="Evaluate full Phase 0 readiness against empirical evidence manifest")
     parser.add_argument("--evaluate-phase1-readiness", action="store_true", help="Evaluate complete 8-category Phase 1 readiness gate against committed manifests and live repo")
+    parser.add_argument("--evaluate-phase2-readiness", action="store_true", help="Evaluate fail-closed Phase 2 readiness gate against committed phase-2-evidence.json")
     parser.add_argument("--evidence", type=Path, default=None, help="Path to phase-0-evidence.json for readiness evaluation")
     parser.add_argument("--phase1-evidence", type=Path, default=None, help="Path to phase-1-evidence.json for --evaluate-phase1-readiness")
+    parser.add_argument("--phase2-evidence", type=Path, default=None, help="Path to phase-2-evidence.json for --evaluate-phase2-readiness")
     parser.add_argument("--source-mode", choices=["candidate", "frozen-v3"], default="candidate", help="Source revision mode for isolated existing suites (default: candidate)")
     parser.add_argument("--workspace-mode", choices=["A", "B", "both"], default="B", help="Isolated dataset mode for existing suites")
     parser.add_argument("--existing-ref", type=str, default=None, help="Explicit git ref for isolated suites (candidate defaults to HEAD; frozen-v3 strictly requires 5bd22a69)")
@@ -1115,6 +1123,27 @@ def main() -> int:
     if args.evaluate_readiness and args.evaluate_phase1_readiness:
         print("ERROR: --evaluate-readiness and --evaluate-phase1-readiness are mutually exclusive.", file=sys.stderr)
         return 2
+    if args.evaluate_phase2_readiness:
+        cwd = args.cwd.resolve()
+        ev2_path = args.phase2_evidence or (cwd / "docs" / "tradingview-rs" / "phase-2-evidence.json")
+        ev0_path = args.evidence or (cwd / "docs" / "tradingview-rs" / "phase-0-evidence.json")
+        readiness_p2 = phase2_readiness.evaluate_phase2_readiness(
+            phase2_evidence_path=ev2_path,
+            repo_root=cwd,
+            phase0_evidence_path=ev0_path,
+        )
+        print(
+            f" Full Phase 2 Readiness Verdict: {readiness_p2['verdict']} "
+            f"({readiness_p2['checks_passed']}/{readiness_p2['checks_total']} checks)",
+            flush=True,
+        )
+        for chk in readiness_p2["checks"]:
+            mark = "PASS" if chk["passed"] else "FAIL"
+            print(f"   * [{mark}] {chk['check']}: {chk['detail']}", flush=True)
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps({"full_phase2_readiness": readiness_p2}, indent=2) + "\n")
+        return 0 if readiness_p2["passed"] else 1
 
     cwd = args.cwd.resolve()
     dataset_source = (args.dataset_source or cwd).resolve()
@@ -1123,9 +1152,10 @@ def main() -> int:
     # --evaluate-phase1-readiness runs Phase 0 + Phase 1 deterministic offline suites fresh
     # while skipping the ~120s isolated existing regression suites (verified via manifest).
     eval_p1_standalone = bool(args.evaluate_phase1_readiness)
-    run_existing = not args.phase0_only and not args.phase1_only and not eval_p1_standalone
-    run_phase0 = not args.existing_only and not args.phase1_only
+    run_existing = not args.phase0_only and not args.phase1_only and not args.phase2_only and not args.live_only and not eval_p1_standalone
+    run_phase0 = not args.existing_only and not args.phase1_only and not args.phase2_only and not args.live_only
     run_phase1 = args.phase1_only
+    run_phase2 = args.phase2_only
     live_env_enabled = os.environ.get("LIVE_TV_TESTS") == "1"
     run_live = bool(args.include_live and live_env_enabled)
 
@@ -1264,6 +1294,17 @@ def main() -> int:
             results["suites"]["phase1_offline_contracts"] = _run_unittest_group(
                 "phase1_offline_contracts",
                 list(PHASE1_OFFLINE_TESTS),
+                cwd,
+                timeout=args.timeout,
+                tmpdir=Path(tmp_s),
+            )
+
+    if run_phase2:
+        print(f"[Phase 2] Daily migration, SQLite v1, replay, API, Baseline B & CLI suite ({len(PHASE2_OFFLINE_TESTS)} file)...", flush=True)
+        with tempfile.TemporaryDirectory(prefix="qb_phase2_tmp_") as tmp_s:
+            results["suites"]["phase2_offline_contracts"] = _run_unittest_group(
+                "phase2_offline_contracts",
+                list(PHASE2_OFFLINE_TESTS),
                 cwd,
                 timeout=args.timeout,
                 tmpdir=Path(tmp_s),

@@ -13,9 +13,11 @@ os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+import math
 import torch
 
 BACKEND_DIR = Path(__file__).resolve().parent
@@ -111,6 +113,20 @@ def _resolve_safe_dist_file(dist_root: Path, full_path: str) -> Path | None:
     return None
 
 
+def _sanitize_validation_errors(obj):
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return str(obj)
+    if isinstance(obj, Exception):
+        return str(obj)
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_validation_errors(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_validation_errors(v) for v in obj]
+    if isinstance(obj, (str, int, bool)) or obj is None:
+        return obj
+    return str(obj)
+
+
 def _configure_app_routes(
     fastapi_app: FastAPI,
     *,
@@ -120,6 +136,12 @@ def _configure_app_routes(
     get_resolver,
     dist_dir: Path,
 ) -> None:
+    @fastapi_app.exception_handler(RequestValidationError)
+    async def _validation_exception_handler(request: Request, exc: RequestValidationError):
+        return JSONResponse(
+            status_code=422,
+            content={"detail": _sanitize_validation_errors(exc.errors())},
+        )
     @fastapi_app.get("/api/health")
     def health():
         device = "mps" if (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()) else "cpu"
