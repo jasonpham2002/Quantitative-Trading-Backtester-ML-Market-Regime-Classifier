@@ -241,7 +241,7 @@ export function ConfigSidebar({
       snapshot_sha256: null,
       replay_manifest_id: null,
       expected_dataset_version: null,
-      cache_only: false,
+      cache_only: (prev.snapshot_sha256 || prev.replay_manifest_id) ? false : prev.cache_only,
       start_date: ds && ds.start_date ? ds.start_date : prev.start_date,
       end_date: ds && ds.end_date ? ds.end_date : prev.end_date,
     }));
@@ -256,7 +256,7 @@ export function ConfigSidebar({
       snapshot_sha256: null,
       replay_manifest_id: null,
       expected_dataset_version: null,
-      cache_only: false,
+      cache_only: (prev.snapshot_sha256 || prev.replay_manifest_id) ? false : prev.cache_only,
       start_date: ds && ds.start_date ? ds.start_date : prev.start_date,
       end_date: ds && ds.end_date ? ds.end_date : prev.end_date,
     }));

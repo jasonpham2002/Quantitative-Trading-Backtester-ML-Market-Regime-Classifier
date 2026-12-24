@@ -278,6 +278,7 @@ export function App() {
       session_type?: BacktestConfig["session_type"];
       drop_incomplete_last_bar?: boolean;
       allow_partial_history?: boolean;
+      cache_only?: boolean;
     }
   ) => {
     if (isUnknownBlocked) {
@@ -289,6 +290,9 @@ export function App() {
       ...(schema ? buildDefaultParams(schema) : {}),
       ...params,
     };
+    const explicitCacheOnly = Boolean(
+      config.cache_only && !(config.snapshot_sha256 || config.replay_manifest_id)
+    );
     const nextCfg: BacktestConfig = {
       dataset_id: datasetId,
       strategy,
@@ -304,7 +308,7 @@ export function App() {
       snapshot_sha256: null,
       replay_manifest_id: null,
       expected_dataset_version: null,
-      cache_only: false,
+      cache_only: dataSource?.cache_only ?? explicitCacheOnly,
       force_refresh: false,
       params: mergedParams,
     };

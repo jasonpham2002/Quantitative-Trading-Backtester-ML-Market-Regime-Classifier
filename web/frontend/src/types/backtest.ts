@@ -498,6 +498,7 @@ export interface SweepRequest {
   drop_incomplete_last_bar?: boolean;
   allow_partial_history?: boolean;
   force_refresh?: boolean;
+  cache_only?: boolean;
   x_axis: {
     name: string;
     label: string;
@@ -630,6 +631,7 @@ export interface WalkForwardRequest {
   drop_incomplete_last_bar?: boolean;
   allow_partial_history?: boolean;
   force_refresh?: boolean;
+  cache_only?: boolean;
 }
 
 export interface WalkForwardFold {

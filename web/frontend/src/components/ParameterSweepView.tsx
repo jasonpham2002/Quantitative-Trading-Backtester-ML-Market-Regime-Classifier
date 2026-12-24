@@ -31,6 +31,7 @@ interface ParameterSweepViewProps {
       session_type?: BacktestConfig["session_type"];
       drop_incomplete_last_bar?: boolean;
       allow_partial_history?: boolean;
+      cache_only?: boolean;
     }
   ) => void;
 }
@@ -93,6 +94,10 @@ export function ParameterSweepView({
   const [startingCapital, setStartingCapital] = useState(baseConfig.starting_capital);
   const [commissionPct, setCommissionPct] = useState(baseConfig.commission_pct);
   const [slippageBps, setSlippageBps] = useState(baseConfig.slippage_bps);
+  const derivedCacheOnly = Boolean(
+    baseConfig.cache_only && !(baseConfig.snapshot_sha256 || baseConfig.replay_manifest_id)
+  );
+  const [cacheOnly, setCacheOnly] = useState(derivedCacheOnly);
 
   useEffect(() => {
     setDatasetId(baseConfig.dataset_id);
@@ -102,6 +107,7 @@ export function ParameterSweepView({
     setStartingCapital(baseConfig.starting_capital);
     setCommissionPct(baseConfig.commission_pct);
     setSlippageBps(baseConfig.slippage_bps);
+    setCacheOnly(derivedCacheOnly);
   }, [
     baseConfig.dataset_id,
     baseConfig.strategy,
@@ -110,6 +116,7 @@ export function ParameterSweepView({
     baseConfig.starting_capital,
     baseConfig.commission_pct,
     baseConfig.slippage_bps,
+    derivedCacheOnly,
   ]);
   const [mlModelType, setMlModelType] = useState("xgboost");
   const [ensembleMembers, setEnsembleMembers] = useState<string[]>([
@@ -228,6 +235,7 @@ export function ParameterSweepView({
           session_type: baseConfig.session_type ?? "regular",
           drop_incomplete_last_bar: baseConfig.drop_incomplete_last_bar ?? true,
           allow_partial_history: baseConfig.allow_partial_history ?? false,
+          cache_only: cacheOnly,
           params: fixedParams,
           x_axis: {
             name: xSpec.name,
@@ -304,6 +312,7 @@ export function ParameterSweepView({
         session_type: baseConfig.session_type ?? "regular",
         drop_incomplete_last_bar: baseConfig.drop_incomplete_last_bar ?? true,
         allow_partial_history: baseConfig.allow_partial_history ?? false,
+        cache_only: cacheOnly,
       }
     );
   };
@@ -453,6 +462,16 @@ export function ParameterSweepView({
                 />
               </div>
             </div>
+
+            <label className="toggle-field">
+              <input
+                id="sweep-cache-only"
+                type="checkbox"
+                checked={cacheOnly}
+                onChange={(e) => setCacheOnly(e.target.checked)}
+              />
+              <span className="field__label">Offline (cache-only)</span>
+            </label>
           </section>
 
           <section className="sidebar-section">

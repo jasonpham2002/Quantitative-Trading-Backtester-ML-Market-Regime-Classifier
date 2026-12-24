@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Reproducible isolated Playwright Chromium browser harness for Phase 2 (15 scenarios).
+"""Reproducible isolated Playwright Chromium browser harness for Phase 2 (21 scenarios).
 
-Covers the 7 original smoke scenarios PLUS all 8 P2-04/P2-05 scenarios:
+Covers the 7 original smoke scenarios PLUS all P2-04/P2-05/P2-05B scenarios:
   1.  health_ok
   2.  cold_cache_tv_default
   3.  warm_cache_tv_default
@@ -17,6 +17,12 @@ Covers the 7 original smoke scenarios PLUS all 8 P2-04/P2-05 scenarios:
   13. replay_pin_cleared_on_config_change
   14. explicit_legacy_spy_5y_and_csv_routing
   15. return_from_legacy_to_tradingview
+  16. legacy_unknown_blocks_sweep_and_wfa_views
+  17. view_navigation_preserves_unknown_block_zero_posts
+  18. sweep_and_wfa_preserve_data_source_settings
+  19. offline_cache_only_propagates_to_sweep_and_wfa_miss
+  20. replay_pin_cache_only_not_propagated_to_sweep_or_wfa
+  21. offline_cache_only_hit_sweep_wfa_and_derived_launches
 
 Runs strictly against disposable temp SQLite DBs, disposable temp MarketDataCaches,
 deterministic fake TradingView provider/resolver, and real built web/frontend/dist.
@@ -394,12 +400,58 @@ def main() -> int:
                     seen = {j["job_id"] for j in page.request.get(f"{url1}/api/jobs").json()["jobs"]}
                     page.locator("#dataset-select").select_option("NASDAQ:AAPL")
                     page.locator("#cache-only-toggle").check()
+                    fetch_pre_bt_miss = st1["fetch_count"]
                     page.get_by_role("button", name="Run backtest").click()
                     off_job = _wait_new_terminal_job(page, url1, seen)
                     assert off_job["status"] == "failed", f"Expected cache-only miss failure, got {off_job}"
                     assert "cache" in (off_job.get("error") or "").lower()
-                    page.locator("#cache-only-toggle").uncheck()
+                    assert st1["fetch_count"] - fetch_pre_bt_miss == 0, "Offline backtest miss triggered provider fetch!"
                     scenarios["explicit_offline_cache_only_miss"] = {"passed": True, "status": off_job["status"], "error": off_job["error"]}
+
+                    # 19. offline_cache_only_propagates_to_sweep_and_wfa_miss (P2-05B)
+                    fetch_pre_off_sw = st1["fetch_count"]
+                    posts_pre_off_sw = len(posted_exec)
+                    page.get_by_role("button", name="Parameter sweep").click()
+                    assert page.locator("#sweep-cache-only").is_checked(), "Sweep offline toggle must inherit explicit cache_only!"
+                    page.locator("#x-steps").fill("2")
+                    page.locator("#y-steps").fill("2")
+                    seen = {j["job_id"] for j in page.request.get(f"{url1}/api/jobs").json()["jobs"]}
+                    page.get_by_role("button", name="Run parameter sweep").click()
+                    off_sw_job = _wait_new_terminal_job(page, url1, seen)
+                    assert off_sw_job["status"] == "failed", f"Expected offline sweep miss failure, got {off_sw_job}"
+                    assert "cache" in (off_sw_job.get("error") or "").lower()
+                    off_sw_post = json.loads(posted_exec[posts_pre_off_sw]["body"])
+                    assert off_sw_post.get("dataset_id") == "NASDAQ:AAPL" and off_sw_post.get("cache_only") is True, off_sw_post
+                    sw_miss_fetch_delta = st1["fetch_count"] - fetch_pre_off_sw
+                    assert sw_miss_fetch_delta == 0, f"Offline sweep miss triggered {sw_miss_fetch_delta} provider fetches!"
+
+                    fetch_pre_off_wfa = st1["fetch_count"]
+                    posts_pre_off_wfa = len(posted_exec)
+                    page.get_by_role("button", name="Walk-forward").click()
+                    assert page.locator("#wfa-cache-only").is_checked(), "WFA offline toggle must inherit explicit cache_only!"
+                    page.locator("#wfa-folds").fill("3")
+                    seen = {j["job_id"] for j in page.request.get(f"{url1}/api/jobs").json()["jobs"]}
+                    page.get_by_role("button", name="Run walk-forward").click()
+                    off_wfa_job = _wait_new_terminal_job(page, url1, seen)
+                    assert off_wfa_job["status"] == "failed", f"Expected offline WFA miss failure, got {off_wfa_job}"
+                    assert "cache" in (off_wfa_job.get("error") or "").lower()
+                    off_wfa_post = json.loads(posted_exec[posts_pre_off_wfa]["body"])
+                    assert off_wfa_post.get("dataset_id") == "NASDAQ:AAPL" and off_wfa_post.get("cache_only") is True, off_wfa_post
+                    wfa_miss_fetch_delta = st1["fetch_count"] - fetch_pre_off_wfa
+                    assert wfa_miss_fetch_delta == 0, f"Offline WFA miss triggered {wfa_miss_fetch_delta} provider fetches!"
+                    page.get_by_role("button", name="Backtest").click()
+                    page.locator("#cache-only-toggle").uncheck()
+                    scenarios["offline_cache_only_propagates_to_sweep_and_wfa_miss"] = {
+                        "passed": True,
+                        "sweep_dataset_id": off_sw_post.get("dataset_id"),
+                        "sweep_cache_only": off_sw_post.get("cache_only"),
+                        "sweep_status": off_sw_job["status"],
+                        "sweep_provider_fetch_delta": sw_miss_fetch_delta,
+                        "wfa_dataset_id": off_wfa_post.get("dataset_id"),
+                        "wfa_cache_only": off_wfa_post.get("cache_only"),
+                        "wfa_status": off_wfa_job["status"],
+                        "wfa_provider_fetch_delta": wfa_miss_fetch_delta,
+                    }
 
                     # 6. symbol_search_autocomplete
                     si = page.locator("#symbol-search-input")
@@ -441,6 +493,24 @@ def main() -> int:
                         "passed": True,
                         "served_from": rep_prov["served_from"],
                         "snapshot_sha256": rep_prov["snapshot_sha256"],
+                    }
+
+                    # 20. replay_pin_cache_only_not_propagated_to_sweep_or_wfa (distinguish temporary replay pin)
+                    assert page.locator("#cache-only-toggle").is_checked(), "Replay should keep Backtest cache-only checked"
+                    page.get_by_role("button", name="Parameter sweep").click()
+                    sweep_checked_on_replay = page.locator("#sweep-cache-only").is_checked()
+                    assert not sweep_checked_on_replay, "Temporary replay cache_only pin MUST NOT propagate to Sweep!"
+                    page.get_by_role("button", name="Walk-forward").click()
+                    wfa_checked_on_replay = page.locator("#wfa-cache-only").is_checked()
+                    assert not wfa_checked_on_replay, "Temporary replay cache_only pin MUST NOT propagate to WFA!"
+                    page.get_by_role("button", name="Backtest").click()
+                    backtest_still_pinned = page.locator("#cache-only-toggle").is_checked()
+                    assert backtest_still_pinned, "Returning to Backtest should preserve replay pin until changed"
+                    scenarios["replay_pin_cache_only_not_propagated_to_sweep_or_wfa"] = {
+                        "passed": True,
+                        "sweep_cache_only_checked": sweep_checked_on_replay,
+                        "wfa_cache_only_checked": wfa_checked_on_replay,
+                        "backtest_replay_pin_preserved": backtest_still_pinned,
                     }
 
                     # 13. replay_pin_cleared_on_config_change (incompatible adjustment change clears replay pin & cache_only)
@@ -595,12 +665,34 @@ def main() -> int:
                     cell_post = json.loads(posted_exec[posts_pre_cell]["body"])
                     assert cell_post["adjustment"] == "splits" and cell_post["session_type"] == "extended", cell_post
                     assert not cell_post.get("snapshot_sha256") and not cell_post.get("replay_manifest_id")
+                    # Run WFA with non-default splits + extended and verify fold launch preserves both!
+                    posts_pre_wfa = len(posted_exec)
+                    page.get_by_role("button", name="Walk-forward").click()
+                    page.locator("#wfa-folds").fill("3")
+                    seen = {j["job_id"] for j in page.request.get(f"{url1}/api/jobs").json()["jobs"]}
+                    page.get_by_role("button", name="Run walk-forward").click()
+                    wfa_job = _wait_new_terminal_job(page, url1, seen)
+                    assert wfa_job["status"] == "completed", f"WFA failed: {wfa_job}"
+                    wfa_post = json.loads(posted_exec[posts_pre_wfa]["body"])
+                    assert wfa_post["adjustment"] == "splits" and wfa_post["session_type"] == "extended", wfa_post
+                    posts_pre_fold = len(posted_exec)
+                    seen = {j["job_id"] for j in page.request.get(f"{url1}/api/jobs").json()["jobs"]}
+                    page.locator("tr.sweep-row-click").first.click()
+                    fold_job = _wait_new_terminal_job(page, url1, seen)
+                    assert fold_job["status"] == "completed", f"WFA fold launch failed: {fold_job}"
+                    fold_post = json.loads(posted_exec[posts_pre_fold]["body"])
+                    assert fold_post["adjustment"] == "splits" and fold_post["session_type"] == "extended", fold_post
+                    assert not fold_post.get("snapshot_sha256") and not fold_post.get("replay_manifest_id")
                     scenarios["sweep_and_wfa_preserve_data_source_settings"] = {
                         "passed": True,
                         "sweep_adjustment": sw_post["adjustment"],
                         "sweep_session_type": sw_post["session_type"],
                         "cell_adjustment": cell_post["adjustment"],
                         "cell_session_type": cell_post["session_type"],
+                        "wfa_adjustment": wfa_post["adjustment"],
+                        "wfa_session_type": wfa_post["session_type"],
+                        "fold_adjustment": fold_post["adjustment"],
+                        "fold_session_type": fold_post["session_type"],
                         "replay_pin_cleared": True,
                     }
 
@@ -629,6 +721,11 @@ def main() -> int:
                     ctx2 = browser.new_context(viewport={"width": 1440, "height": 900})
                     page2 = ctx2.new_page()
                     page2.on("pageerror", lambda err: page_errors.append(str(err)))
+                    posted_warm: list[dict[str, Any]] = []
+                    def _record_warm_post(req):
+                        if req.method == "POST" and any(p in req.url for p in ("/api/runs", "/api/sweeps", "/api/wfa", "/api/backtest")):
+                            posted_warm.append({"url": req.url, "body": req.post_data})
+                    page2.on("request", _record_warm_post)
                     page2.goto(url2, wait_until="networkidle")
                     for _ in range(60):
                         jw = page2.request.get(f"{url2}/api/jobs").json()["jobs"]
@@ -640,6 +737,70 @@ def main() -> int:
                     wprov = wd["result"]["metadata"]["data_provenance"]
                     assert wprov["provider"] == "tradingview" and wprov["served_from"] == "cache" and st2["fetch_count"] == 0
                     scenarios["warm_cache_tv_default"] = {"passed": True, "served_from": wprov["served_from"], "provider_fetches": st2["fetch_count"]}
+
+                    # 21. offline_cache_only_hit_sweep_wfa_and_derived_launches (P2-05B)
+                    page2.locator("#cache-only-toggle").check()
+                    fetch_pre_hit = st2["fetch_count"]
+                    posts_pre_hsw = len(posted_warm)
+                    page2.get_by_role("button", name="Parameter sweep").click()
+                    assert page2.locator("#sweep-cache-only").is_checked(), "Sweep must inherit explicit offline cache_only on hit!"
+                    page2.locator("#x-steps").fill("2")
+                    page2.locator("#y-steps").fill("2")
+                    seen2 = {j["job_id"] for j in page2.request.get(f"{url2}/api/jobs").json()["jobs"]}
+                    page2.get_by_role("button", name="Run parameter sweep").click()
+                    hsw_job = _wait_new_terminal_job(page2, url2, seen2)
+                    assert hsw_job["status"] == "completed", f"Offline sweep hit failed: {hsw_job}"
+                    hsw_post = json.loads(posted_warm[posts_pre_hsw]["body"])
+                    assert hsw_post.get("cache_only") is True and hsw_post.get("dataset_id") == "AMEX:SPY", hsw_post
+                    assert st2["fetch_count"] - fetch_pre_hit == 0
+
+                    posts_pre_hcell = len(posted_warm)
+                    seen2 = {j["job_id"] for j in page2.request.get(f"{url2}/api/jobs").json()["jobs"]}
+                    page2.locator(".sweep-cell:not(:disabled)").first.click()
+                    hcell_job = _wait_new_terminal_job(page2, url2, seen2)
+                    assert hcell_job["status"] == "completed", f"Offline sweep cell launch failed: {hcell_job}"
+                    hcell_post = json.loads(posted_warm[posts_pre_hcell]["body"])
+                    assert hcell_post.get("cache_only") is True and not hcell_post.get("force_refresh"), hcell_post
+                    assert not hcell_post.get("snapshot_sha256") and not hcell_post.get("replay_manifest_id")
+                    assert page2.locator("#cache-only-toggle").is_checked()
+                    hcell_prov = page2.request.get(f"{url2}/api/jobs/{hcell_job['job_id']}").json()["result"]["metadata"]["data_provenance"]
+                    assert hcell_prov.get("served_from") == "cache", hcell_prov
+
+                    posts_pre_hwfa = len(posted_warm)
+                    page2.get_by_role("button", name="Walk-forward").click()
+                    assert page2.locator("#wfa-cache-only").is_checked(), "WFA must inherit explicit offline cache_only on hit!"
+                    page2.locator("#wfa-folds").fill("3")
+                    seen2 = {j["job_id"] for j in page2.request.get(f"{url2}/api/jobs").json()["jobs"]}
+                    page2.get_by_role("button", name="Run walk-forward").click()
+                    hwfa_job = _wait_new_terminal_job(page2, url2, seen2)
+                    assert hwfa_job["status"] == "completed", f"Offline WFA hit failed: {hwfa_job}"
+                    hwfa_post = json.loads(posted_warm[posts_pre_hwfa]["body"])
+                    assert hwfa_post.get("cache_only") is True and hwfa_post.get("dataset_id") == "AMEX:SPY", hwfa_post
+
+                    posts_pre_hfold = len(posted_warm)
+                    seen2 = {j["job_id"] for j in page2.request.get(f"{url2}/api/jobs").json()["jobs"]}
+                    page2.locator("tr.sweep-row-click").first.click()
+                    hfold_job = _wait_new_terminal_job(page2, url2, seen2)
+                    assert hfold_job["status"] == "completed", f"Offline WFA fold launch failed: {hfold_job}"
+                    hfold_post = json.loads(posted_warm[posts_pre_hfold]["body"])
+                    assert hfold_post.get("cache_only") is True and not hfold_post.get("force_refresh"), hfold_post
+                    assert not hfold_post.get("snapshot_sha256") and not hfold_post.get("replay_manifest_id")
+                    assert page2.locator("#cache-only-toggle").is_checked()
+                    hfold_prov = page2.request.get(f"{url2}/api/jobs/{hfold_job['job_id']}").json()["result"]["metadata"]["data_provenance"]
+                    assert hfold_prov.get("served_from") == "cache", hfold_prov
+
+                    hit_fetch_delta = st2["fetch_count"] - fetch_pre_hit
+                    assert hit_fetch_delta == 0, f"Offline hit flow triggered {hit_fetch_delta} provider fetches!"
+                    scenarios["offline_cache_only_hit_sweep_wfa_and_derived_launches"] = {
+                        "passed": True,
+                        "sweep_cache_only": hsw_post.get("cache_only"),
+                        "cell_cache_only": hcell_post.get("cache_only"),
+                        "cell_served_from": hcell_prov.get("served_from"),
+                        "wfa_cache_only": hwfa_post.get("cache_only"),
+                        "fold_cache_only": hfold_post.get("cache_only"),
+                        "fold_served_from": hfold_prov.get("served_from"),
+                        "provider_fetch_delta": hit_fetch_delta,
+                    }
                     ctx2.close()
                 finally:
                     _stop_env(s2, t2, app2)
@@ -672,7 +833,7 @@ def main() -> int:
                 browser.close()
 
     scenarios_passed = sorted(k for k, v in scenarios.items() if v.get("passed"))
-    all_ok = len(scenarios_passed) == 18 and not page_errors and not console_errors
+    all_ok = len(scenarios_passed) == 21 and not page_errors and not console_errors
     out = {
         "candidate_commit": cand_sha,
         "command": " ".join(sys.argv),
