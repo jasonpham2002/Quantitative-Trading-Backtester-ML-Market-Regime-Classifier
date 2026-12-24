@@ -742,8 +742,9 @@ class TestPhase2FastApiAndSpaContainment(unittest.TestCase):
                 rp = client.post("/api/portfolio/build", json={"run_ids": ["a", "a"], "weighting": "equal"})
                 self.assertEqual(rp.status_code, 422)
 
-                # Non-daily interval rejected with 422
-                self.assertEqual(client.post("/api/backtest", json={"dataset_id": "AMEX:SPY", "interval": "1h"}).status_code, 422)
+                # Blacklisted interval and non-daily legacy CSV interval rejected with 422
+                self.assertEqual(client.post("/api/backtest", json={"dataset_id": "AMEX:SPY", "interval": "3h"}).status_code, 422)
+                self.assertEqual(client.post("/api/backtest", json={"dataset_id": "LEGACY:SPY_5Y", "interval": "1h"}).status_code, 422)
 
                 # SPA containment (traversal, encoded traversal, symlink escape)
                 self.assertEqual(client.get("/").status_code, 200)

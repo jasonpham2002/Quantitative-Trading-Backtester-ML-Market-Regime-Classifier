@@ -8,7 +8,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from backtester import Backtest
+from backtester import Backtest, VALID_EXECUTION_MODES
+from market_calendar import get_annualization_factor, is_intraday_interval
 from strategy import Strategy
 
 
@@ -39,6 +40,15 @@ def _clean_val(v: Any) -> Any:
     return v
 
 
+def _stress_factor(config: dict[str, Any], interval: str) -> float:
+    value = config.get("annualization_factor")
+    if value is None and interval == "1D":
+        return get_annualization_factor("XNYS")[0]
+    if value is None or not math.isfinite(float(value)) or float(value) <= 0:
+        raise ValueError("Provide the source run's positive annualization_factor.")
+    return float(value)
+
+
 def run_monte_carlo(
     config: dict[str, Any],
     progress_cb: Any = None,
@@ -52,18 +62,26 @@ def run_monte_carlo(
     if cancel_event is not None and cancel_event.is_set():
         raise RuntimeError("Job cancelled by user.")
 
-    method = str(config.get("method", "trade_bootstrap")).lower()
+    raw_method = str(config.get("method", "bar_block_bootstrap")).lower()
+    interval = str(config.get("interval") or "1D")
+    ann_factor = _stress_factor(config, interval)
+    ann_basis = config.get("annualization_basis")
+    is_intraday = is_intraday_interval(interval)
+    has_bar_returns = config.get("bar_returns") is not None
+
     n_sims = int(config.get("n_simulations", 2000))
     block_size = int(config.get("block_size", 5))
     seed = int(config.get("seed", 42))
     starting_capital = float(config.get("starting_capital", 100_000.0))
 
     trade_returns = np.asarray(config.get("trade_returns") or [], dtype=float).ravel()
-    daily_returns = np.asarray(config.get("daily_returns") or [], dtype=float).ravel()
+    raw_bar_rets = config.get("bar_returns") if has_bar_returns else config.get("daily_returns")
+    bar_returns = np.asarray(raw_bar_rets or [], dtype=float).ravel()
     actual_eq_in = np.asarray(config.get("actual_equity") or [], dtype=float).ravel()
 
-    if method not in {"trade_bootstrap", "trade_permutation", "daily_block_bootstrap"}:
-        raise ValueError(f"Unsupported Monte Carlo method '{method}'.")
+    if raw_method not in {"trade_bootstrap", "trade_permutation", "bar_block_bootstrap", "daily_block_bootstrap"}:
+        raise ValueError(f"Unsupported Monte Carlo method '{raw_method}'.")
+    is_block_method = raw_method in {"bar_block_bootstrap", "daily_block_bootstrap"}
     if not (500 <= n_sims <= 10_000):
         raise ValueError(f"n_simulations must be between 500 and 10,000 (got {n_sims}).")
     if not (2 <= block_size <= 30):
@@ -72,17 +90,23 @@ def run_monte_carlo(
         raise ValueError("starting_capital must be > 0.")
 
     trade_returns = np.clip(trade_returns[np.isfinite(trade_returns)], -0.99, 10.0)
-    daily_returns = np.clip(daily_returns[np.isfinite(daily_returns)], -0.99, 5.0)
+    bar_returns = np.clip(bar_returns[np.isfinite(bar_returns)], -0.99, 5.0)
 
-    if method in {"trade_bootstrap", "trade_permutation"} and len(trade_returns) == 0:
-        raise ValueError("No executed trades available for trade-level Monte Carlo. Use Daily Block Bootstrap instead.")
-    if method == "daily_block_bootstrap" and len(daily_returns) < 5:
-        raise ValueError("Insufficient daily return observations for Daily Block Bootstrap.")
+    if not is_block_method and len(trade_returns) == 0:
+        raise ValueError("No executed trades available for trade-level Monte Carlo. Use Bar Block Bootstrap instead.")
+    if is_block_method and len(bar_returns) < 5:
+        raise ValueError("Insufficient bar return observations for Bar Block Bootstrap.")
 
-    recommended_method = "daily_block_bootstrap" if len(trade_returns) < 10 else "trade_bootstrap"
+    # Legacy alias preservation: when called with daily-only payload & no bar_returns/bar_block_bootstrap,
+    # keep legacy recommended_method label 'daily_block_bootstrap' while exposing canonical 'bar_block_bootstrap'.
+    use_legacy_rec_label = (not is_intraday) and (not has_bar_returns) and (raw_method != "bar_block_bootstrap")
+    low_trades = len(trade_returns) < 10
+    rec_canonical = "bar_block_bootstrap" if low_trades else "trade_bootstrap"
+    recommended_method = ("daily_block_bootstrap" if use_legacy_rec_label else "bar_block_bootstrap") if low_trades else "trade_bootstrap"
     low_trade_warning = (
-        f"Only {len(trade_returns)} trades recorded; Daily Block Bootstrap is recommended for richer path variance."
-        if len(trade_returns) < 10
+        f"Only {len(trade_returns)} trades recorded; "
+        f"{'Daily' if use_legacy_rec_label else 'Bar'} Block Bootstrap is recommended for richer path variance."
+        if low_trades
         else None
     )
 
@@ -90,12 +114,12 @@ def run_monte_carlo(
     chunk_size = 500
 
     # Determine simulation step count + actual reference trajectory
-    if method == "daily_block_bootstrap":
-        n_steps = len(daily_returns)
+    if is_block_method:
+        n_steps = len(bar_returns)
         if len(actual_eq_in) == n_steps:
             actual_series = np.r_[starting_capital, actual_eq_in]
         else:
-            actual_series = np.r_[starting_capital, starting_capital * np.cumprod(1.0 + daily_returns)]
+            actual_series = np.r_[starting_capital, starting_capital * np.cumprod(1.0 + bar_returns)]
     else:
         n_steps = len(trade_returns)
         actual_series = np.r_[starting_capital, starting_capital * np.cumprod(1.0 + trade_returns)]
@@ -108,21 +132,21 @@ def run_monte_carlo(
             raise RuntimeError("Job cancelled by user.")
         b = min(chunk_size, n_sims - done)
 
-        if method == "trade_bootstrap":
+        if raw_method == "trade_bootstrap":
             idx = rng.integers(0, n_steps, size=(b, n_steps))
             sampled = trade_returns[idx]
-        elif method == "trade_permutation":
+        elif raw_method == "trade_permutation":
             # Vectorized batched row permutations
             noise = rng.random((b, n_steps))
             perm = np.argsort(noise, axis=1)
             sampled = trade_returns[perm]
         else:
-            # Circular block bootstrap
+            # Circular block bootstrap (bar_block_bootstrap / legacy daily_block_bootstrap)
             n_blocks = int(math.ceil(n_steps / block_size))
             starts = rng.integers(0, n_steps, size=(b, n_blocks))
             offsets = np.arange(block_size)[None, None, :]
             indices = (starts[:, :, None] + offsets) % n_steps
-            sampled = daily_returns[indices.reshape(b, n_blocks * block_size)[:, :n_steps]]
+            sampled = bar_returns[indices.reshape(b, n_blocks * block_size)[:, :n_steps]]
 
         comp = starting_capital * np.cumprod(1.0 + sampled, axis=1)
         paths[done: done + b, 0] = starting_capital
@@ -134,7 +158,7 @@ def run_monte_carlo(
             progress_cb({
                 "stage": "monte_carlo",
                 "percent": min(95, pct),
-                "message": f"Simulated {done}/{n_sims} paths ({method})...",
+                "message": f"Simulated {done}/{n_sims} paths ({raw_method})...",
             })
 
     final_equities = paths[:, -1]
@@ -195,11 +219,17 @@ def run_monte_carlo(
 
     return _clean_val({
         "metadata": {
-            "method": method,
+            "method": raw_method,
+            "method_canonical": "bar_block_bootstrap" if is_block_method else raw_method,
             "recommended_method": recommended_method,
+            "recommended_method_canonical": rec_canonical,
+            "block_unit": "bars" if is_intraday else ("weeks" if interval == "1W" else "days"),
+            "interval": interval,
+            "annualization_factor": ann_factor,
+            "annualization_basis": ann_basis,
             "low_trade_warning": low_trade_warning,
             "n_simulations": n_sims,
-            "block_size": block_size if method == "daily_block_bootstrap" else None,
+            "block_size": block_size if is_block_method else None,
             "n_trades": int(len(trade_returns)),
             "n_steps": int(n_steps),
             "starting_capital": starting_capital,
@@ -259,18 +289,55 @@ def run_friction_stress(
     starting_capital = float(config.get("starting_capital", 100_000.0))
     max_bps = float(config.get("max_bps", 100.0))
     steps = int(config.get("steps", 21))
+    interval = str(config.get("interval") or "1D")
+    execution_mode = str(config.get("execution_mode") or "same_bar_close_legacy")
+    ann_factor = _stress_factor(config, interval)
+    ann_basis = config.get("annualization_basis")
+    fractional_qty_allowed = bool(config.get("fractional_qty_allowed", False))
+    qty_step = float(config.get("qty_step", 1.0))
+    min_order_notional = float(config.get("min_order_notional", 0.0))
+    fallback_half_spread_bps = float(config.get("fallback_half_spread_bps", 0.0))
 
     if len(series) < 5:
         raise ValueError("At least 5 price bars are required for friction stress testing.")
+    if execution_mode not in VALID_EXECUTION_MODES:
+        raise ValueError(f"Unsupported execution_mode '{execution_mode}'. Allowed: {list(VALID_EXECUTION_MODES)}")
     if not (10.0 <= max_bps <= 250.0):
         raise ValueError("max_bps must be between 10 and 250.")
     if not (5 <= steps <= 31):
         raise ValueError("steps must be between 5 and 31.")
 
-    dates = pd.to_datetime([pt["date"] for pt in series])
+    has_ts = all(pt.get("timestamp") is not None for pt in series)
+    if has_ts:
+        dates = pd.to_datetime([int(pt["timestamp"]) for pt in series], unit="s", utc=True)
+    else:
+        dates = pd.to_datetime([str(pt["date"]) for pt in series], utc=True)
     closes = np.asarray([float(pt["close"]) for pt in series], dtype=float)
     signals = np.asarray([int(pt.get("signal", 0)) for pt in series], dtype=int)
-    price_df = pd.DataFrame({"Close": closes}, index=dates)
+
+    df_cols: dict[str, Any] = {"Close": closes}
+    if execution_mode == "next_bar_open":
+        opens_raw: list[float] = []
+        for idx_b, pt in enumerate(series):
+            ov = pt.get("open")
+            if ov is None:
+                raise ValueError(
+                    f"execution_mode='next_bar_open' requires finite positive 'open' on every bar (missing at bar {idx_b})."
+                )
+            of = float(ov)
+            if not math.isfinite(of) or of <= 0:
+                raise ValueError(
+                    f"execution_mode='next_bar_open' requires finite positive 'open' on every bar (got {ov!r} at bar {idx_b})."
+                )
+            opens_raw.append(of)
+        df_cols["Open"] = np.asarray(opens_raw, dtype=float)
+    elif any(pt.get("open") is not None for pt in series):
+        df_cols["Open"] = np.asarray(
+            [float(pt["open"]) if pt.get("open") is not None else float(pt["close"]) for pt in series],
+            dtype=float,
+        )
+
+    price_df = pd.DataFrame(df_cols, index=dates)
 
     def _run_once(comm_frac: float, slip_frac: float) -> dict[str, Any]:
         strat = _PrecomputedSignalStrategy(price_df.copy(), signals)
@@ -280,6 +347,13 @@ def run_friction_stress(
             starting_cash=starting_capital,
             commission=comm_frac,
             slippage=slip_frac,
+            annualization_factor=ann_factor,
+            annualization_basis=ann_basis,
+            execution_mode=execution_mode,
+            fractional_qty_allowed=fractional_qty_allowed,
+            qty_step=qty_step,
+            min_order_notional=min_order_notional,
+            fallback_half_spread_bps=fallback_half_spread_bps,
         )
         bt.run()
         m = bt.cal_metrics()
@@ -336,6 +410,14 @@ def run_friction_stress(
     return _clean_val({
         "metadata": {
             "bars": len(price_df),
+            "interval": interval,
+            "execution_mode": execution_mode,
+            "annualization_factor": ann_factor,
+            "annualization_basis": ann_basis,
+            "fractional_qty_allowed": fractional_qty_allowed,
+            "qty_step": qty_step,
+            "min_order_notional": min_order_notional,
+            "fallback_half_spread_bps": fallback_half_spread_bps,
             "starting_capital": starting_capital,
             "max_bps": max_bps,
             "steps": steps,

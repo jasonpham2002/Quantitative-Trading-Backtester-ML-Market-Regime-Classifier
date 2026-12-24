@@ -9,8 +9,19 @@ class Strategy:
     - execute_trade(): tracks position state changes (1=Buy, -1=Sell, 0=Hold)
     - calculate_returns() / calculate_return(): computes benchmark and strategy return series
     """
-    def __init__(self, asset_data, full_data=None, ticker=None):
+    def __init__(
+        self,
+        asset_data,
+        full_data=None,
+        ticker=None,
+        bar_interval="1D",
+        session_type="regular",
+        calendar_id=None,
+    ):
         self.ticker = ticker
+        self.bar_interval = str(bar_interval or "1D")
+        self.session_type = str(session_type or "regular")
+        self.calendar_id = calendar_id
         self.data = self._extract_single_ticker(asset_data, ticker=ticker)
         self.full_data = self._extract_single_ticker(full_data, ticker=ticker) if full_data is not None else None
 

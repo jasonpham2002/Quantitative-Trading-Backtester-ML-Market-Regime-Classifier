@@ -4,12 +4,15 @@ import { runSweepStream } from "../api/client";
 import type {
   BacktestConfig,
   DatasetInfo,
+  ExecutionMode,
+  IntervalMode,
   ParamValue,
   ProgressState,
   SweepCell,
   SweepResultPayload,
   SweepSchema,
 } from "../types/backtest";
+import { ALL_INTERVALS } from "../utils/chartTime";
 
 interface ParameterSweepViewProps {
   datasets: DatasetInfo[];
@@ -27,6 +30,8 @@ interface ParameterSweepViewProps {
     commissionPct: number,
     slippageBps: number,
     dataSource?: {
+      interval?: BacktestConfig["interval"];
+      execution_mode?: BacktestConfig["execution_mode"];
       adjustment?: BacktestConfig["adjustment"];
       session_type?: BacktestConfig["session_type"];
       drop_incomplete_last_bar?: boolean;
@@ -89,6 +94,10 @@ export function ParameterSweepView({
   const cachedDatasets = useMemo(() => datasets.filter((d) => d.cached), [datasets]);
   const [datasetId, setDatasetId] = useState(baseConfig.dataset_id);
   const [strategy, setStrategy] = useState<BacktestConfig["strategy"]>(baseConfig.strategy);
+  const [interval, setIntervalMode] = useState<IntervalMode>((baseConfig.interval as IntervalMode) ?? "1D");
+  const [executionMode, setExecutionMode] = useState<ExecutionMode>(
+    baseConfig.execution_mode ?? "same_bar_close_legacy"
+  );
   const [startDate, setStartDate] = useState<string | null>(baseConfig.start_date);
   const [endDate, setEndDate] = useState<string | null>(baseConfig.end_date);
   const [startingCapital, setStartingCapital] = useState(baseConfig.starting_capital);
@@ -99,9 +108,16 @@ export function ParameterSweepView({
   );
   const [cacheOnly, setCacheOnly] = useState(derivedCacheOnly);
 
+  const isLegacyDataset = useMemo(() => {
+    const ds = datasets.find((d) => d.id === datasetId);
+    return ds?.source === "legacy_csv" || ds?.source === "legacy_csv_local" || datasetId.startsWith("LEGACY:");
+  }, [datasets, datasetId]);
+
   useEffect(() => {
     setDatasetId(baseConfig.dataset_id);
     setStrategy(baseConfig.strategy);
+    setIntervalMode((baseConfig.interval as IntervalMode) ?? "1D");
+    setExecutionMode(baseConfig.execution_mode ?? "same_bar_close_legacy");
     setStartDate(baseConfig.start_date);
     setEndDate(baseConfig.end_date);
     setStartingCapital(baseConfig.starting_capital);
@@ -111,6 +127,8 @@ export function ParameterSweepView({
   }, [
     baseConfig.dataset_id,
     baseConfig.strategy,
+    baseConfig.interval,
+    baseConfig.execution_mode,
     baseConfig.start_date,
     baseConfig.end_date,
     baseConfig.starting_capital,
@@ -118,6 +136,12 @@ export function ParameterSweepView({
     baseConfig.slippage_bps,
     derivedCacheOnly,
   ]);
+
+  useEffect(() => {
+    if (isLegacyDataset && interval !== "1D") {
+      setIntervalMode("1D");
+    }
+  }, [isLegacyDataset, interval]);
   const [mlModelType, setMlModelType] = useState("xgboost");
   const [ensembleMembers, setEnsembleMembers] = useState<string[]>([
     "xgboost",
@@ -231,6 +255,8 @@ export function ParameterSweepView({
           starting_capital: startingCapital,
           commission_pct: commissionPct,
           slippage_bps: slippageBps,
+          interval,
+          execution_mode: executionMode,
           adjustment: baseConfig.adjustment ?? "dividends",
           session_type: baseConfig.session_type ?? "regular",
           drop_incomplete_last_bar: baseConfig.drop_incomplete_last_bar ?? true,
@@ -308,8 +334,10 @@ export function ParameterSweepView({
       commissionPct,
       slippageBps,
       {
+        interval: (result.metadata.interval as IntervalMode | undefined) ?? interval,
+        execution_mode: result.metadata.execution_mode ?? executionMode,
         adjustment: baseConfig.adjustment ?? "dividends",
-        session_type: baseConfig.session_type ?? "regular",
+        session_type: (result.metadata.session_type as BacktestConfig["session_type"] | undefined) ?? baseConfig.session_type ?? "regular",
         drop_incomplete_last_bar: baseConfig.drop_incomplete_last_bar ?? true,
         allow_partial_history: baseConfig.allow_partial_history ?? false,
         cache_only: cacheOnly,
@@ -435,6 +463,42 @@ export function ParameterSweepView({
                 )}
               </>
             )}
+
+            <div className="field-row-2">
+              <div className="field">
+                <label className="field__label" htmlFor="sweep-interval">
+                  Interval
+                </label>
+                <select
+                  id="sweep-interval"
+                  className="select"
+                  value={isLegacyDataset ? "1D" : interval}
+                  disabled={isLegacyDataset}
+                  title={isLegacyDataset ? "Legacy CSV datasets support 1D only" : "Bar timeframe"}
+                  onChange={(e) => setIntervalMode(e.target.value as IntervalMode)}
+                >
+                  {ALL_INTERVALS.map((iv) => (
+                    <option key={iv} value={iv} disabled={isLegacyDataset && iv !== "1D"}>
+                      {iv}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label className="field__label" htmlFor="sweep-exec">
+                  Execution
+                </label>
+                <select
+                  id="sweep-exec"
+                  className="select"
+                  value={executionMode}
+                  onChange={(e) => setExecutionMode(e.target.value as ExecutionMode)}
+                >
+                  <option value="same_bar_close_legacy">Same-bar close</option>
+                  <option value="next_bar_open">Next-bar open</option>
+                </select>
+              </div>
+            </div>
 
             <div className="field-row-2">
               <div className="field">
@@ -665,8 +729,9 @@ export function ParameterSweepView({
             <div className="panel__title-group">
               <h2 className="panel__title">2D parameter sweep heatmap</h2>
               {result && (
-                <span className="field__hint mono">
-                  {result.metadata.ticker} · {result.metadata.valid_cells}/{result.metadata.total_cells} valid ·{" "}
+                <span className="field__hint mono" title={result.metadata.annualization_basis ?? undefined}>
+                  {result.metadata.ticker} · {result.metadata.interval ?? "1D"} ·{" "}
+                  {result.metadata.valid_cells}/{result.metadata.total_cells} valid ·{" "}
                   {result.metadata.runtime_ms.toFixed(0)} ms
                 </span>
               )}

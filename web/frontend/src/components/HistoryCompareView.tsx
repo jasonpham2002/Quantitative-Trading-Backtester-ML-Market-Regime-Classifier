@@ -6,7 +6,6 @@ import {
   LineSeries,
   createChart,
   type IChartApi,
-  type Time,
 } from "lightweight-charts";
 import { compareHistoryRuns, deleteHistoryRun, updateHistoryLabel } from "../api/client";
 import type {
@@ -15,6 +14,7 @@ import type {
   SavedRunSummary,
   ThemeMode,
 } from "../types/backtest";
+import { isIntradayInterval, toChartTime } from "../utils/chartTime";
 
 interface HistoryCompareViewProps {
   runs: SavedRunSummary[];
@@ -87,6 +87,12 @@ export function HistoryCompareView({
     const grid = isLight ? "rgba(15, 23, 42, 0.06)" : "rgba(232, 240, 250, 0.06)";
     const border = isLight ? "rgba(15, 23, 42, 0.14)" : "rgba(232, 240, 250, 0.12)";
 
+    const anyIntraday = compareData.runs.some(
+      (r) =>
+        isIntradayInterval(r.interval) ||
+        r.normalized_series.some((pt) => pt.date.includes("T"))
+    );
+
     const chart = createChart(el, {
       height: 290,
       width: el.clientWidth || 720,
@@ -99,7 +105,7 @@ export function HistoryCompareView({
       },
       grid: { vertLines: { color: grid }, horzLines: { color: grid } },
       rightPriceScale: { borderColor: border },
-      timeScale: { borderColor: border },
+      timeScale: { borderColor: border, timeVisible: anyIntraday, secondsVisible: false },
       crosshair: { mode: CrosshairMode.Normal },
     });
 
@@ -119,7 +125,7 @@ export function HistoryCompareView({
       });
       series.setData(
         run.normalized_series.map((pt) => ({
-          time: pt.date as Time,
+          time: toChartTime(pt, anyIntraday),
           value: chartUnit === "return_pct" ? pt.return_pct : pt.equity,
         }))
       );
@@ -327,6 +333,8 @@ export function HistoryCompareView({
                             <span className={`badge ${isUnknown ? "badge--warn" : "badge--neutral"}`}>
                               {provider}
                               {run.canonical_symbol ? ` · ${run.canonical_symbol}` : ""}
+                              {" · "}
+                              {run.interval || "1D"}
                             </span>
                             {snapSha && (
                               <span style={{ opacity: 0.72 }} title={`Snapshot SHA-256: ${snapSha}`}>

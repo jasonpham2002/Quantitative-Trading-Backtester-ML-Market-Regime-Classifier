@@ -45,7 +45,7 @@ export function StressMonteCarloPanel({
 }: StressMonteCarloPanelProps) {
   const tradeCount = result.trades.length;
   const [mcMethod, setMcMethod] = useState<MonteCarloMethod>(
-    tradeCount < 10 ? "daily_block_bootstrap" : "trade_bootstrap"
+    tradeCount < 10 ? "bar_block_bootstrap" : "trade_bootstrap"
   );
   const [nSims, setNSims] = useState(2000);
   const [blockSize, setBlockSize] = useState(5);
@@ -73,10 +73,10 @@ export function StressMonteCarloPanel({
     try {
       const tradeReturns = result.trades.map((t) => t.return_pct);
       const eq = result.equity_curve;
-      const dailyReturns: number[] = [];
+      const barReturns: number[] = [];
       for (let i = 1; i < eq.length; i++) {
         const prev = eq[i - 1].equity;
-        dailyReturns.push(prev > 0 ? (eq[i].equity - prev) / prev : 0);
+        barReturns.push(prev > 0 ? (eq[i].equity - prev) / prev : 0);
       }
       const res = await runMonteCarloStream(
         {
@@ -86,8 +86,12 @@ export function StressMonteCarloPanel({
           seed: mcSeed,
           starting_capital: result.metadata.starting_capital,
           trade_returns: tradeReturns,
-          daily_returns: dailyReturns,
+          daily_returns: barReturns,
+          bar_returns: barReturns,
           actual_equity: eq.map((p) => p.equity),
+          interval: result.metadata.interval ?? "1D",
+          annualization_factor: result.metadata.annualization_factor,
+          annualization_basis: result.metadata.annualization_basis,
           label: `${result.metadata.ticker} · Monte Carlo (${nSims.toLocaleString()}x)`,
         },
         (p) => setMcProgress(p)
@@ -107,6 +111,9 @@ export function StressMonteCarloPanel({
     try {
       const priceSeries = result.equity_curve.map((p) => ({
         date: p.date,
+        timestamp: p.timestamp,
+        exchange_date: p.exchange_date,
+        open: p.open,
         close: p.close,
         signal: p.signal,
       }));
@@ -116,6 +123,10 @@ export function StressMonteCarloPanel({
           starting_capital: result.metadata.starting_capital,
           max_bps: maxBps,
           steps: 21,
+          interval: result.metadata.interval ?? "1D",
+          execution_mode: result.metadata.execution_mode ?? "same_bar_close_legacy",
+          annualization_factor: result.metadata.annualization_factor,
+          annualization_basis: result.metadata.annualization_basis ?? null,
           label: `${result.metadata.ticker} · Friction Stress (0–${maxBps} bps)`,
         },
         (p) => setFrProgress(p)
@@ -218,7 +229,7 @@ export function StressMonteCarloPanel({
             >
               <option value="trade_bootstrap">Trade bootstrap</option>
               <option value="trade_permutation">Trade permutation</option>
-              <option value="daily_block_bootstrap">Daily block bootstrap</option>
+              <option value="bar_block_bootstrap">Bar block bootstrap</option>
             </select>
             <select
               className="select v3-compact-input"
@@ -231,7 +242,7 @@ export function StressMonteCarloPanel({
               <option value={5000}>5,000 sims</option>
               <option value={10000}>10,000 sims</option>
             </select>
-            {mcMethod === "daily_block_bootstrap" && (
+            {(mcMethod === "bar_block_bootstrap" || mcMethod === "daily_block_bootstrap") && (
               <input
                 className="input v3-compact-num"
                 type="number"
@@ -239,8 +250,8 @@ export function StressMonteCarloPanel({
                 max={30}
                 value={blockSize}
                 onChange={(e) => setBlockSize(Math.max(2, Math.min(30, Number(e.target.value) || 5)))}
-                title="Block size (days)"
-                aria-label="Block size days"
+                title="Block size (bars)"
+                aria-label="Block size bars"
               />
             )}
             <input
@@ -263,7 +274,7 @@ export function StressMonteCarloPanel({
           </div>
         </div>
 
-        {tradeCount < 10 && mcMethod !== "daily_block_bootstrap" && (
+        {tradeCount < 10 && mcMethod !== "bar_block_bootstrap" && mcMethod !== "daily_block_bootstrap" && (
           <div className="v3-warn-banner">
             <TriangleAlert size={14} />
             <span>
@@ -271,9 +282,9 @@ export function StressMonteCarloPanel({
               <button
                 type="button"
                 className="v3-link-btn"
-                onClick={() => setMcMethod("daily_block_bootstrap")}
+                onClick={() => setMcMethod("bar_block_bootstrap")}
               >
-                Use Daily Block Bootstrap
+                Use Bar Block Bootstrap
               </button>
             </span>
           </div>

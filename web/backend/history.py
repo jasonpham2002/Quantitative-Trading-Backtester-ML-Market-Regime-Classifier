@@ -1311,9 +1311,12 @@ class RunHistoryStore:
         compact_eq = [
             {
                 "date": pt["date"],
+                **({"timestamp": pt["timestamp"]} if pt.get("timestamp") is not None else {}),
+                **({"exchange_date": pt["exchange_date"]} if pt.get("exchange_date") is not None else {}),
                 "equity": pt["equity"],
                 "drawdown": pt["drawdown"],
                 "benchmark_equity": pt["benchmark_equity"],
+                **({"open": pt["open"]} if pt.get("open") is not None else {}),
                 "close": pt.get("close"),
                 "signal": pt.get("signal"),
             }
@@ -1608,6 +1611,8 @@ class RunHistoryStore:
             item["normalized_series"] = [
                 {
                     "date": pt["date"],
+                    **({"timestamp": pt["timestamp"]} if pt.get("timestamp") is not None else {}),
+                    **({"exchange_date": pt["exchange_date"]} if pt.get("exchange_date") is not None else {}),
                     "equity": pt["equity"],
                     "return_pct": ((pt["equity"] - start_cap) / start_cap) * 100.0 if start_cap > 0 else 0.0,
                     "drawdown_pct": pt["drawdown"] * 100.0,

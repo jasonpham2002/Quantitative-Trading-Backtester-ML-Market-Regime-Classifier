@@ -41,10 +41,10 @@ if str(BACKTEST_DIR) not in sys.path:
 from pipeline import (  # noqa: E402
     assert_safe_export_path,
     get_shared_cache,
-    normalize_daily_interval,
     normalize_phase2_adjustment,
     normalize_phase2_session,
-    to_daily_session_df,
+    normalize_supported_interval,
+    to_interval_frame,
 )
 from tv_cache import MarketDataCache  # noqa: E402
 from tv_provider import (  # noqa: E402
@@ -109,7 +109,7 @@ def fetch_batch(
 ) -> HistoricalBatch:
     """Acquires (ticker, interval) pairs with bounded concurrency; preserves successes on partial failure."""
     tv_cache = cache if cache is not None else get_shared_cache(cache_root)
-    canon_intervals = [normalize_daily_interval(iv) for iv in intervals]
+    canon_intervals = [normalize_supported_interval(iv) for iv in intervals]
     canon_adj = normalize_phase2_adjustment(adjustment)
     canon_sess = normalize_phase2_session(session)
     bounded_workers = max(1, min(4, int(max_concurrency)))
@@ -130,18 +130,18 @@ def fetch_batch(
             allow_partial_history=allow_partial_history,
             force_refresh=force_refresh,
         )
-        session_df = to_daily_session_df(res.df, calendar_id=res.provenance.calendar_id)
+        frame_df = to_interval_frame(res.df, interval=iv, calendar_id=res.provenance.calendar_id)
         export_path = None
         if out_dir is not None:
             export_path = str(
-                save_clean_dataset(session_df, res.provenance.canonical_symbol, iv, out_dir, fmt)
+                save_clean_dataset(frame_df, res.provenance.canonical_symbol, iv, out_dir, fmt)
             )
         key = f"{sym}@{iv}"
         return key, {
             "requested_symbol": sym,
             "canonical_symbol": res.provenance.canonical_symbol,
             "interval": iv,
-            "rows": int(len(session_df)),
+            "rows": int(len(frame_df)),
             "snapshot_sha256": res.provenance.snapshot_sha256,
             "replay_manifest_id": res.provenance.replay_manifest_id,
             "served_from": res.provenance.served_from,
@@ -167,10 +167,10 @@ def build_parser() -> argparse.ArgumentParser:
         description="Download daily historical OHLCV via tradingview-rs into the shared cache and optional CSV/Parquet exports."
     )
     parser.add_argument("--tickers", nargs="+", required=True, help="One or more ticker symbols (bare or EXCHANGE:SYMBOL).")
-    parser.add_argument("--intervals", nargs="+", default=None, help="One or more bar intervals (Phase 2 supports daily: 1D).")
+    parser.add_argument("--intervals", nargs="+", default=None, help="One or more bar intervals (1m, 5m, 15m, 1h, 4h, 1D, 1W).")
     parser.add_argument("--interval", default=None, help="Alias for a single --intervals value.")
-    parser.add_argument("--start", required=True, help="Start date (YYYY-MM-DD).")
-    parser.add_argument("--end", required=True, help="End date (YYYY-MM-DD).")
+    parser.add_argument("--start", required=True, help="Start date (YYYY-MM-DD) or ISO-8601 UTC instant.")
+    parser.add_argument("--end", required=True, help="End date (YYYY-MM-DD) or ISO-8601 UTC instant.")
     parser.add_argument(
         "--adjustment",
         choices=["dividends", "splits", "unadjusted", "none"],
@@ -203,15 +203,15 @@ def main(argv: list[str] | None = None, *, cache: MarketDataCache | None = None)
     if args.with_fundamentals or args.with_calendar:
         flag = "--with-fundamentals" if args.with_fundamentals else "--with-calendar"
         print(
-            f"ERROR: {flag} is reserved for Phase 4 and is not implemented in Phase 2.",
+            f"ERROR: {flag} is reserved for Phase 4.",
             file=sys.stderr,
         )
         return 2
 
     if args.intervals is not None and args.interval is not None:
         try:
-            norm_list = [normalize_daily_interval(iv) for iv in args.intervals]
-            norm_single = normalize_daily_interval(args.interval)
+            norm_list = [normalize_supported_interval(iv) for iv in args.intervals]
+            norm_single = normalize_supported_interval(args.interval)
         except UnsupportedIntervalError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
@@ -231,7 +231,7 @@ def main(argv: list[str] | None = None, *, cache: MarketDataCache | None = None)
 
     try:
         tickers = _parse_tickers(args.tickers)
-        canon_intervals = [normalize_daily_interval(iv) for iv in raw_intervals]
+        canon_intervals = [normalize_supported_interval(iv) for iv in raw_intervals]
         if args.out_dir is not None and ".." in args.out_dir.parts:
             raise ValueError(f"--out-dir must not contain '..' traversal segments: {args.out_dir}")
         if args.max_concurrency < 1:

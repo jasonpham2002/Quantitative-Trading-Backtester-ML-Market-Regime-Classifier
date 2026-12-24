@@ -336,12 +336,51 @@ class TestSymbolResolution(unittest.TestCase):
 
 
 class TestProviderAndConcurrency(unittest.TestCase):
-    def test_interval_blacklist_phase1_guard_and_secret_redaction(self) -> None:
+    def test_interval_blacklist_supported_routing_and_secret_redaction(self) -> None:
         prov = TradingViewProvider(ProviderConfig(auth_token="SUPER_SECRET_TOK_12345"))
         with self.assertRaises(UnsupportedIntervalError):
             prov.get_historical("AMEX:SPY", interval="3h")
-        with self.assertRaises(NotImplementedInPhaseError):
-            prov.get_historical("AMEX:SPY", interval="1h")
+
+        seen_intervals: list[Any] = []
+        dates = ["2025-11-24", "2025-11-25"]
+
+        async def _handler(method: str, client: Any, args: tuple[Any, ...], kw: dict[str, Any]) -> Any:
+            if method == "get_tradingview_token":
+                return "SUPER_SECRET_TOK_12345"
+            if method == "get_historical":
+                seen_intervals.append(kw.get("interval", args[2] if len(args) > 2 else None))
+                return _make_series(args[0], args[1], dates, market_type="fund")
+            if method == "get_symbol_info":
+                return _make_symbol_info(args[0], args[1], market_type="fund")
+            return _make_series(args[0], args[1], dates, market_type="fund")
+
+        class _FakeTvModule:
+            Interval = tv.Interval
+            MarketAdjustment = tv.MarketAdjustment
+            SessionType = tv.SessionType
+            DataServer = tv.DataServer
+            AuthenticationError = tv.AuthenticationError
+            RateLimitError = tv.RateLimitError
+            SymbolNotFoundError = tv.SymbolNotFoundError
+            TimeoutError = tv.TimeoutError
+            ConnectionError = tv.ConnectionError
+            ProtocolError = tv.ProtocolError
+            IncompleteHistoryError = tv.IncompleteHistoryError
+            TradingViewError = tv.TradingViewError
+
+            class TradingViewClient:
+                def __new__(cls, auth_token: str | None = None, *, server: Any = None) -> Any:
+                    return ContractValidatingMockClient(auth_token, server, _handler)
+
+        routed = TradingViewProvider(
+            ProviderConfig(auth_token="SUPER_SECRET_TOK_12345", max_outer_retries=0),
+            tv_module=_FakeTvModule(),
+        )
+        res_1h = routed.get_historical("AMEX:SPY", interval="1h")
+        res_1w = routed.get_historical("AMEX:SPY", interval="1W")
+        self.assertEqual(seen_intervals, [tv.Interval.OneHour, tv.Interval.OneWeek])
+        self.assertEqual(res_1h.interval, "1h")
+        self.assertEqual(res_1w.interval, "1W")
         self.assertNotIn("SUPER_SECRET_TOK_12345", repr(prov.config))
         self.assertNotIn("SUPER_SECRET_TOK_12345", redact_secrets("failed auth_token=SUPER_SECRET_TOK_12345", ("SUPER_SECRET_TOK_12345",)))
 

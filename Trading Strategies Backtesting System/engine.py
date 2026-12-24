@@ -37,9 +37,20 @@ from pipeline import (
     normalize_daily_interval,
     normalize_phase2_adjustment,
     normalize_phase2_session,
+    normalize_supported_interval,
     public_adjustment_label,
     to_daily_session_df,
+    to_interval_frame,
 )
+from market_calendar import (
+    MarketCalendar,
+    format_series_timestamp,
+    get_annualization_factor,
+    get_market_calendar,
+    is_datetime_bound,
+    is_intraday_interval,
+)
+from tv_provider import ALLOWED_INTERVALS
 if TYPE_CHECKING:
     from tv_cache import MarketDataCache
 from tv_symbols import InvalidSymbolError, validate_symbol_input
@@ -138,7 +149,14 @@ def _sanitize_value(val: Any) -> Any:
             return None
         return fval
     if isinstance(val, (pd.Timestamp,)):
-        return val.strftime("%Y-%m-%d")
+        if val.tzinfo is not None:
+            u = val.tz_convert("UTC")
+            if u.hour == 0 and u.minute == 0 and u.second == 0 and u.microsecond == 0:
+                return u.strftime("%Y-%m-%d")
+            return u.strftime("%Y-%m-%dT%H:%M:%SZ")
+        if val.hour == 0 and val.minute == 0 and val.second == 0 and val.microsecond == 0:
+            return val.strftime("%Y-%m-%d")
+        return val.strftime("%Y-%m-%dT%H:%M:%S")
     if isinstance(val, np.ndarray):
         return [_sanitize_value(v) for v in val.tolist()]
     if isinstance(val, dict):
@@ -147,10 +165,69 @@ def _sanitize_value(val: Any) -> Any:
         return [_sanitize_value(v) for v in val]
     if hasattr(val, "isoformat"):
         try:
-            return val.isoformat()[:10]
+            iso = val.isoformat()
+            return iso[:10] if "T00:00:00" in iso or "T" not in iso else iso
         except Exception:
             return str(val)
     return val
+
+
+def _safe_calendar(calendar_id: str | None) -> MarketCalendar | None:
+    if not calendar_id:
+        return None
+    try:
+        return get_market_calendar(calendar_id)
+    except Exception:
+        return None
+
+
+def _slice_window_df(
+    df: pd.DataFrame,
+    start_date: str | None,
+    end_date: str | None,
+    *,
+    calendar: MarketCalendar | None = None,
+    interval: str = "1D",
+    session_type: str = "regular",
+) -> pd.DataFrame:
+    """UTC-safe inclusive window slicer handling naive daily CSVs, UTC intraday/weekly, and exact ISO instants."""
+    if df.empty or (not start_date and not end_date):
+        return df.copy()
+    is_tz_aware = isinstance(df.index, pd.DatetimeIndex) and df.index.tz is not None
+    if is_tz_aware:
+        if calendar is not None:
+            return calendar.filter_df_by_bounds(
+                df, start_date, end_date, interval=interval, session_type=session_type
+            )
+        out = df
+        if start_date:
+            s_ts = pd.Timestamp(start_date)
+            s_u = s_ts.tz_localize("UTC") if s_ts.tzinfo is None else s_ts.tz_convert("UTC")
+            out = out.loc[out.index >= s_u]
+        if end_date:
+            if is_datetime_bound(end_date):
+                e_ts = pd.Timestamp(end_date)
+                e_u = e_ts.tz_localize("UTC") if e_ts.tzinfo is None else e_ts.tz_convert("UTC")
+                out = out.loc[out.index <= e_u]
+            else:
+                e_ts = pd.Timestamp(str(end_date)[:10], tz="UTC") + pd.Timedelta(days=1)
+                out = out.loc[out.index < e_ts]
+        return out.copy()
+    out = df.copy()
+    if start_date:
+        s_ts = pd.Timestamp(start_date)
+        s_n = s_ts.tz_convert("UTC").tz_localize(None) if s_ts.tzinfo is not None else s_ts
+        out = out.loc[out.index >= s_n]
+    if end_date:
+        e_ts = pd.Timestamp(end_date)
+        e_n = e_ts.tz_convert("UTC").tz_localize(None) if e_ts.tzinfo is not None else e_ts
+        if start_date:
+            s_ts2 = pd.Timestamp(start_date)
+            s_n2 = s_ts2.tz_convert("UTC").tz_localize(None) if s_ts2.tzinfo is not None else s_ts2
+            if e_n < s_n2:
+                raise ValueError("End date must be on or after Start date.")
+        out = out.loc[out.index <= e_n]
+    return out
 
 
 @dataclass
@@ -166,23 +243,33 @@ class BacktestResult:
 
     def to_dict(self) -> dict[str, Any]:
         """Serializes the full backtest result into JSON-safe dictionaries and record lists."""
+        meta_iv = str(self.metadata.get("interval") or "1D")
+        cal_id = self.metadata.get("calendar_id") or (self.metadata.get("data_provenance") or {}).get("calendar_id")
+        cal = _safe_calendar(cal_id)
+
         eq_df = self.equity_curve.copy()
+        orig_eq_index = list(eq_df.index)
         if not isinstance(eq_df.index, pd.RangeIndex):
             eq_df = eq_df.reset_index()
             first_col = eq_df.columns[0]
             if first_col != "date":
                 eq_df = eq_df.rename(columns={first_col: "date"})
-        if "date" in eq_df.columns:
-            eq_df["date"] = eq_df["date"].apply(
-                lambda x: x.strftime("%Y-%m-%d") if hasattr(x, "strftime") else str(x)[:10]
-            )
+        eq_ts_fields = [format_series_timestamp(ts, interval=meta_iv, calendar=cal) for ts in orig_eq_index]
+        if "date" in eq_df.columns and len(eq_ts_fields) == len(eq_df):
+            eq_df["date"] = [tf["date"] for tf in eq_ts_fields]
+            eq_df["timestamp"] = [tf["timestamp"] for tf in eq_ts_fields]
+            eq_df["exchange_date"] = [tf["exchange_date"] for tf in eq_ts_fields]
 
         trades_df = self.trades.copy()
-        for col in ("entry_date", "exit_date"):
-            if col in trades_df.columns:
-                trades_df[col] = trades_df[col].apply(
-                    lambda x: x.strftime("%Y-%m-%d") if hasattr(x, "strftime") else str(x)[:10]
-                )
+        for col, ts_col, ex_col in (
+            ("entry_date", "entry_timestamp", "entry_exchange_date"),
+            ("exit_date", "exit_timestamp", "exit_exchange_date"),
+        ):
+            if col in trades_df.columns and not trades_df.empty:
+                t_fields = [format_series_timestamp(x, interval=meta_iv, calendar=cal) for x in trades_df[col]]
+                trades_df[col] = [tf["date"] for tf in t_fields]
+                trades_df[ts_col] = [tf["timestamp"] for tf in t_fields]
+                trades_df[ex_col] = [tf["exchange_date"] for tf in t_fields]
 
         eq_records = [
             {str(k): _sanitize_value(v) for k, v in row.items()}
@@ -283,54 +370,67 @@ def _discover_dataset_paths() -> dict[str, tuple[str, Path, str]]:
 
 
 def _discover_cached_tv_datasets(cache: MarketDataCache | None = None) -> list[dict[str, Any]]:
-    """Lists locally cached daily TradingView snapshots from MarketDataCache metadata (zero network)."""
+    """Lists locally cached TradingView snapshots across all supported intervals (zero network)."""
     c = cache if cache is not None else get_shared_cache()
     meta_dir = c.meta_dir
     if not meta_dir.exists() or not meta_dir.is_dir():
         return []
     import json as _json
 
-    out: list[dict[str, Any]] = []
-    seen_canon: set[str] = set()
+    by_canon: dict[str, dict[str, Any]] = {}
     for mf in sorted(meta_dir.glob("*.meta.json")):
         try:
             meta = _json.loads(mf.read_text(encoding="utf-8"))
             if not isinstance(meta, dict):
                 continue
             lk = meta.get("logical_key") or {}
-            if str(lk.get("interval", "")) != "1D":
+            iv = str(lk.get("interval", "")).strip()
+            if iv not in ALLOWED_INTERVALS:
                 continue
             inst = meta.get("instrument") or {}
             canon = str(inst.get("canonical_symbol") or "").strip().upper()
-            if not canon or ":" not in canon or canon in seen_canon:
+            if not canon or ":" not in canon:
                 continue
-            seen_canon.add(canon)
             first_u = str(meta.get("first_bar_utc") or "")
             last_u = str(meta.get("last_finalized_bar_utc") or "")
             start_d = first_u[:10] if len(first_u) >= 10 else None
             end_d = last_u[:10] if len(last_u) >= 10 else None
-            label = _WATCHLIST_MAP.get(canon) or _WATCHLIST_MAP.get(canon.split(":", 1)[1])
-            display_name = f"{canon} — {label}" if label else canon
-            out.append({
-                "id": canon,
-                "ticker": canon,
-                "canonical_symbol": canon,
-                "name": display_name,
-                "filename": None,
-                "format": "parquet",
-                "cached": True,
-                "source": "tradingview",
-                "dataset_kind": "tradingview_cached",
-                "rows": int(meta.get("row_count") or 0),
-                "start_date": start_d,
-                "end_date": end_d,
-                "snapshot_sha256": meta.get("active_snapshot_sha256"),
-                "replay_manifest_id": meta.get("active_manifest_id"),
-                "dataset_version": meta.get("dataset_version"),
-            })
+            if canon not in by_canon:
+                label = _WATCHLIST_MAP.get(canon) or _WATCHLIST_MAP.get(canon.split(":", 1)[1])
+                display_name = f"{canon} — {label}" if label else canon
+                by_canon[canon] = {
+                    "id": canon,
+                    "ticker": canon,
+                    "canonical_symbol": canon,
+                    "name": display_name,
+                    "filename": None,
+                    "format": "parquet",
+                    "cached": True,
+                    "source": "tradingview",
+                    "dataset_kind": "tradingview_cached",
+                    "rows": int(meta.get("row_count") or 0),
+                    "start_date": start_d,
+                    "end_date": end_d,
+                    "snapshot_sha256": meta.get("active_snapshot_sha256"),
+                    "replay_manifest_id": meta.get("active_manifest_id"),
+                    "dataset_version": meta.get("dataset_version"),
+                    "supported_intervals": list(ALLOWED_INTERVALS),
+                    "cached_intervals": [iv],
+                }
+            else:
+                entry = by_canon[canon]
+                if iv not in entry["cached_intervals"]:
+                    entry["cached_intervals"].append(iv)
+                if iv == "1D":
+                    entry["rows"] = int(meta.get("row_count") or 0)
+                    entry["start_date"] = start_d
+                    entry["end_date"] = end_d
+                    entry["snapshot_sha256"] = meta.get("active_snapshot_sha256")
+                    entry["replay_manifest_id"] = meta.get("active_manifest_id")
+                    entry["dataset_version"] = meta.get("dataset_version")
         except Exception:
             continue
-    return out
+    return list(by_canon.values())
 
 
 def _load_df_from_path(ticker: str, path: Path, fmt: str) -> pd.DataFrame:
@@ -378,6 +478,7 @@ def list_datasets(*, cache: MarketDataCache | None = None) -> list[dict[str, Any
                 "rows": int(len(df)),
                 "start_date": df.index.min().strftime("%Y-%m-%d"),
                 "end_date": df.index.max().strftime("%Y-%m-%d"),
+                "supported_intervals": ["1D"],
             })
         except Exception:
             continue
@@ -405,21 +506,29 @@ def list_datasets(*, cache: MarketDataCache | None = None) -> list[dict[str, Any
             "rows": None,
             "start_date": None,
             "end_date": None,
+            "supported_intervals": list(ALLOWED_INTERVALS),
         })
 
     return datasets
 
 
-def _parse_optional_date(raw: str | None, field_name: str) -> pd.Timestamp | None:
+def _parse_optional_date(raw: str | None, field_name: str) -> str | None:
     if raw is None or str(raw).strip() == "":
         return None
+    s = str(raw).strip()
     try:
-        ts = pd.Timestamp(str(raw).strip())
+        if is_datetime_bound(s):
+            ts = pd.Timestamp(s)
+            if pd.isna(ts):
+                raise ValueError()
+            u = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+            return u.strftime("%Y-%m-%dT%H:%M:%SZ")
+        ts = pd.Timestamp(s)
         if pd.isna(ts):
             raise ValueError()
-        return ts.tz_localize(None) if ts.tzinfo is not None else ts
+        return ts.strftime("%Y-%m-%d")
     except Exception as exc:
-        raise ValueError(f"Invalid {field_name} '{raw}'. Expected YYYY-MM-DD.") from exc
+        raise ValueError(f"Invalid {field_name} '{raw}'. Expected YYYY-MM-DD or ISO-8601 UTC timestamp.") from exc
 
 
 def _build_legacy_provenance(
@@ -513,9 +622,14 @@ def _load_dataset_impl(
     key = normalize_ticker(dataset_id)
     req_start = _parse_optional_date(start_date, "start_date")
     req_end = _parse_optional_date(end_date, "end_date")
-    if req_start is not None and req_end is not None and req_end < req_start:
-        raise ValueError("End date must be on or after Start date.")
-    canon_interval = normalize_daily_interval(interval)
+    if req_start is not None and req_end is not None:
+        s_chk = pd.Timestamp(req_start)
+        e_chk = pd.Timestamp(req_end)
+        s_chk_u = s_chk.tz_localize("UTC") if s_chk.tzinfo is None else s_chk.tz_convert("UTC")
+        e_chk_u = e_chk.tz_localize("UTC") if e_chk.tzinfo is None else e_chk.tz_convert("UTC")
+        if e_chk_u < s_chk_u:
+            raise ValueError("End date must be on or after Start date.")
+    canon_interval = normalize_supported_interval(interval)
     canon_adj = normalize_phase2_adjustment(adjustment)
     canon_sess = normalize_phase2_session(session_type)
 
@@ -526,6 +640,10 @@ def _load_dataset_impl(
 
     # Explicit legacy CSV paths ONLY — never shadow canonical TradingView requests!
     if key == LEGACY_SPY_ID or key.startswith(LEGACY_CSV_PREFIX):
+        if canon_interval != "1D":
+            raise ValueError(
+                f"Legacy CSV dataset '{key}' only supports daily ('1D') interval (requested '{canon_interval}')."
+            )
         legacy_catalog = _discover_legacy_csv_datasets()
         matched = legacy_catalog.get(key)
         if matched is None:
@@ -548,8 +666,8 @@ def _load_dataset_impl(
         return ticker, df, prov
 
     # Route ALL canonical & bare symbols exclusively through shared MarketDataCache (zero yfinance fallback)
-    start_s = req_start.strftime("%Y-%m-%d") if req_start is not None else None
-    end_s = req_end.strftime("%Y-%m-%d") if req_end is not None else None
+    start_s = req_start
+    end_s = req_end
     tv_cache = cache if cache is not None else get_shared_cache()
 
     is_replay = bool(snapshot_sha256 or replay_manifest_id)
@@ -581,7 +699,7 @@ def _load_dataset_impl(
         replay_manifest_id=replay_manifest_id,
         expected_dataset_version=expected_dataset_version,
     )
-    df = to_daily_session_df(cache_res.df, calendar_id=cache_res.provenance.calendar_id)
+    df = to_interval_frame(cache_res.df, interval=canon_interval, calendar_id=cache_res.provenance.calendar_id)
     if df.empty or "Close" not in df.columns or df["Close"].dropna().empty:
         raise ValueError(f"No valid Close price data returned for '{key}'.")
     canon_sym = cache_res.provenance.canonical_symbol
@@ -702,7 +820,7 @@ def load_dataset_with_provenance(
         "canonical_symbol": None,
         "requested_symbol": str(dataset_id),
         "effective_symbol": str(ticker),
-        "interval": normalize_daily_interval(interval),
+        "interval": normalize_supported_interval(interval),
         "requested_adjustment": normalize_phase2_adjustment(adjustment),
         "effective_adjustment": normalize_phase2_adjustment(adjustment),
         "requested_session_type": normalize_phase2_session(session_type),
@@ -2004,6 +2122,9 @@ def _fit_regime_model_split(
             }
 
     ml_diagnostics = None
+    def _fmt_split_ts(ts: Any) -> str:
+        return _sanitize_value(ts)
+
     if compute_diagnostics:
         cm = eval_dict["Confusion Matrix"]
         feature_corr = compute_feature_correlation(train_df, ml_pipe.feature_names)
@@ -2023,18 +2144,18 @@ def _fit_regime_model_split(
             **({"epochs_completed": epochs_completed} if epochs_completed is not None else {}),
             "split": {
                 "train_days": int(len(train_df)),
-                "train_start": train_df.index.min().strftime("%Y-%m-%d"),
-                "train_end": train_df.index.max().strftime("%Y-%m-%d"),
+                "train_start": _fmt_split_ts(train_df.index.min()),
+                "train_end": _fmt_split_ts(train_df.index.max()),
                 "val_days": int(len(val_df)) if val_df is not None else 0,
-                "val_start": val_df.index.min().strftime("%Y-%m-%d") if val_df is not None else None,
-                "val_end": val_df.index.max().strftime("%Y-%m-%d") if val_df is not None else None,
+                "val_start": _fmt_split_ts(val_df.index.min()) if val_df is not None else None,
+                "val_end": _fmt_split_ts(val_df.index.max()) if val_df is not None else None,
                 "tune_days": int(len(tune_df)) if tune_df is not None else 0,
-                "tune_start": tune_df.index.min().strftime("%Y-%m-%d") if tune_df is not None else None,
-                "tune_end": tune_df.index.max().strftime("%Y-%m-%d") if tune_df is not None else None,
+                "tune_start": _fmt_split_ts(tune_df.index.min()) if tune_df is not None else None,
+                "tune_end": _fmt_split_ts(tune_df.index.max()) if tune_df is not None else None,
                 "purge_gap": 5 if tune_df is not None else 0,
                 "test_days": int(len(test_df)),
-                "test_start": test_df.index.min().strftime("%Y-%m-%d"),
-                "test_end": test_df.index.max().strftime("%Y-%m-%d"),
+                "test_start": _fmt_split_ts(test_df.index.min()),
+                "test_end": _fmt_split_ts(test_df.index.max()),
             },
             "classification": {
                 "accuracy": float(eval_dict["Accuracy"]),
@@ -2105,6 +2226,9 @@ def _run_walk_forward_cv(
     starting_capital: float,
     commission_frac: float,
     slippage_frac: float,
+    annualization_factor: float | None = None,
+    annualization_basis: str | None = None,
+    execution_mode: str = "same_bar_close_legacy",
     progress_cb: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
@@ -2162,6 +2286,9 @@ def _run_walk_forward_cv(
             starting_cash=starting_capital,
             commission=commission_frac,
             slippage=slippage_frac,
+            annualization_factor=annualization_factor,
+            annualization_basis=annualization_basis,
+            execution_mode=execution_mode,
         )
         f_bt.run()
         f_metrics = f_bt.cal_metrics()
@@ -2171,14 +2298,14 @@ def _run_walk_forward_cv(
         fold_rows.append({
             "fold": idx,
             "train_days": int(len(f_train_df) + (len(fold["val_df"]) if fold["val_df"] is not None else 0)),
-            "train_start": f_train_df.index.min().strftime("%Y-%m-%d"),
-            "train_end": (
+            "train_start": _sanitize_value(f_train_df.index.min()),
+            "train_end": _sanitize_value(
                 fold["val_df"].index.max() if fold["val_df"] is not None else f_train_df.index.max()
-            ).strftime("%Y-%m-%d"),
+            ),
             "purge_gap": int(cv_purge_gap),
             "test_days": int(len(f_test_df)),
-            "test_start": f_test_df.index.min().strftime("%Y-%m-%d"),
-            "test_end": f_test_df.index.max().strftime("%Y-%m-%d"),
+            "test_start": _sanitize_value(f_test_df.index.min()),
+            "test_end": _sanitize_value(f_test_df.index.max()),
             "accuracy": float(eval_d["Accuracy"]),
             "baseline_accuracy": float(eval_d["Baseline (Always Bullish)"]),
             "f1_score": float(eval_d["F1-Score"]),
@@ -2257,8 +2384,15 @@ def run_backtest(
     params = dict(config.get("params") or {})
 
     interval = str(config.get("interval", "1D"))
+    canon_interval = normalize_supported_interval(interval)
     adjustment = str(config.get("adjustment", "dividends"))
     session_type = str(config.get("session_type", "regular"))
+    canon_sess = normalize_phase2_session(session_type)
+    execution_mode = str(config.get("execution_mode", "same_bar_close_legacy"))
+    fractional_qty_allowed = bool(config.get("fractional_qty_allowed", False))
+    qty_step = float(config.get("qty_step", 1.0))
+    min_order_notional = float(config.get("min_order_notional", 0.0))
+    fallback_half_spread_bps = float(config.get("fallback_half_spread_bps", 0.0))
     drop_incomplete_last_bar = bool(config.get("drop_incomplete_last_bar", True))
     allow_partial_history = bool(config.get("allow_partial_history", False))
     force_refresh = bool(config.get("force_refresh", False))
@@ -2281,9 +2415,9 @@ def run_backtest(
         end_date=end_date,
         progress_cb=progress_cb,
         loader_fn=load_dataset,
-        interval=interval,
+        interval=canon_interval,
         adjustment=adjustment,
-        session_type=session_type,
+        session_type=canon_sess,
         drop_incomplete_last_bar=drop_incomplete_last_bar,
         allow_partial_history=allow_partial_history,
         force_refresh=force_refresh,
@@ -2295,20 +2429,23 @@ def run_backtest(
     )
     _check_cancel(cancel_event)
 
-    # Slice date range while keeping full_df for leak-free indicator warmup
-    window_df = full_df.copy()
-    if start_date:
-        start_ts = pd.Timestamp(start_date)
-        window_df = window_df.loc[window_df.index >= start_ts]
-    if end_date:
-        end_ts = pd.Timestamp(end_date)
-        if start_date and end_ts < pd.Timestamp(start_date):
-            raise ValueError("End date must be on or after Start date.")
-        window_df = window_df.loc[window_df.index <= end_ts]
+    calendar_id = data_provenance.get("calendar_id") or ("XNYS" if data_provenance.get("provider", "").startswith("legacy") else "XNYS")
+    cal = _safe_calendar(calendar_id)
+    ann_factor, ann_basis = get_annualization_factor(calendar_id, canon_interval, canon_sess)
+
+    # Slice date/instant range while keeping full_df for leak-free indicator warmup (UTC-safe inclusive!)
+    window_df = _slice_window_df(
+        full_df,
+        start_date,
+        end_date,
+        calendar=cal,
+        interval=canon_interval,
+        session_type=canon_sess,
+    )
 
     if len(window_df) < 10:
         raise ValueError(
-            f"Selected date window contains only {len(window_df)} trading days; select a wider range."
+            f"Selected window contains only {len(window_df)} bars; select a wider range."
         )
 
     commission_frac = commission_pct / 100.0
@@ -2409,6 +2546,9 @@ def run_backtest(
                 starting_capital=starting_capital,
                 commission_frac=commission_frac,
                 slippage_frac=slippage_frac,
+                annualization_factor=ann_factor,
+                annualization_basis=ann_basis,
+                execution_mode=execution_mode,
                 progress_cb=progress_cb,
                 cancel_event=cancel_event,
             )
@@ -2432,13 +2572,27 @@ def run_backtest(
         starting_cash=starting_capital,
         commission=commission_frac,
         slippage=slippage_frac,
+        annualization_factor=ann_factor,
+        annualization_basis=ann_basis,
+        execution_mode=execution_mode,
+        fractional_qty_allowed=fractional_qty_allowed,
+        qty_step=qty_step,
+        min_order_notional=min_order_notional,
+        fallback_half_spread_bps=fallback_half_spread_bps,
     )
     bt.run()
 
     raw_metrics = bt.cal_metrics()
     trades_df = bt.get_trades_dataframe()
     equity_df = bt.get_equity_dataframe()
-    regime_breakdown = compute_regime_breakdown(full_df, equity_df)
+    regime_breakdown = compute_regime_breakdown(
+        full_df,
+        equity_df,
+        annualization_factor=ann_factor,
+        annualization_basis=ann_basis,
+        interval=canon_interval,
+        calendar=cal,
+    )
 
     # Attach indicator columns for the Price & Trade Signals chart
     indicator_src = strat.base_strategy.data if hasattr(strat, "base_strategy") else strat.data
@@ -2458,9 +2612,9 @@ def run_backtest(
         if ml_pred_series is not None:
             equity_df["ml_pred"] = ml_pred_series.reindex(equity_df.index)
 
-    # Benchmark Sharpe & Max Drawdown
+    # Benchmark Sharpe & Max Drawdown (annualized via nominal bar frequency)
     bench_rets = equity_df["benchmark_equity"].pct_change().dropna()
-    bench_sharpe = float(np.sqrt(252) * (bench_rets.mean() / bench_rets.std())) if bench_rets.std() > 0 else 0.0
+    bench_sharpe = float(np.sqrt(ann_factor) * (bench_rets.mean() / bench_rets.std())) if bench_rets.std() > 0 else 0.0
     bench_max_dd = float(equity_df["benchmark_drawdown"].min()) if not equity_df.empty else 0.0
 
     tot_trades = int(len(trades_df))
@@ -2478,6 +2632,7 @@ def run_backtest(
 
     metrics = {
         "total_return": tot_ret,
+        "annualized_return": raw_metrics.get("Annualized return"),
         "sharpe_ratio": float(raw_metrics["Sharpe Ratio"]),
         "max_drawdown": float(raw_metrics["Max drawdown"]),
         "win_rate": float(raw_metrics["Win rate"]),
@@ -2501,6 +2656,11 @@ def run_backtest(
         "worst_trade_pnl": float(trades_df["net_pnl"].min()) if tot_trades > 0 else 0.0,
     }
 
+    req_s_fmt = format_series_timestamp(window_df.index.min(), interval=canon_interval, calendar=cal)
+    req_e_fmt = format_series_timestamp(window_df.index.max(), interval=canon_interval, calendar=cal)
+    eff_s_fmt = format_series_timestamp(equity_df.index.min(), interval=canon_interval, calendar=cal)
+    eff_e_fmt = format_series_timestamp(equity_df.index.max(), interval=canon_interval, calendar=cal)
+
     runtime_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     metadata = {
         "dataset_id": dataset_id,
@@ -2510,11 +2670,24 @@ def run_backtest(
             (s["name"] for s in get_strategy_schemas() if s["id"] == strategy_id),
             strategy_id,
         ),
-        "requested_start_date": window_df.index.min().strftime("%Y-%m-%d"),
-        "requested_end_date": window_df.index.max().strftime("%Y-%m-%d"),
-        "effective_start_date": equity_df.index.min().strftime("%Y-%m-%d"),
-        "effective_end_date": equity_df.index.max().strftime("%Y-%m-%d"),
+        "interval": canon_interval,
+        "session_type": canon_sess,
+        "calendar_id": calendar_id,
+        "annualization_factor": float(ann_factor),
+        "annualization_basis": ann_basis,
+        "execution_mode": execution_mode,
+        "fractional_qty_allowed": fractional_qty_allowed,
+        "qty_step": qty_step,
+        "min_order_notional": min_order_notional,
+        "fallback_half_spread_bps": fallback_half_spread_bps,
+        "pending_unfilled_final_signal": bt.pending_unfilled_final_signal,
+        "requested_start_date": req_s_fmt["date"],
+        "requested_end_date": req_e_fmt["date"],
+        "effective_start_date": eff_s_fmt["date"],
+        "effective_end_date": eff_e_fmt["date"],
         "simulated_days": int(len(equity_df)),
+        "simulated_bars": int(len(equity_df)),
+        "unit_label": "bars" if is_intraday_interval(canon_interval) else ("weeks" if canon_interval == "1W" else "days"),
         "starting_capital": starting_capital,
         "commission_pct": commission_pct,
         "slippage_bps": slippage_bps,

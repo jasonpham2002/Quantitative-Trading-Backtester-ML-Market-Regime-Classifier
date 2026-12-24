@@ -9,9 +9,9 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from pipeline import (
     LEGACY_CSV_PREFIX,
     LEGACY_SPY_ID,
-    normalize_daily_interval,
     normalize_phase2_adjustment,
     normalize_phase2_session,
+    normalize_supported_interval,
 )
 from tv_provider import UnsupportedIntervalError
 from tv_symbols import InvalidSymbolError, validate_symbol_input
@@ -49,9 +49,9 @@ def _check_optional_sha64(value: str | None, field_name: str) -> str | None:
     return value
 
 
-def _check_daily_interval(value: str) -> str:
+def _check_interval(value: str) -> str:
     try:
-        return normalize_daily_interval(value)
+        return normalize_supported_interval(value)
     except UnsupportedIntervalError as exc:
         raise ValueError(str(exc)) from exc
 
@@ -99,7 +99,7 @@ class _DailyDataOptionsMixin(BaseModel):
     @field_validator("interval")
     @classmethod
     def validate_interval(cls, value: str) -> str:
-        return _check_daily_interval(value)
+        return _check_interval(value)
 
     @field_validator("adjustment")
     @classmethod
@@ -140,6 +140,11 @@ class BacktestConfigRequest(_DailyDataOptionsMixin):
     starting_capital: FiniteFloat = Field(default=100_000.0, gt=0)
     commission_pct: FiniteFloat = Field(default=0.0, ge=0.0, le=5.0)
     slippage_bps: FiniteFloat = Field(default=0.0, ge=0.0, le=500.0)
+    execution_mode: Literal["same_bar_close_legacy", "next_bar_open"] = "same_bar_close_legacy"
+    fractional_qty_allowed: bool = False
+    qty_step: FiniteFloat = Field(default=1.0, gt=0)
+    min_order_notional: FiniteFloat = Field(default=0.0, ge=0.0)
+    fallback_half_spread_bps: FiniteFloat = Field(default=0.0, ge=0.0, le=500.0)
     params: dict[str, Any] = Field(default_factory=dict)
     save_to_history: bool = True
     run_label: str | None = None
@@ -173,6 +178,7 @@ class ParameterSweepRequest(_DailyDataOptionsMixin):
     starting_capital: FiniteFloat = Field(default=100_000.0, gt=0)
     commission_pct: FiniteFloat = Field(default=0.0, ge=0.0, le=5.0)
     slippage_bps: FiniteFloat = Field(default=0.0, ge=0.0, le=500.0)
+    execution_mode: Literal["same_bar_close_legacy", "next_bar_open"] = "same_bar_close_legacy"
     params: dict[str, Any] = Field(default_factory=dict)
     x_axis: SweepAxisSpec
     y_axis: SweepAxisSpec
@@ -205,10 +211,11 @@ class WalkForwardRequest(_DailyDataOptionsMixin):
     starting_capital: FiniteFloat = Field(default=100_000.0, gt=0)
     commission_pct: FiniteFloat = Field(default=0.0, ge=0.0, le=5.0)
     slippage_bps: FiniteFloat = Field(default=0.0, ge=0.0, le=500.0)
+    execution_mode: Literal["same_bar_close_legacy", "next_bar_open"] = "same_bar_close_legacy"
     mode: Literal["rolling", "expanding"] = "rolling"
     n_folds: int = Field(default=5, ge=3, le=8)
     train_ratio: FiniteFloat = Field(default=0.55, ge=0.35, le=0.75)
-    purge_gap: int = Field(default=5, ge=0, le=20)
+    purge_gap: int = Field(default=5, ge=0, le=50)
     optimize_metric: Literal["sharpe_ratio", "total_return"] = "sharpe_ratio"
     params: dict[str, Any] = Field(default_factory=dict)
 
@@ -223,31 +230,77 @@ class WalkForwardRequest(_DailyDataOptionsMixin):
         _assert_finite_nested(value, "params")
         return value
 
+    @model_validator(mode="after")
+    def validate_ml_purge_gap(self) -> "WalkForwardRequest":
+        if self.strategy in {"MLHybridStrategy", "PureMLStrategy"}:
+            horizon = int(self.params.get("target_horizon", 5))
+            if self.purge_gap < horizon:
+                raise ValueError(
+                    f"ML Walk-Forward purge_gap ({self.purge_gap} bars) must be >= target_horizon ({horizon} bars)."
+                )
+        return self
 
-class MonteCarloRequest(BaseModel):
-    method: Literal["trade_bootstrap", "trade_permutation", "daily_block_bootstrap"] = "trade_bootstrap"
+
+class _StressTiming(BaseModel):
+    interval: str = "1D"
+    annualization_factor: FiniteFloat | None = Field(default=None, gt=0)
+    annualization_basis: str | None = None
+
+    @field_validator("interval")
+    @classmethod
+    def validate_interval(cls, value: str) -> str:
+        return _check_interval(value)
+
+    @model_validator(mode="after")
+    def require_interval_factor(self):
+        if self.interval != "1D" and self.annualization_factor is None:
+            raise ValueError("Non-daily stress tests require the source run's annualization_factor.")
+        return self
+
+
+class MonteCarloRequest(_StressTiming):
+    method: Literal["trade_bootstrap", "trade_permutation", "bar_block_bootstrap", "daily_block_bootstrap"] = "bar_block_bootstrap"
     n_simulations: int = Field(default=2000, ge=500, le=10_000)
     block_size: int = Field(default=5, ge=2, le=30)
     seed: int = 42
     starting_capital: FiniteFloat = Field(default=100_000.0, gt=0)
     trade_returns: list[FiniteFloat] = Field(default_factory=list)
     daily_returns: list[FiniteFloat] = Field(default_factory=list)
+    bar_returns: list[FiniteFloat] | None = None
     actual_equity: list[FiniteFloat] = Field(default_factory=list)
     label: str | None = None
 
 
-class FrictionStressRequest(BaseModel):
-    price_series: list[dict[str, Any]] = Field(min_length=5)
+class FrictionPricePoint(BaseModel):
+    date: str
+    timestamp: int | None = None
+    exchange_date: str | None = None
+    open: FiniteFloat | None = None
+    close: FiniteFloat
+    signal: int = 0
+
+
+class FrictionStressRequest(_StressTiming):
+    price_series: list[FrictionPricePoint] = Field(min_length=5)
     starting_capital: FiniteFloat = Field(default=100_000.0, gt=0)
     max_bps: FiniteFloat = Field(default=100.0, ge=10.0, le=250.0)
     steps: int = Field(default=21, ge=5, le=31)
+    execution_mode: Literal["same_bar_close_legacy", "next_bar_open"] = "same_bar_close_legacy"
+    fractional_qty_allowed: bool = False
+    qty_step: FiniteFloat = Field(default=1.0, gt=0)
+    min_order_notional: FiniteFloat = Field(default=0.0, ge=0.0)
+    fallback_half_spread_bps: FiniteFloat = Field(default=0.0, ge=0.0, le=500.0)
     label: str | None = None
 
-    @field_validator("price_series")
-    @classmethod
-    def validate_price_series_finite(cls, value: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        _assert_finite_nested(value, "price_series")
-        return value
+    @model_validator(mode="after")
+    def validate_next_bar_open_bars(self) -> "FrictionStressRequest":
+        if self.execution_mode == "next_bar_open":
+            for i, pt in enumerate(self.price_series):
+                if pt.open is None or pt.open <= 0:
+                    raise ValueError(
+                        f"execution_mode='next_bar_open' requires positive finite 'open' on every bar (invalid at bar {i})."
+                    )
+        return self
 
 
 class PortfolioBuildRequest(BaseModel):
@@ -256,6 +309,7 @@ class PortfolioBuildRequest(BaseModel):
     custom_weights: list[FiniteFloat] | None = None
     rebalance: Literal["none", "monthly", "quarterly", "daily"] = "monthly"
     alignment: Literal["intersection", "union"] = "intersection"
+    calendar_reconciliation: Literal["daily_resample", "exact_timestamp_intersection"] = "daily_resample"
     starting_capital: FiniteFloat = Field(default=100_000.0, gt=0)
     label: str | None = None
 

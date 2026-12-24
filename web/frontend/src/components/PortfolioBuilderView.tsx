@@ -9,6 +9,7 @@ import { ChevronDown, ChevronRight, Loader2, Play, Plus } from "lucide-react";
 import { runBacktestStream, runPortfolioStream } from "../api/client";
 import type {
   BacktestConfig,
+  CalendarReconciliationMode,
   DatasetInfo,
   PortfolioBuildRequest,
   PortfolioResultPayload,
@@ -16,6 +17,7 @@ import type {
   SavedRunSummary,
   ThemeMode,
 } from "../types/backtest";
+import { isIntradayInterval, toChartTime } from "../utils/chartTime";
 
 interface PortfolioBuilderViewProps {
   runs: SavedRunSummary[];
@@ -50,6 +52,8 @@ export function PortfolioBuilderView({
   const [weighting, setWeighting] = useState<PortfolioBuildRequest["weighting"]>("equal");
   const [rebalance, setRebalance] = useState<PortfolioBuildRequest["rebalance"]>("monthly");
   const [alignment, setAlignment] = useState<PortfolioBuildRequest["alignment"]>("intersection");
+  const [calendarReconciliation, setCalendarReconciliation] =
+    useState<CalendarReconciliationMode>("daily_resample");
   const [startingCapital, setStartingCapital] = useState(100_000);
   const [customWeights, setCustomWeights] = useState<Record<string, number>>({});
 
@@ -144,6 +148,7 @@ export function PortfolioBuilderView({
           custom_weights: weighting === "custom" ? resolvedCustomWeights : null,
           rebalance,
           alignment,
+          calendar_reconciliation: calendarReconciliation,
           starting_capital: startingCapital,
           label: `Portfolio (${selectedIds.length} sleeves · ${weighting})`,
         },
@@ -161,6 +166,9 @@ export function PortfolioBuilderView({
     const host = chartHostRef.current;
     if (!host || !portfolioResult || portfolioResult.series.length === 0) return;
     const isDark = theme === "dark";
+    const isIntraday =
+      isIntradayInterval(portfolioResult.metadata.effective_interval) ||
+      portfolioResult.series.some((pt) => pt.date.includes("T"));
 
     const chart = createChart(host, {
       width: Math.max(320, host.clientWidth),
@@ -181,7 +189,8 @@ export function PortfolioBuilderView({
       },
       timeScale: {
         borderColor: isDark ? "rgba(232,240,250,0.12)" : "rgba(15,23,42,0.12)",
-        timeVisible: false,
+        timeVisible: isIntraday,
+        secondsVisible: false,
         rightOffset: 3,
       },
       crosshair: {
@@ -202,7 +211,7 @@ export function PortfolioBuilderView({
 
     portLine.setData(
       portfolioResult.series.map((pt) => ({
-        time: pt.date,
+        time: toChartTime(pt, isIntraday),
         value: chartMode === "return_pct" ? pt.portfolio_return_pct : pt.portfolio_equity,
       }))
     );
@@ -219,7 +228,7 @@ export function PortfolioBuilderView({
         portfolioResult.series.map((pt) => {
           const pct = pt.sleeves[s.run_id] ?? 0;
           return {
-            time: pt.date,
+            time: toChartTime(pt, isIntraday),
             value: chartMode === "return_pct" ? pct : startCap * (1 + pct / 100),
           };
         })
@@ -319,7 +328,12 @@ export function PortfolioBuilderView({
                       />
                     )}
                     <div className="history-item__meta">
-                      <span className="history-item__title">{r.label}</span>
+                      <span className="history-item__title">
+                        {r.label}{" "}
+                        <span className="badge badge--neutral" style={{ marginLeft: 4, fontSize: 10 }}>
+                          {r.interval || "1D"}
+                        </span>
+                      </span>
                       <span className="history-item__sub mono">
                         {(r.metrics.total_return * 100).toFixed(1)}% · SR {r.metrics.sharpe_ratio.toFixed(2)} · {r.effective_start.slice(2)}..{r.effective_end.slice(2)}
                       </span>
@@ -363,6 +377,19 @@ export function PortfolioBuilderView({
             <label className="field__label" htmlFor="port-cap">Capital ($)</label>
             <input id="port-cap" className="input" type="number" min={1000} step={5000} value={startingCapital} onChange={(e) => setStartingCapital(Number(e.target.value) || 100000)} />
           </div>
+        </div>
+
+        <div className="field" style={{ marginBottom: 10 }}>
+          <label className="field__label" htmlFor="port-recon">Calendar reconciliation</label>
+          <select
+            id="port-recon"
+            className="select"
+            value={calendarReconciliation}
+            onChange={(e) => setCalendarReconciliation(e.target.value as CalendarReconciliationMode)}
+          >
+            <option value="daily_resample">Daily UTC resample (mixed calendars)</option>
+            <option value="exact_timestamp_intersection">Exact timestamp intersection</option>
+          </select>
         </div>
 
         {weighting === "custom" && selectedIds.length >= 2 && (
@@ -446,7 +473,10 @@ export function PortfolioBuilderView({
               <div className="kpi-card">
                 <div className="kpi-card__label">Annualized vol</div>
                 <div className="kpi-card__value">{(portfolioResult.metrics.annualized_vol * 100).toFixed(2)}%</div>
-                <div className="kpi-card__sub mono">{portfolioResult.metadata.simulated_days} days</div>
+                <div className="kpi-card__sub mono">
+                  {portfolioResult.metadata.simulated_bars ?? portfolioResult.metadata.simulated_days}{" "}
+                  {portfolioResult.metadata.unit_label ?? "days"}
+                </div>
               </div>
               <div className="kpi-card">
                 <div className="kpi-card__label">Diversification</div>
@@ -469,6 +499,32 @@ export function PortfolioBuilderView({
                   <span className="badge badge--neutral">
                     {portfolioResult.metadata.start_date} &rarr; {portfolioResult.metadata.end_date}
                   </span>
+                  {portfolioResult.metadata.calendar_reconciliation && (
+                    <span
+                      className="badge badge--neutral mono"
+                      title={portfolioResult.metadata.closed_day_policy ?? undefined}
+                    >
+                      {portfolioResult.metadata.calendar_reconciliation === "daily_resample"
+                        ? "UTC daily resample"
+                        : "exact intersection"}
+                    </span>
+                  )}
+                  {portfolioResult.metadata.mixed_calendar_detected && (
+                    <span
+                      className="badge badge--warn mono"
+                      title={portfolioResult.metadata.closed_day_policy ?? undefined}
+                    >
+                      mixed calendars · zero-return closed days
+                    </span>
+                  )}
+                  {portfolioResult.metadata.annualization_factor != null && (
+                    <span
+                      className="badge badge--neutral mono"
+                      title={portfolioResult.metadata.annualization_basis ?? undefined}
+                    >
+                      A={portfolioResult.metadata.annualization_factor}
+                    </span>
+                  )}
                 </div>
                 <div className="range-group">
                   <button type="button" className={`range-btn ${chartMode === "return_pct" ? "range-btn--active" : ""}`} onClick={() => setChartMode("return_pct")}>
@@ -526,7 +582,10 @@ export function PortfolioBuilderView({
                           <td title={s.label}>
                             <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                               <span className="legend-swatch" style={{ background: SLEEVE_COLORS[idx % SLEEVE_COLORS.length] }} />
-                              <strong>S{idx + 1}</strong> {s.ticker}
+                              <strong>S{idx + 1}</strong> {s.ticker}{" "}
+                              <span className="badge badge--neutral mono" style={{ fontSize: 10 }}>
+                                {s.interval || "1D"}
+                              </span>
                             </span>
                           </td>
                           <td className="num">{(s.weight * 100).toFixed(1)}%</td>

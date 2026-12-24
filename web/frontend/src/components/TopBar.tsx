@@ -113,6 +113,15 @@ export function TopBar({
               <span className="meta-pill__label">Asset</span>
               <span className="mono">{metadata.ticker}</span>
             </span>
+            {metadata.interval && (
+              <span
+                className="meta-pill"
+                title={metadata.annualization_basis || `Nominal ${metadata.annualization_factor ?? "unknown"} bars/yr`}
+              >
+                <span className="meta-pill__label">TF</span>
+                <span className="mono">{metadata.interval}</span>
+              </span>
+            )}
             {metadata.data_provenance && (
               <span
                 className="meta-pill meta-pill--hide-md"

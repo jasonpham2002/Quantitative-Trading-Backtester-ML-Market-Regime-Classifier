@@ -18,11 +18,15 @@ from engine import (
     _check_cancel,
     _emit,
     _fit_regime_model_split,
+    _safe_calendar,
     _sanitize_value,
+    _slice_window_df,
     _validate_ml_strategy_params,
     load_dataset,
     load_dataset_with_provenance,
 )
+from market_calendar import format_series_timestamp, get_annualization_factor, is_intraday_interval
+from pipeline import normalize_phase2_session, normalize_supported_interval
 from tv_cache import MarketDataCache
 from preprocessing_pipeline import Pipeline
 
@@ -135,6 +139,9 @@ def run_parameter_sweep(
     starting_capital = float(config.get("starting_capital", 100_000.0))
     commission_pct = float(config.get("commission_pct", 0.0))
     slippage_bps = float(config.get("slippage_bps", 0.0))
+    canon_interval = normalize_supported_interval(config.get("interval", "1D"))
+    canon_sess = normalize_phase2_session(config.get("session_type", "regular"))
+    execution_mode = str(config.get("execution_mode", "same_bar_close_legacy"))
     base_params = dict(config.get("params") or {})
     x_axis = dict(config.get("x_axis") or {})
     y_axis = dict(config.get("y_axis") or {})
@@ -159,9 +166,9 @@ def run_parameter_sweep(
         end_date=end_date,
         progress_cb=progress_cb,
         loader_fn=load_dataset,
-        interval=str(config.get("interval", "1D")),
+        interval=canon_interval,
         adjustment=str(config.get("adjustment", "dividends")),
-        session_type=str(config.get("session_type", "regular")),
+        session_type=canon_sess,
         drop_incomplete_last_bar=bool(config.get("drop_incomplete_last_bar", True)),
         allow_partial_history=bool(config.get("allow_partial_history", False)),
         force_refresh=bool(config.get("force_refresh", False)),
@@ -173,13 +180,15 @@ def run_parameter_sweep(
     )
     _check_cancel(cancel_event)
 
-    window_df = full_df.copy()
-    if start_date:
-        window_df = window_df.loc[window_df.index >= pd.Timestamp(start_date)]
-    if end_date:
-        window_df = window_df.loc[window_df.index <= pd.Timestamp(end_date)]
+    calendar_id = data_provenance.get("calendar_id") or "XNYS"
+    cal = _safe_calendar(calendar_id)
+    ann_factor, ann_basis = get_annualization_factor(calendar_id, canon_interval, canon_sess)
+
+    window_df = _slice_window_df(
+        full_df, start_date, end_date, calendar=cal, interval=canon_interval, session_type=canon_sess
+    )
     if len(window_df) < 10:
-        raise ValueError(f"Selected date window has only {len(window_df)} trading days; widen the range.")
+        raise ValueError(f"Selected window has only {len(window_df)} bars; widen the range.")
 
     commission_frac = commission_pct / 100.0
     slippage_frac = slippage_bps / 10_000.0
@@ -281,6 +290,9 @@ def run_parameter_sweep(
                 starting_cash=starting_capital,
                 commission=commission_frac,
                 slippage=slippage_frac,
+                annualization_factor=ann_factor,
+                annualization_basis=ann_basis,
+                execution_mode=execution_mode,
             )
             bt.run()
             m = bt.cal_metrics()
@@ -332,14 +344,25 @@ def run_parameter_sweep(
     runtime_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     _emit(progress_cb, {"stage": "complete", "percent": 100, "message": f"Sweep completed ({total_cells} cells) in {runtime_ms:.0f} ms"})
 
+    s_fmt = format_series_timestamp(sim_df.index.min(), interval=canon_interval, calendar=cal)
+    e_fmt = format_series_timestamp(sim_df.index.max(), interval=canon_interval, calendar=cal)
+
     return _sanitize_value({
         "metadata": {
             "dataset_id": dataset_id,
             "ticker": ticker,
             "strategy": strategy_id,
-            "start_date": sim_df.index.min().strftime("%Y-%m-%d"),
-            "end_date": sim_df.index.max().strftime("%Y-%m-%d"),
+            "interval": canon_interval,
+            "session_type": canon_sess,
+            "calendar_id": calendar_id,
+            "annualization_factor": float(ann_factor),
+            "annualization_basis": ann_basis,
+            "execution_mode": execution_mode,
+            "start_date": s_fmt["date"],
+            "end_date": e_fmt["date"],
             "simulated_days": int(len(sim_df)),
+            "simulated_bars": int(len(sim_df)),
+            "unit_label": "bars" if is_intraday_interval(canon_interval) else ("weeks" if canon_interval == "1W" else "days"),
             "total_cells": total_cells,
             "valid_cells": len(valid_cells),
             "runtime_ms": runtime_ms,

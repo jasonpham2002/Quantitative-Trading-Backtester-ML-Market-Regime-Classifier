@@ -1,18 +1,70 @@
+import math
+from market_calendar import annualize_return, get_annualization_factor
 import pandas as pd
 import numpy as np
 from strategy import Strategy, MACrossover, RSIMeanReversion, MLHybridStrategy
 import matplotlib.pyplot as plt
 
+VALID_EXECUTION_MODES = ("same_bar_close_legacy", "next_bar_open")
+
+
 class Backtest:
     """
-    BacktestingEngine simulating daily trading execution, portfolio cash tracking,
+    BacktestingEngine simulating bar-by-bar trading execution, portfolio cash tracking,
     transaction logging, risk-adjusted performance metric calculations, and visualizations.
     """
-    def __init__(self, asset_data, strategy, starting_cash=100000, commission=0.0, slippage=0.0):
+    def __init__(
+        self,
+        asset_data,
+        strategy,
+        starting_cash=100000,
+        commission=0.0,
+        slippage=0.0,
+        *,
+        annualization_factor: float | None = None,
+        annualization_basis: str | None = None,
+        execution_mode: str = "same_bar_close_legacy",
+        fractional_qty_allowed: bool = False,
+        qty_step: float = 1.0,
+        min_order_notional: float = 0.0,
+        fallback_half_spread_bps: float = 0.0,
+    ):
+        if execution_mode not in VALID_EXECUTION_MODES:
+            raise ValueError(
+                f"Unsupported execution_mode {execution_mode!r}; allowed: {list(VALID_EXECUTION_MODES)}"
+            )
+        if annualization_factor is None:
+            annualization_factor, annualization_basis = get_annualization_factor(
+                getattr(strategy, "calendar_id", None), getattr(strategy, "bar_interval", "1D"),
+                getattr(strategy, "session_type", "regular"),
+            )
+        ann = float(annualization_factor)
+        if not math.isfinite(ann) or ann <= 0:
+            raise ValueError(f"annualization_factor must be finite and > 0 (got {annualization_factor!r})")
+        q_step = float(qty_step)
+        if not math.isfinite(q_step) or q_step <= 0:
+            raise ValueError(f"qty_step must be finite and > 0 (got {qty_step!r})")
+        min_notional = float(min_order_notional)
+        if not math.isfinite(min_notional) or min_notional < 0:
+            raise ValueError(f"min_order_notional must be finite and >= 0 (got {min_order_notional!r})")
+        half_spread = float(fallback_half_spread_bps) / 10_000.0
+        if not math.isfinite(half_spread) or half_spread < 0:
+            raise ValueError(f"fallback_half_spread_bps must be finite and >= 0 (got {fallback_half_spread_bps!r})")
+
         self.current_cash = starting_cash
         self.starting_cash = starting_cash
         self.commission = float(commission)
         self.slippage = float(slippage)
+        self.annualization_factor = ann
+        self.annualization_basis = annualization_basis or f"nominal {ann:g} bars/yr"
+        self.execution_mode = execution_mode
+        self.fractional_qty_allowed = bool(fractional_qty_allowed)
+        self.qty_step = q_step
+        self.min_order_notional = min_notional
+        self.fallback_half_spread = half_spread
+        self.fallback_half_spread_bps = float(fallback_half_spread_bps)
+        self.pending_unfilled_final_signal = None
+
         self.trade_history = {}
         self.cur_own_stocks = 0
         self.money_invested = 0
@@ -25,16 +77,61 @@ class Backtest:
         self.total_fees = 0.0
 
     @staticmethod
+    def _compute_holding_durations(entry_date, exit_date, entry_idx, exit_idx):
+        """Computes holding_bars (int), holding_hours (float), and holding_days (int)."""
+        holding_bars = int(max(exit_idx - entry_idx, 0))
+        try:
+            e_ts = pd.Timestamp(entry_date)
+            x_ts = pd.Timestamp(exit_date)
+            if (e_ts.tzinfo is None) != (x_ts.tzinfo is None):
+                e_ts = e_ts.tz_localize("UTC") if e_ts.tzinfo is None else e_ts.tz_convert("UTC")
+                x_ts = x_ts.tz_localize("UTC") if x_ts.tzinfo is None else x_ts.tz_convert("UTC")
+            delta = x_ts - e_ts
+            secs = max(delta.total_seconds(), 0.0)
+            holding_days = int(max(delta.days, 0))
+            holding_hours = round(secs / 3600.0, 4)
+        except Exception:
+            holding_days = holding_bars
+            holding_hours = round(float(holding_bars) * 24.0, 4)
+        return holding_bars, holding_hours, holding_days
+
+    @staticmethod
     def _compute_holding_days(entry_date, exit_date, entry_idx, exit_idx):
         """Computes calendar holding days for datetime indices, falling back to bar count."""
+        _, _, h_days = Backtest._compute_holding_durations(entry_date, exit_date, entry_idx, exit_idx)
+        return h_days
+
+    def _compute_buy_qty(self, unit_cost: float) -> float | int:
+        if unit_cost <= 0 or self.current_cash <= 0:
+            return 0
+        raw_max = self.current_cash / unit_cost
+        if not self.fractional_qty_allowed:
+            if self.qty_step == 1.0:
+                return int(self.current_cash // unit_cost)
+            steps = math.floor(raw_max / self.qty_step)
+            qty = float(steps * self.qty_step)
+            return qty
+        steps = math.floor((raw_max + 1e-12) / self.qty_step)
+        return max(0.0, round(steps * self.qty_step, 10))
+
+    def _compute_elapsed_years(self) -> float | None:
+        if not isinstance(self.tot_net_worth, pd.Series) or len(self.tot_net_worth) < 2:
+            return None
         try:
-            delta = pd.Timestamp(exit_date) - pd.Timestamp(entry_date)
-            return int(max(delta.days, 0))
+            s_ts = pd.Timestamp(self.tot_net_worth.index[0])
+            e_ts = pd.Timestamp(self.tot_net_worth.index[-1])
+            if (s_ts.tzinfo is None) != (e_ts.tzinfo is None):
+                s_ts = s_ts.tz_localize("UTC") if s_ts.tzinfo is None else s_ts.tz_convert("UTC")
+                e_ts = e_ts.tz_localize("UTC") if e_ts.tzinfo is None else e_ts.tz_convert("UTC")
+            secs = (e_ts - s_ts).total_seconds()
+            if secs <= 0:
+                return None
+            return secs / (365.25 * 86400.0)
         except Exception:
-            return int(max(exit_idx - entry_idx, 0))
+            return None
 
     def run(self):
-        """Executes simulation day-by-day across the historical price series."""
+        """Executes simulation bar-by-bar across the historical price series."""
         self.current_cash = self.starting_cash
         self.trade_history = {}
         self.cur_own_stocks = 0
@@ -43,6 +140,7 @@ class Backtest:
         self.trade_profits = []
         self.trades_list = []
         self.total_fees = 0.0
+        self.pending_unfilled_final_signal = None
         open_trade = None
         trade_counter = 0
 
@@ -54,24 +152,61 @@ class Backtest:
             for col in self.strat.data.columns:
                 self.data[col] = self.strat.data[col]
 
-        zero_cost = (self.commission == 0.0 and self.slippage == 0.0)
+        if self.execution_mode == "next_bar_open":
+            if "Open" not in self.data.columns:
+                raise ValueError("execution_mode='next_bar_open' requires an 'Open' price column.")
+            open_vals = pd.to_numeric(self.data["Open"], errors="coerce").to_numpy(dtype=float)
+            if len(open_vals) > 0 and (not np.all(np.isfinite(open_vals)) or np.any(open_vals <= 0)):
+                raise ValueError("execution_mode='next_bar_open' requires finite positive Open prices on every bar.")
+
+        zero_cost = (
+            self.commission == 0.0
+            and self.slippage == 0.0
+            and self.fallback_half_spread == 0.0
+            and not self.fractional_qty_allowed
+            and self.qty_step == 1.0
+            and self.min_order_notional == 0.0
+        )
+        eff_slip = self.slippage + self.fallback_half_spread
+
+        pending_pos = 0
+        pending_signal_meta = None
+        n_bars = len(self.data)
 
         for bar_idx, (index, row) in enumerate(self.data.iterrows()):
-            pos = row.get('position', 0)
+            pos = int(row.get('position', 0) or 0)
             close_price = float(row['Close'])
 
+            if self.execution_mode == "next_bar_open":
+                exec_pos = pending_pos
+                fill_base = float(row['Open'])
+                pending_pos = pos
+                if pos != 0:
+                    pending_signal_meta = {
+                        "bar_index": int(bar_idx),
+                        "date": index.isoformat() if hasattr(index, "isoformat") else str(index),
+                        "position": int(pos),
+                        "signal": int(row.get("signal", 0) or 0),
+                    }
+            else:
+                exec_pos = pos
+                fill_base = close_price
+
             # Buy signal (entry or flip from flat)
-            if pos == 1 and self.cur_own_stocks == 0:
-                buy_price = close_price if zero_cost else close_price * (1.0 + self.slippage)
+            if exec_pos == 1 and self.cur_own_stocks == 0:
+                buy_price = fill_base if zero_cost else fill_base * (1.0 + eff_slip)
                 if zero_cost:
-                    can_afford = self.current_cash >= close_price
-                    new_shares = int(self.current_cash // close_price) if can_afford else 0
+                    can_afford = self.current_cash >= fill_base
+                    new_shares = int(self.current_cash // fill_base) if can_afford else 0
                     entry_fee = 0.0
-                    cost = new_shares * close_price
+                    cost = new_shares * fill_base
                 else:
                     unit_cost = buy_price * (1.0 + self.commission)
-                    new_shares = int(self.current_cash // unit_cost) if unit_cost > 0 else 0
+                    new_shares = self._compute_buy_qty(unit_cost)
                     entry_notional = new_shares * buy_price
+                    if entry_notional < self.min_order_notional:
+                        new_shares = 0
+                        entry_notional = 0.0
                     entry_fee = entry_notional * self.commission
                     cost = entry_notional + entry_fee
 
@@ -85,21 +220,21 @@ class Backtest:
                         "entry_idx": bar_idx,
                         "entry_price": float(buy_price),
                         "entry_fee": float(entry_fee),
-                        "shares": int(new_shares),
+                        "shares": float(new_shares) if self.fractional_qty_allowed or self.qty_step != 1.0 else int(new_shares),
                     }
                     self.trade_history[index] = {
                         "Action": "Buy",
-                        "Shares": new_shares,
+                        "Shares": open_trade["shares"],
                         "Price": float(buy_price),
                         "Fees": float(entry_fee),
                         "Money spent": float(cost)
                     }
 
             # Sell signal (exit to cash)
-            elif pos == -1 and self.cur_own_stocks > 0:
-                sell_price = close_price if zero_cost else close_price * (1.0 - self.slippage)
+            elif exec_pos == -1 and self.cur_own_stocks > 0:
+                sell_price = fill_base if zero_cost else fill_base * (1.0 - eff_slip)
                 if zero_cost:
-                    proceeds = self.cur_own_stocks * close_price
+                    proceeds = self.cur_own_stocks * fill_base
                     exit_fee = 0.0
                     net_proceeds = proceeds
                 else:
@@ -125,6 +260,9 @@ class Backtest:
                     total_trade_fees = open_trade["entry_fee"] + float(exit_fee)
                     gross_pnl = (float(sell_price) - open_trade["entry_price"]) * open_trade["shares"]
                     ret_pct = (profit / self.money_invested) if self.money_invested > 0 else 0.0
+                    h_bars, h_hours, h_days = self._compute_holding_durations(
+                        open_trade["entry_date"], index, open_trade["entry_idx"], bar_idx
+                    )
                     self.trades_list.append({
                         "trade_id": trade_counter,
                         "entry_date": open_trade["entry_date"],
@@ -139,9 +277,9 @@ class Backtest:
                         "gross_pnl": float(gross_pnl),
                         "net_pnl": float(profit),
                         "return_pct": float(ret_pct),
-                        "holding_days": self._compute_holding_days(
-                            open_trade["entry_date"], index, open_trade["entry_idx"], bar_idx
-                        ),
+                        "holding_bars": h_bars,
+                        "holding_hours": h_hours,
+                        "holding_days": h_days,
                         "status": "Closed",
                     })
                     open_trade = None
@@ -149,8 +287,11 @@ class Backtest:
                 self.cur_own_stocks = 0
                 self.money_invested = 0
 
-            # Calculate total mark-to-market net worth each day
+            # Calculate total mark-to-market net worth each bar at Close
             self.tot_net_worth[index] = self.cur_own_stocks * close_price + self.current_cash
+
+        if self.execution_mode == "next_bar_open" and pending_pos != 0 and n_bars > 0:
+            self.pending_unfilled_final_signal = pending_signal_meta
 
         # If a position remains open at the end of the simulation, record its mark-to-market profit
         if self.cur_own_stocks > 0 and len(self.data) > 0:
@@ -162,6 +303,9 @@ class Backtest:
                 final_idx = self.data.index[-1]
                 gross_pnl = (final_close - open_trade["entry_price"]) * open_trade["shares"]
                 ret_pct = (unrealized_profit / self.money_invested) if self.money_invested > 0 else 0.0
+                h_bars, h_hours, h_days = self._compute_holding_durations(
+                    open_trade["entry_date"], final_idx, open_trade["entry_idx"], len(self.data) - 1
+                )
                 self.trades_list.append({
                     "trade_id": trade_counter,
                     "entry_date": open_trade["entry_date"],
@@ -176,9 +320,9 @@ class Backtest:
                     "gross_pnl": float(gross_pnl),
                     "net_pnl": float(unrealized_profit),
                     "return_pct": float(ret_pct),
-                    "holding_days": self._compute_holding_days(
-                        open_trade["entry_date"], final_idx, open_trade["entry_idx"], len(self.data) - 1
-                    ),
+                    "holding_bars": h_bars,
+                    "holding_hours": h_hours,
+                    "holding_days": h_days,
                     "status": "Open (MTM)",
                 })
 
@@ -191,7 +335,8 @@ class Backtest:
             "trade_id", "entry_date", "exit_date", "side",
             "entry_price", "exit_price", "shares",
             "entry_fee", "exit_fee", "fees",
-            "gross_pnl", "net_pnl", "return_pct", "holding_days", "status"
+            "gross_pnl", "net_pnl", "return_pct",
+            "holding_bars", "holding_hours", "holding_days", "status"
         ]
         if not self.trades_list:
             return pd.DataFrame(columns=columns)
@@ -250,7 +395,7 @@ class Backtest:
         """
         Calculates core portfolio performance metrics:
         - Total Return (%)
-        - Sharpe Ratio (annualized, 252 trading days)
+        - Sharpe Ratio (annualized using the session and interval factor)
         - Max Drawdown (%)
         - Win Rate (%)
         - Profit Factor
@@ -261,12 +406,21 @@ class Backtest:
         # Total return
         tot_returns = (self.tot_net_worth.iloc[-1] - self.starting_cash) / self.starting_cash
 
-        # Sharpe ratio
-        daily_returns = self.tot_net_worth.pct_change().dropna()
-        if daily_returns.std() > 0:
-            sharpe_ratio = np.sqrt(252) * (daily_returns.mean() / daily_returns.std())
+        # Sharpe ratio (annualized via nominal bar frequency)
+        bar_returns = self.tot_net_worth.pct_change().dropna()
+        if bar_returns.std() > 0:
+            sharpe_ratio = np.sqrt(self.annualization_factor) * (bar_returns.mean() / bar_returns.std())
         else:
             sharpe_ratio = 0.0
+
+        # Annualized return (elapsed calendar years for contiguous series)
+        elapsed_years = self._compute_elapsed_years()
+        if elapsed_years is not None and elapsed_years > 0 and (1.0 + tot_returns) > 0:
+            annualized_return = annualize_return(tot_returns, 1.0 / elapsed_years)
+        elif len(bar_returns) > 0 and (1.0 + tot_returns) > 0:
+            annualized_return = annualize_return(tot_returns, self.annualization_factor / len(bar_returns))
+        else:
+            annualized_return = 0.0
 
         # Max drawdown
         running_max = self.tot_net_worth.cummax()
@@ -293,6 +447,7 @@ class Backtest:
 
         return {
             "Total returns": tot_returns,
+            "Annualized return": annualized_return,
             "Sharpe Ratio": sharpe_ratio,
             "Max drawdown": max_drawdown,
             "Win rate": win_rate,

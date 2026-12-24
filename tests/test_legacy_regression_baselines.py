@@ -67,13 +67,15 @@ class TestLegacyBaselineAEnforcement(unittest.TestCase):
         self.assertIn("Refusing to overwrite", proc.stderr)
 
     def test_source_provenance_matches_frozen_v3_on_current_repo(self) -> None:
-        """Phase 2 migrates ONLY pipeline.py and engine.py; all 5 math/ML files stay byte-identical to frozen v3."""
+        """Phase 2/3 migrate pipeline, engine, backtester, and strategy; all 3 ML files stay byte-identical to frozen v3."""
         prov = cap.inspect_source_provenance(REPO_ROOT)
         self.assertTrue(prov["frozen_v3_commit_present"])
         self.assertEqual(prov["frozen_v3_reference_commit"], cap.EXPECTED_FROZEN_V3_COMMIT)
         allowed_phase2_modified = {
             "Trading Strategies Backtesting System/engine.py",
             "Trading Strategies Backtesting System/pipeline.py",
+            "Trading Strategies Backtesting System/backtester.py",
+            "Trading Strategies Backtesting System/strategy.py",
         }
         unexpected = set(prov["modified_production_files"]) - allowed_phase2_modified
         self.assertEqual(unexpected, set(), f"Unexpected modifications to frozen v3 math/ML files: {prov}")

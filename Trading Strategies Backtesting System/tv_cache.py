@@ -44,7 +44,14 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from market_calendar import CalendarRangeError, MarketCalendar, get_market_calendar
+from market_calendar import (
+    CalendarRangeError,
+    INTRADAY_INTERVALS,
+    MarketCalendar,
+    get_annualization_factor,
+    get_market_calendar,
+    is_datetime_bound,
+)
 from tv_provider import (
     HistoricalFetchResult,
     ProviderError,
@@ -294,7 +301,10 @@ class DataProvenance:
     upstream_commit: str = UPSTREAM_COMMIT_PIN
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        out = asdict(self)
+        factor, basis = get_annualization_factor(self.calendar_id, self.interval, self.requested_session_type)
+        out.update(annualization_factor=factor, annualization_basis=basis)
+        return out
 
 
 @dataclass
@@ -305,10 +315,89 @@ class CacheResult:
     provisional_df: pd.DataFrame | None = None
 
 
+def _cal_parse_bound_to_utc(cal: Any, value: str | dt.date | dt.datetime, *, is_end: bool = False) -> dt.datetime:
+    if hasattr(cal, "parse_bound_to_utc"):
+        return cal.parse_bound_to_utc(value, is_end=is_end)
+    s_utc, e_excl = cal.date_range_to_utc_half_open_bounds(value, value)
+    return (e_excl - dt.timedelta(microseconds=1)) if is_end else s_utc
+
+
+def _cal_bounds_half_open(cal: Any, start: Any, end: Any) -> tuple[dt.datetime, dt.datetime]:
+    if hasattr(cal, "bounds_to_utc_half_open"):
+        return cal.bounds_to_utc_half_open(start, end)
+    return cal.date_range_to_utc_half_open_bounds(start, end)
+
+
+def _cal_filter_df(
+    cal: Any,
+    df: pd.DataFrame,
+    start: str | None,
+    end: str | None,
+    *,
+    interval: str = "1D",
+    session_type: str = "regular",
+) -> pd.DataFrame:
+    if hasattr(cal, "filter_df_by_bounds"):
+        return cal.filter_df_by_bounds(df, start, end, interval=interval, session_type=session_type)
+    return cal.filter_df_by_session_dates(df, start, end)
+
+
+def _cal_eval_finalization(
+    cal: Any,
+    bar_ts_utc: Any,
+    last_bar_complete_upstream: bool | None,
+    *,
+    interval: str = "1D",
+    session_type: str = "regular",
+    now_utc: dt.datetime | None = None,
+    feed_delay_sec: int | None = 0,
+    provider_hint: str = "fx_idc",
+) -> Any:
+    if interval != "1D" or isinstance(cal, MarketCalendar):
+        return cal.evaluate_bar_finalization(
+            bar_ts_utc,
+            last_bar_complete_upstream,
+            interval=interval,
+            session_type=session_type,
+            now_utc=now_utc,
+            feed_delay_sec=feed_delay_sec,
+            provider_hint=provider_hint,
+        )
+    return cal.evaluate_bar_finalization(
+        bar_ts_utc,
+        last_bar_complete_upstream,
+        now_utc=now_utc,
+        feed_delay_sec=feed_delay_sec,
+        provider_hint=provider_hint,
+    )
+
+
+def _cal_is_cache_fresh(
+    cal: Any,
+    last_ts: Any,
+    *,
+    interval: str = "1D",
+    session_type: str = "regular",
+    now_utc: dt.datetime | None = None,
+    feed_delay_sec: int = 0,
+) -> bool:
+    if interval != "1D" or isinstance(cal, MarketCalendar):
+        return cal.is_cache_fresh(
+            last_ts,
+            interval=interval,
+            session_type=session_type,
+            now_utc=now_utc,
+            feed_delay_sec=feed_delay_sec,
+        )
+    return cal.is_cache_fresh(last_ts, now_utc=now_utc, feed_delay_sec=feed_delay_sec)
+
+
 def evaluate_coverage(
     df: pd.DataFrame,
     *,
     calendar: MarketCalendar | None,
+    interval: str = "1D",
+    session_type: str = "regular",
     requested_start_date: str | None = None,
     requested_end_date: str | None = None,
     pagination_stop: str | None = None,
@@ -334,6 +423,10 @@ def evaluate_coverage(
             f"Invalid PaginationStop {pagination_stop!r}; allowed: {sorted(VALID_PAGINATION_STOPS)} + [None]"
         )
 
+    norm_iv = normalize_interval(interval)
+    norm_sess = normalize_session(session_type)
+    is_intraday = norm_iv in INTRADAY_INTERVALS
+
     issues: list[CoverageIssue] = []
     provisional_df: pd.DataFrame | None = None
     work_df = df.copy()
@@ -343,9 +436,12 @@ def evaluate_coverage(
     if not work_df.empty:
         last_ts = work_df.index[-1]
         if calendar is not None:
-            fin_dec = calendar.evaluate_bar_finalization(
+            fin_dec = _cal_eval_finalization(
+                calendar,
                 last_ts,
                 last_bar_complete_upstream,
+                interval=norm_iv,
+                session_type=norm_sess,
                 now_utc=now_utc,
                 feed_delay_sec=feed_delay_sec,
                 provider_hint=provider_hint,
@@ -433,6 +529,7 @@ def evaluate_coverage(
     missing_trailing: list[str] = []
     missing_interior: list[str] = []
     unexpected_ts: list[str] = []
+    actual_count = row_count
     expected_count: int | None = None
     authorized_closures: int | None = None
     missing_pct: float | None = None
@@ -448,98 +545,271 @@ def evaluate_coverage(
         actual_dates = [
             calendar.utc_to_session_date(ts, provider_hint=provider_hint) for ts in work_df.index
         ]
-        win_start = requested_start_date[:10] if requested_start_date else (actual_dates[0] if actual_dates else None)
-        latest_fin_sess = calendar.latest_expected_finalized_session(
-            now_utc=now_utc, feed_delay_sec=max(0, int(feed_delay_sec or 0))
-        )
-        if requested_end_date:
-            win_end = min(requested_end_date[:10], latest_fin_sess)
-        elif expect_latest_history:
-            # H-06: Stale history without explicit end_date evaluates through latest finalized session!
-            win_end = latest_fin_sess
-        elif actual_dates:
-            win_end = actual_dates[-1]
-        else:
-            win_end = None
-
-        if win_start and win_end and win_end >= win_start:
-            gap_info = calendar.analyze_expected_session_gaps(actual_dates, win_start, win_end)
-            expected_count = gap_info["expected_sessions_count"]
-            authorized_closures = gap_info["authorized_closures_count"]
-            missing_leading = gap_info["leading_missing"]
-            missing_trailing = gap_info["trailing_missing"]
-            missing_interior = gap_info["interior_missing"]
-            unexpected_ts = gap_info["unexpected_sessions"]
-            max_consec_interior = gap_info["max_consecutive_interior_missing"]
-            missing_pct = gap_info["missing_interior_pct"]
-            missing_denom = gap_info["missing_interior_denominator"]
-            cov_complete = (
-                row_count > 0
-                and not missing_leading
-                and not missing_trailing
-                and not missing_interior
-                and not unexpected_ts
+        if is_intraday:
+            eff_now = now_utc or dt.datetime.now(UTC)
+            try:
+                latest_bar_open, _latest_bar_close = calendar.latest_expected_finalized_bar(
+                    norm_iv, norm_sess, now_utc=eff_now, feed_delay_sec=max(0, int(feed_delay_sec or 0))
+                )
+            except CalendarRangeError:
+                latest_bar_open = None
+            start_b_utc = (
+                calendar.parse_bound_to_utc(requested_start_date, is_end=False)
+                if requested_start_date
+                else (work_df.index[0].to_pydatetime() if row_count > 0 else None)
             )
+            if requested_end_date:
+                req_end_utc = calendar.parse_bound_to_utc(requested_end_date, is_end=True)
+                if latest_bar_open is not None:
+                    # Only cap at latest finalized bar when request reaches past now
+                    end_cap = calendar.bar_close_utc(latest_bar_open, norm_iv, norm_sess, provider_hint=provider_hint)
+                    if req_end_utc > end_cap:
+                        req_end_utc = latest_bar_open
+                end_b_utc = req_end_utc
+            elif expect_latest_history and latest_bar_open is not None:
+                end_b_utc = latest_bar_open
+            elif row_count > 0:
+                end_b_utc = work_df.index[-1].to_pydatetime()
+            else:
+                end_b_utc = None
 
-            if pagination_stop in ("bar_limit", "max_pages", "no_more_data") and missing_leading:
+            if start_b_utc is not None and end_b_utc is not None and end_b_utc >= start_b_utc:
+                bar_gap = calendar.analyze_intraday_bar_gaps(
+                    list(work_df.index), start_b_utc, end_b_utc, norm_iv, norm_sess, provider_hint=provider_hint
+                )
+                expected_count = bar_gap["expected_sessions_count"]
+                actual_count = bar_gap["actual_sessions_count"]
+                authorized_closures = None
+                missing_leading = bar_gap["leading_missing_bars"]
+                missing_trailing = bar_gap["trailing_missing_bars"]
+                missing_interior = bar_gap["interior_missing_bars"]
+                unexpected_ts = bar_gap["unexpected_bars"]
+                max_consec_interior = 0
+                missing_pct = bar_gap["missing_bar_pct"]
+                missing_denom = bar_gap["expected_bars_count"]
+                cov_complete = (
+                    row_count > 0
+                    and bar_gap["missing_bars_count"] == 0
+                    and not unexpected_ts
+                )
+                if pagination_stop in ("bar_limit", "max_pages", "no_more_data") and missing_leading:
+                    issues.append(CoverageIssue(
+                        "PAGINATION_DEPTH_TRUNCATED", "REJECT_OVERRIDABLE",
+                        f"Pagination stopped ({pagination_stop}) before requested start ({requested_start_date}).",
+                        {"pagination_stop": pagination_stop, "missing_leading_bars": len(missing_leading)},
+                    ))
+                if bar_gap["missing_bars_count"] > 0 and bar_gap["expected_bars_count"] > 0:
+                    mb_pct = bar_gap["missing_bar_pct"]
+                    if norm_sess == "regular":
+                        sev = "WARN" if mb_pct <= 0.15 else "REJECT_OVERRIDABLE"
+                    else:
+                        sev = "WARN"
+                    issues.append(CoverageIssue(
+                        "MISSING_INTRADAY_BARS_WITHIN_SESSION", sev,
+                        f"Missing {bar_gap['missing_bars_count']}/{bar_gap['expected_bars_count']} expected "
+                        f"{norm_iv} ({norm_sess}) bars ({mb_pct * 100:.2f}%).",
+                        {
+                            "interval": norm_iv,
+                            "session_type": norm_sess,
+                            "missing_bars_count": bar_gap["missing_bars_count"],
+                            "expected_bars_count": bar_gap["expected_bars_count"],
+                            "missing_bar_pct": mb_pct,
+                            "missing_leading_count": len(missing_leading),
+                            "missing_trailing_count": len(missing_trailing),
+                            "missing_interior_count": len(missing_interior),
+                            "samples": (missing_interior or missing_leading or missing_trailing)[:10],
+                        },
+                    ))
+                if unexpected_ts:
+                    u_sev = "WARN" if len(unexpected_ts) <= 2 else "REJECT_OVERRIDABLE"
+                    issues.append(CoverageIssue(
+                        "UNEXPECTED_SESSIONS", u_sev,
+                        f"Observed {len(unexpected_ts)} unexpected {norm_iv} bar timestamp(s) outside {calendar.calendar_id} {norm_sess} window.",
+                        {"unexpected_count": len(unexpected_ts), "samples": unexpected_ts[:10]},
+                    ))
+            else:
+                unknown_cov = True
                 issues.append(CoverageIssue(
-                    "PAGINATION_DEPTH_TRUNCATED", "REJECT_OVERRIDABLE",
-                    f"Pagination stopped ({pagination_stop}) before requested start ({win_start}).",
-                    {"pagination_stop": pagination_stop, "missing_leading_count": len(missing_leading)},
+                    "UNKNOWN_CALENDAR_COVERAGE", "WARN",
+                    "Expected intraday bar bounds could not be established for coverage evaluation.",
+                    {"interval": norm_iv, "requested_start": requested_start_date, "requested_end": requested_end_date},
                 ))
-            if missing_leading and row_count > 0:
+        elif norm_iv == "1W":
+            win_start = requested_start_date[:10] if requested_start_date else (actual_dates[0] if actual_dates else None)
+            try:
+                latest_wk_open, _latest_wk_close = calendar.latest_expected_finalized_bar(
+                    "1W", norm_sess, now_utc=now_utc, feed_delay_sec=max(0, int(feed_delay_sec or 0))
+                )
+                latest_fin_wk_date = calendar.utc_to_session_date(latest_wk_open, provider_hint=provider_hint)
+            except CalendarRangeError:
+                latest_fin_wk_date = calendar.latest_expected_finalized_session(
+                    now_utc=now_utc, feed_delay_sec=max(0, int(feed_delay_sec or 0))
+                )
+            if requested_end_date:
+                win_end = min(requested_end_date[:10], latest_fin_wk_date)
+            elif expect_latest_history:
+                win_end = latest_fin_wk_date
+            elif actual_dates:
+                win_end = actual_dates[-1]
+            else:
+                win_end = None
+            if win_start and win_end and win_end >= win_start:
+                wk_gap = calendar.analyze_weekly_gaps(list(work_df.index), win_start, win_end, provider_hint=provider_hint)
+                expected_count = wk_gap["expected_weeks_count"]
+                authorized_closures = None
+                missing_leading = wk_gap["leading_missing"]
+                missing_trailing = wk_gap["trailing_missing"]
+                missing_interior = wk_gap["interior_missing"]
+                unexpected_ts = wk_gap["unexpected_weeks"]
+                max_consec_interior = wk_gap["max_consecutive_interior_missing"]
+                missing_pct = wk_gap["missing_interior_pct"]
+                missing_denom = wk_gap["missing_interior_denominator"]
+                cov_complete = (
+                    row_count > 0
+                    and not missing_leading
+                    and not missing_trailing
+                    and not missing_interior
+                    and not unexpected_ts
+                )
+                if pagination_stop in ("bar_limit", "max_pages", "no_more_data") and missing_leading:
+                    issues.append(CoverageIssue(
+                        "PAGINATION_DEPTH_TRUNCATED", "REJECT_OVERRIDABLE",
+                        f"Pagination stopped ({pagination_stop}) before requested start ({win_start}).",
+                        {"pagination_stop": pagination_stop, "missing_leading_count": len(missing_leading)},
+                    ))
+                if missing_leading and row_count > 0:
+                    issues.append(CoverageIssue(
+                        "START_COVERAGE_SHORTFALL", "REJECT_OVERRIDABLE",
+                        f"Missing {len(missing_leading)} leading expected week(s) starting {missing_leading[0]}.",
+                        {"missing_leading_count": len(missing_leading), "first_missing": missing_leading[0]},
+                    ))
+                if missing_trailing and row_count > 0:
+                    issues.append(CoverageIssue(
+                        "END_COVERAGE_SHORTFALL", "REJECT_OVERRIDABLE",
+                        f"Missing {len(missing_trailing)} trailing expected finalized week(s) ending {missing_trailing[-1]}.",
+                        {"missing_trailing_count": len(missing_trailing), "last_missing": missing_trailing[-1]},
+                    ))
+                if unexpected_ts:
+                    u_sev = "WARN" if len(unexpected_ts) <= 2 else "REJECT_OVERRIDABLE"
+                    issues.append(CoverageIssue(
+                        "UNEXPECTED_SESSIONS", u_sev,
+                        f"Observed {len(unexpected_ts)} unexpected weekly bar(s) outside {calendar.calendar_id} window.",
+                        {"unexpected_count": len(unexpected_ts), "samples": unexpected_ts[:10]},
+                    ))
+                n_int = len(missing_interior)
+                if n_int > 0 and missing_pct is not None:
+                    if max_consec_interior > 5 or missing_pct >= 0.05:
+                        sev = "REJECT_HARD"
+                    elif max_consec_interior in (4, 5) or missing_pct >= 0.01:
+                        sev = "REJECT_OVERRIDABLE"
+                    else:
+                        sev = "WARN"
+                    issues.append(CoverageIssue(
+                        "MISSING_INTERIOR_SESSIONS", sev,
+                        f"Missing {n_int}/{missing_denom} interior expected week(s) ({missing_pct * 100:.2f}%).",
+                        {"missing_count": n_int, "denominator": missing_denom, "missing_pct": missing_pct},
+                    ))
+            else:
+                unknown_cov = True
                 issues.append(CoverageIssue(
-                    "START_COVERAGE_SHORTFALL", "REJECT_OVERRIDABLE",
-                    f"Missing {len(missing_leading)} leading expected session(s) starting {missing_leading[0]}.",
-                    {"missing_leading_count": len(missing_leading), "first_missing": missing_leading[0]},
-                ))
-            if missing_trailing and row_count > 0:
-                issues.append(CoverageIssue(
-                    "END_COVERAGE_SHORTFALL", "REJECT_OVERRIDABLE",
-                    f"Missing {len(missing_trailing)} trailing expected finalized session(s) ending {missing_trailing[-1]}.",
-                    {"missing_trailing_count": len(missing_trailing), "last_missing": missing_trailing[-1]},
-                ))
-            if unexpected_ts:
-                u_sev = "WARN" if len(unexpected_ts) <= 2 else "REJECT_OVERRIDABLE"
-                issues.append(CoverageIssue(
-                    "UNEXPECTED_SESSIONS", u_sev,
-                    f"Observed {len(unexpected_ts)} unexpected session date(s) outside {calendar.calendar_id} window.",
-                    {"unexpected_count": len(unexpected_ts), "samples": unexpected_ts[:10]},
-                ))
-
-            n_int = len(missing_interior)
-            if n_int > 0 and missing_pct is not None:
-                if max_consec_interior > 5 or missing_pct >= 0.05:
-                    sev = "REJECT_HARD"
-                elif max_consec_interior in (4, 5) or missing_pct >= 0.01:
-                    sev = "REJECT_OVERRIDABLE"
-                else:
-                    sev = "WARN"
-                issues.append(CoverageIssue(
-                    "MISSING_INTERIOR_SESSIONS", sev,
-                    f"Missing {n_int}/{missing_denom} interior expected session(s) "
-                    f"({missing_pct * 100:.2f}%, max consecutive={max_consec_interior}).",
-                    {
-                        "missing_count": n_int,
-                        "denominator": missing_denom,
-                        "missing_pct": missing_pct,
-                        "max_consecutive": max_consec_interior,
-                        "runs": gap_info["interior_missing_runs"][:10],
-                    },
+                    "UNKNOWN_CALENDAR_COVERAGE", "WARN",
+                    "Expected weekly bounds could not be established for coverage evaluation.",
+                    {"win_start": win_start, "win_end": win_end},
                 ))
         else:
-            unknown_cov = True
-            issues.append(CoverageIssue(
-                "UNKNOWN_CALENDAR_COVERAGE", "WARN",
-                "Expected-session bounds could not be established for coverage evaluation.",
-                {"win_start": win_start, "win_end": win_end},
-            ))
-            if pagination_stop in ("bar_limit", "max_pages", "no_more_data"):
+            win_start = requested_start_date[:10] if requested_start_date else (actual_dates[0] if actual_dates else None)
+            latest_fin_sess = calendar.latest_expected_finalized_session(
+                now_utc=now_utc, feed_delay_sec=max(0, int(feed_delay_sec or 0)),
+                **({"session_type": norm_sess} if isinstance(calendar, MarketCalendar) else {})
+            )
+            if requested_end_date:
+                win_end = min(requested_end_date[:10], latest_fin_sess)
+            elif expect_latest_history:
+                # H-06: Stale history without explicit end_date evaluates through latest finalized session!
+                win_end = latest_fin_sess
+            elif actual_dates:
+                win_end = actual_dates[-1]
+            else:
+                win_end = None
+
+            if win_start and win_end and win_end >= win_start:
+                gap_info = calendar.analyze_expected_session_gaps(actual_dates, win_start, win_end)
+                expected_count = gap_info["expected_sessions_count"]
+                authorized_closures = gap_info["authorized_closures_count"]
+                missing_leading = gap_info["leading_missing"]
+                missing_trailing = gap_info["trailing_missing"]
+                missing_interior = gap_info["interior_missing"]
+                unexpected_ts = gap_info["unexpected_sessions"]
+                max_consec_interior = gap_info["max_consecutive_interior_missing"]
+                missing_pct = gap_info["missing_interior_pct"]
+                missing_denom = gap_info["missing_interior_denominator"]
+                cov_complete = (
+                    row_count > 0
+                    and not missing_leading
+                    and not missing_trailing
+                    and not missing_interior
+                    and not unexpected_ts
+                )
+
+                if pagination_stop in ("bar_limit", "max_pages", "no_more_data") and missing_leading:
+                    issues.append(CoverageIssue(
+                        "PAGINATION_DEPTH_TRUNCATED", "REJECT_OVERRIDABLE",
+                        f"Pagination stopped ({pagination_stop}) before requested start ({win_start}).",
+                        {"pagination_stop": pagination_stop, "missing_leading_count": len(missing_leading)},
+                    ))
+                if missing_leading and row_count > 0:
+                    issues.append(CoverageIssue(
+                        "START_COVERAGE_SHORTFALL", "REJECT_OVERRIDABLE",
+                        f"Missing {len(missing_leading)} leading expected session(s) starting {missing_leading[0]}.",
+                        {"missing_leading_count": len(missing_leading), "first_missing": missing_leading[0]},
+                    ))
+                if missing_trailing and row_count > 0:
+                    issues.append(CoverageIssue(
+                        "END_COVERAGE_SHORTFALL", "REJECT_OVERRIDABLE",
+                        f"Missing {len(missing_trailing)} trailing expected finalized session(s) ending {missing_trailing[-1]}.",
+                        {"missing_trailing_count": len(missing_trailing), "last_missing": missing_trailing[-1]},
+                    ))
+                if unexpected_ts:
+                    u_sev = "WARN" if len(unexpected_ts) <= 2 else "REJECT_OVERRIDABLE"
+                    issues.append(CoverageIssue(
+                        "UNEXPECTED_SESSIONS", u_sev,
+                        f"Observed {len(unexpected_ts)} unexpected session date(s) outside {calendar.calendar_id} window.",
+                        {"unexpected_count": len(unexpected_ts), "samples": unexpected_ts[:10]},
+                    ))
+
+                n_int = len(missing_interior)
+                if n_int > 0 and missing_pct is not None:
+                    if max_consec_interior > 5 or missing_pct >= 0.05:
+                        sev = "REJECT_HARD"
+                    elif max_consec_interior in (4, 5) or missing_pct >= 0.01:
+                        sev = "REJECT_OVERRIDABLE"
+                    else:
+                        sev = "WARN"
+                    issues.append(CoverageIssue(
+                        "MISSING_INTERIOR_SESSIONS", sev,
+                        f"Missing {n_int}/{missing_denom} interior expected session(s) "
+                        f"({missing_pct * 100:.2f}%, max consecutive={max_consec_interior}).",
+                        {
+                            "missing_count": n_int,
+                            "denominator": missing_denom,
+                            "missing_pct": missing_pct,
+                            "max_consecutive": max_consec_interior,
+                            "runs": gap_info["interior_missing_runs"][:10],
+                        },
+                    ))
+            else:
+                unknown_cov = True
                 issues.append(CoverageIssue(
-                    "PAGINATION_DEPTH_TRUNCATED", "REJECT_OVERRIDABLE",
-                    f"Pagination stopped ({pagination_stop}); start coverage unverified.",
-                    {"pagination_stop": pagination_stop},
+                    "UNKNOWN_CALENDAR_COVERAGE", "WARN",
+                    "Expected-session bounds could not be established for coverage evaluation.",
+                    {"win_start": win_start, "win_end": win_end},
                 ))
+                if pagination_stop in ("bar_limit", "max_pages", "no_more_data"):
+                    issues.append(CoverageIssue(
+                        "PAGINATION_DEPTH_TRUNCATED", "REJECT_OVERRIDABLE",
+                        f"Pagination stopped ({pagination_stop}); start coverage unverified.",
+                        {"pagination_stop": pagination_stop},
+                    ))
     else:
         issues.append(CoverageIssue(
             "UNKNOWN_CALENDAR_COVERAGE", "WARN",
@@ -593,7 +863,7 @@ def evaluate_coverage(
         requested_start_date=requested_start_date[:10] if requested_start_date else None,
         requested_end_date=requested_end_date[:10] if requested_end_date else None,
         expected_sessions_count=expected_count,
-        actual_sessions_count=row_count,
+        actual_sessions_count=actual_count,
         authorized_closures_count=authorized_closures,
         first_finalized_utc=first_finalized_iso,
         last_finalized_utc=last_finalized_iso,
@@ -858,9 +1128,18 @@ def _request_reaches_before_bar(
     start_date: str | None,
     first_bar_ts: pd.Timestamp,
     cal: MarketCalendar | None,
+    *,
+    interval: str = "1D",
 ) -> bool:
     if start_date is None:
         return True
+    if is_datetime_bound(start_date) or interval in INTRADAY_INTERVALS:
+        if cal is not None:
+            s_utc = _cal_parse_bound_to_utc(cal, start_date, is_end=False)
+        else:
+            s_ts = pd.Timestamp(start_date)
+            s_utc = (s_ts.tz_localize("UTC") if s_ts.tzinfo is None else s_ts.tz_convert("UTC")).to_pydatetime()
+        return s_utc < first_bar_ts.tz_convert("UTC").to_pydatetime()
     first_sess = cal.utc_to_session_date(first_bar_ts) if cal is not None else first_bar_ts.strftime("%Y-%m-%d")
     return start_date[:10] < first_sess
 
@@ -869,8 +1148,10 @@ def _check_depth_preservation(
     cand_df: pd.DataFrame,
     cached_df: pd.DataFrame,
     cal: MarketCalendar | None,
+    *,
+    interval: str = "1D",
 ) -> dict[str, Any]:
-    """Compares actual historical span & interior sessions — never row count alone (H-05)."""
+    """Compares actual historical span & interior bars/sessions — never row count alone (H-05)."""
     if cand_df.empty:
         return {
             "preserved": False,
@@ -883,7 +1164,7 @@ def _check_depth_preservation(
     cand_last = cand_df.index[-1]
     lost_earlier = int((cached_df.index < cand_first).sum())
     lost_trailing = int((cached_df.index > cand_last).sum())
-    if cal is not None:
+    if cal is not None and interval == "1D":
         c_sessions = {cal.utc_to_session_date(ts) for ts in cached_df.index}
         n_sessions = {cal.utc_to_session_date(ts) for ts in cand_df.index}
         cand_fs = cal.utc_to_session_date(cand_first)
@@ -1659,18 +1940,10 @@ class MarketDataCache:
                 quarantine_on_corrupt=False,
             )
             cal = _infer_cal_for_logical_key(body["logical_key"], now=self._now_utc())
+            lk_iv = body["logical_key"].get("interval", "1D")
+            lk_sess = body["logical_key"].get("session_type", "regular")
             if start_date or end_date:
-                if cal is not None:
-                    df = cal.filter_df_by_session_dates(df, start_date, end_date)
-                else:
-                    if start_date and end_date and end_date[:10] < start_date[:10]:
-                        raise CalendarRangeError(f"end_date {end_date} precedes start_date {start_date}")
-                    if start_date:
-                        df = df[df.index >= pd.Timestamp(start_date[:10], tz="UTC")]
-                    if end_date:
-                        next_d = (dt.date.fromisoformat(end_date[:10]) + dt.timedelta(days=1)).isoformat()
-                        df = df[df.index < pd.Timestamp(next_d, tz="UTC")]
-                    df = df.copy()
+                df = self._slice_df(df, cal, start_date, end_date, interval=lk_iv, session_type=lk_sess)
             return df, body, chosen_mid
         finally:
             fcntl.flock(gc_fh.fileno(), fcntl.LOCK_UN)
@@ -1703,19 +1976,40 @@ class MarketDataCache:
         calendar: MarketCalendar | None,
         start_date: str | None,
         end_date: str | None,
+        *,
+        interval: str = "1D",
+        session_type: str = "regular",
     ) -> pd.DataFrame:
-        if start_date and end_date and end_date[:10] < start_date[:10]:
-            raise CalendarRangeError(f"end_date {end_date} precedes start_date {start_date}")
+        if start_date and end_date:
+            if calendar is not None:
+                # Validate bounds (raises CalendarRangeError if end precedes start)
+                _cal_bounds_half_open(calendar, start_date, end_date)
+            elif is_datetime_bound(start_date) or is_datetime_bound(end_date):
+                s_ts = pd.Timestamp(start_date)
+                e_ts = pd.Timestamp(end_date)
+                s_utc = s_ts.tz_localize("UTC") if s_ts.tzinfo is None else s_ts.tz_convert("UTC")
+                e_utc = e_ts.tz_localize("UTC") if e_ts.tzinfo is None else e_ts.tz_convert("UTC")
+                if e_utc < s_utc:
+                    raise CalendarRangeError(f"end_date {end_date} precedes start_date {start_date}")
+            elif end_date[:10] < start_date[:10]:
+                raise CalendarRangeError(f"end_date {end_date} precedes start_date {start_date}")
         if df.empty or (not start_date and not end_date):
             return df.copy()
         if calendar is not None:
-            return calendar.filter_df_by_session_dates(df, start_date, end_date)
+            return _cal_filter_df(calendar, df, start_date, end_date, interval=interval, session_type=session_type)
         out = df
         if start_date:
-            out = out[out.index >= pd.Timestamp(start_date[:10], tz="UTC")]
+            s_ts = pd.Timestamp(start_date) if is_datetime_bound(start_date) else pd.Timestamp(start_date[:10])
+            s_utc = s_ts.tz_localize("UTC") if s_ts.tzinfo is None else s_ts.tz_convert("UTC")
+            out = out[out.index >= s_utc]
         if end_date:
-            next_d = (dt.date.fromisoformat(end_date[:10]) + dt.timedelta(days=1)).isoformat()
-            out = out[out.index < pd.Timestamp(next_d, tz="UTC")]
+            if is_datetime_bound(end_date):
+                e_ts = pd.Timestamp(end_date)
+                e_utc = e_ts.tz_localize("UTC") if e_ts.tzinfo is None else e_ts.tz_convert("UTC")
+                out = out[out.index <= e_utc]
+            else:
+                next_d = (dt.date.fromisoformat(end_date[:10]) + dt.timedelta(days=1)).isoformat()
+                out = out[out.index < pd.Timestamp(next_d, tz="UTC")]
         return out.copy()
 
     def _build_provenance(
@@ -2077,6 +2371,8 @@ class MarketDataCache:
         cached_df: pd.DataFrame | None,
         cal: MarketCalendar | None,
         *,
+        interval: str = "1D",
+        session_type: str = "regular",
         full_req_start: str | None,
         requested_end_date: str | None,
         pagination_stop: str | None,
@@ -2093,6 +2389,8 @@ class MarketDataCache:
         """Centralized multi-generation cache durability check (C-03.1): allow_partial_history NEVER weakens durability!"""
         cov_strict, fin_df, prov_df = evaluate_coverage(
             cand_df, calendar=cal,
+            interval=interval,
+            session_type=session_type,
             requested_start_date=full_req_start,
             requested_end_date=requested_end_date,
             pagination_stop=pagination_stop,
@@ -2126,7 +2424,7 @@ class MarketDataCache:
             gens = []
         depth_info["generations_checked"] = len(gens)
         for gen_idx, p_df in enumerate(gens):
-            di = _check_depth_preservation(fin_df, p_df, cal)
+            di = _check_depth_preservation(fin_df, p_df, cal, interval=interval)
             if not di["preserved"]:
                 depth_info["preserved"] = False
                 depth_info["lost_earlier_bars"] = max(depth_info["lost_earlier_bars"], int(di.get("lost_earlier_bars", 0)))
@@ -2179,8 +2477,16 @@ class MarketDataCache:
             raise CacheCorruptionError(f"Invalid snapshot SHA-256: {snapshot_sha256!r}")
         if replay_manifest_id is not None and not _is_sha64(replay_manifest_id):
             raise CacheCorruptionError(f"Invalid replay_manifest_id: {replay_manifest_id!r}")
-        if start_date and end_date and end_date[:10] < start_date[:10]:
-            raise CalendarRangeError(f"end_date {end_date} precedes start_date {start_date}")
+        if start_date and end_date:
+            if is_datetime_bound(start_date) or is_datetime_bound(end_date):
+                s_chk = pd.Timestamp(start_date)
+                e_chk = pd.Timestamp(end_date)
+                s_chk_u = s_chk.tz_localize("UTC") if s_chk.tzinfo is None else s_chk.tz_convert("UTC")
+                e_chk_u = e_chk.tz_localize("UTC") if e_chk.tzinfo is None else e_chk.tz_convert("UTC")
+                if e_chk_u < s_chk_u:
+                    raise CalendarRangeError(f"end_date {end_date} precedes start_date {start_date}")
+            elif end_date[:10] < start_date[:10]:
+                raise CalendarRangeError(f"end_date {end_date} precedes start_date {start_date}")
 
         norm_iv = normalize_interval(interval)
         req_adj = normalize_adjustment(adjustment)
@@ -2221,6 +2527,8 @@ class MarketDataCache:
             cov, fin_df, prov_df = evaluate_coverage(
                 replayed_df,
                 calendar=rep_cal,
+                interval=norm_iv,
+                session_type=req_sess,
                 requested_start_date=start_date,
                 requested_end_date=end_date,
                 pagination_stop=m_body.get("pagination_stop"),
@@ -2354,10 +2662,10 @@ class MarketDataCache:
                     if rev_status == "full_refresh_depth_truncated" and trunc_start_iso and trunc_df is not None and trunc_manifest is not None:
                         trunc_ts = pd.Timestamp(trunc_start_iso)
                         t_ident = InstrumentIdentity.from_dict(trunc_manifest["instrument"])
-                        if _request_reaches_before_bar(start_date, trunc_ts, cal):
+                        if _request_reaches_before_bar(start_date, trunc_ts, cal, interval=norm_iv):
                             empty_df = _empty_ohlcv_df()
                             cov_rej, _, _ = evaluate_coverage(
-                                empty_df, calendar=cal,
+                                empty_df, calendar=cal, interval=norm_iv, session_type=req_sess,
                                 requested_start_date=start_date, requested_end_date=end_date,
                                 allow_partial_history=allow_partial_history,
                                 unrecoverable_pre_revision=True,
@@ -2404,39 +2712,82 @@ class MarketDataCache:
                     last_ts = eval_df.index[-1]
                     covers_start = True
                     if start_date:
-                        first_sess = cal.utc_to_session_date(first_ts) if cal else first_ts.strftime("%Y-%m-%d")
-                        if cal is not None:
-                            req_sess_s = cal.expected_sessions(start_date, start_date)
-                            if not req_sess_s:
-                                span_end = (
-                                    end_date[:10]
-                                    if (end_date and end_date[:10] >= start_date[:10])
-                                    else max(start_date[:10], cal.utc_to_session_date(last_ts))
-                                )
-                                req_sess_s = cal.expected_sessions(start_date, span_end)
-                            covers_start = (first_sess <= req_sess_s[0]) if req_sess_s else (first_sess <= start_date[:10])
+                        if norm_iv in INTRADAY_INTERVALS:
+                            req_s_u = cal.parse_bound_to_utc(start_date, is_end=False) if cal else (
+                                (pd.Timestamp(start_date).tz_localize("UTC") if pd.Timestamp(start_date).tzinfo is None else pd.Timestamp(start_date).tz_convert("UTC")).to_pydatetime()
+                            )
+                            if cal is not None:
+                                req_e_chk = cal.parse_bound_to_utc(end_date, is_end=True) if end_date else max(req_s_u, last_ts.to_pydatetime())
+                                exp_s_bars = cal.expected_bars(req_s_u, req_e_chk, norm_iv, req_sess) if req_e_chk >= req_s_u else []
+                                covers_start = (first_ts.to_pydatetime() <= exp_s_bars[0][0]) if exp_s_bars else (first_ts.to_pydatetime() <= req_s_u)
+                            else:
+                                covers_start = first_ts.to_pydatetime() <= req_s_u
                         else:
-                            covers_start = first_sess <= start_date[:10]
+                            first_sess = cal.utc_to_session_date(first_ts) if cal else first_ts.strftime("%Y-%m-%d")
+                            if cal is not None:
+                                req_sess_s = cal.expected_sessions(start_date, start_date)
+                                if not req_sess_s:
+                                    span_end = (
+                                        end_date[:10]
+                                        if (end_date and end_date[:10] >= start_date[:10])
+                                        else max(start_date[:10], cal.utc_to_session_date(last_ts))
+                                    )
+                                    req_sess_s = cal.expected_sessions(start_date, span_end)
+                                covers_start = (first_sess <= req_sess_s[0]) if req_sess_s else (first_sess <= start_date[:10])
+                            else:
+                                covers_start = first_sess <= start_date[:10]
 
                     covers_end = False
                     if end_date and cal is not None:
-                        latest_fin = cal.latest_expected_finalized_session(now_utc=now, feed_delay_sec=eval_ident.feed_delay_sec or 0)
-                        target_end = min(end_date[:10], latest_fin)
-                        first_sess_e = cal.utc_to_session_date(first_ts)
-                        last_sess = cal.utc_to_session_date(last_ts)
-                        exp_end_list = cal.expected_sessions(target_end, target_end)
-                        if not exp_end_list and target_end >= first_sess_e:
-                            exp_end_list = cal.expected_sessions(first_sess_e, target_end)
-                        covers_end = (last_sess >= exp_end_list[-1]) if exp_end_list else (last_sess >= target_end or cache_only)
+                        if norm_iv in INTRADAY_INTERVALS:
+                            try:
+                                latest_open, latest_close = cal.latest_expected_finalized_bar(
+                                    norm_iv, req_sess, now_utc=now, feed_delay_sec=eval_ident.feed_delay_sec or 0
+                                )
+                            except CalendarRangeError:
+                                latest_open, latest_close = last_ts.to_pydatetime(), last_ts.to_pydatetime()
+                            req_e_u = cal.parse_bound_to_utc(end_date, is_end=True)
+                            target_e_u = latest_open if req_e_u > latest_close else req_e_u
+                            first_b_u = first_ts.to_pydatetime()
+                            exp_e_bars = cal.expected_bars(first_b_u, target_e_u, norm_iv, req_sess) if target_e_u >= first_b_u else []
+                            covers_end = (last_ts.to_pydatetime() >= exp_e_bars[-1][0]) if exp_e_bars else (last_ts.to_pydatetime() >= target_e_u or cache_only)
+                        elif norm_iv == "1W":
+                            try:
+                                latest_wk_open, _latest_wk_close = cal.latest_expected_finalized_bar(
+                                    "1W", req_sess, now_utc=now, feed_delay_sec=eval_ident.feed_delay_sec or 0
+                                )
+                                latest_fin_wk = cal.utc_to_session_date(latest_wk_open)
+                            except CalendarRangeError:
+                                latest_fin_wk = cal.latest_expected_finalized_session(now_utc=now, feed_delay_sec=eval_ident.feed_delay_sec or 0)
+                            target_end = min(end_date[:10], latest_fin_wk)
+                            first_sess_e = cal.utc_to_session_date(first_ts)
+                            last_sess = cal.utc_to_session_date(last_ts)
+                            exp_wks = cal.expected_weeks(first_sess_e, target_end) if target_end >= first_sess_e else []
+                            covers_end = (last_ts.to_pydatetime() >= exp_wks[-1][0]) if exp_wks else (last_sess >= target_end or cache_only)
+                        else:
+                            latest_fin = cal.latest_expected_finalized_session(
+                                now_utc=now, feed_delay_sec=eval_ident.feed_delay_sec or 0,
+                                **({"session_type": req_sess} if isinstance(cal, MarketCalendar) else {}),
+                            )
+                            target_end = min(end_date[:10], latest_fin)
+                            first_sess_e = cal.utc_to_session_date(first_ts)
+                            last_sess = cal.utc_to_session_date(last_ts)
+                            exp_end_list = cal.expected_sessions(target_end, target_end)
+                            if not exp_end_list and target_end >= first_sess_e:
+                                exp_end_list = cal.expected_sessions(first_sess_e, target_end)
+                            covers_end = (last_sess >= exp_end_list[-1]) if exp_end_list else (last_sess >= target_end or cache_only)
                     elif cal is not None:
-                        covers_end = cal.is_cache_fresh(last_ts, now_utc=now, feed_delay_sec=eval_ident.feed_delay_sec or 0)
+                        covers_end = _cal_is_cache_fresh(
+                            cal, last_ts, interval=norm_iv, session_type=req_sess, now_utc=now, feed_delay_sec=eval_ident.feed_delay_sec or 0
+                        )
                     else:
                         covers_end = cache_only
 
                     if (covers_start and covers_end) or cache_only:
-                        sliced = self._slice_df(eval_df, cal, start_date, end_date)
+                        sliced = self._slice_df(eval_df, cal, start_date, end_date, interval=norm_iv, session_type=req_sess)
                         cov, fin_df, prov_df = evaluate_coverage(
-                            sliced, calendar=cal, requested_start_date=start_date, requested_end_date=end_date,
+                            sliced, calendar=cal, interval=norm_iv, session_type=req_sess,
+                            requested_start_date=start_date, requested_end_date=end_date,
                             pagination_stop=eval_manifest.get("pagination_stop"),
                             is_complete_upstream=eval_manifest.get("is_complete_upstream"),
                             dropped_rows_upstream=int(eval_manifest.get("dropped_rows_upstream") or 0),
@@ -2513,53 +2864,81 @@ class MarketDataCache:
 
                 need_earlier = False
                 if cached_df is not None and start_date:
-                    first_sess = cal.utc_to_session_date(cached_df.index[0]) if cal else cached_df.index[0].strftime("%Y-%m-%d")
-                    need_earlier = start_date[:10] < first_sess
+                    if norm_iv in INTRADAY_INTERVALS or is_datetime_bound(start_date):
+                        req_s_u = cal.parse_bound_to_utc(start_date, is_end=False) if cal else (
+                            (pd.Timestamp(start_date).tz_localize("UTC") if pd.Timestamp(start_date).tzinfo is None else pd.Timestamp(start_date).tz_convert("UTC")).to_pydatetime()
+                        )
+                        need_earlier = req_s_u < cached_df.index[0].to_pydatetime()
+                    else:
+                        first_sess = cal.utc_to_session_date(cached_df.index[0]) if cal else cached_df.index[0].strftime("%Y-%m-%d")
+                        need_earlier = start_date[:10] < first_sess
 
                 # ── Cold miss, force_refresh, or earlier historical backfill ──
                 if cached_df is None or force_refresh or need_earlier:
                     if start_date:
                         req_s_dt = (
-                            cal.date_range_to_utc_half_open_bounds(start_date, start_date)[0]
+                            _cal_parse_bound_to_utc(cal, start_date, is_end=False)
                             if cal is not None
-                            else dt.datetime.fromisoformat(start_date[:10]).replace(tzinfo=UTC)
+                            else (
+                                (pd.Timestamp(start_date).tz_localize("UTC") if pd.Timestamp(start_date).tzinfo is None else pd.Timestamp(start_date).tz_convert("UTC")).to_pydatetime()
+                                if is_datetime_bound(start_date)
+                                else dt.datetime.fromisoformat(start_date[:10]).replace(tzinfo=UTC)
+                            )
                         )
                         if cached_df is not None and (force_refresh or need_earlier):
                             min_prot_dt = min(g.index[0].to_pydatetime() for g in protected_gens)
                             fetch_start_dt = min(req_s_dt, min_prot_dt)
-                            prot_fs = min(
-                                (cal.utc_to_session_date(g.index[0]) if cal else g.index[0].strftime("%Y-%m-%d"))
-                                for g in protected_gens
-                            )
-                            full_req_start: str | None = min(start_date[:10], prot_fs)
+                            if norm_iv in INTRADAY_INTERVALS or is_datetime_bound(start_date):
+                                full_req_start = fetch_start_dt.isoformat()
+                            else:
+                                prot_fs = min(
+                                    (cal.utc_to_session_date(g.index[0]) if cal else g.index[0].strftime("%Y-%m-%d"))
+                                    for g in protected_gens
+                                )
+                                full_req_start = min(start_date[:10], prot_fs)
                         else:
                             fetch_start_dt = req_s_dt
-                            full_req_start = start_date[:10]
+                            full_req_start = start_date if (norm_iv in INTRADAY_INTERVALS or is_datetime_bound(start_date)) else start_date[:10]
                     elif cached_df is not None:
                         min_prot_dt = min(g.index[0].to_pydatetime() for g in protected_gens)
                         fetch_start_dt = min_prot_dt
-                        full_req_start = min(
-                            (cal.utc_to_session_date(g.index[0]) if cal else g.index[0].strftime("%Y-%m-%d"))
-                            for g in protected_gens
-                        )
+                        if norm_iv in INTRADAY_INTERVALS:
+                            full_req_start = min_prot_dt.isoformat()
+                        else:
+                            full_req_start = min(
+                                (cal.utc_to_session_date(g.index[0]) if cal else g.index[0].strftime("%Y-%m-%d"))
+                                for g in protected_gens
+                            )
                     else:
                         fetch_start_dt = None
                         full_req_start = None
 
-                    # End filter in fetch uses exclusive UTC bound when end_date specified (H-06);
+                    # End filter in fetch uses inclusive exchange-local end or exact UTC instant (H-06);
                     # if durable protected history extends past end_date on force_refresh/backfill, request union!
                     full_req_end: str | None = end_date
                     if end_date and protected_gens and (force_refresh or need_earlier):
-                        prot_ls = max(
-                            (cal.utc_to_session_date(g.index[-1]) if cal else g.index[-1].strftime("%Y-%m-%d"))
-                            for g in protected_gens
-                        )
-                        if prot_ls > end_date[:10]:
-                            full_req_end = prot_ls
+                        if norm_iv in INTRADAY_INTERVALS or is_datetime_bound(end_date):
+                            max_prot_dt = max(g.index[-1].to_pydatetime() for g in protected_gens)
+                            req_e_chk = cal.parse_bound_to_utc(end_date, is_end=True) if cal is not None else (
+                                (pd.Timestamp(end_date).tz_localize("UTC") if pd.Timestamp(end_date).tzinfo is None else pd.Timestamp(end_date).tz_convert("UTC")).to_pydatetime()
+                            )
+                            if max_prot_dt > req_e_chk:
+                                full_req_end = max_prot_dt.isoformat()
+                        else:
+                            prot_ls = max(
+                                (cal.utc_to_session_date(g.index[-1]) if cal else g.index[-1].strftime("%Y-%m-%d"))
+                                for g in protected_gens
+                            )
+                            if prot_ls > end_date[:10]:
+                                full_req_end = prot_ls
                     fetch_end_dt = (
-                        (cal.date_range_to_utc_half_open_bounds(full_req_end, full_req_end)[1] - dt.timedelta(microseconds=1))
+                        _cal_parse_bound_to_utc(cal, full_req_end, is_end=True)
                         if (full_req_end and cal is not None)
-                        else None
+                        else (
+                            (pd.Timestamp(full_req_end).tz_localize("UTC") if pd.Timestamp(full_req_end).tzinfo is None else pd.Timestamp(full_req_end).tz_convert("UTC")).to_pydatetime()
+                            if (full_req_end and is_datetime_bound(full_req_end))
+                            else None
+                        )
                     )
                     res = self.provider.get_historical(
                         ident.canonical_symbol,
@@ -2573,6 +2952,8 @@ class MarketDataCache:
                     )
                     pub_ok, cov_full, fin_full, prov_df, _depth_info = self._validate_candidate_publication(
                         res.df, cached_df, cal,
+                        interval=norm_iv,
+                        session_type=req_sess,
                         full_req_start=full_req_start,
                         requested_end_date=full_req_end,
                         pagination_stop=res.pagination_stop,
@@ -2608,10 +2989,11 @@ class MarketDataCache:
                                 trunc_first_bar_iso=fin_full.index[0].isoformat(),
                                 prior_trunc_df=trunc_df,
                             )
-                            req_old = _request_reaches_before_bar(start_date, fin_full.index[0], cal)
-                            ret_df = _empty_ohlcv_df() if req_old else self._slice_df(fin_full, cal, start_date, end_date)
+                            req_old = _request_reaches_before_bar(start_date, fin_full.index[0], cal, interval=norm_iv)
+                            ret_df = _empty_ohlcv_df() if req_old else self._slice_df(fin_full, cal, start_date, end_date, interval=norm_iv, session_type=req_sess)
                             cov_ret, fin_ret, _ = evaluate_coverage(
-                                ret_df, calendar=cal, requested_start_date=start_date, requested_end_date=end_date,
+                                ret_df, calendar=cal, interval=norm_iv, session_type=req_sess,
+                                requested_start_date=start_date, requested_end_date=end_date,
                                 pagination_stop=res.pagination_stop, is_complete_upstream=res.is_complete_upstream,
                                 last_bar_complete_upstream=True, feed_delay_sec=res.feed_delay_sec, now_utc=now,
                                 allow_partial_history=allow_partial_history,
@@ -2653,9 +3035,10 @@ class MarketDataCache:
                             and not any(i.severity == "REJECT_HARD" for i in cov_full.issues)
                             and all(i.code in {"HISTORY_DEPTH_LOSS", "START_COVERAGE_SHORTFALL", "END_COVERAGE_SHORTFALL"} for i in cov_full.issues if i.severity == "REJECT_OVERRIDABLE")
                         ):
-                            b_sliced = self._slice_df(fin_full, cal, start_date, end_date)
+                            b_sliced = self._slice_df(fin_full, cal, start_date, end_date, interval=norm_iv, session_type=req_sess)
                             cov_b, fin_b, _ = evaluate_coverage(
-                                b_sliced, calendar=cal, requested_start_date=start_date, requested_end_date=end_date,
+                                b_sliced, calendar=cal, interval=norm_iv, session_type=req_sess,
+                                requested_start_date=start_date, requested_end_date=end_date,
                                 pagination_stop=res.pagination_stop, is_complete_upstream=res.is_complete_upstream,
                                 dropped_rows_upstream=res.dropped_rows_upstream, dropped_rows_local=res.dropped_rows_local,
                                 duplicates_removed=res.duplicates_removed, last_bar_complete_upstream=True,
@@ -2738,9 +3121,10 @@ class MarketDataCache:
                         max_seen_version=max_ver, cached_df=cached_df,
                         superseded_reason="force_refresh" if force_refresh else "backfill_full_refresh",
                     )
-                    sliced = self._slice_df(fin_full, cal, start_date, end_date)
+                    sliced = self._slice_df(fin_full, cal, start_date, end_date, interval=norm_iv, session_type=req_sess)
                     cov_slice, fin_slice, _ = evaluate_coverage(
-                        sliced, calendar=cal, requested_start_date=start_date, requested_end_date=end_date,
+                        sliced, calendar=cal, interval=norm_iv, session_type=req_sess,
+                        requested_start_date=start_date, requested_end_date=end_date,
                         pagination_stop=res.pagination_stop, is_complete_upstream=res.is_complete_upstream,
                         dropped_rows_upstream=res.dropped_rows_upstream, dropped_rows_local=res.dropped_rows_local,
                         duplicates_removed=res.duplicates_removed, last_bar_complete_upstream=True,
@@ -2783,12 +3167,13 @@ class MarketDataCache:
                     base_df = trunc_df
 
                 tail_fetch_end_dt = (
-                    (cal.date_range_to_utc_half_open_bounds(end_date, end_date)[1] - dt.timedelta(microseconds=1))
+                    _cal_parse_bound_to_utc(cal, end_date, is_end=True)
                     if (end_date and cal is not None)
                     else None
                 )
                 ov_idx = max(0, len(base_df) - self.overlap_bars)
                 ov_start = base_df.index[ov_idx].to_pydatetime()
+                ov_req_start = ov_start.isoformat() if norm_iv in INTRADAY_INTERVALS else ov_start.strftime("%Y-%m-%d")
                 tail_res = self.provider.get_historical(
                     ident.canonical_symbol,
                     interval=norm_iv,
@@ -2800,7 +3185,8 @@ class MarketDataCache:
                     allow_partial=allow_partial_history,
                 )
                 _, tail_fin, tail_prov = evaluate_coverage(
-                    tail_res.df, calendar=cal, requested_start_date=ov_start.strftime("%Y-%m-%d"),
+                    tail_res.df, calendar=cal, interval=norm_iv, session_type=req_sess,
+                    requested_start_date=ov_req_start,
                     requested_end_date=end_date, pagination_stop=tail_res.pagination_stop,
                     is_complete_upstream=tail_res.is_complete_upstream,
                     dropped_rows_upstream=tail_res.dropped_rows_upstream,
@@ -2818,7 +3204,11 @@ class MarketDataCache:
 
                 if cmp_res["revision_detected"]:
                     full_start = cached_df.index[0].to_pydatetime()
-                    full_fs = cal.utc_to_session_date(cached_df.index[0]) if cal else cached_df.index[0].strftime("%Y-%m-%d")
+                    full_fs = (
+                        full_start.isoformat()
+                        if norm_iv in INTRADAY_INTERVALS
+                        else (cal.utc_to_session_date(cached_df.index[0]) if cal else cached_df.index[0].strftime("%Y-%m-%d"))
+                    )
                     full_res = self.provider.get_historical(
                         ident.canonical_symbol,
                         interval=norm_iv,
@@ -2831,6 +3221,8 @@ class MarketDataCache:
                     )
                     pub_ok, cov_f, fin_f, prov_f, _di = self._validate_candidate_publication(
                         full_res.df, cached_df, cal,
+                        interval=norm_iv,
+                        session_type=req_sess,
                         full_req_start=full_fs,
                         requested_end_date=end_date,
                         pagination_stop=full_res.pagination_stop,
@@ -2866,10 +3258,11 @@ class MarketDataCache:
                                 trunc_first_bar_iso=fin_f.index[0].isoformat(),
                                 prior_trunc_df=trunc_df,
                             )
-                            req_old = _request_reaches_before_bar(start_date, fin_f.index[0], cal)
-                            ret_df = _empty_ohlcv_df() if req_old else self._slice_df(fin_f, cal, start_date, end_date)
+                            req_old = _request_reaches_before_bar(start_date, fin_f.index[0], cal, interval=norm_iv)
+                            ret_df = _empty_ohlcv_df() if req_old else self._slice_df(fin_f, cal, start_date, end_date, interval=norm_iv, session_type=req_sess)
                             cov_ret, fin_ret, _ = evaluate_coverage(
-                                ret_df, calendar=cal, requested_start_date=start_date, requested_end_date=end_date,
+                                ret_df, calendar=cal, interval=norm_iv, session_type=req_sess,
+                                requested_start_date=start_date, requested_end_date=end_date,
                                 pagination_stop=full_res.pagination_stop,
                                 is_complete_upstream=full_res.is_complete_upstream,
                                 last_bar_complete_upstream=True, now_utc=now,
@@ -2948,9 +3341,10 @@ class MarketDataCache:
                         max_seen_version=max_ver, cached_df=cached_df,
                         superseded_reason="corporate_action_adjustment_revision",
                     )
-                    sliced = self._slice_df(fin_f, cal, start_date, end_date)
+                    sliced = self._slice_df(fin_f, cal, start_date, end_date, interval=norm_iv, session_type=req_sess)
                     cov_s, fin_s, _ = evaluate_coverage(
-                        sliced, calendar=cal, requested_start_date=start_date, requested_end_date=end_date,
+                        sliced, calendar=cal, interval=norm_iv, session_type=req_sess,
+                        requested_start_date=start_date, requested_end_date=end_date,
                         pagination_stop=full_res.pagination_stop, is_complete_upstream=full_res.is_complete_upstream,
                         last_bar_complete_upstream=True, now_utc=now,
                         allow_partial_history=allow_partial_history,
@@ -2984,9 +3378,15 @@ class MarketDataCache:
                 # Sub-tolerance overlap match -> VALIDATE merged tail before publishing (H-05)!
                 new_tail = tail_fin[tail_fin.index > base_df.index[-1]]
                 merged = pd.concat([base_df, new_tail]).sort_index() if not new_tail.empty else base_df
-                base_fs = cal.utc_to_session_date(base_df.index[0]) if cal else base_df.index[0].strftime("%Y-%m-%d")
+                base_fs = (
+                    base_df.index[0].isoformat()
+                    if norm_iv in INTRADAY_INTERVALS
+                    else (cal.utc_to_session_date(base_df.index[0]) if cal else base_df.index[0].strftime("%Y-%m-%d"))
+                )
                 pub_ok_t, cov_merge, merged_fin, _mp, _tdi = self._validate_candidate_publication(
                     merged, base_df, cal,
+                    interval=norm_iv,
+                    session_type=req_sess,
                     full_req_start=base_fs,
                     requested_end_date=end_date,
                     pagination_stop=tail_res.pagination_stop,
@@ -3047,10 +3447,11 @@ class MarketDataCache:
                         trunc_first_bar_iso=merged_fin.index[0].isoformat(),
                         prior_trunc_df=trunc_df,
                     )
-                    req_old = _request_reaches_before_bar(start_date, merged_fin.index[0], cal)
-                    ret_df = _empty_ohlcv_df() if req_old else self._slice_df(merged_fin, cal, start_date, end_date)
+                    req_old = _request_reaches_before_bar(start_date, merged_fin.index[0], cal, interval=norm_iv)
+                    ret_df = _empty_ohlcv_df() if req_old else self._slice_df(merged_fin, cal, start_date, end_date, interval=norm_iv, session_type=req_sess)
                     cov_ret, fin_ret, _ = evaluate_coverage(
-                        ret_df, calendar=cal, requested_start_date=start_date, requested_end_date=end_date,
+                        ret_df, calendar=cal, interval=norm_iv, session_type=req_sess,
+                        requested_start_date=start_date, requested_end_date=end_date,
                         pagination_stop=tail_res.pagination_stop, is_complete_upstream=tail_res.is_complete_upstream,
                         last_bar_complete_upstream=True, feed_delay_sec=tail_res.feed_delay_sec, now_utc=now,
                         allow_partial_history=allow_partial_history,
@@ -3103,9 +3504,10 @@ class MarketDataCache:
                     max_seen_version=max_ver, cached_df=cached_df,
                     superseded_reason="tail_append",
                 )
-                sliced = self._slice_df(merged_fin, cal, start_date, end_date)
+                sliced = self._slice_df(merged_fin, cal, start_date, end_date, interval=norm_iv, session_type=req_sess)
                 cov_m, fin_m, _ = evaluate_coverage(
-                    sliced, calendar=cal, requested_start_date=start_date, requested_end_date=end_date,
+                    sliced, calendar=cal, interval=norm_iv, session_type=req_sess,
+                    requested_start_date=start_date, requested_end_date=end_date,
                     pagination_stop=tail_res.pagination_stop, is_complete_upstream=tail_res.is_complete_upstream,
                     dropped_rows_upstream=tail_res.dropped_rows_upstream, dropped_rows_local=tail_res.dropped_rows_local,
                     duplicates_removed=tail_res.duplicates_removed, last_bar_complete_upstream=True,

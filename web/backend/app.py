@@ -325,7 +325,7 @@ def _configure_app_routes(
     @fastapi_app.post("/api/stress/monte-carlo")
     def api_create_monte_carlo(request: MonteCarloRequest):
         if request.method in {"trade_bootstrap", "trade_permutation"} and len(request.trade_returns) == 0:
-            raise HTTPException(status_code=422, detail="No trade returns provided; use Daily Block Bootstrap instead.")
+            raise HTTPException(status_code=422, detail="No trade returns provided; use Bar Block Bootstrap instead.")
         run_id = get_jm().submit(request.model_dump(), kind="monte_carlo")
         return {"run_id": run_id}
 
@@ -341,6 +341,26 @@ def _configure_app_routes(
                 raise HTTPException(status_code=422, detail="Custom weights length must match selected runs.")
             if any(w < 0 for w in request.custom_weights) or sum(request.custom_weights) <= 0:
                 raise HTTPException(status_code=422, detail="Custom weights must be non-negative and sum to > 0.")
+        # Synchronously validate sleeve presence & alignment (>= 5 shared points) so HTTP 422 fires immediately!
+        from portfolio import align_portfolio_sleeves
+        store = get_store()
+        sleeves = []
+        for rid in request.run_ids:
+            item = store.get_run(rid)
+            if item is None:
+                raise HTTPException(status_code=422, detail=f"Saved run '{rid}' not found.")
+            meta = item.get("metadata") or {}
+            prov = item.get("data_provenance") or {}
+            sleeves.append({
+                **item,
+                "interval": item.get("interval") or meta.get("interval") or prov.get("interval") or "1D",
+                "calendar_id": meta.get("calendar_id") or prov.get("calendar_id") or "XNYS",
+                "session_type": item.get("session_type") or meta.get("session_type") or prov.get("requested_session_type") or "regular",
+            })
+        try:
+            align_portfolio_sleeves(sleeves, request.model_dump())
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         run_id = get_jm().submit(request.model_dump(), kind="portfolio")
         return {"run_id": run_id}
 

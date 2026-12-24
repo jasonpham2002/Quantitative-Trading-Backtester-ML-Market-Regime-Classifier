@@ -18,11 +18,15 @@ from engine import (
     _check_cancel,
     _emit,
     _fit_predict_fold_ml,
+    _safe_calendar,
     _sanitize_value,
+    _slice_window_df,
     _validate_ml_strategy_params,
     load_dataset,
     load_dataset_with_provenance,
 )
+from market_calendar import annualize_return, format_series_timestamp, get_annualization_factor, is_intraday_interval
+from pipeline import normalize_phase2_session, normalize_supported_interval
 from tv_cache import MarketDataCache
 from preprocessing_pipeline import Pipeline
 
@@ -61,6 +65,9 @@ def _evaluate_technical_slice(
     starting_capital: float,
     commission_frac: float,
     slippage_frac: float,
+    annualization_factor: float | None = None,
+    annualization_basis: str | None = None,
+    execution_mode: str = "same_bar_close_legacy",
 ) -> tuple[dict[str, Any], Backtest]:
     strat, _ = _build_base_strategy(strategy_id, target_df, warmup_df, ticker, params)
     bt = Backtest(
@@ -69,6 +76,9 @@ def _evaluate_technical_slice(
         starting_cash=starting_capital,
         commission=commission_frac,
         slippage=slippage_frac,
+        annualization_factor=annualization_factor,
+        annualization_basis=annualization_basis,
+        execution_mode=execution_mode,
     )
     bt.run()
     return bt.cal_metrics(), bt
@@ -96,25 +106,35 @@ def run_walk_forward_analysis(
     starting_capital = float(config.get("starting_capital", 100_000.0))
     commission_pct = float(config.get("commission_pct", 0.0))
     slippage_bps = float(config.get("slippage_bps", 0.0))
+    canon_interval = normalize_supported_interval(config.get("interval", "1D"))
+    canon_sess = normalize_phase2_session(config.get("session_type", "regular"))
+    execution_mode = str(config.get("execution_mode", "same_bar_close_legacy"))
     mode = str(config.get("mode", "rolling")).lower()
     n_folds = int(config.get("n_folds", 5))
     train_ratio = float(config.get("train_ratio", 0.55))
     purge_gap = int(config.get("purge_gap", 5))
     optimize_metric = str(config.get("optimize_metric", "sharpe_ratio")).lower()
     params = dict(config.get("params") or {})
+    is_ml = strategy_id in {"MLHybridStrategy", "PureMLStrategy"}
+    target_horizon = int(params.get("target_horizon", 5)) if is_ml else 0
 
     if strategy_id not in {"MACrossover", "RSIMeanReversion", "MLHybridStrategy", "PureMLStrategy"}:
         raise ValueError(f"Unsupported Walk-Forward strategy '{strategy_id}'.")
-    if strategy_id in {"MLHybridStrategy", "PureMLStrategy"}:
+    if is_ml:
         _validate_ml_strategy_params(strategy_id, params)
+        if purge_gap < target_horizon:
+            raise ValueError(
+                f"ML Walk-Forward purge_gap ({purge_gap} bars) must be >= target horizon ({target_horizon} bars) "
+                "to prevent forward-label overlap between IS and OOS."
+            )
     if mode not in {"rolling", "expanding"}:
         raise ValueError(f"Unsupported WFA mode '{mode}'. Use 'rolling' or 'expanding'.")
     if not (3 <= n_folds <= 8):
         raise ValueError(f"n_folds must be between 3 and 8 (got {n_folds}).")
     if not (0.35 <= train_ratio <= 0.75):
         raise ValueError(f"train_ratio must be between 0.35 and 0.75 (got {train_ratio}).")
-    if not (0 <= purge_gap <= 20):
-        raise ValueError(f"purge_gap must be between 0 and 20 (got {purge_gap}).")
+    if not (0 <= purge_gap <= 50):
+        raise ValueError(f"purge_gap must be between 0 and 50 (got {purge_gap}).")
     if optimize_metric not in {"sharpe_ratio", "total_return"}:
         raise ValueError(f"Unsupported optimize_metric '{optimize_metric}'.")
 
@@ -125,9 +145,9 @@ def run_walk_forward_analysis(
         end_date=end_date,
         progress_cb=progress_cb,
         loader_fn=load_dataset,
-        interval=str(config.get("interval", "1D")),
+        interval=canon_interval,
         adjustment=str(config.get("adjustment", "dividends")),
-        session_type=str(config.get("session_type", "regular")),
+        session_type=canon_sess,
         drop_incomplete_last_bar=bool(config.get("drop_incomplete_last_bar", True)),
         allow_partial_history=bool(config.get("allow_partial_history", False)),
         force_refresh=bool(config.get("force_refresh", False)),
@@ -139,13 +159,16 @@ def run_walk_forward_analysis(
     )
     _check_cancel(cancel_event)
 
-    window_df = full_df.copy()
-    if start_date:
-        window_df = window_df.loc[window_df.index >= pd.Timestamp(start_date)]
-    if end_date:
-        window_df = window_df.loc[window_df.index <= pd.Timestamp(end_date)]
+    calendar_id = data_provenance.get("calendar_id") or "XNYS"
+    cal = _safe_calendar(calendar_id)
+    ann_factor, ann_basis = get_annualization_factor(calendar_id, canon_interval, canon_sess)
+    unit_label = "bars" if is_intraday_interval(canon_interval) else ("weeks" if canon_interval == "1W" else "days")
+
+    window_df = _slice_window_df(
+        full_df, start_date, end_date, calendar=cal, interval=canon_interval, session_type=canon_sess
+    )
     if len(window_df) < 60:
-        raise ValueError(f"Selected window has only {len(window_df)} trading days; WFA needs at least 60.")
+        raise ValueError(f"Selected window has only {len(window_df)} bars; WFA needs at least 60.")
 
     commission_frac = commission_pct / 100.0
     slippage_frac = slippage_bps / 10_000.0
@@ -189,7 +212,8 @@ def run_walk_forward_analysis(
             for c_idx, cand in enumerate(candidates):
                 _check_cancel(cancel_event)
                 m_is, bt_is = _evaluate_technical_slice(
-                    strategy_id, is_df, warmup_is, ticker, cand, starting_capital, commission_frac, slippage_frac
+                    strategy_id, is_df, warmup_is, ticker, cand, starting_capital, commission_frac, slippage_frac,
+                    annualization_factor=ann_factor, annualization_basis=ann_basis, execution_mode=execution_mode,
                 )
                 primary = float(m_is["Sharpe Ratio"] if optimize_metric == "sharpe_ratio" else m_is["Total returns"])
                 trades_is = len(bt_is.get_trades_dataframe())
@@ -209,7 +233,8 @@ def run_walk_forward_analysis(
                     })
 
             m_oos, bt_oos = _evaluate_technical_slice(
-                strategy_id, oos_df, warmup_oos, ticker, best_cand, starting_capital, commission_frac, slippage_frac
+                strategy_id, oos_df, warmup_oos, ticker, best_cand, starting_capital, commission_frac, slippage_frac,
+                annualization_factor=ann_factor, annualization_basis=ann_basis, execution_mode=execution_mode,
             )
             eq_oos = bt_oos.get_equity_dataframe()
             trades_oos_df = bt_oos.get_trades_dataframe()
@@ -227,19 +252,34 @@ def run_walk_forward_analysis(
             oos_ret = float(m_oos["Total returns"])
             oos_sr = float(m_oos["Sharpe Ratio"])
 
+            is_s_fmt = format_series_timestamp(is_df.index.min(), interval=canon_interval, calendar=cal)
+            is_e_fmt = format_series_timestamp(is_df.index.max(), interval=canon_interval, calendar=cal)
+            oos_s_fmt = format_series_timestamp(oos_df.index.min(), interval=canon_interval, calendar=cal)
+            oos_e_fmt = format_series_timestamp(oos_df.index.max(), interval=canon_interval, calendar=cal)
+
             fold_boundaries.append({
                 "fold": k + 1,
-                "start_date": oos_df.index.min().strftime("%Y-%m-%d"),
-                "end_date": oos_df.index.max().strftime("%Y-%m-%d"),
+                "start_date": oos_s_fmt["date"],
+                "end_date": oos_e_fmt["date"],
+                "start_timestamp": oos_s_fmt["timestamp"],
+                "end_timestamp": oos_e_fmt["timestamp"],
+                "start_exchange_date": oos_s_fmt["exchange_date"],
+                "end_exchange_date": oos_e_fmt["exchange_date"],
             })
             fold_rows.append({
                 "fold": k + 1,
-                "is_start": is_df.index.min().strftime("%Y-%m-%d"),
-                "is_end": is_df.index.max().strftime("%Y-%m-%d"),
-                "oos_start": oos_df.index.min().strftime("%Y-%m-%d"),
-                "oos_end": oos_df.index.max().strftime("%Y-%m-%d"),
+                "is_start": is_s_fmt["date"],
+                "is_end": is_e_fmt["date"],
+                "oos_start": oos_s_fmt["date"],
+                "oos_end": oos_e_fmt["date"],
+                "is_start_timestamp": is_s_fmt["timestamp"],
+                "is_end_timestamp": is_e_fmt["timestamp"],
+                "oos_start_timestamp": oos_s_fmt["timestamp"],
+                "oos_end_timestamp": oos_e_fmt["timestamp"],
                 "is_days": int(len(is_df)),
                 "oos_days": int(len(oos_df)),
+                "is_bars": int(len(is_df)),
+                "oos_bars": int(len(oos_df)),
                 "best_params": best_cand,
                 "is_return": is_ret,
                 "is_sharpe": is_sr,
@@ -262,7 +302,7 @@ def run_walk_forward_analysis(
 
         ml_pipe = Pipeline(window_df.copy(), ticker=ticker, feature_set=feature_set)
         ml_pipe.generate_features()
-        ml_pipe.generate_target(horizon=5)
+        ml_pipe.generate_target(horizon=target_horizon)
         clean_df = ml_pipe.clean_and_prepare()
         if len(clean_df) < 80:
             raise ValueError(f"Only {len(clean_df)} clean rows remain after feature warmup; widen date range.")
@@ -323,7 +363,10 @@ def run_walk_forward_analysis(
             strat_is, _ = _build_ml_strategy(
                 strategy_id, f_train_df, warmup_is, ticker, params, fold_res["is_probs"], fold_res["is_preds"]
             )
-            bt_is = Backtest(f_train_df.copy(), strat_is, starting_cash=starting_capital, commission=commission_frac, slippage=slippage_frac)
+            bt_is = Backtest(
+                f_train_df.copy(), strat_is, starting_cash=starting_capital, commission=commission_frac, slippage=slippage_frac,
+                annualization_factor=ann_factor, annualization_basis=ann_basis, execution_mode=execution_mode,
+            )
             bt_is.run()
             m_is = bt_is.cal_metrics()
 
@@ -331,7 +374,10 @@ def run_walk_forward_analysis(
             strat_oos, _ = _build_ml_strategy(
                 strategy_id, f_test_df, warmup_oos, ticker, params, fold_res["oos_probs"], fold_res["oos_preds"]
             )
-            bt_oos = Backtest(f_test_df.copy(), strat_oos, starting_cash=starting_capital, commission=commission_frac, slippage=slippage_frac)
+            bt_oos = Backtest(
+                f_test_df.copy(), strat_oos, starting_cash=starting_capital, commission=commission_frac, slippage=slippage_frac,
+                annualization_factor=ann_factor, annualization_basis=ann_basis, execution_mode=execution_mode,
+            )
             bt_oos.run()
             m_oos = bt_oos.cal_metrics()
             eq_oos = bt_oos.get_equity_dataframe()
@@ -344,19 +390,34 @@ def run_walk_forward_analysis(
             if len(trades_oos_df) > 0:
                 winning_oos_trades += int((trades_oos_df["net_pnl"] > 0).sum())
 
+            is_s_fmt = format_series_timestamp(f_train_df.index.min(), interval=canon_interval, calendar=cal)
+            is_e_fmt = format_series_timestamp(f_train_df.index.max(), interval=canon_interval, calendar=cal)
+            oos_s_fmt = format_series_timestamp(f_test_df.index.min(), interval=canon_interval, calendar=cal)
+            oos_e_fmt = format_series_timestamp(f_test_df.index.max(), interval=canon_interval, calendar=cal)
+
             fold_boundaries.append({
                 "fold": idx,
-                "start_date": f_test_df.index.min().strftime("%Y-%m-%d"),
-                "end_date": f_test_df.index.max().strftime("%Y-%m-%d"),
+                "start_date": oos_s_fmt["date"],
+                "end_date": oos_e_fmt["date"],
+                "start_timestamp": oos_s_fmt["timestamp"],
+                "end_timestamp": oos_e_fmt["timestamp"],
+                "start_exchange_date": oos_s_fmt["exchange_date"],
+                "end_exchange_date": oos_e_fmt["exchange_date"],
             })
             fold_rows.append({
                 "fold": idx,
-                "is_start": f_train_df.index.min().strftime("%Y-%m-%d"),
-                "is_end": f_train_df.index.max().strftime("%Y-%m-%d"),
-                "oos_start": f_test_df.index.min().strftime("%Y-%m-%d"),
-                "oos_end": f_test_df.index.max().strftime("%Y-%m-%d"),
+                "is_start": is_s_fmt["date"],
+                "is_end": is_e_fmt["date"],
+                "oos_start": oos_s_fmt["date"],
+                "oos_end": oos_e_fmt["date"],
+                "is_start_timestamp": is_s_fmt["timestamp"],
+                "is_end_timestamp": is_e_fmt["timestamp"],
+                "oos_start_timestamp": oos_s_fmt["timestamp"],
+                "oos_end_timestamp": oos_e_fmt["timestamp"],
                 "is_days": int(len(f_train_df)),
                 "oos_days": int(len(f_test_df)),
+                "is_bars": int(len(f_train_df)),
+                "oos_bars": int(len(f_test_df)),
                 "best_params": best_fold_params,
                 "is_return": float(m_is["Total returns"]),
                 "is_sharpe": float(m_is["Sharpe Ratio"]),
@@ -376,41 +437,61 @@ def run_walk_forward_analysis(
 
     bench_eq = starting_capital * (stitched_close / float(stitched_close.iloc[0]))
     bench_rets = bench_eq.pct_change().dropna()
-    bench_sharpe = float(np.sqrt(252.0) * (bench_rets.mean() / bench_rets.std())) if bench_rets.std() > 0 else 0.0
+    bench_sharpe = float(np.sqrt(ann_factor) * (bench_rets.mean() / bench_rets.std())) if bench_rets.std() > 0 else 0.0
 
-    strat_daily = stitched_eq.pct_change().dropna()
-    stitched_sharpe = float(np.sqrt(252.0) * (strat_daily.mean() / strat_daily.std())) if strat_daily.std() > 0 else 0.0
+    strat_bar_rets = stitched_eq.pct_change().dropna()
+    stitched_sharpe = float(np.sqrt(ann_factor) * (strat_bar_rets.mean() / strat_bar_rets.std())) if strat_bar_rets.std() > 0 else 0.0
     stitched_return = float((stitched_eq.iloc[-1] - starting_capital) / starting_capital)
     bench_return = float((bench_eq.iloc[-1] - starting_capital) / starting_capital)
     stitched_max_dd = float(stitched_dd.min())
+
+    # Contiguous elapsed-year CAGR for stitched curve
+    try:
+        s_t = pd.Timestamp(stitched_eq.index[0])
+        e_t = pd.Timestamp(stitched_eq.index[-1])
+        elapsed_years = max(0.0, (e_t - s_t).total_seconds() / (365.25 * 86400.0))
+    except Exception:
+        elapsed_years = 0.0
+    if elapsed_years > 0 and (1.0 + stitched_return) > 0:
+        stitched_ann_ret = annualize_return(stitched_return, 1.0 / elapsed_years)
+    elif len(strat_bar_rets) > 0 and (1.0 + stitched_return) > 0:
+        stitched_ann_ret = annualize_return(stitched_return, ann_factor / len(strat_bar_rets))
+    else:
+        stitched_ann_ret = 0.0
 
     is_mean_sharpe = float(np.mean([f["is_sharpe"] for f in fold_rows]))
     oos_mean_sharpe = float(np.mean([f["oos_sharpe"] for f in fold_rows]))
     wfe_sharpe = float(oos_mean_sharpe / is_mean_sharpe) if abs(is_mean_sharpe) > 1e-4 else None
 
-    is_ann_returns = [
-        ((1.0 + f["is_return"]) ** (252.0 / max(1, f["is_days"])) - 1.0)
-        for f in fold_rows
-        if (1.0 + f["is_return"]) > 0
-    ]
-    oos_ann_returns = [
-        ((1.0 + f["oos_return"]) ** (252.0 / max(1, f["oos_days"])) - 1.0)
-        for f in fold_rows
-        if (1.0 + f["oos_return"]) > 0
-    ]
-    mean_is_ann = float(np.mean(is_ann_returns)) if is_ann_returns else 0.0
-    mean_oos_ann = float(np.mean(oos_ann_returns)) if oos_ann_returns else 0.0
-    wfe_return = float(mean_oos_ann / mean_is_ann) if abs(mean_is_ann) > 1e-4 else None
+    def mean_fold_return(prefix: str) -> float | None:
+        values = []
+        for fold in fold_rows:
+            seconds = fold[f"{prefix}_end_timestamp"] - fold[f"{prefix}_start_timestamp"]
+            if seconds <= 0:
+                return None
+            value = annualize_return(fold[f"{prefix}_return"], 365.25 * 86400 / seconds)
+            if value is None:
+                return None
+            values.append(value / len(fold_rows))
+        return sum(values)
 
-    stitched_curve = [
-        {
-            "date": ts.strftime("%Y-%m-%d") if hasattr(ts, "strftime") else str(ts)[:10],
+    mean_is_ann = mean_fold_return("is")
+    mean_oos_ann = mean_fold_return("oos")
+    wfe_return = None
+    if mean_is_ann is not None and mean_oos_ann is not None and abs(mean_is_ann) > 1e-4:
+        wfe_return = mean_oos_ann / mean_is_ann
+
+    stitched_curve = []
+    for i, ts in enumerate(stitched_eq.index):
+        tf = format_series_timestamp(ts, interval=canon_interval, calendar=cal)
+        stitched_curve.append({
+            "date": tf["date"],
+            "timestamp": tf["timestamp"],
+            "exchange_date": tf["exchange_date"],
             "equity": float(stitched_eq.iloc[i]),
             "benchmark_equity": float(bench_eq.iloc[i]),
             "drawdown": float(stitched_dd.iloc[i]),
-        }
-        for i, ts in enumerate(stitched_eq.index)
-    ]
+        })
 
     runtime_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     _emit(progress_cb, {"stage": "complete", "percent": 100, "message": f"Walk-Forward completed ({n_folds} folds) in {runtime_ms:.0f} ms"})
@@ -420,14 +501,24 @@ def run_walk_forward_analysis(
             "dataset_id": dataset_id,
             "ticker": ticker,
             "strategy": strategy_id,
+            "interval": canon_interval,
+            "session_type": canon_sess,
+            "calendar_id": calendar_id,
+            "annualization_factor": float(ann_factor),
+            "annualization_basis": ann_basis,
+            "execution_mode": execution_mode,
             "mode": mode,
             "n_folds": n_folds,
             "train_ratio": train_ratio,
             "purge_gap": purge_gap,
+            "purge_gap_bars": purge_gap,
+            "target_horizon_bars": target_horizon,
             "optimize_metric": optimize_metric,
             "start_date": fold_rows[0]["oos_start"],
             "end_date": fold_rows[-1]["oos_end"],
             "simulated_oos_days": int(len(stitched_eq)),
+            "simulated_oos_bars": int(len(stitched_eq)),
+            "unit_label": unit_label,
             "starting_capital": starting_capital,
             "commission_pct": commission_pct,
             "slippage_bps": slippage_bps,
@@ -436,6 +527,7 @@ def run_walk_forward_analysis(
         },
         "stitched_metrics": {
             "total_return": stitched_return,
+            "annualized_return": stitched_ann_ret,
             "sharpe_ratio": stitched_sharpe,
             "max_drawdown": stitched_max_dd,
             "win_rate": float(winning_oos_trades / total_oos_trades) if total_oos_trades > 0 else 0.0,

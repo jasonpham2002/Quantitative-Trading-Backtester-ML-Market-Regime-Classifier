@@ -5,13 +5,16 @@ import type {
   BacktestConfig,
   DataProvenance,
   DatasetInfo,
+  ExecutionMode,
   HealthInfo,
+  IntervalMode,
   ParamValue,
   ProgressState,
   SessionMode,
   StrategyParamSchema,
   StrategySchema,
 } from "../types/backtest";
+import { ALL_INTERVALS } from "../utils/chartTime";
 import { DynamicParamField } from "./DynamicParamField";
 import { SymbolSearchInput } from "./SymbolSearchInput";
 
@@ -235,9 +238,11 @@ export function ConfigSidebar({
   const handleDatasetChange = (datasetId: string) => {
     setDropdownId(datasetId);
     const ds = datasets.find((d) => d.id === datasetId);
+    const targetLegacy = datasetId === "LEGACY:SPY_5Y" || datasetId.startsWith("LEGACY_CSV:");
     onChangeConfig((prev) => ({
       ...prev,
       dataset_id: datasetId,
+      interval: targetLegacy ? "1D" : (prev.interval ?? "1D"),
       snapshot_sha256: null,
       replay_manifest_id: null,
       expected_dataset_version: null,
@@ -250,9 +255,11 @@ export function ConfigSidebar({
   const handleSearchSelect = (sym: string) => {
     const ds = datasets.find((d) => d.id === sym);
     if (ds) setDropdownId(ds.id);
+    const targetLegacy = sym === "LEGACY:SPY_5Y" || sym.startsWith("LEGACY_CSV:");
     onChangeConfig((prev) => ({
       ...prev,
       dataset_id: sym,
+      interval: targetLegacy ? "1D" : (prev.interval ?? "1D"),
       snapshot_sha256: null,
       replay_manifest_id: null,
       expected_dataset_version: null,
@@ -366,6 +373,52 @@ export function ConfigSidebar({
                 if (!isRunning && !validationError && !pendingUnknownDatasetRun && !unknownSelectionBlocked) onRun();
               }}
             />
+          </div>
+
+          <div className="field-row-2">
+            <div className="field">
+              <label className="field__label" htmlFor="interval-select">
+                Interval
+              </label>
+              <select
+                id="interval-select"
+                className="select"
+                value={isLegacyDataset ? "1D" : (config.interval ?? "1D")}
+                disabled={isLegacyDataset}
+                title={isLegacyDataset ? "Legacy CSV datasets only support daily ('1D') interval." : "Bar timeframe"}
+                onChange={(e) =>
+                  onChangeConfig((prev) => ({
+                    ...prev,
+                    interval: e.target.value as IntervalMode,
+                  }))
+                }
+              >
+                {ALL_INTERVALS.map((iv) => (
+                  <option key={iv} value={iv}>
+                    {iv}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label className="field__label" htmlFor="execution-mode-select">
+                Execution
+              </label>
+              <select
+                id="execution-mode-select"
+                className="select"
+                value={config.execution_mode ?? "same_bar_close_legacy"}
+                onChange={(e) =>
+                  onChangeConfig((prev) => ({
+                    ...prev,
+                    execution_mode: e.target.value as ExecutionMode,
+                  }))
+                }
+              >
+                <option value="same_bar_close_legacy">Close (legacy)</option>
+                <option value="next_bar_open">Next bar open</option>
+              </select>
+            </div>
           </div>
 
           {!isLegacyDataset && (

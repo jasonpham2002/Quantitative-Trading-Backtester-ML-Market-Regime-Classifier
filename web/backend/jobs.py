@@ -300,7 +300,14 @@ class BacktestJobManager:
                     item = self.history_store.get_run(rid)
                     if item is None:
                         raise ValueError(f"Saved run '{rid}' not found.")
-                    sleeves.append(item)
+                    meta = item.get("metadata") or {}
+                    prov = item.get("data_provenance") or {}
+                    sleeves.append({
+                        **item,
+                        "interval": item.get("interval") or meta.get("interval") or prov.get("interval") or "1D",
+                        "calendar_id": meta.get("calendar_id") or prov.get("calendar_id") or "XNYS",
+                        "session_type": item.get("session_type") or meta.get("session_type") or prov.get("requested_session_type") or "regular",
+                    })
                 res_dict = run_portfolio_simulation(sleeves, config)
             else:
                 res = run_backtest(

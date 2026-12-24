@@ -69,6 +69,8 @@ export function App() {
     starting_capital: 100000,
     commission_pct: 0,
     slippage_bps: 0,
+    interval: "1D",
+    execution_mode: "same_bar_close_legacy",
     adjustment: "dividends",
     session_type: "regular",
     drop_incomplete_last_bar: true,
@@ -192,6 +194,8 @@ export function App() {
           starting_capital: 100000,
           commission_pct: 0,
           slippage_bps: 0,
+          interval: "1D",
+          execution_mode: "same_bar_close_legacy",
           adjustment: "dividends",
           session_type: "regular",
           drop_incomplete_last_bar: true,
@@ -274,6 +278,8 @@ export function App() {
     commissionPct: number,
     slippageBps: number,
     dataSource?: {
+      interval?: BacktestConfig["interval"];
+      execution_mode?: BacktestConfig["execution_mode"];
       adjustment?: BacktestConfig["adjustment"];
       session_type?: BacktestConfig["session_type"];
       drop_incomplete_last_bar?: boolean;
@@ -301,6 +307,8 @@ export function App() {
       starting_capital: startingCapital,
       commission_pct: commissionPct,
       slippage_bps: slippageBps,
+      interval: dataSource?.interval ?? config.interval ?? "1D",
+      execution_mode: dataSource?.execution_mode ?? config.execution_mode ?? "same_bar_close_legacy",
       adjustment: dataSource?.adjustment ?? config.adjustment ?? "dividends",
       session_type: dataSource?.session_type ?? config.session_type ?? "regular",
       drop_incomplete_last_bar: dataSource?.drop_incomplete_last_bar ?? config.drop_incomplete_last_bar ?? true,
@@ -324,6 +332,8 @@ export function App() {
     const loadedCfg: BacktestConfig = {
       ...run.config,
       dataset_id: isUnknown ? run.config.dataset_id : (run.canonical_symbol ?? run.config.dataset_id),
+      interval: run.interval ?? run.config.interval ?? "1D",
+      execution_mode: run.config.execution_mode ?? run.metadata?.execution_mode ?? "same_bar_close_legacy",
       snapshot_sha256: null,
       replay_manifest_id: null,
       expected_dataset_version: null,
@@ -378,6 +388,8 @@ export function App() {
     const replayCfg: BacktestConfig = {
       ...run.config,
       dataset_id: run.canonical_symbol ?? run.config.dataset_id,
+      interval: run.interval ?? run.config.interval ?? "1D",
+      execution_mode: run.config.execution_mode ?? run.metadata?.execution_mode ?? "same_bar_close_legacy",
       cache_only: true,
       force_refresh: false,
       snapshot_sha256: sha,
@@ -397,6 +409,8 @@ export function App() {
     const rerunCfg: BacktestConfig = {
       ...run.config,
       dataset_id: targetDataset,
+      interval: isLegacyTarget ? "1D" : (run.interval ?? run.config.interval ?? "1D"),
+      execution_mode: run.config.execution_mode ?? run.metadata?.execution_mode ?? "same_bar_close_legacy",
       force_refresh: !isLegacyTarget,
       cache_only: false,
       snapshot_sha256: null,
@@ -498,6 +512,7 @@ export function App() {
               }
               strategyLabel={result ? result.metadata.strategy_label : config.strategy}
               theme={theme}
+              interval={result ? result.metadata.interval : config.interval}
             />
 
             {result ? (

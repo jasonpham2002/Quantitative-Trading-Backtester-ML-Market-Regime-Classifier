@@ -38,6 +38,8 @@ export interface DataProvenance {
   effective_first_utc?: string | null;
   effective_last_utc?: string | null;
   calendar_id?: string | null;
+  annualization_factor?: number;
+  annualization_basis?: string;
   exchange_timezone?: string | null;
   data_server?: string | null;
   feed_delay_sec?: number | null;
@@ -72,6 +74,9 @@ export interface HealthInfo {
 
 export type AdjustmentMode = "dividends" | "splits" | "unadjusted";
 export type SessionMode = "regular" | "extended" | "premarket" | "postmarket";
+export type IntervalMode = "1m" | "5m" | "15m" | "1h" | "4h" | "1D" | "1W";
+export type ExecutionMode = "same_bar_close_legacy" | "next_bar_open";
+export type CalendarReconciliationMode = "daily_resample" | "exact_timestamp_intersection";
 
 export interface DatasetInfo {
   id: string;
@@ -89,6 +94,8 @@ export interface DatasetInfo {
   snapshot_sha256?: string | null;
   replay_manifest_id?: string | null;
   dataset_version?: number | null;
+  supported_intervals?: string[];
+  cached_intervals?: string[];
 }
 
 export interface StrategyParamOption {
@@ -131,9 +138,14 @@ export interface BacktestConfig {
   params: Record<string, ParamValue>;
   save_to_history?: boolean;
   run_label?: string | null;
-  interval?: string;
+  interval?: IntervalMode | string;
   adjustment?: AdjustmentMode;
   session_type?: SessionMode;
+  execution_mode?: ExecutionMode;
+  fractional_qty_allowed?: boolean;
+  qty_step?: number;
+  min_order_notional?: number;
+  fallback_half_spread_bps?: number;
   drop_incomplete_last_bar?: boolean;
   allow_partial_history?: boolean;
   force_refresh?: boolean;
@@ -145,6 +157,7 @@ export interface BacktestConfig {
 
 export interface BacktestMetrics {
   total_return: number;
+  annualized_return?: number | null;
   sharpe_ratio: number;
   max_drawdown: number;
   win_rate: number;
@@ -170,6 +183,8 @@ export interface BacktestMetrics {
 
 export interface EquityPoint {
   date: string;
+  timestamp?: number;
+  exchange_date?: string;
   equity: number;
   benchmark_equity: number;
   drawdown: number;
@@ -191,7 +206,11 @@ export interface EquityPoint {
 export interface TradeRecord {
   trade_id: number;
   entry_date: string;
+  entry_timestamp?: number;
+  entry_exchange_date?: string;
   exit_date: string;
+  exit_timestamp?: number;
+  exit_exchange_date?: string;
   side: string;
   entry_price: number;
   exit_price: number;
@@ -202,6 +221,8 @@ export interface TradeRecord {
   gross_pnl: number;
   net_pnl: number;
   return_pct: number;
+  holding_bars?: number;
+  holding_hours?: number;
   holding_days: number;
   status: string;
 }
@@ -211,11 +232,19 @@ export interface BacktestMetadata {
   ticker: string;
   strategy: string;
   strategy_label: string;
+  interval?: string;
+  session_type?: string;
+  calendar_id?: string | null;
+  annualization_factor?: number;
+  annualization_basis?: string;
+  execution_mode?: ExecutionMode;
   requested_start_date: string;
   requested_end_date: string;
   effective_start_date: string;
   effective_end_date: string;
   simulated_days: number;
+  simulated_bars?: number;
+  unit_label?: string;
   starting_capital: number;
   commission_pct: number;
   slippage_bps: number;
@@ -362,10 +391,11 @@ export interface PermutationImportanceRow {
 export interface RegimeRow {
   regime: string;
   days: number;
+  bars?: number;
   pct_of_period: number;
   exposure_pct: number;
   cumulative_return: number;
-  annualized_return: number;
+  annualized_return: number | null;
   sharpe_ratio: number;
   benchmark_return: number;
   alpha: number;
@@ -378,11 +408,18 @@ export interface RegimeBreakdown {
   adx_threshold: number;
   used_er_fallback: boolean;
   total_days: number;
+  total_bars?: number;
+  unit_label?: string;
+  interval?: string;
+  annualization_factor?: number;
+  annualization_basis?: string;
   volatility: RegimeRow[];
   trend: RegimeRow[];
   quadrants: RegimeRow[];
   timeline: Array<{
     date: string;
+    timestamp?: number;
+    exchange_date?: string;
     vol_regime: string;
     trend_regime: string;
     quadrant: string;
@@ -493,6 +530,8 @@ export interface SweepRequest {
   commission_pct: number;
   slippage_bps: number;
   params: Record<string, ParamValue>;
+  interval?: IntervalMode | string;
+  execution_mode?: ExecutionMode;
   adjustment?: AdjustmentMode;
   session_type?: SessionMode;
   drop_incomplete_last_bar?: boolean;
@@ -538,9 +577,17 @@ export interface SweepResultPayload {
     dataset_id: string;
     ticker: string;
     strategy: string;
+    interval?: string;
+    session_type?: string;
+    calendar_id?: string | null;
+    annualization_factor?: number;
+    annualization_basis?: string;
+    execution_mode?: ExecutionMode;
     start_date: string;
     end_date: string;
     simulated_days: number;
+    simulated_bars?: number;
+    unit_label?: string;
     total_cells: number;
     valid_cells: number;
     runtime_ms: number;
@@ -595,6 +642,8 @@ export interface SavedRunSummary {
 export interface ComparedRunItem extends SavedRunSummary {
   normalized_series: Array<{
     date: string;
+    timestamp?: number;
+    exchange_date?: string;
     equity: number;
     return_pct: number;
     drawdown_pct: number;
@@ -626,6 +675,8 @@ export interface WalkForwardRequest {
   purge_gap: number;
   optimize_metric: "sharpe_ratio" | "total_return";
   params: Record<string, ParamValue>;
+  interval?: IntervalMode | string;
+  execution_mode?: ExecutionMode;
   adjustment?: AdjustmentMode;
   session_type?: SessionMode;
   drop_incomplete_last_bar?: boolean;
@@ -640,8 +691,14 @@ export interface WalkForwardFold {
   is_end: string;
   oos_start: string;
   oos_end: string;
+  is_start_timestamp?: number;
+  is_end_timestamp?: number;
+  oos_start_timestamp?: number;
+  oos_end_timestamp?: number;
   is_days: number;
   oos_days: number;
+  is_bars?: number;
+  oos_bars?: number;
   best_params: Record<string, ParamValue | null>;
   is_return: number;
   is_sharpe: number;
@@ -657,14 +714,24 @@ export interface WalkForwardResultPayload {
     dataset_id: string;
     ticker: string;
     strategy: string;
+    interval?: string;
+    session_type?: string;
+    calendar_id?: string | null;
+    annualization_factor?: number;
+    annualization_basis?: string;
+    execution_mode?: ExecutionMode;
     mode: string;
     n_folds: number;
     train_ratio: number;
     purge_gap: number;
+    purge_gap_bars?: number;
+    target_horizon_bars?: number;
     optimize_metric: string;
     start_date: string;
     end_date: string;
     simulated_oos_days: number;
+    simulated_oos_bars?: number;
+    unit_label?: string;
     starting_capital: number;
     commission_pct: number;
     slippage_bps: number;
@@ -673,6 +740,7 @@ export interface WalkForwardResultPayload {
   };
   stitched_metrics: {
     total_return: number;
+    annualized_return?: number | null;
     sharpe_ratio: number;
     max_drawdown: number;
     win_rate: number;
@@ -688,6 +756,8 @@ export interface WalkForwardResultPayload {
   };
   stitched_curve: Array<{
     date: string;
+    timestamp?: number;
+    exchange_date?: string;
     equity: number;
     benchmark_equity: number;
     drawdown: number;
@@ -696,13 +766,17 @@ export interface WalkForwardResultPayload {
     fold: number;
     start_date: string;
     end_date: string;
+    start_timestamp?: number;
+    end_timestamp?: number;
+    start_exchange_date?: string;
+    end_exchange_date?: string;
   }>;
   folds: WalkForwardFold[];
 }
 
 // --- Monte Carlo & Friction Stress Types ---
 
-export type MonteCarloMethod = "trade_bootstrap" | "trade_permutation" | "daily_block_bootstrap";
+export type MonteCarloMethod = "trade_bootstrap" | "trade_permutation" | "bar_block_bootstrap" | "daily_block_bootstrap";
 
 export interface MonteCarloRequest {
   method: MonteCarloMethod;
@@ -712,14 +786,24 @@ export interface MonteCarloRequest {
   starting_capital: number;
   trade_returns: number[];
   daily_returns: number[];
+  bar_returns?: number[];
   actual_equity: number[];
+  interval?: string;
+  annualization_factor?: number;
+  annualization_basis?: string;
   label?: string;
 }
 
 export interface MonteCarloResultPayload {
   metadata: {
     method: MonteCarloMethod;
+    method_canonical?: string;
     recommended_method: MonteCarloMethod;
+    recommended_method_canonical?: string;
+    block_unit?: string;
+    interval?: string;
+    annualization_factor?: number;
+    annualization_basis?: string | null;
     low_trade_warning: string | null;
     n_simulations: number;
     block_size: number | null;
@@ -760,10 +844,25 @@ export interface MonteCarloResultPayload {
 }
 
 export interface FrictionStressRequest {
-  price_series: Array<{ date: string; close: number; signal: number }>;
+  price_series: Array<{
+    date: string;
+    timestamp?: number;
+    exchange_date?: string;
+    open?: number;
+    close: number;
+    signal: number;
+  }>;
   starting_capital: number;
   max_bps: number;
   steps: number;
+  interval?: string;
+  execution_mode?: ExecutionMode;
+  annualization_factor?: number;
+  annualization_basis?: string | null;
+  fractional_qty_allowed?: boolean;
+  qty_step?: number;
+  min_order_notional?: number;
+  fallback_half_spread_bps?: number;
   label?: string;
 }
 
@@ -776,6 +875,14 @@ export interface BreakevenMarker {
 export interface FrictionStressResultPayload {
   metadata: {
     bars: number;
+    interval?: string;
+    execution_mode?: ExecutionMode;
+    annualization_factor?: number;
+    annualization_basis?: string | null;
+    fractional_qty_allowed?: boolean;
+    qty_step?: number;
+    min_order_notional?: number;
+    fallback_half_spread_bps?: number;
     starting_capital: number;
     max_bps: number;
     steps: number;
@@ -817,6 +924,7 @@ export interface PortfolioBuildRequest {
   custom_weights: number[] | null;
   rebalance: "none" | "monthly" | "quarterly" | "daily";
   alignment: "intersection" | "union";
+  calendar_reconciliation?: CalendarReconciliationMode;
   starting_capital: number;
   label?: string;
 }
@@ -826,15 +934,28 @@ export interface PortfolioResultPayload {
     weighting: string;
     rebalance: string;
     alignment: string;
+    calendar_reconciliation?: CalendarReconciliationMode;
+    reconciliation_policy?: string;
+    closed_day_policy?: string;
+    mixed_calendar_detected?: boolean;
+    annualization_factor?: number;
+    annualization_basis?: string;
+    effective_interval?: string;
+    sleeve_intervals?: Record<string, string>;
+    sleeve_calendars?: Record<string, string>;
+    aligned_points?: number;
+    unit_label?: string;
     starting_capital: number;
     start_date: string;
     end_date: string;
     simulated_days: number;
+    simulated_bars?: number;
     n_sleeves: number;
     runtime_ms: number;
   };
   metrics: {
     total_return: number;
+    annualized_return?: number | null;
     sharpe_ratio: number;
     max_drawdown: number;
     annualized_vol: number;
@@ -852,6 +973,8 @@ export interface PortfolioResultPayload {
     label: string;
     ticker: string;
     strategy_label: string;
+    interval?: string;
+    calendar_id?: string;
     weight: number;
     total_return: number;
     sharpe_ratio: number;
@@ -861,6 +984,8 @@ export interface PortfolioResultPayload {
   }>;
   series: Array<{
     date: string;
+    timestamp?: number;
+    exchange_date?: string;
     portfolio_equity: number;
     portfolio_return_pct: number;
     portfolio_drawdown: number;

@@ -18,7 +18,7 @@ function fmtPct(v: number, digits = 2, signed = true): string {
   return `${sign}${pct.toFixed(digits)}%`;
 }
 
-function RegimeTable({ title, rows }: { title: string; rows: RegimeRow[] }) {
+function RegimeTable({ title, rows, unitLabel }: { title: string; rows: RegimeRow[]; unitLabel: string }) {
   return (
     <div className="panel" style={{ padding: 14 }}>
       <h4 className="sidebar-section__title" style={{ marginBottom: 10 }}>
@@ -29,7 +29,7 @@ function RegimeTable({ title, rows }: { title: string; rows: RegimeRow[] }) {
           <thead>
             <tr>
               <th>Regime</th>
-              <th className="num">Days</th>
+              <th className="num">{unitLabel === "bars" ? "Bars" : unitLabel === "weeks" ? "Weeks" : "Days"}</th>
               <th className="num">Share</th>
               <th className="num">Expo</th>
               <th className="num">Return</th>
@@ -44,7 +44,7 @@ function RegimeTable({ title, rows }: { title: string; rows: RegimeRow[] }) {
                 <td>
                   <strong>{r.regime}</strong>
                 </td>
-                <td className="num">{r.days}</td>
+                <td className="num">{r.bars ?? r.days}</td>
                 <td className="num">{(r.pct_of_period * 100).toFixed(1)}%</td>
                 <td className="num">{(r.exposure_pct * 100).toFixed(0)}%</td>
                 <td className="num">
@@ -91,6 +91,9 @@ export function RegimeBreakdownPanel({ regimes }: RegimeBreakdownPanelProps) {
   }
 
   const hoverPoint = hoverIdx !== null ? sampledTimeline[hoverIdx] : null;
+  const unitLabel = regimes.unit_label || "days";
+  const unitShort = unitLabel === "bars" ? "b" : unitLabel === "weeks" ? "w" : "d";
+  const totalCount = regimes.total_bars ?? regimes.total_days;
 
   return (
     <div className="ml-panel">
@@ -105,11 +108,19 @@ export function RegimeBreakdownPanel({ regimes }: RegimeBreakdownPanelProps) {
             <span className="badge badge--neutral">
               {regimes.used_er_fallback ? "Trend: Kaufman ER proxy" : `ADX(14) >= ${regimes.adx_threshold}`}
             </span>
+            {regimes.annualization_factor && (
+              <span
+                className="badge badge--neutral"
+                title={regimes.annualization_basis || `Nominal ${regimes.annualization_factor} bars/yr`}
+              >
+                A = {regimes.annualization_factor}
+              </span>
+            )}
           </div>
           <span className="field__hint mono">
             {hoverPoint
               ? `${hoverPoint.date} · ${hoverPoint.quadrant} · ${hoverPoint.trend_regime}`
-              : `${regimes.total_days} trading days`}
+              : `${totalCount} ${unitLabel === "bars" ? "bars" : unitLabel === "weeks" ? "weeks" : "trading days"}`}
           </span>
         </div>
 
@@ -156,7 +167,7 @@ export function RegimeBreakdownPanel({ regimes }: RegimeBreakdownPanelProps) {
                   {q.regime}
                 </span>
                 <span className="field__hint mono">
-                  {q.days}d ({(q.pct_of_period * 100).toFixed(0)}%)
+                  {q.bars ?? q.days}{unitShort} ({(q.pct_of_period * 100).toFixed(0)}%)
                 </span>
               </div>
 
@@ -201,8 +212,16 @@ export function RegimeBreakdownPanel({ regimes }: RegimeBreakdownPanelProps) {
       </div>
 
       {/* Dual-axis Breakdown Tables */}
-      <RegimeTable title="Volatility environment breakdown (20d realized vol vs. median)" rows={regimes.volatility} />
-      <RegimeTable title="Trend structure breakdown (ADX-14 & Close vs. SMA-50)" rows={regimes.trend} />
+      <RegimeTable
+        title={`Volatility environment breakdown (20-${unitLabel === "bars" ? "bar" : unitLabel === "weeks" ? "wk" : "d"} realized vol vs. median)`}
+        rows={regimes.volatility}
+        unitLabel={unitLabel}
+      />
+      <RegimeTable
+        title="Trend structure breakdown (ADX-14 & Close vs. SMA-50)"
+        rows={regimes.trend}
+        unitLabel={unitLabel}
+      />
     </div>
   );
 }

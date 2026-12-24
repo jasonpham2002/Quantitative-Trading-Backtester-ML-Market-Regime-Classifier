@@ -63,6 +63,7 @@ T = TypeVar("T")
 
 ALLOWED_INTERVALS: tuple[str, ...] = ("1m", "5m", "15m", "1h", "4h", "1D", "1W")
 PHASE1_SUPPORTED_INTERVALS: frozenset[str] = frozenset({"1D"})
+SUPPORTED_INTERVALS: frozenset[str] = frozenset(ALLOWED_INTERVALS)
 BLACKLISTED_INTERVALS: frozenset[str] = frozenset({"3h", "3H", "180", "180m"})
 
 VALID_PAGINATION_STOPS: frozenset[str] = frozenset(
@@ -1213,14 +1214,16 @@ class TradingViewProvider:
             return "none", "crypto_unadjusted"
         return req, None
 
-    def _validate_phase1_interval(self, interval: str) -> str:
+    def _validate_supported_interval(self, interval: str) -> str:
         norm = normalize_interval(interval)
-        if norm not in PHASE1_SUPPORTED_INTERVALS:
-            raise NotImplementedInPhaseError(
-                f"Interval '{norm}' production ingestion is scheduled for Phase 3 "
-                f"(Phase 1 supports {sorted(PHASE1_SUPPORTED_INTERVALS)} only)."
+        if norm not in SUPPORTED_INTERVALS:
+            raise UnsupportedIntervalError(
+                f"Interval '{norm}' is not supported (allowed: {list(ALLOWED_INTERVALS)})."
             )
         return norm
+
+    def _validate_phase1_interval(self, interval: str) -> str:
+        return self._validate_supported_interval(interval)
 
     def _server_candidates(self) -> list[str]:
         if self.config.data_server == "prodata":

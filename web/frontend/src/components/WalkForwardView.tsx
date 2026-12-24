@@ -12,6 +12,8 @@ import { runWalkForwardStream } from "../api/client";
 import type {
   BacktestConfig,
   DatasetInfo,
+  ExecutionMode,
+  IntervalMode,
   ParamValue,
   ProgressState,
   ThemeMode,
@@ -19,6 +21,7 @@ import type {
   WalkForwardRequest,
   WalkForwardResultPayload,
 } from "../types/backtest";
+import { ALL_INTERVALS, isIntradayInterval, toChartTime } from "../utils/chartTime";
 
 interface WalkForwardViewProps {
   datasets: DatasetInfo[];
@@ -38,6 +41,8 @@ interface WalkForwardViewProps {
     commissionPct: number,
     slippageBps: number,
     dataSource?: {
+      interval?: BacktestConfig["interval"];
+      execution_mode?: BacktestConfig["execution_mode"];
       adjustment?: BacktestConfig["adjustment"];
       session_type?: BacktestConfig["session_type"];
       drop_incomplete_last_bar?: boolean;
@@ -85,6 +90,10 @@ export function WalkForwardView({
 }: WalkForwardViewProps) {
   const [datasetId, setDatasetId] = useState(baseConfig.dataset_id);
   const [strategy, setStrategy] = useState<WalkForwardRequest["strategy"]>(baseConfig.strategy);
+  const [interval, setIntervalMode] = useState<IntervalMode>((baseConfig.interval as IntervalMode) ?? "1D");
+  const [executionMode, setExecutionMode] = useState<ExecutionMode>(
+    baseConfig.execution_mode ?? "same_bar_close_legacy"
+  );
   const [startDate, setStartDate] = useState(baseConfig.start_date || "");
   const [endDate, setEndDate] = useState(baseConfig.end_date || "");
   const [startingCapital, setStartingCapital] = useState(baseConfig.starting_capital);
@@ -95,9 +104,17 @@ export function WalkForwardView({
   );
   const [cacheOnly, setCacheOnly] = useState(derivedCacheOnly);
 
+  const isLegacyDataset = (() => {
+    const ds = datasets.find((d) => d.id === datasetId);
+    return ds?.source === "legacy_csv" || ds?.source === "legacy_csv_local" || datasetId.startsWith("LEGACY:");
+  })();
+  const isMlStrategy = strategy === "MLHybridStrategy" || strategy === "PureMLStrategy";
+
   useEffect(() => {
     setDatasetId(baseConfig.dataset_id);
     setStrategy(baseConfig.strategy);
+    setIntervalMode((baseConfig.interval as IntervalMode) ?? "1D");
+    setExecutionMode(baseConfig.execution_mode ?? "same_bar_close_legacy");
     setStartDate(baseConfig.start_date || "");
     setEndDate(baseConfig.end_date || "");
     setStartingCapital(baseConfig.starting_capital);
@@ -107,6 +124,8 @@ export function WalkForwardView({
   }, [
     baseConfig.dataset_id,
     baseConfig.strategy,
+    baseConfig.interval,
+    baseConfig.execution_mode,
     baseConfig.start_date,
     baseConfig.end_date,
     baseConfig.starting_capital,
@@ -115,11 +134,23 @@ export function WalkForwardView({
     derivedCacheOnly,
   ]);
 
+  useEffect(() => {
+    if (isLegacyDataset && interval !== "1D") {
+      setIntervalMode("1D");
+    }
+  }, [isLegacyDataset, interval]);
+
   const [mode, setMode] = useState<"rolling" | "expanding">("rolling");
   const [nFolds, setNFolds] = useState(5);
   const [trainRatio, setTrainRatio] = useState(0.55);
   const [purgeGap, setPurgeGap] = useState(5);
   const [optimizeMetric, setOptimizeMetric] = useState<"sharpe_ratio" | "total_return">("sharpe_ratio");
+
+  useEffect(() => {
+    if (isMlStrategy && purgeGap < 5) {
+      setPurgeGap(5);
+    }
+  }, [isMlStrategy, purgeGap]);
 
   const [mlBase, setMlBase] = useState<"MACrossover" | "RSIMeanReversion">("MACrossover");
   const [mlModel, setMlModel] = useState<string>("xgboost");
@@ -173,6 +204,8 @@ export function WalkForwardView({
           train_ratio: trainRatio,
           purge_gap: purgeGap,
           optimize_metric: optimizeMetric,
+          interval,
+          execution_mode: executionMode,
           adjustment: baseConfig.adjustment ?? "dividends",
           session_type: baseConfig.session_type ?? "regular",
           drop_incomplete_last_bar: baseConfig.drop_incomplete_last_bar ?? true,
@@ -195,6 +228,10 @@ export function WalkForwardView({
     if (!host || !wfaResult || wfaResult.stitched_curve.length === 0) return;
 
     const isDark = theme === "dark";
+    const isIntraday =
+      isIntradayInterval(wfaResult.metadata.interval) ||
+      wfaResult.stitched_curve.some((pt) => pt.date.includes("T"));
+
     const chart = createChart(host, {
       width: Math.max(320, host.clientWidth),
       height: 270,
@@ -214,7 +251,8 @@ export function WalkForwardView({
       },
       timeScale: {
         borderColor: isDark ? "rgba(232,240,250,0.12)" : "rgba(15,23,42,0.12)",
-        timeVisible: false,
+        timeVisible: isIntraday,
+        secondsVisible: false,
         rightOffset: 3,
       },
       crosshair: {
@@ -236,19 +274,32 @@ export function WalkForwardView({
       lastValueVisible: false,
     });
 
-    oosSeries.setData(wfaResult.stitched_curve.map((pt) => ({ time: pt.date, value: pt.equity })));
-    benchSeries.setData(wfaResult.stitched_curve.map((pt) => ({ time: pt.date, value: pt.benchmark_equity })));
+    oosSeries.setData(
+      wfaResult.stitched_curve.map((pt) => ({ time: toChartTime(pt, isIntraday), value: pt.equity }))
+    );
+    benchSeries.setData(
+      wfaResult.stitched_curve.map((pt) => ({
+        time: toChartTime(pt, isIntraday),
+        value: pt.benchmark_equity,
+      }))
+    );
 
-    const eqByDate = new Map(wfaResult.stitched_curve.map((pt) => [pt.date, pt.equity]));
+    const eqByDate = new Map(wfaResult.stitched_curve.map((pt) => [pt.date, pt]));
     const markers = wfaResult.fold_boundaries
       .filter((fb) => eqByDate.has(fb.start_date))
-      .map((fb) => ({
-        time: fb.start_date,
-        position: "aboveBar" as const,
-        color: isDark ? "#3b82f6" : "#2563eb",
-        shape: "circle" as const,
-        text: `F${fb.fold}`,
-      }));
+      .map((fb) => {
+        const match = eqByDate.get(fb.start_date)!;
+        return {
+          time: toChartTime(
+            { date: fb.start_date, timestamp: fb.start_timestamp ?? match.timestamp },
+            isIntraday
+          ),
+          position: "aboveBar" as const,
+          color: isDark ? "#3b82f6" : "#2563eb",
+          shape: "circle" as const,
+          text: `F${fb.fold}`,
+        };
+      });
     if (markers.length > 0) {
       createSeriesMarkers(oosSeries, markers);
     }
@@ -292,8 +343,10 @@ export function WalkForwardView({
       wfaResult.metadata.commission_pct,
       wfaResult.metadata.slippage_bps,
       {
+        interval: (wfaResult.metadata.interval as IntervalMode | undefined) ?? interval,
+        execution_mode: wfaResult.metadata.execution_mode ?? executionMode,
         adjustment: baseConfig.adjustment ?? "dividends",
-        session_type: baseConfig.session_type ?? "regular",
+        session_type: (wfaResult.metadata.session_type as BacktestConfig["session_type"] | undefined) ?? baseConfig.session_type ?? "regular",
         drop_incomplete_last_bar: baseConfig.drop_incomplete_last_bar ?? true,
         allow_partial_history: baseConfig.allow_partial_history ?? false,
         cache_only: cacheOnly,
@@ -360,6 +413,38 @@ export function WalkForwardView({
               <option value="MLHybridStrategy">ML Regime Hybrid</option>
               <option value="PureMLStrategy">Pure ML Regime</option>
             </select>
+          </div>
+
+          <div className="field-row">
+            <div className="field">
+              <label className="field__label" htmlFor="wfa-interval">Interval</label>
+              <select
+                id="wfa-interval"
+                className="select"
+                value={isLegacyDataset ? "1D" : interval}
+                disabled={isLegacyDataset}
+                title={isLegacyDataset ? "Legacy CSV datasets support 1D only" : "Bar timeframe"}
+                onChange={(e) => setIntervalMode(e.target.value as IntervalMode)}
+              >
+                {ALL_INTERVALS.map((iv) => (
+                  <option key={iv} value={iv} disabled={isLegacyDataset && iv !== "1D"}>
+                    {iv}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label className="field__label" htmlFor="wfa-exec">Execution</label>
+              <select
+                id="wfa-exec"
+                className="select"
+                value={executionMode}
+                onChange={(e) => setExecutionMode(e.target.value as ExecutionMode)}
+              >
+                <option value="same_bar_close_legacy">Same-bar close</option>
+                <option value="next_bar_open">Next-bar open</option>
+              </select>
+            </div>
           </div>
 
           <div className="field-row">
@@ -432,8 +517,21 @@ export function WalkForwardView({
               <input id="wfa-tr" className="input" type="number" min={0.35} max={0.75} step={0.05} value={trainRatio} onChange={(e) => setTrainRatio(Number(e.target.value) || 0.55)} />
             </div>
             <div className="field">
-              <label className="field__label" htmlFor="wfa-purge">Purge (days)</label>
-              <input id="wfa-purge" className="input" type="number" min={0} max={20} value={purgeGap} onChange={(e) => setPurgeGap(Math.max(0, Math.min(20, Number(e.target.value) || 0)))} />
+              <label className="field__label" htmlFor="wfa-purge">
+                Purge (bars){isMlStrategy ? " ≥5" : ""}
+              </label>
+              <input
+                id="wfa-purge"
+                className="input"
+                type="number"
+                min={isMlStrategy ? 5 : 0}
+                max={50}
+                value={purgeGap}
+                onChange={(e) => {
+                  const minVal = isMlStrategy ? 5 : 0;
+                  setPurgeGap(Math.max(minVal, Math.min(50, Number(e.target.value) || minVal)));
+                }}
+              />
             </div>
           </div>
 
@@ -594,7 +692,7 @@ export function WalkForwardView({
                   {wfaResult.stitched_metrics.oos_mean_sharpe.toFixed(2)}
                 </div>
                 <div className="kpi-card__sub mono">
-                  {wfaResult.metadata.mode} · {wfaResult.metadata.purge_gap}d purge
+                  {wfaResult.metadata.mode} · {wfaResult.metadata.purge_gap_bars ?? wfaResult.metadata.purge_gap}b purge
                 </div>
               </div>
             </section>
@@ -603,8 +701,13 @@ export function WalkForwardView({
               <div className="panel__header">
                 <div className="panel__title-group">
                   <h3 className="panel__title">Stitched out-of-sample equity curve</h3>
-                  <span className="badge badge--neutral">
-                    {wfaResult.metadata.ticker} · {wfaResult.metadata.simulated_oos_days} OOS days · {wfaResult.metadata.runtime_ms.toFixed(0)} ms
+                  <span
+                    className="badge badge--neutral"
+                    title={wfaResult.metadata.annualization_basis ?? undefined}
+                  >
+                    {wfaResult.metadata.ticker} · {wfaResult.metadata.interval ?? "1D"} ·{" "}
+                    {wfaResult.metadata.simulated_oos_bars ?? wfaResult.metadata.simulated_oos_days} OOS{" "}
+                    {wfaResult.metadata.unit_label ?? "days"} · {wfaResult.metadata.runtime_ms.toFixed(0)} ms
                   </span>
                 </div>
                 <div className="legend-row">
@@ -718,10 +821,16 @@ export function WalkForwardView({
                     {wfaResult.folds.map((f) => (
                       <tr key={f.fold} className="sweep-row-click" onClick={() => handleOpenFold(f)}>
                         <td className="num">#{f.fold}</td>
-                        <td className="mono" title={`${f.is_start} → ${f.is_end} (${f.is_days}d)`}>
+                        <td
+                          className="mono"
+                          title={`${f.is_start} → ${f.is_end} (${f.is_bars ?? f.is_days} ${wfaResult.metadata.unit_label ?? "days"})`}
+                        >
                           {f.is_start.slice(2, 7)}..{f.is_end.slice(2, 7)}
                         </td>
-                        <td className="mono" title={`${f.oos_start} → ${f.oos_end} (${f.oos_days}d)`}>
+                        <td
+                          className="mono"
+                          title={`${f.oos_start} → ${f.oos_end} (${f.oos_bars ?? f.oos_days} ${wfaResult.metadata.unit_label ?? "days"})`}
+                        >
                           {f.oos_start.slice(2, 7)}..{f.oos_end.slice(2, 7)}
                         </td>
                         <td className="mono" style={{ fontSize: 11.5 }}>

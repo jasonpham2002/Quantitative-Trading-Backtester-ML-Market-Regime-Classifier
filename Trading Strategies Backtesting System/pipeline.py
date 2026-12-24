@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime as dt
 import os
 from pathlib import Path
 import threading
@@ -33,6 +34,15 @@ LEGACY_CSV_PREFIX = "LEGACY_CSV:"
 
 DAILY_INTERVAL_ALIASES: frozenset[str] = frozenset({"1d", "1D", "d", "D", "daily", "day"})
 BLACKLISTED_INTERVAL_ALIASES: frozenset[str] = frozenset({"3h", "3H", "180", "180m"})
+SUPPORTED_INTERVAL_MAP: dict[str, str] = {
+    "1m": "1m", "1min": "1m", "1": "1m",
+    "5m": "5m", "5min": "5m", "5": "5m",
+    "15m": "15m", "15min": "15m", "15": "15m",
+    "1h": "1h", "60m": "1h", "60": "1h", "1hr": "1h", "hourly": "1h",
+    "4h": "4h", "240m": "4h", "240": "4h", "4hr": "4h",
+    "1d": "1D", "1D": "1D", "d": "1D", "D": "1D", "daily": "1D", "day": "1D",
+    "1w": "1W", "1W": "1W", "w": "1W", "W": "1W", "1wk": "1W", "weekly": "1W", "week": "1W",
+}
 
 PROTECTED_LEGACY_FILENAMES: tuple[str, ...] = (
     "Trading Strategies Backtesting System/SPY_5_years",
@@ -62,7 +72,7 @@ def get_default_cache_root() -> Path:
 
 
 def normalize_daily_interval(raw: str | None) -> str:
-    """Normalizes approved Phase 2 daily interval aliases to canonical ``'1D'``."""
+    """Normalizes approved Phase 2 daily interval aliases to canonical ``'1D'`` (kept daily-only for compatibility)."""
     if raw is None:
         return "1D"
     s = str(raw).strip()
@@ -76,6 +86,28 @@ def normalize_daily_interval(raw: str | None) -> str:
         return "1D"
     raise UnsupportedIntervalError(
         f"Interval {raw!r} is not supported in Phase 2 (daily-only). Approved daily aliases: 1d, 1D, D, daily, day."
+    )
+
+
+def normalize_supported_interval(raw: str | None) -> str:
+    """Normalizes all Phase 3 supported intervals (``1m``, ``5m``, ``15m``, ``1h``, ``4h``, ``1D``, ``1W``).
+
+    Continues rejecting blacklisted ``3h`` / ``180m`` intervals with ``UnsupportedIntervalError``.
+    """
+    if raw is None:
+        return "1D"
+    s = str(raw).strip()
+    if not s:
+        return "1D"
+    if s in BLACKLISTED_INTERVAL_ALIASES or s.lower() in {"3h", "180m", "180"}:
+        raise UnsupportedIntervalError(
+            f"Interval {raw!r} is blacklisted due to upstream Interval.ThreeHours -> TwoHours mapping bug."
+        )
+    canon = SUPPORTED_INTERVAL_MAP.get(s) or SUPPORTED_INTERVAL_MAP.get(s.lower())
+    if canon is not None:
+        return canon
+    raise UnsupportedIntervalError(
+        f"Interval {raw!r} is not supported. Allowed intervals: 1m, 5m, 15m, 1h, 4h, 1D, 1W."
     )
 
 
@@ -226,12 +258,67 @@ def to_daily_session_df(df: pd.DataFrame, *, calendar_id: str | None = None) -> 
     return work
 
 
+def to_interval_frame(
+    df: pd.DataFrame,
+    *,
+    interval: str = "1D",
+    calendar_id: str | None = None,
+) -> pd.DataFrame:
+    """Converts a UTC-indexed OHLCV DataFrame while preserving exact UTC timestamps for intraday/weekly.
+
+    - ``interval == "1D"`` delegates to :func:`to_daily_session_df` (exact Phase 2 daily parity).
+    - Intraday (``1m..4h``) and ``1W`` keep ``DatetimeIndex(tz="UTC")`` with ZERO daily collapse.
+    - Never forward-fills Volume.
+    """
+    norm_iv = normalize_supported_interval(interval)
+    if norm_iv == "1D":
+        return to_daily_session_df(df, calendar_id=calendar_id)
+    if df.empty:
+        out = df.copy()
+        out.index = pd.DatetimeIndex([], tz="UTC", name="timestamp_utc")
+        return out
+    work = df.copy()
+    if isinstance(work.index, pd.DatetimeIndex):
+        if work.index.tz is not None:
+            work.index = work.index.tz_convert("UTC")
+        else:
+            work.index = work.index.tz_localize("UTC")
+    else:
+        work.index = pd.DatetimeIndex(pd.to_datetime(work.index, utc=True))
+    keep = [c for c in ("Open", "High", "Low", "Close", "Volume") if c in work.columns]
+    if keep:
+        work = work[keep].copy()
+    for col in work.columns:
+        work[col] = pd.to_numeric(work[col], errors="coerce").astype("float64")
+    work = work.sort_index()
+    if work.index.has_duplicates:
+        work = work[~work.index.duplicated(keep="last")]
+    work.index.name = "timestamp_utc"
+    return work
+
+
 def _coerce_date_str(val: Any) -> str | None:
     if val is None or str(val).strip() == "":
         return None
+    if isinstance(val, dt.date) and not isinstance(val, dt.datetime):
+        return val.isoformat()
+    if isinstance(val, str):
+        s = val.strip()
+        ts = pd.Timestamp(s)
+        if pd.isna(ts):
+            return None
+        if "T" in s or (" " in s and ":" in s):
+            if ts.tzinfo is None:
+                return ts.tz_localize("UTC").strftime("%Y-%m-%dT%H:%M:%SZ")
+            return ts.tz_convert("UTC").strftime("%Y-%m-%dT%H:%M:%SZ")
+        return ts.strftime("%Y-%m-%d")
     ts = pd.Timestamp(val)
     if pd.isna(ts):
         return None
+    if ts.tzinfo is not None:
+        return ts.tz_convert("UTC").strftime("%Y-%m-%dT%H:%M:%SZ")
+    if (ts.hour, ts.minute, ts.second, ts.microsecond) != (0, 0, 0, 0):
+        return ts.tz_localize("UTC").strftime("%Y-%m-%dT%H:%M:%SZ")
     return ts.strftime("%Y-%m-%d")
 
 
@@ -281,7 +368,7 @@ class DataPipeline:
         self,
         start_date,
         end_date,
-        intervals="1d",
+        intervals=None,
         ticker="SPY",
         *,
         interval=None,
@@ -299,10 +386,10 @@ class DataPipeline:
         self.start_date = start_date
         self.end_date = end_date
 
-        norm_intervals = normalize_daily_interval(intervals)
+        norm_intervals = normalize_supported_interval(intervals)
         if interval is not None:
-            norm_interval = normalize_daily_interval(interval)
-            if norm_interval != norm_intervals:
+            norm_interval = normalize_supported_interval(interval)
+            if intervals is not None and norm_interval != norm_intervals:
                 raise ValueError(
                     f"Conflicting interval arguments: intervals={intervals!r} vs interval={interval!r}."
                 )
@@ -341,7 +428,7 @@ class DataPipeline:
 
     @intervals.setter
     def intervals(self, value):
-        self.interval = normalize_daily_interval(value)
+        self.interval = normalize_supported_interval(value)
 
     def _get_cache(self) -> MarketDataCache:
         if self._cache is not None:
@@ -349,7 +436,7 @@ class DataPipeline:
         return get_shared_cache(self._cache_root, provider=self._provider)
 
     def download_data(self, output_path=None, save_csv=True, save_parquet=False):
-        """Downloads daily OHLCV via shared TradingView MarketDataCache (zero yfinance fallback)."""
+        """Downloads OHLCV via shared TradingView MarketDataCache (zero yfinance fallback)."""
         cache = self._get_cache()
         start_s = _coerce_date_str(self.start_date)
         end_s = _coerce_date_str(self.end_date)
@@ -376,11 +463,11 @@ class DataPipeline:
                 cache_only=self.cache_only,
             )
             cal_id = res.provenance.calendar_id
-            session_df = to_daily_session_df(res.df, calendar_id=cal_id)
-            if session_df.empty or "Close" not in session_df.columns or session_df["Close"].dropna().empty:
+            frame_df = to_interval_frame(res.df, interval=self.interval, calendar_id=cal_id)
+            if frame_df.empty or "Close" not in frame_df.columns or frame_df["Close"].dropna().empty:
                 raise ValueError(f"No valid Close price data returned for '{raw_sym}'.")
             canon = res.provenance.canonical_symbol
-            frames[raw_sym] = session_df
+            frames[raw_sym] = frame_df
             self.last_provenance[canon] = res.provenance
             self.last_cache_results[canon] = res
 
@@ -390,7 +477,7 @@ class DataPipeline:
             # Preserve MultiIndex compatibility (level 0 = ticker, level 1 = OHLCV field)
             # Never forward-fill Volume across misaligned calendars/holidays.
             self.data = pd.concat(frames, axis=1).sort_index()
-            self.data.index.name = "Date"
+            self.data.index.name = "Date" if self.interval == "1D" else "timestamp_utc"
 
         if save_csv or save_parquet:
             base_name = "_".join(s.replace(":", "_") for s in self.ticker) + "_Market"

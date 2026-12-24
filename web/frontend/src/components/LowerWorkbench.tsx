@@ -184,6 +184,7 @@ export function LowerWorkbench({
           trades={result.trades}
           ticker={result.metadata.ticker}
           strategy={result.metadata.strategy}
+          interval={result.metadata.interval}
         />
       )}
 
@@ -191,6 +192,7 @@ export function LowerWorkbench({
         <PriceSignalChart
           equityCurve={result.equity_curve}
           theme={theme}
+          interval={result.metadata.interval}
           oversold={oversold}
           overbought={overbought}
           mlThreshold={mlThreshold}

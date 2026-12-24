@@ -7,6 +7,9 @@ import numpy as np
 import pandas as pd
 
 
+from market_calendar import annualize_return, get_annualization_factor, format_series_timestamp, is_intraday_interval
+
+
 def _clean_float(val: Any, default: float = 0.0) -> float:
     f = float(val)
     if math.isnan(f) or math.isinf(f):
@@ -20,13 +23,15 @@ def _summarize_mask(
     strat_rets: np.ndarray,
     bench_rets: np.ndarray,
     signals: np.ndarray,
-    total_days: int,
+    total_bars: int,
+    annualization_factor: float,
 ) -> dict[str, Any]:
-    days = int(np.sum(mask))
-    if days == 0:
+    bars = int(np.sum(mask))
+    if bars == 0:
         return {
             "regime": label,
             "days": 0,
+            "bars": 0,
             "pct_of_period": 0.0,
             "exposure_pct": 0.0,
             "cumulative_return": 0.0,
@@ -44,15 +49,16 @@ def _summarize_mask(
 
     cum_ret = _clean_float(np.prod(1.0 + r_s) - 1.0)
     bench_cum = _clean_float(np.prod(1.0 + r_b) - 1.0)
-    if days > 0 and (1.0 + cum_ret) > 0:
-        ann_ret = _clean_float((1.0 + cum_ret) ** (252.0 / days) - 1.0)
+    # Non-contiguous regime slices use nominal A / N annualization
+    if bars > 0 and (1.0 + cum_ret) > 0:
+        ann_ret = annualize_return(cum_ret, annualization_factor / bars)
     else:
         ann_ret = 0.0
 
-    std_s = float(np.std(r_s, ddof=1)) if days > 1 else 0.0
-    sharpe = _clean_float(np.sqrt(252.0) * (float(np.mean(r_s)) / std_s)) if std_s > 1e-12 else 0.0
+    std_s = float(np.std(r_s, ddof=1)) if bars > 1 else 0.0
+    sharpe = _clean_float(np.sqrt(annualization_factor) * (float(np.mean(r_s)) / std_s)) if std_s > 1e-12 else 0.0
 
-    # Compound sub-series starting from 1.0 so first-day losses show drawdown accurately
+    # Compound sub-series starting from 1.0 so first-bar losses show drawdown accurately
     eq_sub = np.cumprod(1.0 + r_s)
     peaks = np.maximum(1.0, np.maximum.accumulate(eq_sub))
     dd_sub = (eq_sub - peaks) / peaks
@@ -63,8 +69,9 @@ def _summarize_mask(
 
     return {
         "regime": label,
-        "days": days,
-        "pct_of_period": _clean_float(days / max(total_days, 1)),
+        "days": bars,
+        "bars": bars,
+        "pct_of_period": _clean_float(bars / max(total_bars, 1)),
         "exposure_pct": exposure_pct,
         "cumulative_return": cum_ret,
         "annualized_return": ann_ret,
@@ -128,13 +135,29 @@ def _compute_adx_or_er(hist: pd.DataFrame) -> tuple[pd.Series, bool]:
     return adx, False
 
 
-def compute_regime_breakdown(full_df: pd.DataFrame, equity_df: pd.DataFrame) -> dict[str, Any] | None:
+def compute_regime_breakdown(
+    full_df: pd.DataFrame,
+    equity_df: pd.DataFrame,
+    *,
+    annualization_factor: float | None = None,
+    annualization_basis: str | None = None,
+    interval: str = "1D",
+    calendar: Any | None = None,
+) -> dict[str, Any] | None:
     """
     Tags each simulated bar by Volatility (Low/High vs median) and Trend (Bull/Bear/Choppy)
     plus 4-Quadrant market state without lookahead beyond equity_df's end date.
+    Non-contiguous regime slices use nominal ``A / N`` annualization.
     """
     if equity_df is None or len(equity_df) < 5 or full_df is None or full_df.empty:
         return None
+
+    if annualization_factor is None:
+        annualization_factor, annualization_basis = get_annualization_factor(getattr(calendar, "calendar_id", None), interval)
+    ann_factor = float(annualization_factor)
+    if not math.isfinite(ann_factor) or ann_factor <= 0:
+        raise ValueError("annualization_factor must be finite and positive")
+    unit_label = "bars" if is_intraday_interval(interval) else ("weeks" if interval == "1W" else "days")
 
     max_ts = equity_df.index.max()
     hist = full_df.loc[full_df.index <= max_ts].copy()
@@ -142,8 +165,8 @@ def compute_regime_breakdown(full_df: pd.DataFrame, equity_df: pd.DataFrame) -> 
         return None
 
     close_hist = hist["Close"].astype(float)
-    daily_ret_hist = close_hist.pct_change()
-    vol_hist = daily_ret_hist.rolling(20, min_periods=5).std() * np.sqrt(252.0)
+    bar_ret_hist = close_hist.pct_change()
+    vol_hist = bar_ret_hist.rolling(20, min_periods=5).std() * np.sqrt(ann_factor)
     sma50_hist = close_hist.rolling(50, min_periods=10).mean()
     adx_hist, used_er_fallback = _compute_adx_or_er(hist)
 
@@ -180,36 +203,43 @@ def compute_regime_breakdown(full_df: pd.DataFrame, equity_df: pd.DataFrame) -> 
     strat_rets = equity_df["equity"].astype(float).pct_change().fillna(0.0).values
     bench_rets = equity_df["benchmark_equity"].astype(float).pct_change().fillna(0.0).values
     signals = equity_df["signal"].astype(int).values
-    n_days = len(equity_df)
+    n_bars = len(equity_df)
 
     volatility_rows = [
-        _summarize_mask(vol_labels == lbl, lbl, strat_rets, bench_rets, signals, n_days)
+        _summarize_mask(vol_labels == lbl, lbl, strat_rets, bench_rets, signals, n_bars, ann_factor)
         for lbl in ("Low Volatility", "High Volatility")
     ]
     trend_rows = [
-        _summarize_mask(trend_labels == lbl, lbl, strat_rets, bench_rets, signals, n_days)
+        _summarize_mask(trend_labels == lbl, lbl, strat_rets, bench_rets, signals, n_bars, ann_factor)
         for lbl in ("Bull Trending", "Bear Trending", "Choppy")
     ]
     quadrant_rows = [
-        _summarize_mask(quad_labels == lbl, lbl, strat_rets, bench_rets, signals, n_days)
+        _summarize_mask(quad_labels == lbl, lbl, strat_rets, bench_rets, signals, n_bars, ann_factor)
         for lbl in ("Bull-Quiet", "Bull-Volatile", "Bear-Quiet", "Bear-Volatile")
     ]
 
-    timeline = [
-        {
-            "date": ts.strftime("%Y-%m-%d") if hasattr(ts, "strftime") else str(ts)[:10],
+    timeline = []
+    for i, ts in enumerate(idx):
+        tf = format_series_timestamp(ts, interval=interval, calendar=calendar)
+        timeline.append({
+            "date": tf["date"],
+            "timestamp": tf["timestamp"],
+            "exchange_date": tf["exchange_date"],
             "vol_regime": str(vol_labels[i]),
             "trend_regime": str(trend_labels[i]),
             "quadrant": str(quad_labels[i]),
-        }
-        for i, ts in enumerate(idx)
-    ]
+        })
 
     return {
         "vol_threshold_ann": vol_med,
         "adx_threshold": adx_thresh,
         "used_er_fallback": bool(used_er_fallback),
-        "total_days": n_days,
+        "total_days": n_bars,
+        "total_bars": n_bars,
+        "unit_label": unit_label,
+        "interval": interval,
+        "annualization_factor": ann_factor,
+        "annualization_basis": annualization_basis or f"nominal {ann_factor:g} bars/yr (A/N non-contiguous slice convention)",
         "volatility": volatility_rows,
         "trend": trend_rows,
         "quadrants": quadrant_rows,
