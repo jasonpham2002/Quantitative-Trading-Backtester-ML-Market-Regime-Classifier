@@ -1,3 +1,46 @@
+# Phase 2 final verification and independent audit
+
+**Phase 2 is complete. Phase 3 may begin after review.** No Phase 3 work was performed.
+
+The execution candidate is `7ecc7f9f8da59cb8822ec755daef89eb3f290e56` on `codex/tradingview-rs-migration`. This report and [the machine-readable evidence](phase-2-evidence.json) supersede the earlier verdict at `6a315747`. The original 36 sections below are historical. Their candidate IDs, test counts and restore implementation describe the earlier pass.
+
+## Five corrections verified
+
+| Finding | Evidence on the final candidate |
+| --- | --- |
+| P2-02B | With only a job manager injected, jobs and history use its store and cache across two application lifespans. External ownership survives shutdown. Conflicting objects and paths fail at construction. |
+| P2-03B | Snapshot, replay manifest and dataset version pins must match verified provenance. Contradictory local CSV identities and invalid pins leave no run or snapshot reference behind. |
+| P2-05B | An uncached NASDAQ:AAPL request fails offline in sweep and walk-forward views with zero provider fetches. Cache hits, cell runs and fold runs remain offline. Replay-only pins stay confined to their backtest. |
+| P2-06C | The evaluator checks 21 browser scenarios, including replay identity, both disabled actions, source routing, settings and offline fetch counts. The positive control passes. Negative tests cover contradictory browser fields, live evidence and build artifacts. |
+| P2-10D | SQLite copies into the locked destination connection and verifies or rolls back through that connection. Closing a second file descriptor used for syncing released the kernel lock in an intermediate implementation. SQLite now handles file synchronization. A separate process attempts writes at each critical stage. Crash recovery preserves divergent data and startup refuses unresolved journals. |
+
+The independent reproduction used a disposable database. A second process committed a table during replacement and rollback erased it before the final fix. After the fix the same probe reported a locked database during rollback capture, before and during replacement, after sidecar cleanup and before rollback cleanup. The committed tests additionally cover uncheckpointed WAL rows, forced termination and recovery.
+
+## Final verification
+
+| Check | Result |
+| --- | --- |
+| Offline contracts | Phase 0 passed 68/68, Phase 1 passed 47/47 and Phase 2 passed 53/53. No skips. |
+| Baseline A | Both Python environments passed 313 checks each with zero mismatches. |
+| Baseline B | The daily fixture reproduced 1,254 bars and 37 values. |
+| Isolated candidate | Both workspaces passed 137/137 unit and API tests and 89/89 end-to-end tests. |
+| Frozen v3 | Workspace A passed 135/136 and workspace B passed 136/136 unit and API tests. Both passed 89/89 end-to-end tests. |
+| Regression comparison | Both regression commands exited 1. The existing M2 syntax error and M3 GRU threshold failure remain. The frozen workspace A SPY failure cleared. No new failures, changed signatures or reduced discovery. |
+| Frontend | TypeScript and Vite passed. Vite warned about bundle size. Headless Chrome passed 21/21 with no page or console errors. |
+| Live data | All 7 integration tests passed. The AMEX:SPY backtest saved one reference. Offline manifest replay made zero provider calls and matched the live return exactly. Cleanup succeeded. |
+| Integrity | All 14 hashes matched before and after the run, including the accepted database, its sidecars and three retained backup files. No production restore was run. The upstream checkout remained clean at `5794fe4a` and v3 remained at `5bd22a69`. |
+| Readiness | All 18 checks passed with the explicit accepted database reference. |
+
+To reproduce the final gate from the repository root with the verified frontend build present, run
+
+```sh
+.venv-tv-migration/bin/python scripts/run_all_tests.py --evaluate-phase2-readiness --db-integrity-reference docs/tradingview-rs/phase-2-db-integrity-reference.json
+```
+
+---
+
+# Historical report from 6a315747
+
 # QuantBacktester — Phase 2 Verification Report (Targeted Follow-Up Correction Pass)
 
 **Overall Verdict:** `PHASE 2 TARGETED CORRECTIONS COMPLETE — READY FOR INDEPENDENT AUDIT BEFORE PHASE 3`
