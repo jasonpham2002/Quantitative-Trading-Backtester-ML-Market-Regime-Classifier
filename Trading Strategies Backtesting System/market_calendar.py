@@ -28,7 +28,6 @@ import re
 from typing import Any, Callable, Sequence
 from zoneinfo import ZoneInfo
 
-import exchange_calendars as xcals
 import pandas as pd
 
 UTC = dt.timezone.utc
@@ -244,6 +243,9 @@ def is_intraday_interval(interval: str | None) -> bool:
 
 @functools.lru_cache(maxsize=8)
 def _load_xcals_calendar(calendar_id: str, start: str = _DEFAULT_CAL_START, end: str = _DEFAULT_CAL_END) -> Any:
+    # Legacy CSV calculations only need the nominal factors, not the exchange database.
+    import exchange_calendars as xcals
+
     return xcals.get_calendar(calendar_id, start=start, end=end)
 
 
