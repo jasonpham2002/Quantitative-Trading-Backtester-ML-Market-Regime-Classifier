@@ -2054,7 +2054,21 @@ class TestP206ReadinessHardeningAndMutations(unittest.TestCase):
             ("31_live_smoke_zero_refs_diff9_exit1", "live_tv_integration_7_of_7", lambda e: e["live_integration"]["bounded_live_engine_smoke"].update({"snapshot_refs_persisted": 0, "replay_total_return_diff": 9.0, "exit_code": 1})),
             ("32_fabricated_consistent_live_id", "live_tv_integration_7_of_7", _mutate_live_fabricated_id),
             ("33_frontend_echo_skipped", "frontend_tsc_and_vite_build", lambda e: e["frontend_build"].__setitem__("command", "echo skipped")),
+            ("34_frontend_bool", "frontend_tsc_and_vite_build", lambda e: e["frontend_build"].update(tsc_exit_code=False)),
+            ("35_frontend_path", "frontend_tsc_and_vite_build", lambda e: e["frontend_build"]["dist_artifacts"].update({
+                "../package.json": hashlib.sha256((REPO_ROOT / "web/frontend/package.json").read_bytes()).hexdigest()
+            })),
+            ("36_browser_echo", "isolated_browser_smoke_test", lambda e: e["browser_smoke_test"].update(command="echo run_phase2_browser_smoke.py")),
         ]
+        for key, value in {
+            "command": "echo run_phase2_live_smoke.py", "exit_code": False,
+            "search_hits_count": 0, "search_top_symbol": "NASDAQ:AAPL",
+            "snapshot_refs_persisted": True, "offline_replay_provider_calls": False,
+            "backtest_dataset_version": True, "persisted_ref_dataset_version": True,
+            "replay_total_return_diff": -1e-14,
+        }.items():
+            mutations.append((f"live_{key}", "live_tv_integration_7_of_7",
+                              lambda e, k=key, v=value: e["live_integration"]["bounded_live_engine_smoke"].update({k: v})))
         for m_name, expected_check, fn in mutations:
             mut_ev = copy.deepcopy(base_ev)
             fn(mut_ev)

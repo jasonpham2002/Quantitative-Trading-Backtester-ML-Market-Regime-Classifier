@@ -841,7 +841,7 @@ def evaluate_phase2_readiness(
         fe_probs.append(f"invalid frontend build cwd: {fe_cwd!r}")
     if fe.get("candidate_commit") != cand_sha:
         fe_probs.append(f"frontend candidate_commit mismatch: {fe.get('candidate_commit')!r} != {cand_sha!r}")
-    if fe.get("tsc_exit_code") != 0 or fe.get("vite_build_exit_code") != 0:
+    if any(not _is_exact_int(fe.get(k)) or fe[k] != 0 for k in ("tsc_exit_code", "vite_build_exit_code")):
         fe_probs.append(f"nonzero exit: tsc={fe.get('tsc_exit_code')}, vite={fe.get('vite_build_exit_code')}")
     dist_art = fe.get("dist_artifacts")
     dist_root = repo_root / "web" / "frontend" / "dist"
@@ -854,7 +854,7 @@ def evaluate_phase2_readiness(
             fe_probs.append("dist_artifacts missing css or js bundle")
         for rel_a, rec_sha in dist_art.items():
             fp_a = dist_root / rel_a
-            if not _is_sha64(rec_sha) or not fp_a.is_file():
+            if not fp_a.resolve().is_relative_to(dist_root.resolve()) or not _is_sha64(rec_sha) or not fp_a.is_file():
                 fe_probs.append(f"dist artifact missing or invalid sha: {rel_a}")
                 continue
             disk_sha = _sha256_bytes(fp_a.read_bytes())
@@ -870,7 +870,7 @@ def evaluate_phase2_readiness(
     if br.get("candidate_commit") != cand_sha:
         br_probs.append(f"candidate_commit={br.get('candidate_commit')!r} != {cand_sha!r}")
     br_exit = br.get("exit_code")
-    if not (_is_exact_int(br_exit) and br_exit == 0) or "run_phase2_browser_smoke.py" not in str(br.get("command") or ""):
+    if not (_is_exact_int(br_exit) and br_exit == 0) or not str(br.get("command") or "").startswith("scripts/run_phase2_browser_smoke.py --json-out "):
         br_probs.append(f"invalid browser command/exit_code: cmd={br.get('command')!r}, exit={br_exit!r}")
     page_errs = br.get("page_errors")
     if not isinstance(page_errs, list) or page_errs:
@@ -913,7 +913,14 @@ def evaluate_phase2_readiness(
         bsm_probs.append("passed/assertions_passed != True")
     if bsm.get("process_completed") is not True or bsm.get("cleanup_ok") is not True or bsm.get("cleanup_error") is not None:
         bsm_probs.append(f"process/cleanup failure: completed={bsm.get('process_completed')}, cleanup_ok={bsm.get('cleanup_ok')}, err={bsm.get('cleanup_error')}")
-    if bsm.get("exit_code") != 0 or "run_phase2_live_smoke.py" not in str(bsm.get("command") or ""):
+    for key in ("exit_code", "snapshot_refs_persisted", "backtest_dataset_version",
+                "persisted_ref_dataset_version", "offline_replay_provider_calls", "search_hits_count"):
+        if not _is_exact_int(bsm.get(key)):
+            bsm_probs.append(f"{key} must be an integer")
+    if not (_is_exact_int(bsm.get("search_hits_count")) and bsm["search_hits_count"] > 0
+            and bsm.get("search_top_symbol") == "AMEX:SPY"):
+        bsm_probs.append("SPY search did not return AMEX:SPY first")
+    if bsm.get("exit_code") != 0 or not str(bsm.get("command") or "").startswith("scripts/run_phase2_live_smoke.py --include-live --json-out "):
         bsm_probs.append(f"invalid live smoke command/exit: exit={bsm.get('exit_code')}")
     if bsm.get("commit") != cand_sha:
         bsm_probs.append("live smoke commit mismatch")
@@ -936,7 +943,7 @@ def evaluate_phase2_readiness(
         bsm_probs.append("non-finite live/replay total return or diff")
     else:
         actual_diff = abs(float(ltr) - float(rtr))
-        if float(diff) > 1e-12 or actual_diff > 1e-12 or abs(actual_diff - float(diff)) > 1e-12:
+        if not 0 <= float(diff) <= 1e-12 or actual_diff > 1e-12 or abs(actual_diff - float(diff)) > 1e-12:
             bsm_probs.append(f"replay diff exceeded tolerance or inconsistent: reported={diff}, actual={actual_diff}")
     if bsm.get("offline_replay_matched") is not True:
         bsm_probs.append("offline_replay_matched != True")
