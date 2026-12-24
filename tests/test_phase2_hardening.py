@@ -396,6 +396,106 @@ class TestP202AFactoryLifecycleAndOwnership(unittest.TestCase):
             app.state.job_manager._executor.submit(lambda: None).result(timeout=5)
         self._assert_no_ambient()
 
+    def test_job_manager_only_derives_deps_keeps_ownership_and_two_lifespans(self) -> None:
+        df = _make_df(70)
+        s_d, e_d = _date_bounds(df)
+        cache = MarketDataCache(
+            cache_root=self.root / "jm_only_c",
+            provider=_StubProvider({"AMEX:SPY": df}),
+            clock_fn=_clock_for(df),
+        )
+        store = RunHistoryStore(self.root / "jm_only.db")
+        jm = BacktestJobManager(history_store=store, cache=cache)
+        try:
+            app = fastapi_app_mod.create_app(job_manager=jm)
+            self.assertIs(app.state.job_manager, jm)
+            self.assertIs(app.state.history_store, store)
+            self.assertIs(app.state.tv_cache, cache)
+            self.assertIs(app.state.tv_resolver, cache.provider.resolver)
+
+            with TestClient(app) as c1:
+                resp = c1.post(
+                    "/api/runs",
+                    json={"dataset_id": "AMEX:SPY", "start_date": s_d, "end_date": e_d, "strategy": "MACrossover"},
+                )
+                self.assertEqual(resp.status_code, 200)
+                rid = resp.json()["run_id"]
+                st = {}
+                for _ in range(120):
+                    st = jm.get_job(rid) or {}
+                    if st.get("status") in ("completed", "failed", "cancelled"):
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(st.get("status"), "completed", f"unexpected job state: {st}")
+                h_resp = c1.get(f"/api/history/{rid}")
+                self.assertEqual(h_resp.status_code, 200)
+                self.assertEqual(h_resp.json()["provider"], "tradingview")
+
+            self.assertFalse(store.is_closed, "store derived from external job_manager must stay open")
+            self.assertIs(app.state.job_manager, jm)
+            self.assertIs(app.state.history_store, store)
+            self.assertIs(app.state.tv_cache, cache)
+
+            with TestClient(app) as c2:
+                self.assertIs(app.state.job_manager, jm)
+                self.assertIs(app.state.history_store, store)
+                self.assertIs(app.state.tv_cache, cache)
+                list_resp = c2.get("/api/history")
+                self.assertEqual(list_resp.status_code, 200)
+                self.assertIn(rid, {r["run_id"] for r in list_resp.json()["runs"]})
+                self.assertEqual(c2.get(f"/api/history/{rid}").status_code, 200)
+                jm._executor.submit(lambda: None).result(timeout=5)
+
+            self.assertFalse(store.is_closed, "store must remain open after second lifespan")
+        finally:
+            jm.shutdown(wait=True)
+            store.close()
+        self._assert_no_ambient()
+
+    def test_incomplete_and_contradictory_dependencies_rejected(self) -> None:
+        store = RunHistoryStore(self.root / "d_ok.db")
+        other_store = RunHistoryStore(self.root / "d_other.db")
+        cache = self._stub_cache("c_ok")
+        other_cache = self._stub_cache("c_other")
+        jm_full = BacktestJobManager(history_store=store, cache=cache)
+        jm_empty = BacktestJobManager()
+        jm_no_cache = BacktestJobManager(history_store=store)
+        jm_no_store = BacktestJobManager(cache=cache)
+        try:
+            bad_cases = {
+                "jm_empty": dict(job_manager=jm_empty),
+                "jm_no_cache": dict(job_manager=jm_no_cache),
+                "jm_no_store": dict(job_manager=jm_no_store),
+                "jm_wrong_store": dict(job_manager=jm_full, history_store=other_store),
+                "jm_wrong_cache": dict(job_manager=jm_full, cache=other_cache),
+                "jm_wrong_db_path": dict(job_manager=jm_full, db_path=other_store.db_path),
+                "jm_wrong_cache_root": dict(job_manager=jm_full, cache_root=other_cache.cache_root),
+                "store_wrong_db_path": dict(history_store=store, db_path=other_store.db_path),
+                "cache_wrong_cache_root": dict(cache=cache, cache_root=other_cache.cache_root),
+            }
+            for name, kw in bad_cases.items():
+                with self.subTest(name):
+                    with self.assertRaises(ValueError):
+                        fastapi_app_mod.create_app(**kw)
+
+            ok_app = fastapi_app_mod.create_app(
+                job_manager=jm_full,
+                db_path=store.db_path,
+                cache_root=cache.cache_root,
+            )
+            self.assertIs(ok_app.state.job_manager, jm_full)
+            self.assertIs(ok_app.state.history_store, store)
+            self.assertIs(ok_app.state.tv_cache, cache)
+            with TestClient(ok_app) as c:
+                self.assertEqual(c.get("/api/health").status_code, 200)
+            self.assertFalse(store.is_closed)
+        finally:
+            for j in (jm_full, jm_empty, jm_no_cache, jm_no_store):
+                j.shutdown(wait=True)
+            other_store.close()
+            store.close()
+        self._assert_no_ambient()
+
 
 class TestP203AStrictProvenancePersistence(unittest.TestCase):
     """P2-03A: missing / empty / mislabeled / contradictory provenance never enters durable history."""
@@ -534,6 +634,117 @@ class TestP203AStrictProvenancePersistence(unittest.TestCase):
             self.assertIn("error", types)
         finally:
             jm.shutdown(wait=True)
+
+    def test_explicit_pin_contradictions_and_divergent_legacy_local_rejected(self) -> None:
+        prov = self.payload["metadata"]["data_provenance"]
+        qprov = self.qqq_payload["metadata"]["data_provenance"]
+        sha = prov["snapshot_sha256"]
+        mid = prov["replay_manifest_id"]
+        ver = int(prov["dataset_version"])
+
+        pin_cases = {
+            "sha_other_instrument": dict(snapshot_sha256=qprov["snapshot_sha256"]),
+            "sha_fabricated": dict(snapshot_sha256="a" * 64),
+            "sha_empty": dict(snapshot_sha256=""),
+            "sha_invalid_hex": dict(snapshot_sha256="not-a-sha"),
+            "mid_other_instrument": dict(replay_manifest_id=qprov["replay_manifest_id"]),
+            "mid_fabricated": dict(replay_manifest_id="b" * 64),
+            "mid_empty": dict(replay_manifest_id=""),
+            "mid_invalid_hex": dict(replay_manifest_id="not-a-mid"),
+            "ver_mismatch": dict(expected_dataset_version=ver + 1),
+            "ver_zero": dict(expected_dataset_version=0),
+            "ver_negative": dict(expected_dataset_version=-1),
+            "ver_bool_true": dict(expected_dataset_version=True),
+            "ver_bool_false": dict(expected_dataset_version=False),
+            "ver_float": dict(expected_dataset_version=float(ver)),
+            "ver_str": dict(expected_dataset_version=str(ver)),
+        }
+        for name, extra in pin_cases.items():
+            with self.subTest(name):
+                self._rejected(f"neg_pin_{name}", lambda p: None, config=dict(self.cfg, **extra))
+
+        leg = engine.run_backtest({"dataset_id": "LEGACY:SPY_5Y", "strategy": "MACrossover"}).to_dict()
+        leg_pin_cases = {
+            "legacy_sha_pin": dict(snapshot_sha256=sha),
+            "legacy_mid_pin": dict(replay_manifest_id=mid),
+            "legacy_ver_pin": dict(expected_dataset_version=1),
+        }
+        for name, extra in leg_pin_cases.items():
+            with self.subTest(name):
+                before_runs = len(self.store.list_runs())
+                before_refs = len(self.store.list_snapshot_refs())
+                with self.assertRaises(PersistenceInvariantError):
+                    self.store.save_run(
+                        f"neg_{name}",
+                        {"dataset_id": "LEGACY:SPY_5Y", **extra},
+                        copy.deepcopy(leg),
+                    )
+                self.assertIsNone(self.store.get_run(f"neg_{name}"))
+                self.assertEqual(len(self.store.list_runs()), before_runs)
+                self.assertEqual(len(self.store.list_snapshot_refs()), before_refs)
+
+        # Divergent explicit LEGACY_CSV:AAPL request vs LEGACY_CSV:SPY result/provenance (same provider)
+        def _make_local_legacy_payload(ds_id: str, prov_ds_id: str):
+            p = copy.deepcopy(leg)
+            p["metadata"]["dataset_id"] = ds_id
+            p["metadata"]["data_provenance"] = {
+                "provider": "legacy_csv_local",
+                "dataset_id": prov_ds_id,
+                "canonical_symbol": None,
+                "snapshot_sha256": None,
+                "replay_manifest_id": None,
+            }
+            return p
+
+        divergent_cases = {
+            "legacy_csv_meta_and_prov_diverge": (
+                {"dataset_id": "LEGACY_CSV:AAPL"},
+                _make_local_legacy_payload("LEGACY_CSV:SPY", "LEGACY_CSV:SPY"),
+            ),
+            "legacy_csv_prov_only_diverges": (
+                {"dataset_id": "LEGACY_CSV:AAPL"},
+                _make_local_legacy_payload("LEGACY_CSV:AAPL", "LEGACY_CSV:SPY"),
+            ),
+        }
+        for name, (cfg_l, payload_l) in divergent_cases.items():
+            with self.subTest(name):
+                before_runs = len(self.store.list_runs())
+                before_refs = len(self.store.list_snapshot_refs())
+                with self.assertRaises(PersistenceInvariantError):
+                    self.store.save_run(f"neg_{name}", cfg_l, payload_l)
+                self.assertIsNone(self.store.get_run(f"neg_{name}"))
+                self.assertEqual(len(self.store.list_runs()), before_runs)
+                self.assertEqual(len(self.store.list_snapshot_refs()), before_refs)
+
+    def test_valid_explicit_pinned_tv_and_matching_legacy_local_persist(self) -> None:
+        prov = self.payload["metadata"]["data_provenance"]
+        pinned_cfg = dict(
+            self.cfg,
+            snapshot_sha256=prov["snapshot_sha256"],
+            replay_manifest_id=prov["replay_manifest_id"],
+            expected_dataset_version=int(prov["dataset_version"]),
+        )
+        self.store.save_run("ok_pinned_tv", pinned_cfg, copy.deepcopy(self.payload), cache=self.cache)
+        row = self.store.get_run("ok_pinned_tv")
+        self.assertIsNotNone(row)
+        self.assertEqual(row["provider"], "tradingview")
+        self.assertEqual(row["snapshot_sha256"], prov["snapshot_sha256"])
+        self.assertEqual(len(self.store.list_snapshot_refs("ok_pinned_tv")), 1)
+
+        leg = engine.run_backtest({"dataset_id": "LEGACY:SPY_5Y", "strategy": "MACrossover"}).to_dict()
+        leg["metadata"]["dataset_id"] = "LEGACY_CSV:AAPL"
+        leg["metadata"]["data_provenance"] = {
+            "provider": "legacy_csv_local",
+            "dataset_id": "LEGACY_CSV:AAPL",
+            "canonical_symbol": None,
+            "snapshot_sha256": None,
+            "replay_manifest_id": None,
+        }
+        self.store.save_run("ok_legacy_local", {"dataset_id": "LEGACY_CSV:AAPL"}, leg)
+        lrow = self.store.get_run("ok_legacy_local")
+        self.assertIsNotNone(lrow)
+        self.assertEqual(lrow["provider"], "legacy_csv_local")
+        self.assertEqual(self.store.list_snapshot_refs("ok_legacy_local"), [])
 
 
 def P_set(p, key, value):
@@ -1236,6 +1447,309 @@ class TestP210FailureSafeSQLiteRestore(unittest.TestCase):
             finally:
                 st_p.unlink()
 
+    def test_p210d_late_writer_blocked_and_inode_preserved_across_all_critical_stages(self) -> None:
+        """P2-10D: Connection.backup keeps inode unchanged and blocks late writers across replace/cleanup/verify/rollback."""
+        critical_stages = (
+            "after_rollback_capture",
+            "before_replace",
+            "during_replace",
+            "after_sidecar_cleanup",
+            "after_replace",
+            "before_rollback_cleanup",
+        )
+        with tempfile.TemporaryDirectory(prefix="qb_p210d_lock_") as td:
+            root = Path(td)
+            bak = root / "backup.bak"
+            _create_sample_db(bak, ["bak_1", "bak_2"])
+
+            def _try_late_writer(db_p: Path) -> str:
+                w = sqlite3.connect(str(db_p), isolation_level=None, timeout=0.05)
+                try:
+                    w.execute("PRAGMA busy_timeout=50")
+                    w.execute("BEGIN IMMEDIATE")
+                    w.execute(
+                        "INSERT INTO runs VALUES ('late_row', 9999.0, 'Late', 'SPY', 'SPY', 'MA', 'MA', "
+                        "'2024-01-02', '2024-03-01', 40, '{}', '{}', '{}', NULL, '[]')"
+                    )
+                    w.execute("COMMIT")
+                    return "COMMITTED"
+                except sqlite3.OperationalError as exc:
+                    return f"BLOCKED:{exc}"
+                finally:
+                    w.close()
+
+            def _try_independent_ro(db_p: Path) -> str:
+                r = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True, timeout=0.05)
+                try:
+                    r.execute("PRAGMA busy_timeout=50")
+                    r.execute("SELECT run_id FROM runs").fetchall()
+                    return "READ_OK"
+                except sqlite3.OperationalError as exc:
+                    return f"BLOCKED:{exc}"
+                finally:
+                    r.close()
+
+            # Success path: verify inode unchanged and late writers + independent opens blocked at every critical stage
+            tgt_ok = root / "ok.db"
+            self._create_genuine_uncheckpointed_wal_db(tgt_ok, ["orig_1"], "wal_only_2")
+            ino_before = tgt_ok.stat().st_ino
+            writer_outcomes: dict[str, str] = {}
+            ro_outcomes: dict[str, str] = {}
+            inodes_seen: dict[str, int] = {}
+
+            def _probe_ok(stage: str, ctx: dict) -> None:
+                if stage in critical_stages:
+                    inodes_seen[stage] = tgt_ok.stat().st_ino
+                    # A same-process SQLite handle can see a lock that the kernel already dropped.
+                    child = subprocess.run(
+                        [sys.executable, "-c", "import sqlite3,sys; "
+                         "db=sqlite3.connect(sys.argv[1],timeout=.05); "
+                         "db.execute('BEGIN IMMEDIATE'); db.execute('CREATE TABLE late(id)'); db.commit()",
+                         str(tgt_ok)], capture_output=True, text=True, timeout=5,
+                    )
+                    self.assertIn("database is locked", child.stderr, stage)
+                    writer_outcomes[stage] = _try_late_writer(tgt_ok)
+                    if stage in ("during_replace", "after_sidecar_cleanup"):
+                        ro_outcomes[stage] = _try_independent_ro(tgt_ok)
+
+            out = restore_from_backup(bak, tgt_ok, _hook=_probe_ok)
+            self.assertEqual(out["status"], "restored")
+            self.assertEqual(tgt_ok.stat().st_ino, ino_before, "Restore MUST preserve destination inode")
+            for st in critical_stages:
+                self.assertEqual(inodes_seen.get(st), ino_before, f"Inode changed at {st}")
+                self.assertTrue(
+                    writer_outcomes.get(st, "").startswith("BLOCKED:"),
+                    f"Late writer was NOT blocked at {st}: {writer_outcomes.get(st)}",
+                )
+            for st in ("during_replace", "after_sidecar_cleanup"):
+                self.assertTrue(
+                    ro_outcomes.get(st, "").startswith("BLOCKED:"),
+                    f"Independent RO open was NOT blocked under EXCLUSIVE lock at {st}: {ro_outcomes.get(st)}",
+                )
+            self.assertEqual(_run_ids_ro(tgt_ok), {"bak_1", "bak_2"})
+
+            # Failure/rollback path: inject exception at each critical stage after late-writer attempt
+            for fail_stage in critical_stages:
+                with self.subTest(fail_stage=fail_stage):
+                    tgt_f = root / f"fail_{fail_stage}.db"
+                    self._create_genuine_uncheckpointed_wal_db(tgt_f, ["orig_1"], "wal_only_2")
+                    ino_f = tgt_f.stat().st_ino
+                    res: dict[str, str] = {}
+
+                    def _fail_hook(stage: str, ctx: dict, target_st=fail_stage) -> None:
+                        if stage == target_st:
+                            res["writer"] = _try_late_writer(tgt_f)
+                            raise RuntimeError(f"Injected failure at {stage}")
+
+                    with self.assertRaises(RuntimeError):
+                        restore_from_backup(bak, tgt_f, _hook=_fail_hook)
+                    self.assertTrue(
+                        res.get("writer", "").startswith("BLOCKED:"),
+                        f"Late writer committed at {fail_stage}: {res}",
+                    )
+                    self.assertEqual(tgt_f.stat().st_ino, ino_f, f"Rollback changed inode at {fail_stage}")
+                    self.assertEqual(_run_ids_ro(tgt_f), {"orig_1", "wal_only_2"})
+                    self.assertFalse(_restore_state_path(tgt_f).exists())
+
+    def test_p210d_recovery_blocks_late_writer_and_fails_closed_on_diverged_target_and_wal(self) -> None:
+        """P2-10D: Recovery locks target first and never overwrites diverged data or unlinks live WAL."""
+        with tempfile.TemporaryDirectory(prefix="qb_p210d_rec_") as td:
+            root = Path(td)
+            bak = root / "backup.bak"
+            _create_sample_db(bak, ["bak_1", "bak_2"])
+            _, bak_digest = _inspect_sqlite_digest_ro(bak, "bak")
+
+            # 1) Diverged target with genuine uncheckpointed WAL committed between crash and recovery -> fail closed!
+            tgt_div = root / "diverged.db"
+            self._create_genuine_uncheckpointed_wal_db(tgt_div, ["orig_1"], "between_crash_and_recovery")
+            self._prove_wal_precondition_on_copies(tgt_div, {"orig_1"}, "between_crash_and_recovery")
+            rb_div = root / ".diverged.db.rollback.1.bak"
+            _create_sample_db(rb_div, ["orig_1"])
+            _, orig_digest = _inspect_sqlite_digest_ro(rb_div, "orig")
+            st_div = _restore_state_path(tgt_div)
+            st_div.write_text(
+                json.dumps(
+                    {
+                        "state": "replacing",
+                        "target_path": str(tgt_div),
+                        "backup_path": str(bak),
+                        "tmp_candidate": None,
+                        "rollback_bundle": str(rb_div),
+                        "backup_digest": bak_digest,
+                        "rollback_digest": orig_digest,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            from unittest import mock as _mock
+            with _mock.patch("history._strict_unlink_sidecars") as mock_unlink:
+                with self.assertRaises(RuntimeError):
+                    recover_interrupted_restore(tgt_div)
+                mock_unlink.assert_not_called()
+            self.assertTrue(st_div.exists(), "State journal MUST be preserved when target diverges")
+            self.assertTrue(rb_div.exists(), "Rollback bundle MUST be preserved when target diverges")
+            self.assertEqual(_run_ids_ro(tgt_div), {"orig_1", "between_crash_and_recovery"})
+
+            # 2) Active writer holding lock during recovery -> fails closed without altering target/journal
+            tgt_busy = root / "busy.db"
+            _create_sample_db(tgt_busy, ["orig_1"])
+            rb_busy = root / ".busy.db.rollback.1.bak"
+            _create_sample_db(rb_busy, ["orig_1"])
+            st_busy = _restore_state_path(tgt_busy)
+            st_busy.write_text(
+                json.dumps(
+                    {
+                        "state": "replacing",
+                        "target_path": str(tgt_busy),
+                        "backup_path": str(bak),
+                        "tmp_candidate": None,
+                        "rollback_bundle": str(rb_busy),
+                        "backup_digest": bak_digest,
+                        "rollback_digest": orig_digest,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            holder = sqlite3.connect(str(tgt_busy), isolation_level=None)
+            holder.execute("BEGIN EXCLUSIVE")
+            try:
+                with self.assertRaises(RuntimeError):
+                    recover_interrupted_restore(tgt_busy)
+                self.assertTrue(st_busy.exists())
+                self.assertTrue(rb_busy.exists())
+            finally:
+                holder.execute("ROLLBACK")
+                holder.close()
+
+            # 3) Verified journal with diverged target + live WAL -> fails closed, keeps WAL & artifacts
+            tgt_ver = root / "ver_div.db"
+            _create_sample_db(tgt_ver, ["bak_1", "bak_2", "post_verify_write"])
+            rb_ver = root / ".ver_div.db.rollback.1.bak"
+            _create_sample_db(rb_ver, ["orig_1"])
+            wal_ver = Path(f"{tgt_ver}-wal")
+            wal_ver.write_bytes(b"live-wal-sentinel")
+            st_ver = _restore_state_path(tgt_ver)
+            st_ver.write_text(
+                json.dumps(
+                    {
+                        "state": "verified",
+                        "target_path": str(tgt_ver),
+                        "backup_path": str(bak),
+                        "tmp_candidate": None,
+                        "rollback_bundle": str(rb_ver),
+                        "backup_digest": bak_digest,
+                        "rollback_digest": orig_digest,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with _mock.patch("history._strict_unlink_sidecars") as mock_unlink:
+                with self.assertRaises(RuntimeError):
+                    recover_interrupted_restore(tgt_ver)
+                mock_unlink.assert_not_called()
+            self.assertTrue(st_ver.exists())
+            self.assertTrue(rb_ver.exists())
+            self.assertIn("post_verify_write", _run_ids_ro(tgt_ver))
+
+            # 4) Corrupt/ambiguous target with rollback bundle -> fails closed, preserves WAL & artifacts
+            tgt_cor = root / "corrupt_rec.db"
+            tgt_cor.write_bytes(b"CORRUPT" * 100)
+            wal_cor = Path(f"{tgt_cor}-wal")
+            wal_cor.write_bytes(b"ambiguous-wal")
+            rb_cor = root / ".corrupt_rec.db.rollback.1.bak"
+            _create_sample_db(rb_cor, ["orig_1"])
+            st_cor = _restore_state_path(tgt_cor)
+            st_cor.write_text(
+                json.dumps(
+                    {
+                        "state": "replacing",
+                        "target_path": str(tgt_cor),
+                        "backup_path": str(bak),
+                        "tmp_candidate": None,
+                        "rollback_bundle": str(rb_cor),
+                        "backup_digest": bak_digest,
+                        "rollback_digest": orig_digest,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with _mock.patch("history._strict_unlink_sidecars") as mock_unlink:
+                with self.assertRaises(RuntimeError):
+                    recover_interrupted_restore(tgt_cor)
+                mock_unlink.assert_not_called()
+            self.assertTrue(st_cor.exists())
+            self.assertTrue(rb_cor.exists())
+
+            # 5) Missing rollback bundle when rollback_digest is recorded -> fails closed
+            tgt_mrb = root / "missing_rb.db"
+            _create_sample_db(tgt_mrb, ["orig_1"])
+            st_mrb = _restore_state_path(tgt_mrb)
+            st_mrb.write_text(
+                json.dumps(
+                    {
+                        "state": "replacing",
+                        "target_path": str(tgt_mrb),
+                        "backup_path": str(bak),
+                        "tmp_candidate": None,
+                        "rollback_bundle": str(root / "nonexistent.bak"),
+                        "backup_digest": bak_digest,
+                        "rollback_digest": orig_digest,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(RuntimeError):
+                recover_interrupted_restore(tgt_mrb)
+            self.assertTrue(st_mrb.exists())
+
+            # 6) Empty-dest replacing journal with newly written target diverging from candidate -> fails closed
+            tgt_ed = root / "empty_dest_new.db"
+            _create_sample_db(tgt_ed, ["new_user_data"])
+            st_ed = _restore_state_path(tgt_ed)
+            st_ed.write_text(
+                json.dumps(
+                    {
+                        "state": "replacing",
+                        "target_path": str(tgt_ed),
+                        "backup_path": str(bak),
+                        "tmp_candidate": None,
+                        "rollback_bundle": None,
+                        "backup_digest": bak_digest,
+                        "rollback_digest": None,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(RuntimeError):
+                recover_interrupted_restore(tgt_ed)
+            self.assertTrue(st_ed.exists())
+            self.assertEqual(_run_ids_ro(tgt_ed), {"new_user_data"})
+
+    def test_p210d_run_history_store_startup_blocked_by_unresolved_restore_journal(self) -> None:
+        """P2-10D: RunHistoryStore refuses startup under migration lock when an unresolved restore journal exists."""
+        with tempfile.TemporaryDirectory(prefix="qb_p210d_startup_") as td:
+            root = Path(td)
+            tgt = root / "runs.db"
+            _create_sample_db(tgt, ["orig_1"])
+            st_p = _restore_state_path(tgt)
+            st_p.write_text(
+                json.dumps({"state": "replacing", "target_path": str(tgt)}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "Unresolved interrupted restore state"):
+                RunHistoryStore(tgt)
+            # Journal and original DB untouched
+            self.assertTrue(st_p.exists())
+            self.assertEqual(_run_ids_ro(tgt), {"orig_1"})
+
+            # Once resolved, RunHistoryStore starts cleanly
+            st_p.unlink()
+            store = RunHistoryStore(tgt)
+            try:
+                self.assertFalse(store.is_closed)
+            finally:
+                store.close()
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # P2-06: Hardened Phase 2 readiness positive control + 29 negative mutations
@@ -1359,7 +1873,11 @@ class TestP206ReadinessHardeningAndMutations(unittest.TestCase):
             "replay_pin_cleared_on_config_change": {"passed": True, "served_from_after_change": "provider", "effective_adjustment": "splits"},
             "explicit_legacy_spy_5y_and_csv_routing": {"passed": True, "spy_5y_provider": "legacy_csv", "csv_spy_provider": "legacy_csv_local"},
             "return_from_legacy_to_tradingview": {"passed": True, "provider": "tradingview"},
-            "sweep_and_wfa_preserve_data_source_settings": {"passed": True, "sweep_adjustment": "splits", "sweep_session_type": "extended", "cell_adjustment": "splits", "cell_session_type": "extended", "replay_pin_cleared": True},
+            "offline_cache_only_propagates_to_sweep_and_wfa_miss": {'passed': True, 'sweep_dataset_id': 'NASDAQ:AAPL', 'sweep_cache_only': True, 'sweep_status': 'failed', 'sweep_provider_fetch_delta': 0, 'wfa_dataset_id': 'NASDAQ:AAPL', 'wfa_cache_only': True, 'wfa_status': 'failed', 'wfa_provider_fetch_delta': 0},
+            "replay_pin_cache_only_not_propagated_to_sweep_or_wfa": {'passed': True, 'sweep_cache_only_checked': False, 'wfa_cache_only_checked': False, 'backtest_replay_pin_preserved': True},
+            "sweep_and_wfa_preserve_data_source_settings": {'passed': True, 'sweep_adjustment': 'splits', 'sweep_session_type': 'extended', 'cell_adjustment': 'splits', 'cell_session_type': 'extended', 'wfa_adjustment': 'splits', 'wfa_session_type': 'extended', 'fold_adjustment': 'splits', 'fold_session_type': 'extended', 'replay_pin_cleared': True},
+            "offline_cache_only_hit_sweep_wfa_and_derived_launches": {'passed': True, 'sweep_cache_only': True, 'cell_cache_only': True, 'cell_served_from': 'cache', 'wfa_cache_only': True, 'fold_cache_only': True, 'fold_served_from': 'cache', 'provider_fetch_delta': 0},
+
         }
 
         ev = {
@@ -1435,7 +1953,7 @@ class TestP206ReadinessHardeningAndMutations(unittest.TestCase):
                 "candidate_commit": cand_sha,
                 "page_errors": [],
                 "console_errors": [],
-                "scenarios_count": 18,
+                "scenarios_count": len(full_browser_scenarios),
                 "scenarios_passed": sorted(full_browser_scenarios.keys()),
                 "scenarios": full_browser_scenarios,
             },
@@ -1549,6 +2067,87 @@ class TestP206ReadinessHardeningAndMutations(unittest.TestCase):
         no_ref_res = _eval(base_ev, ref_p=None)
         self.assertFalse(no_ref_res["passed"])
         self.assertIn("protected_files_11_unchanged", {c["check"] for c in no_ref_res["checks"] if not c["passed"]})
+
+    def test_browser_smoke_semantic_negative_mutations(self) -> None:
+        db_ref = REPO_ROOT / "docs/tradingview-rs/phase-2-db-integrity-reference.json"
+        base_ev = self._build_valid_synthetic_evidence()
+
+        def _eval(ev_obj):
+            with tempfile.TemporaryDirectory() as td:
+                ep = Path(td) / "ev.json"
+                ep.write_text(json.dumps(ev_obj), encoding="utf-8")
+                return phase2_readiness.evaluate_phase2_readiness(
+                    phase2_evidence_path=ep,
+                    repo_root=REPO_ROOT,
+                    db_integrity_reference_path=db_ref,
+                )
+
+        def _sc(e, name: str) -> dict:
+            return e["browser_smoke_test"]["scenarios"][name]
+
+        mutations: list[tuple[str, callable]] = [
+            # 5 reproduced auditor mutations (P2-06C):
+            ("c01_wfa_disabled_false", lambda e: _sc(e, "legacy_unknown_blocks_sweep_and_wfa_views").__setitem__("wfa_disabled", False)),
+            ("c02_replay_sha_zero", lambda e: _sc(e, "history_replay_snapshot").__setitem__("snapshot_sha256", "0" * 64)),
+            ("c03_cold_cache_legacy_provider", lambda e: _sc(e, "cold_cache_tv_default").__setitem__("provider", "legacy_csv")),
+            ("c04_legacy_unknown_no_auto_exec_false", lambda e: _sc(e, "legacy_unknown_load_no_silent_execution").__setitem__("no_auto_exec", False)),
+            ("c05_provider_unavailable_legacy_dataset", lambda e: _sc(e, "provider_unavailable_no_legacy_fallback").__setitem__("selected_dataset_id", "LEGACY:SPY_5Y")),
+            # Strict type, identity, relationship, failure status, count, offline & required-field checks across all 21 scenarios:
+            ("c06_health_wrong_provider", lambda e: _sc(e, "health_ok").__setitem__("provider", "legacy_csv")),
+            ("c07_health_wrong_version", lambda e: _sc(e, "health_ok").__setitem__("version", "0.4.6")),
+            ("c08_cold_cache_wrong_canonical", lambda e: _sc(e, "cold_cache_tv_default").__setitem__("canonical_symbol", "NASDAQ:QQQ")),
+            ("c09_warm_cache_not_cache", lambda e: _sc(e, "warm_cache_tv_default").__setitem__("served_from", "provider")),
+            ("c10_warm_cache_fetches_bool_false", lambda e: _sc(e, "warm_cache_tv_default").__setitem__("provider_fetches", False)),
+            ("c11_provider_unavailable_status_completed", lambda e: _sc(e, "provider_unavailable_no_legacy_fallback").__setitem__("status", "completed")),
+            ("c12_provider_unavailable_empty_error", lambda e: _sc(e, "provider_unavailable_no_legacy_fallback").__setitem__("error", "   ")),
+            ("c13_offline_miss_status_completed", lambda e: _sc(e, "explicit_offline_cache_only_miss").__setitem__("status", "completed")),
+            ("c14_offline_miss_error_no_cache", lambda e: _sc(e, "explicit_offline_cache_only_miss").__setitem__("error", "network timeout")),
+            ("c15_symbol_search_wrong_selected", lambda e: _sc(e, "symbol_search_autocomplete").__setitem__("selected", "LEGACY:SPY_5Y")),
+            ("c16_backtest_empty_run_id", lambda e: _sc(e, "backtest_and_provenance").__setitem__("run_id", "")),
+            ("c17_backtest_bad_sha", lambda e: _sc(e, "backtest_and_provenance").__setitem__("snapshot_sha256", "not-a-sha")),
+            ("c18_backtest_wrong_canonical", lambda e: _sc(e, "backtest_and_provenance").__setitem__("canonical_symbol", "SPY")),
+            ("c19_replay_mismatch_vs_original", lambda e: _sc(e, "history_replay_snapshot").__setitem__("snapshot_sha256", "c" * 64)),
+            ("c20_rerun_same_sha_as_original", lambda e: _sc(e, "history_rerun_latest").__setitem__("new_snapshot_sha256", _sc(e, "backtest_and_provenance")["snapshot_sha256"])),
+            ("c21_rerun_differs_false", lambda e: _sc(e, "history_rerun_latest").__setitem__("differs", False)),
+            ("c22_missing_snapshot_status_completed", lambda e: _sc(e, "missing_snapshot_error").__setitem__("status", "completed")),
+            ("c23_missing_snapshot_error_no_snapshot", lambda e: _sc(e, "missing_snapshot_error").__setitem__("error", "internal error")),
+            ("c24_legacy_prompt_runs_after_bool", lambda e: _sc(e, "legacy_unknown_explicit_dataset_prompt").__setitem__("runs_after", True)),
+            ("c25_legacy_prompt_runs_after_zero", lambda e: _sc(e, "legacy_unknown_explicit_dataset_prompt").__setitem__("runs_after", 0)),
+            ("c26_legacy_load_cancel_unblocked", lambda e: _sc(e, "legacy_unknown_load_no_silent_execution").__setitem__("cancel_stays_blocked", False)),
+            ("c27_legacy_blocks_sweep_dataset_nonempty", lambda e: _sc(e, "legacy_unknown_blocks_sweep_and_wfa_views").__setitem__("sweep_dataset_value", "SPY")),
+            ("c28_legacy_blocks_wfa_dataset_nonempty", lambda e: _sc(e, "legacy_unknown_blocks_sweep_and_wfa_views").__setitem__("wfa_dataset_value", "SPY")),
+            ("c29_legacy_blocks_missing_required_field", lambda e: _sc(e, "legacy_unknown_blocks_sweep_and_wfa_views").pop("wfa_disabled")),
+            ("c30_nav_forbidden_posts_bool_false", lambda e: _sc(e, "view_navigation_preserves_unknown_block_zero_posts").__setitem__("forbidden_post_count", False)),
+            ("c31_nav_block_lost", lambda e: _sc(e, "view_navigation_preserves_unknown_block_zero_posts").__setitem__("block_persisted_across_views", False)),
+            ("c32_replay_pin_still_manifest_replay", lambda e: _sc(e, "replay_pin_cleared_on_config_change").__setitem__("served_from_after_change", "manifest_replay")),
+            ("c33_replay_pin_wrong_adjustment", lambda e: _sc(e, "replay_pin_cleared_on_config_change").__setitem__("effective_adjustment", "dividends")),
+            ("c34_legacy_routing_wrong_spy_5y_provider", lambda e: _sc(e, "explicit_legacy_spy_5y_and_csv_routing").__setitem__("spy_5y_provider", "tradingview")),
+            ("c35_legacy_routing_wrong_csv_provider", lambda e: _sc(e, "explicit_legacy_spy_5y_and_csv_routing").__setitem__("csv_spy_provider", "legacy_csv")),
+            ("c36_return_tv_wrong_provider", lambda e: _sc(e, "return_from_legacy_to_tradingview").__setitem__("provider", "legacy_csv")),
+            ("c37_sweep_preserve_wrong_adjustment", lambda e: _sc(e, "sweep_and_wfa_preserve_data_source_settings").__setitem__("sweep_adjustment", "dividends")),
+            ("c38_sweep_preserve_wrong_cell_session", lambda e: _sc(e, "sweep_and_wfa_preserve_data_source_settings").__setitem__("cell_session_type", "regular")),
+            ("c39_sweep_preserve_pin_not_cleared", lambda e: _sc(e, "sweep_and_wfa_preserve_data_source_settings").__setitem__("replay_pin_cleared", False)),
+            ("c40_browser_exit_code_bool_false", lambda e: e["browser_smoke_test"].__setitem__("exit_code", False)),
+            ("c41_browser_scenarios_count_bool", lambda e: e["browser_smoke_test"].__setitem__("scenarios_count", True)),
+            ("c42_browser_page_errors_not_list", lambda e: e["browser_smoke_test"].__setitem__("page_errors", None)),
+            ("c43_browser_console_errors_not_list", lambda e: e["browser_smoke_test"].__setitem__("console_errors", "err")),
+            ("c44_offline_wfa_fetch", lambda e: _sc(e, "offline_cache_only_propagates_to_sweep_and_wfa_miss").update(wfa_provider_fetch_delta=1)),
+            ("c45_replay_leak", lambda e: _sc(e, "replay_pin_cache_only_not_propagated_to_sweep_or_wfa").update(sweep_cache_only_checked=True)),
+            ("c46_fold_online", lambda e: _sc(e, "offline_cache_only_hit_sweep_wfa_and_derived_launches").update(fold_cache_only=False)),
+            ("c47_fold_session", lambda e: _sc(e, "sweep_and_wfa_preserve_data_source_settings").update(fold_session_type="regular")),
+        ]
+        for m_name, fn in mutations:
+            with self.subTest(m_name):
+                mut_ev = copy.deepcopy(base_ev)
+                fn(mut_ev)
+                res = _eval(mut_ev)
+                self.assertFalse(res["passed"], f"Mutation {m_name} unexpectedly passed overall!")
+                failed_checks = {c["check"] for c in res["checks"] if not c["passed"]}
+                self.assertIn(
+                    "isolated_browser_smoke_test",
+                    failed_checks,
+                    f"Mutation {m_name} did NOT fail isolated_browser_smoke_test; failed={failed_checks}",
+                )
 
 
 if __name__ == "__main__":

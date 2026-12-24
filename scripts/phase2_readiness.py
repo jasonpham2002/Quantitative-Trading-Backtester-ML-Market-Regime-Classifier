@@ -106,6 +106,44 @@ MANDATORY_PHASE2_ANCHOR_TEST_IDS: frozenset[str] = frozenset(
     }
 )
 
+_DERIVED_LAUNCH_EXPECTATIONS = {
+    "offline_cache_only_propagates_to_sweep_and_wfa_miss": {
+        "sweep_dataset_id": 'NASDAQ:AAPL',
+        "sweep_cache_only": True,
+        "sweep_status": 'failed',
+        "sweep_provider_fetch_delta": 0,
+        "wfa_dataset_id": 'NASDAQ:AAPL',
+        "wfa_cache_only": True,
+        "wfa_status": 'failed',
+        "wfa_provider_fetch_delta": 0,
+    },
+    "replay_pin_cache_only_not_propagated_to_sweep_or_wfa": {
+        "sweep_cache_only_checked": False,
+        "wfa_cache_only_checked": False,
+        "backtest_replay_pin_preserved": True,
+    },
+    "sweep_and_wfa_preserve_data_source_settings": {
+        "sweep_adjustment": 'splits',
+        "sweep_session_type": 'extended',
+        "cell_adjustment": 'splits',
+        "cell_session_type": 'extended',
+        "wfa_adjustment": 'splits',
+        "wfa_session_type": 'extended',
+        "fold_adjustment": 'splits',
+        "fold_session_type": 'extended',
+        "replay_pin_cleared": True,
+    },
+    "offline_cache_only_hit_sweep_wfa_and_derived_launches": {
+        "sweep_cache_only": True,
+        "cell_cache_only": True,
+        "cell_served_from": 'cache',
+        "wfa_cache_only": True,
+        "fold_cache_only": True,
+        "fold_served_from": 'cache',
+        "provider_fetch_delta": 0,
+    },
+}
+
 REQUIRED_BROWSER_SCENARIOS: frozenset[str] = frozenset(
     {
         "health_ok",
@@ -125,7 +163,7 @@ REQUIRED_BROWSER_SCENARIOS: frozenset[str] = frozenset(
         "replay_pin_cleared_on_config_change",
         "explicit_legacy_spy_5y_and_csv_routing",
         "return_from_legacy_to_tradingview",
-        "sweep_and_wfa_preserve_data_source_settings",
+        *_DERIVED_LAUNCH_EXPECTATIONS,
     }
 )
 
@@ -217,12 +255,187 @@ def _is_finite_num(val: Any) -> bool:
     return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(float(val))
 
 
+def _is_nonempty_str(val: Any) -> bool:
+    return isinstance(val, str) and bool(val.strip())
+
+
+def _is_exact_int(val: Any) -> bool:
+    return not isinstance(val, bool) and isinstance(val, int)
+
+
 def _is_sha40(val: Any) -> bool:
     return isinstance(val, str) and len(val) == 40 and all(c in "0123456789abcdef" for c in val)
 
 
 def _is_sha64(val: Any) -> bool:
     return isinstance(val, str) and len(val) == 64 and all(c in "0123456789abcdef" for c in val)
+
+
+def _validate_browser_smoke_scenarios(sc_map: dict[str, Any]) -> list[str]:
+    """Semantically validates all 21 required browser smoke scenarios fail-closed (P2-06C)."""
+    probs: list[str] = []
+    for sname in sorted(REQUIRED_BROWSER_SCENARIOS):
+        entry = sc_map.get(sname)
+        if not isinstance(entry, dict) or entry.get("passed") is not True:
+            probs.append(f"scenario {sname} missing or not passed in detail map")
+            continue
+        for req_f in _REQUIRED_BROWSER_FIELDS.get(sname, ()):
+            if req_f not in entry or entry[req_f] is None:
+                probs.append(f"scenario {sname} missing behavioral field {req_f!r}")
+
+    def _entry(name: str) -> dict[str, Any] | None:
+        val = sc_map.get(name)
+        return val if isinstance(val, dict) and val.get("passed") is True else None
+
+    health = _entry("health_ok")
+    if health is not None:
+        if health.get("provider") != "tradingview-rs":
+            probs.append("health_ok provider != tradingview-rs")
+        if health.get("version") != EXPECTED_TV_RS_VERSION:
+            probs.append(f"health_ok version != {EXPECTED_TV_RS_VERSION}")
+
+    cold = _entry("cold_cache_tv_default")
+    if cold is not None:
+        if cold.get("selected_dataset_id") != "AMEX:SPY":
+            probs.append("cold_cache_tv_default selected_dataset_id != AMEX:SPY")
+        if cold.get("provider") != "tradingview":
+            probs.append("cold_cache_tv_default provider != tradingview")
+        if cold.get("canonical_symbol") != "AMEX:SPY":
+            probs.append("cold_cache_tv_default canonical_symbol != AMEX:SPY")
+
+    warm = _entry("warm_cache_tv_default")
+    if warm is not None:
+        if warm.get("served_from") != "cache":
+            probs.append("warm_cache_tv_default served_from != cache")
+        pf = warm.get("provider_fetches")
+        if not (_is_exact_int(pf) and pf == 0):
+            probs.append("warm_cache_tv_default provider_fetches != 0")
+
+    prov_down = _entry("provider_unavailable_no_legacy_fallback")
+    if prov_down is not None:
+        if prov_down.get("status") != "failed":
+            probs.append("provider_unavailable_no_legacy_fallback status != failed")
+        if prov_down.get("selected_dataset_id") != "AMEX:SPY":
+            probs.append("provider_unavailable_no_legacy_fallback selected_dataset_id != AMEX:SPY")
+        if not _is_nonempty_str(prov_down.get("error")):
+            probs.append("provider_unavailable_no_legacy_fallback error must be non-empty string")
+
+    off_miss = _entry("explicit_offline_cache_only_miss")
+    if off_miss is not None:
+        if off_miss.get("status") != "failed":
+            probs.append("explicit_offline_cache_only_miss status != failed")
+        err = off_miss.get("error")
+        if not (_is_nonempty_str(err) and "cache" in err.lower()):
+            probs.append("explicit_offline_cache_only_miss error must be non-empty and mention cache")
+
+    sym_search = _entry("symbol_search_autocomplete")
+    if sym_search is not None:
+        sel = sym_search.get("selected")
+        if not (_is_nonempty_str(sel) and "AMEX:SPY" in sel):
+            probs.append("symbol_search_autocomplete selected must reference AMEX:SPY")
+
+    bt = _entry("backtest_and_provenance")
+    orig_snap_sha: str | None = None
+    if bt is not None:
+        if not _is_nonempty_str(bt.get("run_id")):
+            probs.append("backtest_and_provenance run_id must be non-empty string")
+        bt_sha = bt.get("snapshot_sha256")
+        if not _is_sha64(bt_sha):
+            probs.append("backtest_and_provenance snapshot_sha256 must be valid 64-hex sha256")
+        else:
+            orig_snap_sha = bt_sha
+        if bt.get("canonical_symbol") != "AMEX:SPY":
+            probs.append("backtest_and_provenance canonical_symbol != AMEX:SPY")
+
+    replay = _entry("history_replay_snapshot")
+    if replay is not None:
+        if replay.get("served_from") != "manifest_replay":
+            probs.append("history_replay_snapshot served_from != manifest_replay")
+        rep_sha = replay.get("snapshot_sha256")
+        if not _is_sha64(rep_sha):
+            probs.append("history_replay_snapshot snapshot_sha256 must be valid 64-hex sha256")
+        elif orig_snap_sha is not None and rep_sha != orig_snap_sha:
+            probs.append("history_replay_snapshot snapshot_sha256 != backtest_and_provenance snapshot_sha256")
+
+    rerun = _entry("history_rerun_latest")
+    if rerun is not None:
+        new_sha = rerun.get("new_snapshot_sha256")
+        if not _is_sha64(new_sha):
+            probs.append("history_rerun_latest new_snapshot_sha256 must be valid 64-hex sha256")
+        elif orig_snap_sha is not None and new_sha == orig_snap_sha:
+            probs.append("history_rerun_latest new_snapshot_sha256 must differ from original snapshot_sha256")
+        if rerun.get("differs") is not True:
+            probs.append("history_rerun_latest differs != True")
+
+    miss_snap = _entry("missing_snapshot_error")
+    if miss_snap is not None:
+        if miss_snap.get("status") != "failed":
+            probs.append("missing_snapshot_error status != failed")
+        err = miss_snap.get("error")
+        if not (_is_nonempty_str(err) and "snapshot" in err.lower()):
+            probs.append("missing_snapshot_error error must be non-empty and mention snapshot")
+
+    leg_prompt = _entry("legacy_unknown_explicit_dataset_prompt")
+    if leg_prompt is not None:
+        runs_after = leg_prompt.get("runs_after")
+        if not (_is_exact_int(runs_after) and runs_after >= 1):
+            probs.append("legacy_unknown_explicit_dataset_prompt runs_after must be int >= 1")
+
+    leg_load = _entry("legacy_unknown_load_no_silent_execution")
+    if leg_load is not None:
+        if leg_load.get("no_auto_exec") is not True:
+            probs.append("legacy_unknown_load_no_silent_execution no_auto_exec != True")
+        if leg_load.get("cancel_stays_blocked") is not True:
+            probs.append("legacy_unknown_load_no_silent_execution cancel_stays_blocked != True")
+
+    leg_block = _entry("legacy_unknown_blocks_sweep_and_wfa_views")
+    if leg_block is not None:
+        if leg_block.get("sweep_disabled") is not True:
+            probs.append("legacy_unknown_blocks_sweep_and_wfa_views sweep_disabled != True")
+        if leg_block.get("wfa_disabled") is not True:
+            probs.append("legacy_unknown_blocks_sweep_and_wfa_views wfa_disabled != True")
+        if leg_block.get("sweep_dataset_value") != "":
+            probs.append("legacy_unknown_blocks_sweep_and_wfa_views sweep_dataset_value != ''")
+        if leg_block.get("wfa_dataset_value") != "":
+            probs.append("legacy_unknown_blocks_sweep_and_wfa_views wfa_dataset_value != ''")
+
+    nav_block = _entry("view_navigation_preserves_unknown_block_zero_posts")
+    if nav_block is not None:
+        fpc = nav_block.get("forbidden_post_count")
+        if not (_is_exact_int(fpc) and fpc == 0):
+            probs.append("view_navigation_preserves_unknown_block_zero_posts forbidden_post_count != 0")
+        if nav_block.get("block_persisted_across_views") is not True:
+            probs.append("view_navigation_preserves_unknown_block_zero_posts block_persisted_across_views != True")
+
+    pin_clr = _entry("replay_pin_cleared_on_config_change")
+    if pin_clr is not None:
+        sfac = pin_clr.get("served_from_after_change")
+        if not (_is_nonempty_str(sfac) and sfac != "manifest_replay"):
+            probs.append("replay_pin_cleared_on_config_change served_from_after_change invalid or still manifest_replay")
+        if pin_clr.get("effective_adjustment") != "splits":
+            probs.append("replay_pin_cleared_on_config_change effective_adjustment != splits")
+
+    leg_route = _entry("explicit_legacy_spy_5y_and_csv_routing")
+    if leg_route is not None:
+        if leg_route.get("spy_5y_provider") != "legacy_csv":
+            probs.append("explicit_legacy_spy_5y_and_csv_routing spy_5y_provider != legacy_csv")
+        if leg_route.get("csv_spy_provider") != "legacy_csv_local":
+            probs.append("explicit_legacy_spy_5y_and_csv_routing csv_spy_provider != legacy_csv_local")
+
+    ret_tv = _entry("return_from_legacy_to_tradingview")
+    if ret_tv is not None:
+        if ret_tv.get("provider") != "tradingview":
+            probs.append("return_from_legacy_to_tradingview provider != tradingview")
+
+    for scenario, expected in _DERIVED_LAUNCH_EXPECTATIONS.items():
+        entry = _entry(scenario)
+        if entry is not None:
+            for field, want in expected.items():
+                actual = entry.get(field)
+                if type(actual) is not type(want) or actual != want:
+                    probs.append(f"{scenario} {field} != {want!r}")
+
+    return probs
 
 
 def _git_cmd(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -649,48 +862,41 @@ def evaluate_phase2_readiness(
                 fe_probs.append(f"dist artifact sha mismatch: {rel_a}")
     _rec("frontend_tsc_and_vite_build", not fe_probs, "ok (command, cwd & dist artifact SHAs verified)" if not fe_probs else "; ".join(fe_probs[:4]))
 
-    # 11. Structured 18-scenario behavioral browser smoke validation (P2-06A)
+    # 11. Structured 21-scenario semantic browser smoke validation (P2-06A/C)
     br = ev.get("browser_smoke_test") if isinstance(ev.get("browser_smoke_test"), dict) else {}
     br_probs: list[str] = []
     if br.get("passed") is not True:
         br_probs.append(f"passed={br.get('passed')!r}")
     if br.get("candidate_commit") != cand_sha:
         br_probs.append(f"candidate_commit={br.get('candidate_commit')!r} != {cand_sha!r}")
-    if br.get("exit_code") != 0 or "run_phase2_browser_smoke.py" not in str(br.get("command") or ""):
-        br_probs.append(f"invalid browser command/exit_code: cmd={br.get('command')!r}, exit={br.get('exit_code')!r}")
-    if br.get("page_errors"):
-        br_probs.append(f"page_errors={br.get('page_errors')[:2]}")
-    if br.get("console_errors"):
-        br_probs.append(f"console_errors={br.get('console_errors')[:2]}")
+    br_exit = br.get("exit_code")
+    if not (_is_exact_int(br_exit) and br_exit == 0) or "run_phase2_browser_smoke.py" not in str(br.get("command") or ""):
+        br_probs.append(f"invalid browser command/exit_code: cmd={br.get('command')!r}, exit={br_exit!r}")
+    page_errs = br.get("page_errors")
+    if not isinstance(page_errs, list) or page_errs:
+        br_probs.append(f"page_errors={page_errs!r}")
+    console_errs = br.get("console_errors")
+    if not isinstance(console_errs, list) or console_errs:
+        br_probs.append(f"console_errors={console_errs!r}")
     sc_list = br.get("scenarios_passed")
+    sc_count = br.get("scenarios_count")
     sc_map = br.get("scenarios")
-    if not isinstance(sc_list, list) or len(sc_list) != len(set(sc_list)) or br.get("scenarios_count") != len(REQUIRED_BROWSER_SCENARIOS):
+    if (
+        not isinstance(sc_list, list)
+        or not all(isinstance(x, str) for x in sc_list)
+        or len(sc_list) != len(set(sc_list))
+        or not (_is_exact_int(sc_count) and sc_count == len(REQUIRED_BROWSER_SCENARIOS))
+    ):
         br_probs.append("scenarios_passed/count missing, wrong, or contains duplicates")
     elif not isinstance(sc_map, dict) or set(sc_map.keys()) != REQUIRED_BROWSER_SCENARIOS:
-        br_probs.append("scenarios detail map keys mismatch vs required 18 scenarios")
+        br_probs.append("scenarios detail map keys mismatch vs required 21 scenarios")
     else:
         missing_sc = sorted(REQUIRED_BROWSER_SCENARIOS - set(sc_list))
-        if missing_sc:
-            br_probs.append(f"missing browser scenarios: {missing_sc[:4]}")
-        for sname in REQUIRED_BROWSER_SCENARIOS:
-            entry = sc_map.get(sname)
-            if not isinstance(entry, dict) or entry.get("passed") is not True:
-                br_probs.append(f"scenario {sname} missing or not passed in detail map")
-                continue
-            for req_f in _REQUIRED_BROWSER_FIELDS.get(sname, ()):
-                if req_f not in entry or entry[req_f] is None:
-                    br_probs.append(f"scenario {sname} missing behavioral field {req_f!r}")
-        if (sc_map.get("warm_cache_tv_default") or {}).get("provider_fetches") != 0:
-            br_probs.append("warm_cache_tv_default provider_fetches != 0")
-        if (sc_map.get("view_navigation_preserves_unknown_block_zero_posts") or {}).get("forbidden_post_count") != 0:
-            br_probs.append("view_navigation_preserves_unknown_block_zero_posts forbidden_post_count != 0")
-        if (sc_map.get("cold_cache_tv_default") or {}).get("selected_dataset_id") != "AMEX:SPY":
-            br_probs.append("cold_cache_tv_default selected_dataset_id != AMEX:SPY")
-        if (sc_map.get("history_replay_snapshot") or {}).get("served_from") != "manifest_replay":
-            br_probs.append("history_replay_snapshot served_from != manifest_replay")
-        if (sc_map.get("legacy_unknown_blocks_sweep_and_wfa_views") or {}).get("sweep_disabled") is not True:
-            br_probs.append("legacy_unknown_blocks_sweep_and_wfa_views sweep_disabled != True")
-    _rec("isolated_browser_smoke_test", not br_probs, "ok (18/18 behavioral scenarios, 0 page/console errors)" if not br_probs else "; ".join(br_probs[:4]))
+        extra_sc = sorted(set(sc_list) - REQUIRED_BROWSER_SCENARIOS)
+        if missing_sc or extra_sc:
+            br_probs.append(f"scenarios_passed mismatch: missing={missing_sc[:4]} extra={extra_sc[:4]}")
+        br_probs.extend(_validate_browser_smoke_scenarios(sc_map))
+    _rec("isolated_browser_smoke_test", not br_probs, "ok (21/21 semantic browser scenarios, 0 page/console errors)" if not br_probs else "; ".join(br_probs[:4]))
 
     # 12. Strict live integration reconciliation (candidate-derived IDs!) + strict bounded live smoke validation (P2-06B)
     li = ev.get("live_integration") if isinstance(ev.get("live_integration"), dict) else {}
