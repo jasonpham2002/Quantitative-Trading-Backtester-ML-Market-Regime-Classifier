@@ -1,0 +1,408 @@
+{
+  "candidate": "07be8d3ef32ae0ccd4a349724afb0000c26293f8",
+  "tree": "29b9197d509b00acf64f3d66fd09ed37a5cb0afc",
+  "branch": "codex/tradingview-rs-migration",
+  "phase2_base": "26e63d31b6ce0df30bef86fde196b0591c56db77",
+  "verified_at": "2026-12-24T20:58:57.199069+00:00",
+  "upstream": "5794fe4a6f0cfc94383d588f59a389b2ab193389",
+  "tradingview_rs": "0.4.7",
+  "protected_files_matched": 14,
+  "protected_reference": "phase-2-db-integrity-reference.json",
+  "phase4_started": false,
+  "phase2_at_base": "18/18",
+  "tests": {
+    "phase0_offline_contracts": {
+      "discovered": 68,
+      "executed": 68,
+      "passed": 68,
+      "skipped": 0,
+      "per_file_discovered": {
+        "test_tv_contract.py": 31,
+        "test_legacy_regression_baselines.py": 6,
+        "test_runner_safety.py": 20,
+        "test_streaming_failure_paths.py": 11
+      }
+    },
+    "phase1_offline_contracts": {
+      "discovered": 47,
+      "executed": 47,
+      "passed": 47,
+      "skipped": 0,
+      "per_file_discovered": {
+        "test_tv_provider_and_cache.py": 16,
+        "test_phase1_hardening.py": 31
+      }
+    },
+    "phase2_offline_contracts": {
+      "discovered": 53,
+      "executed": 53,
+      "passed": 53,
+      "skipped": 0,
+      "per_file_discovered": {
+        "test_phase2_daily_migration.py": 21,
+        "test_phase2_hardening.py": 32
+      }
+    },
+    "live_tv_integration": {
+      "discovered": 7,
+      "executed": 7,
+      "passed": 7,
+      "skipped": 0,
+      "per_file_discovered": {
+        "test_live_tv_integration.py": 7
+      }
+    },
+    "phase3_and_provider_contracts": {
+      "intraday_and_calendar": 10,
+      "tv_contract": 31,
+      "skipped": 0
+    },
+    "legacy_baseline": {
+      "checks": 313,
+      "mismatches": 0
+    },
+    "migration_baseline": {
+      "checks": 313,
+      "mismatches": 0
+    }
+  },
+  "engine_independent_probes": [
+    "PASS 1m 1440 72",
+    "PASS 5m 288 15",
+    "PASS 15m 192 10",
+    "PASS 1h 240 12",
+    "PASS 4h 180 9",
+    "PASS 1D 128 7",
+    "PASS 1W 128 7"
+  ],
+  "analytics_independent_probes": [
+    "PASS 1m 648",
+    "PASS 5m 130",
+    "PASS 15m 87",
+    "PASS 1h 108",
+    "PASS 4h 81",
+    "PASS 1D 58",
+    "PASS 1W 58"
+  ],
+  "portfolio_independent_probes": [
+    "PASS four rejected",
+    "PASS exact 5",
+    "PASS exact 12",
+    "PASS daily union with closed-day carry and last UTC NAV 231329.26829268291"
+  ],
+  "build": {
+    "command": "npm run build",
+    "cwd": "web/frontend",
+    "exit_code": 0,
+    "artifacts": {
+      "assets/index-B9v8Mq8Z.css": "aea9cbcd295a587a2a91f325c6cd0c2fe642b93794b5aad85f1dbb8527e732b9",
+      "assets/index-Bajes1hB.js": "5c3c7d1c64bd5b62fc298dccd8add6d1f27607fe91cf4c5e1266ad530b0f865d",
+      "index.html": "fb2cfa1fd26ee0da372ac359ce6a119dd9a73561f8acb727bed13d3aeb7a3cb5"
+    }
+  },
+  "browser3": {
+    "intraday_1h_backtest_and_ranges": {
+      "passed": true,
+      "bars": 567
+    },
+    "trade_log_and_regime_bar_units": {
+      "passed": true
+    },
+    "stress_mc_and_friction_1h": {
+      "passed": true
+    },
+    "extended_session_1h": {
+      "passed": true,
+      "annualization_factor": 4032.0
+    },
+    "intraday_15m_backtest": {
+      "passed": true
+    },
+    "weekly_1w_backtest": {
+      "passed": true
+    },
+    "sweep_and_wfa_preserve_interval_and_exec": {
+      "passed": true
+    },
+    "mixed_calendar_portfolio_reconciliation": {
+      "passed": true,
+      "offset_status": 422
+    },
+    "history_compare_mixed_interval_overlay": {
+      "passed": true
+    }
+  },
+  "browser2": {
+    "health_ok": {
+      "passed": true,
+      "provider": "tradingview-rs",
+      "version": "0.4.7"
+    },
+    "cold_cache_tv_default": {
+      "passed": true,
+      "selected_dataset_id": "AMEX:SPY",
+      "provider": "tradingview",
+      "canonical_symbol": "AMEX:SPY"
+    },
+    "explicit_offline_cache_only_miss": {
+      "passed": true,
+      "status": "failed",
+      "error": "No valid local cache for {'provider': 'tradingview', 'canonical_symbol': 'NASDAQ:AAPL', 'interval': '1D', 'adjustment': 'dividends', 'session_type': 'regular'}"
+    },
+    "offline_cache_only_propagates_to_sweep_and_wfa_miss": {
+      "passed": true,
+      "sweep_dataset_id": "NASDAQ:AAPL",
+      "sweep_cache_only": true,
+      "sweep_status": "failed",
+      "sweep_provider_fetch_delta": 0,
+      "wfa_dataset_id": "NASDAQ:AAPL",
+      "wfa_cache_only": true,
+      "wfa_status": "failed",
+      "wfa_provider_fetch_delta": 0
+    },
+    "symbol_search_autocomplete": {
+      "passed": true,
+      "selected": "AMEX:SPY\nTV cached"
+    },
+    "backtest_and_provenance": {
+      "passed": true,
+      "run_id": "02c836afc0c3",
+      "snapshot_sha256": "2d69fc278ed92ed3072ea1286da0e9cd6e099df6bd91faf4c644cd2b22a4ed9a",
+      "canonical_symbol": "AMEX:SPY"
+    },
+    "history_replay_snapshot": {
+      "passed": true,
+      "served_from": "manifest_replay",
+      "snapshot_sha256": "2d69fc278ed92ed3072ea1286da0e9cd6e099df6bd91faf4c644cd2b22a4ed9a"
+    },
+    "replay_pin_cache_only_not_propagated_to_sweep_or_wfa": {
+      "passed": true,
+      "sweep_cache_only_checked": false,
+      "wfa_cache_only_checked": false,
+      "backtest_replay_pin_preserved": true
+    },
+    "replay_pin_cleared_on_config_change": {
+      "passed": true,
+      "served_from_after_change": "provider",
+      "effective_adjustment": "splits"
+    },
+    "history_rerun_latest": {
+      "passed": true,
+      "new_snapshot_sha256": "2d4084f1d62b252accac0babbbfe549f0b875ee9a9d14bf9ee227c8a9350dc0e",
+      "differs": true
+    },
+    "missing_snapshot_error": {
+      "passed": true,
+      "status": "failed",
+      "error": "Snapshot missing: 0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "legacy_unknown_load_no_silent_execution": {
+      "passed": true,
+      "no_auto_exec": true,
+      "cancel_stays_blocked": true
+    },
+    "legacy_unknown_blocks_sweep_and_wfa_views": {
+      "passed": true,
+      "sweep_disabled": true,
+      "wfa_disabled": true,
+      "sweep_dataset_value": "",
+      "wfa_dataset_value": ""
+    },
+    "view_navigation_preserves_unknown_block_zero_posts": {
+      "passed": true,
+      "forbidden_post_count": 0,
+      "block_persisted_across_views": true
+    },
+    "explicit_legacy_spy_5y_and_csv_routing": {
+      "passed": true,
+      "spy_5y_provider": "legacy_csv",
+      "csv_spy_provider": "legacy_csv_local"
+    },
+    "return_from_legacy_to_tradingview": {
+      "passed": true,
+      "provider": "tradingview"
+    },
+    "sweep_and_wfa_preserve_data_source_settings": {
+      "passed": true,
+      "sweep_adjustment": "splits",
+      "sweep_session_type": "extended",
+      "cell_adjustment": "splits",
+      "cell_session_type": "extended",
+      "wfa_adjustment": "splits",
+      "wfa_session_type": "extended",
+      "fold_adjustment": "splits",
+      "fold_session_type": "extended",
+      "replay_pin_cleared": true
+    },
+    "legacy_unknown_explicit_dataset_prompt": {
+      "passed": true,
+      "runs_after": 10
+    },
+    "warm_cache_tv_default": {
+      "passed": true,
+      "served_from": "cache",
+      "provider_fetches": 0
+    },
+    "offline_cache_only_hit_sweep_wfa_and_derived_launches": {
+      "passed": true,
+      "sweep_cache_only": true,
+      "cell_cache_only": true,
+      "cell_served_from": "cache",
+      "wfa_cache_only": true,
+      "fold_cache_only": true,
+      "fold_served_from": "cache",
+      "provider_fetch_delta": 0
+    },
+    "provider_unavailable_no_legacy_fallback": {
+      "passed": true,
+      "status": "failed",
+      "selected_dataset_id": "AMEX:SPY",
+      "error": "Simulated TradingView upstream outage"
+    }
+  },
+  "daily_live_replay": {
+    "commit": "07be8d3ef32ae0ccd4a349724afb0000c26293f8",
+    "tradingview_rs_version": "0.4.7",
+    "passed": true,
+    "assertions_passed": true,
+    "process_completed": true,
+    "cleanup_ok": true,
+    "cleanup_error": null,
+    "exit_code": 0,
+    "search_query": "SPY",
+    "search_hits_count": 5,
+    "search_top_symbol": "AMEX:SPY",
+    "resolved_canonical_symbol": "AMEX:SPY",
+    "backtest_resolved_symbol": "AMEX:SPY",
+    "backtest_provider": "tradingview",
+    "backtest_snapshot_sha256": "232cdad18eb2f765364168b82098f4e62b74d0f477634ef9e250627108344b7a",
+    "backtest_replay_manifest_id": "ecc06f79cd9a84af3e4faba376399319806303b524744c7af662961779f44141",
+    "backtest_dataset_version": 1,
+    "backtest_total_return": 0.06745718613120014,
+    "snapshot_refs_persisted": 1,
+    "persisted_ref_snapshot_sha256": "232cdad18eb2f765364168b82098f4e62b74d0f477634ef9e250627108344b7a",
+    "persisted_ref_replay_manifest_id": "ecc06f79cd9a84af3e4faba376399319806303b524744c7af662961779f44141",
+    "persisted_ref_dataset_version": 1,
+    "offline_replay_served_from": "manifest_replay",
+    "offline_replay_snapshot_sha256": "232cdad18eb2f765364168b82098f4e62b74d0f477634ef9e250627108344b7a",
+    "offline_replay_replay_manifest_id": "ecc06f79cd9a84af3e4faba376399319806303b524744c7af662961779f44141",
+    "offline_replay_provider_calls": 0,
+    "offline_replay_total_return": 0.06745718613120014,
+    "replay_total_return_diff": 0.0,
+    "offline_replay_matched": true
+  },
+  "spy_samples": [
+    "1m 22 2026-12-24 17:38:00+00:00 2026-12-24 17:59:00+00:00 0 days 00:01:00",
+    "5m 22 2026-12-24 16:10:00+00:00 2026-12-24 17:55:00+00:00 0 days 00:05:00",
+    "15m 22 2026-12-23 19:00:00+00:00 2026-12-24 17:45:00+00:00 0 days 00:15:00",
+    "1h 22 2026-12-21 17:30:00+00:00 2026-12-24 17:30:00+00:00 0 days 01:00:00",
+    "4h 22 2026-12-09 18:30:00+00:00 2026-12-24 14:30:00+00:00 0 days 04:00:00",
+    "1D 22 2026-11-24 14:30:00+00:00 2026-12-24 14:30:00+00:00 1 days 00:00:00",
+    "1W 22 2026-07-27 13:30:00+00:00 2026-12-21 14:30:00+00:00 6 days 00:00:00"
+  ],
+  "spy_cache_replays": [
+    "1m 210 PROCEED 1 1 2026-12-24 17:59:00+00:00",
+    "PASS replay 1m",
+    "1h 25 PROCEED 4 4 2026-12-24 17:30:00+00:00",
+    "PASS replay 1h",
+    "4h 7 PROCEED 4 4 2026-12-24 14:30:00+00:00",
+    "PASS replay 4h",
+    "1W 4 PROCEED 4 4 2026-12-21 14:30:00+00:00",
+    "PASS replay 1W"
+  ],
+  "candidate_regression": {
+    "exit_code": 1,
+    "delta": {
+      "known_preexisting_failures": [
+        "workspace_A:tests/challenge_m2_harness.py:line383_SyntaxError",
+        "workspace_A:tests/challenge_m3_harness.py:GRU_ROC_AUC_LT_0.85",
+        "workspace_B:tests/challenge_m2_harness.py:line383_SyntaxError",
+        "workspace_B:tests/challenge_m3_harness.py:GRU_ROC_AUC_LT_0.85"
+      ],
+      "new_regressions": [],
+      "changed_signatures": [],
+      "reduced_discovery": [],
+      "has_new_regression": false
+    },
+    "workspace_A": {
+      "existing_unit_and_api": {
+        "passed": 147,
+        "executed": 147,
+        "failed": 0,
+        "skipped": 0,
+        "errors": 0
+      },
+      "e2e_4tier": {
+        "passed": 89,
+        "executed": 89,
+        "failed": 0,
+        "skipped": 0,
+        "errors": 0
+      }
+    },
+    "workspace_B": {
+      "existing_unit_and_api": {
+        "passed": 147,
+        "executed": 147,
+        "failed": 0,
+        "skipped": 0,
+        "errors": 0
+      },
+      "e2e_4tier": {
+        "passed": 89,
+        "executed": 89,
+        "failed": 0,
+        "skipped": 0,
+        "errors": 0
+      }
+    }
+  },
+  "frozen_regression": {
+    "exit_code": 1,
+    "delta": {
+      "known_preexisting_failures": [
+        "workspace_A:tests.test_web_engine_and_api.TestEngineFacade.test_run_backtest_macrossover_spy_baseline",
+        "workspace_A:tests/challenge_m2_harness.py:line383_SyntaxError",
+        "workspace_A:tests/challenge_m3_harness.py:GRU_ROC_AUC_LT_0.85",
+        "workspace_B:tests/challenge_m2_harness.py:line383_SyntaxError",
+        "workspace_B:tests/challenge_m3_harness.py:GRU_ROC_AUC_LT_0.85"
+      ],
+      "new_regressions": [],
+      "changed_signatures": [],
+      "reduced_discovery": [],
+      "has_new_regression": false
+    },
+    "workspace_A": {
+      "existing_unit_and_api": {
+        "passed": 135,
+        "executed": 136,
+        "failed": 1,
+        "skipped": 0,
+        "errors": 0
+      },
+      "e2e_4tier": {
+        "passed": 89,
+        "executed": 89,
+        "failed": 0,
+        "skipped": 0,
+        "errors": 0
+      }
+    },
+    "workspace_B": {
+      "existing_unit_and_api": {
+        "passed": 136,
+        "executed": 136,
+        "failed": 0,
+        "skipped": 0,
+        "errors": 0
+      },
+      "e2e_4tier": {
+        "passed": 89,
+        "executed": 89,
+        "failed": 0,
+        "skipped": 0,
+        "errors": 0
+      }
+    }
+  }
+}
