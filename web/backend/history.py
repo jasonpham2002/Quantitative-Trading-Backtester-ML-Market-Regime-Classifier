@@ -333,6 +333,36 @@ def _inspect_sqlite_digest_ro(db_fp: Path, label: str) -> tuple[dict[str, Any], 
         chk.close()
 
 
+def _acquire_exclusive_target_conn(tp: Path) -> sqlite3.Connection:
+    """Opens ``tp`` and acquires a continuous kernel SQLite EXCLUSIVE lock until closed."""
+    conn = sqlite3.connect(str(tp), isolation_level=None, timeout=0.05)
+    try:
+        conn.execute("PRAGMA busy_timeout=50")
+        # Closing a separate fsync fd releases POSIX locks on this inode. Let SQLite sync it.
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA locking_mode=EXCLUSIVE")
+        conn.execute("BEGIN EXCLUSIVE")
+        conn.execute("COMMIT")
+    except sqlite3.Error as exc:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise RuntimeError(
+            f"Target database is actively locked/in use or unreadable; aborting offline operation: {exc}"
+        ) from exc
+    return conn
+
+
+def _backup_file_into_exclusive_conn(src_path: Path, dst_conn: sqlite3.Connection) -> None:
+    """Copies ``src_path`` into ``dst_conn`` via SQLite Connection.backup() keeping destination inode unchanged."""
+    src = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True, timeout=10.0)
+    try:
+        src.backup(dst_conn)
+    finally:
+        src.close()
+
+
 def _safe_unlink_quiet(p: Path | None) -> None:
     if p is None:
         return
@@ -348,10 +378,14 @@ def recover_interrupted_restore(
     *,
     _hook: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    """Recovers deterministically after a crash/SIGKILL during restore_from_backup() (P2-10C).
+    """Recovers deterministically after a crash/SIGKILL during restore_from_backup() (P2-10C/D).
+
+    Locks the target database with PRAGMA locking_mode=EXCLUSIVE before inspecting it or
+    touching any sidecar. Never overwrites a changed/newly written target or unlinks a live
+    WAL if its logical digest diverges from both original and candidate; fails closed while
+    preserving state and rollback artifacts when ambiguous.
 
     Idempotent: calling again after recovery returns ``{'status': 'clean'}``.
-    Never deletes rollback artifacts until the recovered target is independently re-verified.
     """
     tp = Path(target_db_path).resolve()
     state_p = _restore_state_path(tp)
@@ -362,6 +396,7 @@ def recover_interrupted_restore(
     locks_dir.mkdir(parents=True, exist_ok=True)
     lock_path = locks_dir / "db_migration.lock"
     lock_fh = lock_path.open("a+", encoding="utf-8")
+    excl_conn: sqlite3.Connection | None = None
     try:
         try:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -385,60 +420,114 @@ def recover_interrupted_restore(
         if _hook is not None:
             _hook("before_recover", {"state": phase, "target_path": tp, "rollback_bundle": rb_path})
 
+        # Lock target BEFORE inspecting its contents or unlinking any WAL/SHM sidecar.
+        cur_dig: str | None = None
+        if tp.exists():
+            excl_conn = _acquire_exclusive_target_conn(tp)
+            try:
+                _, cur_dig = _compute_db_logical_digest(excl_conn, "existing target under EXCLUSIVE lock")
+            except Exception:
+                cur_dig = None
+
         if phase == "verified":
+            if not tp.exists() or excl_conn is None or cur_dig is None:
+                raise RuntimeError(
+                    f"Interrupted verified target is missing or unreadable; retaining rollback artifacts at {rb_path} and {state_p}."
+                )
+            if backup_digest and cur_dig != backup_digest:
+                raise RuntimeError(
+                    f"Interrupted verified target digest {cur_dig} != backup_digest {backup_digest}; "
+                    f"refusing to overwrite or unlink live sidecars; retaining rollback artifacts."
+                )
+            excl_conn.execute("PRAGMA journal_mode=DELETE")
             _strict_unlink_sidecars(tp)
-            meta, dig = _inspect_sqlite_digest_ro(tp, "recovered target (verified)")
+            _fsync_path(tp.parent)
+            meta, dig = _compute_db_logical_digest(excl_conn, "recovered target (verified)")
             if backup_digest and dig != backup_digest:
                 raise RuntimeError(
                     f"Interrupted verified target digest {dig} != backup_digest {backup_digest}; retaining rollback artifacts."
                 )
+            excl_conn.close()
+            excl_conn = None
             _safe_unlink_quiet(rb_path)
             _safe_unlink_quiet(tmp_path)
             _safe_unlink_quiet(state_p)
             return {"status": "recovered_forward", "target_path": str(tp), "runs_count": meta["runs_count"], "digest": dig}
 
+        if rollback_digest and (rb_path is None or not rb_path.exists()):
+            raise RuntimeError(
+                f"Restore journal references rollback_digest {rollback_digest} but rollback bundle is missing; "
+                f"preserving state at {state_p}."
+            )
+
         # Incomplete/interrupted before verification: preserve original target records!
         if rb_path is not None and rb_path.exists():
-            rb_meta, rb_dig = _inspect_sqlite_digest_ro(rb_path, "rollback bundle")
+            _, rb_dig = _inspect_sqlite_digest_ro(rb_path, "rollback bundle")
             if rollback_digest and rb_dig != rollback_digest:
                 raise RuntimeError(
                     f"Rollback bundle digest {rb_dig} != expected {rollback_digest}; aborting recovery."
                 )
-            need_restore = True
-            if tp.exists() and not any(Path(f"{tp}{s}").exists() for s in ("-wal", "-shm")):
-                try:
-                    _, cur_dig = _inspect_sqlite_digest_ro(tp, "existing target")
-                    need_restore = cur_dig != rb_dig
-                except Exception:
-                    need_restore = True
-            if need_restore:
+
+            if tp.exists():
+                if excl_conn is None or cur_dig is None:
+                    raise RuntimeError(
+                        f"Target database is unreadable or ambiguous during recovery; "
+                        f"refusing to overwrite or unlink live sidecars; preserving {rb_path} and {state_p}."
+                    )
+                matches_original = cur_dig == rb_dig
+                matches_candidate = bool(backup_digest and cur_dig == backup_digest)
+                if not matches_original and not matches_candidate:
+                    raise RuntimeError(
+                        f"Target database digest {cur_dig} diverges from both rollback ({rb_dig}) and "
+                        f"candidate ({backup_digest}); refusing to overwrite or unlink live WAL; "
+                        f"preserving state at {state_p} and rollback bundle at {rb_path}."
+                    )
+                # Fold WAL into main DB while holding EXCLUSIVE lock.
+                excl_conn.execute("PRAGMA journal_mode=DELETE")
+                if not matches_original:
+                    _backup_file_into_exclusive_conn(rb_path, excl_conn)
+            else:
                 _atomic_copy_replace(rb_path, tp)
+                excl_conn = _acquire_exclusive_target_conn(tp)
+                excl_conn.execute("PRAGMA journal_mode=DELETE")
+
             _strict_unlink_sidecars(tp)
-            _fsync_path(tp)
             _fsync_path(tp.parent)
-            chk_meta, chk_dig = _inspect_sqlite_digest_ro(tp, "rolled-back target")
+            chk_meta, chk_dig = _compute_db_logical_digest(excl_conn, "rolled-back target")
             if chk_dig != rb_dig:
                 raise RuntimeError(
                     f"Post-recovery digest mismatch ({chk_dig} != {rb_dig}); retaining rollback bundle {rb_path}."
                 )
+            excl_conn.close()
+            excl_conn = None
             _safe_unlink_quiet(rb_path)
             _safe_unlink_quiet(tmp_path)
             _safe_unlink_quiet(state_p)
             return {"status": "recovered_rollback", "target_path": str(tp), "runs_count": chk_meta["runs_count"], "digest": chk_dig}
 
         # No rollback bundle existed (crash before rollback capture or empty destination)
-        _safe_unlink_quiet(tmp_path)
         if phase == "replacing" and not rollback_digest and tp.exists():
-            # Target didn't exist before restore; if interrupted after replacing empty dest, remove partial or keep valid backup
-            try:
-                _, cur_dig = _inspect_sqlite_digest_ro(tp, "partial empty-dest target")
-                if backup_digest and cur_dig != backup_digest:
-                    _safe_unlink_quiet(tp)
-            except Exception:
-                _safe_unlink_quiet(tp)
+            if cur_dig is None:
+                raise RuntimeError(
+                    f"Empty-destination restore target is unreadable/ambiguous; preserving state at {state_p}."
+                )
+            if backup_digest and cur_dig != backup_digest:
+                raise RuntimeError(
+                    f"Target database digest {cur_dig} diverges from restore candidate {backup_digest}; "
+                    f"refusing to overwrite/delete newly written target; preserving state at {state_p}."
+                )
+        if excl_conn is not None:
+            excl_conn.close()
+            excl_conn = None
+        _safe_unlink_quiet(tmp_path)
         _safe_unlink_quiet(state_p)
         return {"status": "recovered_pre_replace", "target_path": str(tp)}
     finally:
+        if excl_conn is not None:
+            try:
+                excl_conn.close()
+            except Exception:
+                pass
         try:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
         except OSError:
@@ -453,12 +542,13 @@ def restore_from_backup(
     _hook: Callable[[str, dict[str, Any]], None] | None = None,
     _unlink_sidecar_fn: Callable[[Path], None] | None = None,
 ) -> dict[str, Any]:
-    """Failure-safe offline SQLite restoration with continuous EXCLUSIVE locking (P2-10A/B/C).
+    """Failure-safe offline SQLite restoration with continuous EXCLUSIVE locking (P2-10A/B/C/D).
 
-    Holds a kernel SQLite ``PRAGMA locking_mode=EXCLUSIVE`` lock across rollback capture,
-    WAL folding, and atomic main-DB replacement so no external writer can commit a late row
-    during the critical interval. Uses a durable state journal for crash recovery via
-    ``recover_interrupted_restore()``.
+    Holds a kernel SQLite ``PRAGMA locking_mode=EXCLUSIVE`` lock on the destination inode across
+    rollback capture, WAL folding, SQLite-native ``Connection.backup()`` replacement, sidecar
+    cleanup, verification, and rollback. Keeping the inode unchanged ensures no external writer
+    can commit a late row during the critical interval. Uses a durable state journal for crash
+    recovery via ``recover_interrupted_restore()``.
     """
     bp = Path(backup_path).resolve()
     tp = Path(target_db_path).resolve()
@@ -481,6 +571,7 @@ def restore_from_backup(
     rollback_bundle: Path | None = None
     rb_digest: str | None = None
     target_replaced = False
+    target_created_empty = False
     preserve_recovery_artifacts = False
     owns_state_journal = False
     try:
@@ -503,7 +594,7 @@ def restore_from_backup(
         src_meta, src_digest = _inspect_sqlite_digest_ro(bp, "source backup")
         _fire("after_backup_read", ctx)
 
-        # Build isolated candidate DB in the same directory so os.replace is atomic
+        # Build isolated candidate DB in the same directory so it is verified before touching target
         nonce = uuid.uuid4().hex[:12]
         safe_name = _SAFE_DB_NAME_RE.sub("_", tp.name)
         tmp_candidate = tp.parent / f".{safe_name}.restore.{nonce}.tmp"
@@ -545,20 +636,8 @@ def restore_from_backup(
         _fire("before_rollback_capture", ctx)
 
         if tp.exists():
-            # Acquire a CONTINUOUS SQLite EXCLUSIVE OS lock (blocks readers AND writers until close!)
-            excl_conn = sqlite3.connect(str(tp), isolation_level=None, timeout=0.05)
-            try:
-                excl_conn.execute("PRAGMA busy_timeout=50")
-                excl_conn.execute("PRAGMA locking_mode=EXCLUSIVE")
-                excl_conn.execute("BEGIN EXCLUSIVE")
-                excl_conn.execute("COMMIT")
-            except sqlite3.OperationalError as exc:
-                excl_conn.close()
-                excl_conn = None
-                raise RuntimeError(
-                    f"Target database is actively locked/in use; aborting offline restore: {exc}"
-                ) from exc
-
+            # Acquire a CONTINUOUS SQLite EXCLUSIVE OS lock on the target inode (held through verify/rollback!)
+            excl_conn = _acquire_exclusive_target_conn(tp)
             _, live_digest = _compute_db_logical_digest(excl_conn, "live target under EXCLUSIVE lock")
 
             rollback_bundle = tp.parent / f".{safe_name}.rollback.{nonce}.bak"
@@ -622,23 +701,38 @@ def restore_from_backup(
 
         _fire("before_replace", ctx)
 
-        # Atomically replace target main DB file while excl_conn STILL holds EXCLUSIVE on the original inode
-        os.replace(tmp_candidate, tp)
-        target_replaced = True
-        tmp_candidate = None
-        _fire("during_replace", ctx)
+        # Replace target contents IN-PLACE via SQLite Connection.backup() while excl_conn keeps EXCLUSIVE
+        # lock on the original inode (no os.replace lock gap!).
+        if excl_conn is None:
+            try:
+                empty_fd = os.open(str(tp), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o644)
+                os.close(empty_fd)
+            except FileExistsError as exc:
+                raise RuntimeError(
+                    f"Target database appeared concurrently at {tp}; refusing to overwrite."
+                ) from exc
+            excl_conn = _acquire_exclusive_target_conn(tp)
+            target_created_empty = True
+            existing_tbls = excl_conn.execute(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchone()
+            if existing_tbls and int(existing_tbls[0]) > 0:
+                target_created_empty = False
+                raise RuntimeError(
+                    f"Newly created target {tp} already contains user tables; refusing to overwrite."
+                )
 
-        if excl_conn is not None:
-            excl_conn.close()
-            excl_conn = None
+        _backup_file_into_exclusive_conn(tmp_candidate, excl_conn)
+        target_replaced = True
+        _fire("during_replace", ctx)
 
         _strict_unlink_sidecars(tp, _unlink_fn=_unlink_sidecar_fn)
         _fire("after_sidecar_cleanup", ctx)
 
-        _fsync_path(tp)
         _fsync_path(tp.parent)
 
-        final_meta, final_digest = _inspect_sqlite_digest_ro(tp, "restored target")
+        # Verify strictly through the same exclusive connection (no independent open of locked target).
+        final_meta, final_digest = _compute_db_logical_digest(excl_conn, "restored target")
         if final_digest != src_digest:
             raise RuntimeError(
                 f"Restored target logical digest mismatch: {final_digest} != {src_digest}"
@@ -651,7 +745,7 @@ def restore_from_backup(
                 "state": "verified",
                 "target_path": str(tp),
                 "backup_path": str(bp),
-                "tmp_candidate": None,
+                "tmp_candidate": str(tmp_candidate),
                 "rollback_bundle": str(rollback_bundle) if rollback_bundle else None,
                 "backup_digest": src_digest,
                 "rollback_digest": rb_digest,
@@ -659,6 +753,11 @@ def restore_from_backup(
         )
         _fire("before_rollback_cleanup", ctx)
 
+        excl_conn.close()
+        excl_conn = None
+
+        _safe_unlink_quiet(tmp_candidate)
+        tmp_candidate = None
         _safe_unlink_quiet(rollback_bundle)
         rollback_bundle = None
         _safe_unlink_quiet(state_p)
@@ -671,28 +770,43 @@ def restore_from_backup(
             "digest": final_digest,
         }
     except Exception as orig_exc:
-        if excl_conn is not None:
-            try:
-                excl_conn.close()
-            except Exception:
-                pass
-            excl_conn = None
         if target_replaced and rollback_bundle is not None and rollback_bundle.exists():
             try:
-                _atomic_copy_replace(rollback_bundle, tp)
+                if excl_conn is None:
+                    excl_conn = _acquire_exclusive_target_conn(tp)
+                excl_conn.execute("PRAGMA journal_mode=DELETE")
+                _backup_file_into_exclusive_conn(rollback_bundle, excl_conn)
                 _strict_unlink_sidecars(tp)
-                _fsync_path(tp)
                 _fsync_path(tp.parent)
-                _, chk_dig = _inspect_sqlite_digest_ro(tp, "rolled-back target")
+                _, chk_dig = _compute_db_logical_digest(excl_conn, "rolled-back target")
                 if rb_digest is not None and chk_dig != rb_digest:
                     raise RuntimeError(f"rollback digest mismatch: {chk_dig} != {rb_digest}")
+                excl_conn.close()
+                excl_conn = None
             except Exception as rec_exc:
                 # Retain rollback_bundle and state journal for manual/restart recovery!
                 preserve_recovery_artifacts = True
+                if excl_conn is not None:
+                    try:
+                        excl_conn.close()
+                    except Exception:
+                        pass
+                    excl_conn = None
                 raise RuntimeError(
                     f"Restore failed ({orig_exc}) AND automatic rollback failed ({rec_exc}); "
                     f"recovery artifacts preserved at {rollback_bundle} and {state_p}."
                 ) from orig_exc
+        else:
+            if target_created_empty and rollback_bundle is None:
+                _safe_unlink_quiet(tp)
+                _safe_unlink_quiet(Path(f"{tp}-wal"))
+                _safe_unlink_quiet(Path(f"{tp}-shm"))
+            if excl_conn is not None:
+                try:
+                    excl_conn.close()
+                except Exception:
+                    pass
+                excl_conn = None
         if not preserve_recovery_artifacts:
             _safe_unlink_quiet(tmp_candidate)
             _safe_unlink_quiet(rollback_bundle)
@@ -850,6 +964,12 @@ class RunHistoryStore:
         lock_fh = self.migration_lock_path.open("a+", encoding="utf-8")
         try:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            state_p = _restore_state_path(self.db_path)
+            if state_p.exists():
+                raise RuntimeError(
+                    f"Unresolved interrupted restore state found at {state_p}; "
+                    "run recover_interrupted_restore() before starting RunHistoryStore."
+                )
             db_existed_before = self.db_path.exists() and self.db_path.stat().st_size > 0
 
             # Inspect existing schema under exclusive migration lock
@@ -1232,10 +1352,29 @@ class RunHistoryStore:
                 f"Provenance provider {prov_provider!r} contradicts dataset identity {id_candidates!r} "
                 f"(expected {expected_kind!r})."
             )
+        req_snap_sha = config.get("snapshot_sha256")
+        req_manifest_id = config.get("replay_manifest_id")
+        req_expected_ver = config.get("expected_dataset_version")
         if expected_kind != "tradingview":
+            if req_snap_sha is not None:
+                raise PersistenceInvariantError(
+                    f"Legacy dataset run cannot specify TradingView snapshot_sha256 pin: {req_snap_sha!r}"
+                )
+            if req_manifest_id is not None:
+                raise PersistenceInvariantError(
+                    f"Legacy dataset run cannot specify TradingView replay_manifest_id pin: {req_manifest_id!r}"
+                )
+            if req_expected_ver is not None:
+                raise PersistenceInvariantError(
+                    f"Legacy dataset run cannot specify TradingView expected_dataset_version pin: {req_expected_ver!r}"
+                )
             if prov.get("canonical_symbol"):
                 raise PersistenceInvariantError("Legacy dataset provenance must not carry a TradingView canonical_symbol.")
             legacy_ids = {v for _, v in classified}
+            if len(legacy_ids) != 1:
+                raise PersistenceInvariantError(
+                    f"Contradictory legacy dataset identities between config and result metadata: {sorted(legacy_ids)!r}."
+                )
             prov_ds = prov.get("dataset_id")
             if prov_ds is not None and str(prov_ds).strip().upper() not in legacy_ids:
                 raise PersistenceInvariantError(
@@ -1268,6 +1407,33 @@ class RunHistoryStore:
                 raise PersistenceInvariantError(
                     f"TradingView run missing valid positive integer dataset_version: {ds_ver!r}"
                 )
+            if req_snap_sha is not None:
+                if not _is_sha64(req_snap_sha):
+                    raise PersistenceInvariantError(
+                        f"Requested snapshot_sha256 must be a valid 64-hex string: {req_snap_sha!r}"
+                    )
+                if req_snap_sha != snap_sha:
+                    raise PersistenceInvariantError(
+                        f"Requested snapshot_sha256 {req_snap_sha!r} contradicts provenance snapshot_sha256 {snap_sha!r}."
+                    )
+            if req_manifest_id is not None:
+                if not _is_sha64(req_manifest_id):
+                    raise PersistenceInvariantError(
+                        f"Requested replay_manifest_id must be a valid 64-hex string: {req_manifest_id!r}"
+                    )
+                if req_manifest_id != manifest_id:
+                    raise PersistenceInvariantError(
+                        f"Requested replay_manifest_id {req_manifest_id!r} contradicts provenance replay_manifest_id {manifest_id!r}."
+                    )
+            if req_expected_ver is not None:
+                if not _is_pos_int(req_expected_ver):
+                    raise PersistenceInvariantError(
+                        f"Requested expected_dataset_version must be a strict positive integer: {req_expected_ver!r}"
+                    )
+                if req_expected_ver != ds_ver:
+                    raise PersistenceInvariantError(
+                        f"Requested expected_dataset_version {req_expected_ver!r} contradicts provenance dataset_version {ds_ver!r}."
+                    )
             if cache is None:
                 raise PersistenceInvariantError(
                     "Persisting a TradingView run requires a MarketDataCache instance to verify snapshot & manifest integrity."
@@ -1286,6 +1452,19 @@ class RunHistoryStore:
             }
 
             def _reg_cb(verified_sha: str, verified_mid: str, verified_meta: dict[str, Any]) -> str:
+                verified_ver = int(verified_meta["dataset_version"])
+                if req_snap_sha is not None and req_snap_sha != verified_sha:
+                    raise PersistenceInvariantError(
+                        f"Requested snapshot_sha256 {req_snap_sha!r} contradicts verified snapshot {verified_sha!r}."
+                    )
+                if req_manifest_id is not None and req_manifest_id != verified_mid:
+                    raise PersistenceInvariantError(
+                        f"Requested replay_manifest_id {req_manifest_id!r} contradicts verified manifest {verified_mid!r}."
+                    )
+                if req_expected_ver is not None and req_expected_ver != verified_ver:
+                    raise PersistenceInvariantError(
+                        f"Requested expected_dataset_version {req_expected_ver!r} contradicts verified dataset_version {verified_ver!r}."
+                    )
                 self._insert_run_and_refs_atomic(
                     run_id=run_id,
                     created_at=created_at,
@@ -1306,7 +1485,7 @@ class RunHistoryStore:
                     ref_snap_sha=verified_sha,
                     ref_manifest_id=verified_mid,
                     logical_key=verified_meta.get("logical_key"),
-                    verified_dataset_version=int(verified_meta["dataset_version"]),
+                    verified_dataset_version=verified_ver,
                     on_after_run_insert=_on_after_run_insert,
                     on_after_ref_insert=_on_after_ref_insert,
                     cancel_event=cancel_event,

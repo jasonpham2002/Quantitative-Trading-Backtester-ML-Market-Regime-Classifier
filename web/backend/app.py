@@ -422,6 +422,40 @@ def create_app(
     * Ownership follows what the factory actually creates: owned stores / job managers are closed at
       lifespan exit (and recreated on re-entry); externally injected ones are never closed.
     """
+    if job_manager is not None:
+        jm_store = getattr(job_manager, "history_store", None)
+        jm_cache = getattr(job_manager, "cache", None)
+        if jm_store is None:
+            raise ValueError(
+                "Injected job_manager must provide a non-None history_store so jobs and history share storage."
+            )
+        if jm_cache is None:
+            raise ValueError(
+                "Injected job_manager must provide a non-None cache so jobs and app routes share cache state."
+            )
+        if history_store is not None and history_store is not jm_store:
+            raise ValueError("Injected history_store contradicts job_manager.history_store.")
+        if cache is not None and cache is not jm_cache:
+            raise ValueError("Injected cache contradicts job_manager.cache.")
+        eff_store = jm_store
+        eff_cache = jm_cache
+    else:
+        eff_store = history_store
+        eff_cache = cache
+
+    if db_path is not None and eff_store is not None:
+        store_db = getattr(eff_store, "db_path", None)
+        if store_db is None or Path(db_path).expanduser().resolve() != Path(store_db).expanduser().resolve():
+            raise ValueError(
+                f"Injected db_path ({Path(db_path).expanduser().resolve()}) contradicts store db_path ({store_db!r})."
+            )
+    if cache_root is not None and eff_cache is not None:
+        c_root = getattr(eff_cache, "cache_root", None)
+        if c_root is None or Path(cache_root).expanduser().resolve() != Path(c_root).expanduser().resolve():
+            raise ValueError(
+                f"Injected cache_root ({Path(cache_root).expanduser().resolve()}) contradicts cache_root ({c_root!r})."
+            )
+
     runtime_lock = threading.RLock()
     explicit_mode = any(
         v is not None for v in (db_path, cache_root, cache, resolver, history_store, job_manager)
@@ -438,10 +472,10 @@ def create_app(
     def _effective_cache_root() -> Path | None:
         if cache_root is not None:
             return Path(cache_root).resolve()
-        if cache is not None:
-            croot = getattr(cache, "cache_root", None)
+        if eff_cache is not None:
+            croot = getattr(eff_cache, "cache_root", None)
             if croot is not None:
-                return Path(croot)
+                return Path(croot).expanduser().resolve()
         if explicit_mode:
             return _iso_dir() / "tv_cache"
         return None
@@ -454,9 +488,9 @@ def create_app(
         return None
 
     state_rt: dict[str, Any] = {
-        "cache": cache,
+        "cache": eff_cache,
         "resolver": resolver,
-        "store": history_store,
+        "store": eff_store,
         "jm": job_manager,
         "owns_store": False,
         "owns_jm": False,
@@ -477,7 +511,7 @@ def create_app(
                     state_rt["cache"] = get_shared_cache(_effective_cache_root())
                 if state_rt["resolver"] is None:
                     prov_resolver = getattr(getattr(state_rt["cache"], "provider", None), "resolver", None)
-                    if cache is not None and prov_resolver is not None:
+                    if eff_cache is not None and prov_resolver is not None:
                         state_rt["resolver"] = prov_resolver
                     else:
                         state_rt["resolver"] = get_shared_resolver(_effective_cache_root())
@@ -566,8 +600,8 @@ def create_app(
         get_resolver=lambda: _get("resolver"),
         dist_dir=dist_dir,
     )
-    # Callers that pass a DB location (or a store) expect app.state.history_store immediately.
-    if db_path is not None or history_store is not None:
+    # Callers that pass a DB location, store, or job manager expect consistent app.state immediately.
+    if db_path is not None or eff_store is not None:
         _ensure_rt()
     return new_app
 
