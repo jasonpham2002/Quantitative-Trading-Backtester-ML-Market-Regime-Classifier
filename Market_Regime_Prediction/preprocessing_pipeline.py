@@ -320,12 +320,20 @@ class Pipeline:
                 df["macd_hist_norm"] = macd_hist / close
                 df["vol_regime"] = df["vol_10d"] / (df["vol_20d"] + 1e-10)
 
-            _, ex_dates = compute_decision_cutoffs(
-                pd.DatetimeIndex(df.index) if isinstance(df.index, pd.DatetimeIndex) else pd.date_range("2020-01-01", periods=len(df)),
-                interval=self.interval,
-                calendar_id=self.calendar_id,
-                session_type=self.session_type,
-            ) if len(df) > 0 and isinstance(df.index, pd.DatetimeIndex) else (None, [str(i) for i in range(len(df))])
+            if len(df) > 0 and isinstance(df.index, pd.DatetimeIndex):
+                try:
+                    _, ex_dates = compute_decision_cutoffs(
+                        pd.DatetimeIndex(df.index),
+                        interval=self.interval,
+                        calendar_id=self.calendar_id,
+                        session_type=self.session_type,
+                    )
+                except ModuleNotFoundError:
+                    if self.feature_set not in {"basic", "extended"}:
+                        raise
+                    ex_dates = [pd.Timestamp(ts).strftime("%Y-%m-%d") for ts in df.index]
+            else:
+                ex_dates = [str(i) for i in range(len(df))]
             return df, ex_dates
 
         if len(df) == 0:

@@ -376,10 +376,11 @@ def main() -> int:
                 page.wait_for_timeout(200)
                 page.locator("#sweep-strategy").select_option("MLHybridStrategy")
                 page.wait_for_timeout(150)
+                page.locator("#sweep-ml-model").select_option("logistic_regression")
                 page.locator("#sweep-lookback-mode").select_option("trading_day_scaled")
                 page.locator("#sweep-eval-split").select_option("val_tune")
                 seen_sw = {j["job_id"] for j in page.request.get(f"{url}/api/jobs").json()["jobs"]}
-                page.get_by_role("button", name="Run sweep").click()
+                page.get_by_role("button", name="Run parameter sweep").click()
                 j_sw = _wait_new_terminal_job(page, url, seen_sw)
                 assert j_sw["status"] == "completed", j_sw
                 assert captured_sw and captured_sw[-1].get("lookback_mode") == "trading_day_scaled", captured_sw
