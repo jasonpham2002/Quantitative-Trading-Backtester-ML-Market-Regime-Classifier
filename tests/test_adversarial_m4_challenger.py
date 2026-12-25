@@ -66,7 +66,7 @@ class AdversarialMilestone4Challenger(unittest.TestCase):
 
         # Load real SPY 5-year dataset and prepare sequences
         cls.df_raw = load_real_spy_data()
-        cls.pipe = Pipeline(cls.df_raw, ticker='SPY', feature_set='extended')
+        cls.pipe = Pipeline(cls.df_raw, ticker='SPY', feature_set='extended', split_policy='legacy_v1')
         (
             cls.X_tr,
             cls.X_val,

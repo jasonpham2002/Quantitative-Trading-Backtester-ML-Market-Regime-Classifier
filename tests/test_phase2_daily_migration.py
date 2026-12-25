@@ -919,6 +919,7 @@ class TestPhase2BaselinesCliAndNotebook(unittest.TestCase):
                         "long_window": 50,
                         "model_type": "logistic_regression",
                         "feature_set": "basic",
+                        "split_policy": "legacy_v1",
                         "n_epochs": 1000,
                         "threshold": 0.22,
                         "smooth_window": 3,
@@ -938,7 +939,7 @@ class TestPhase2BaselinesCliAndNotebook(unittest.TestCase):
             # 4 & 5. basic_4f (10 values) and extended_14f (10 values)
             for fs_key, fs_name in (("basic_4f", "basic"), ("extended_14f", "extended")):
                 exp_ml = fix["expected_ml_logreg"][fs_key]
-                pipe = Pipeline(session_df.copy(), ticker="AMEX:SPY", feature_set=fs_name)
+                pipe = Pipeline(session_df.copy(), ticker="AMEX:SPY", feature_set=fs_name, split_policy="legacy_v1")
                 pipe.generate_features()
                 pipe.generate_target(horizon=5)
                 pipe.clean_and_prepare()
@@ -1000,11 +1001,11 @@ class TestPhase2BaselinesCliAndNotebook(unittest.TestCase):
             self.assertEqual(rc_ok, 0)
             self.assertTrue((out_dir / "AMEX_SPY_1D.parquet").exists())
 
-            # Conflicting alias, path traversal, and Phase 4 reserved flags exit 2
+            # Conflicting alias and path traversal exit 2 (Phase 4 implemented --with-fundamentals / --with-calendar)
             self.assertEqual(fetch_data_cli.main(["--tickers", "AMEX:SPY", "--intervals", "1D", "--interval", "1W", "--start", "2024-01-02", "--end", "2024-03-01"], cache=cache), 2)
             self.assertEqual(fetch_data_cli.main(["--tickers", "AMEX:SPY", "--start", "2024-01-02", "--end", "2024-03-01", "--out-dir", "../escape"], cache=cache), 2)
-            self.assertEqual(fetch_data_cli.main(["--tickers", "AMEX:SPY", "--start", "2024-01-02", "--end", "2024-03-01", "--with-fundamentals"], cache=cache), 2)
-            self.assertEqual(fetch_data_cli.main(["--tickers", "AMEX:SPY", "--start", "2024-01-02", "--end", "2024-03-01", "--with-calendar"], cache=cache), 2)
+            # Phase 4: verify --with-fundamentals skips non-equity ETF cleanly without crashing
+            self.assertEqual(fetch_data_cli.main(["--tickers", "AMEX:SPY", "--start", "2024-01-02", "--end", "2024-03-01", "--with-fundamentals"], cache=cache), 0)
 
     def test_notebook_chapter1_cells_execute_in_isolation(self):
         """P2-08: Executes actual migrated TV acquisition cell (offline populated cache) AND legacy Chapters 2-6."""
@@ -1219,8 +1220,8 @@ class TestPhase2BaselinesCliAndNotebook(unittest.TestCase):
 
             # 4F & 14F features, ordering, target, train/test split & scaling parity
             for fs in ("basic", "extended"):
-                p_l = Pipeline(leg_df.copy(), feature_set=fs)
-                p_t = Pipeline(tv_df.copy(), feature_set=fs)
+                p_l = Pipeline(leg_df.copy(), feature_set=fs, split_policy="legacy_v1")
+                p_t = Pipeline(tv_df.copy(), feature_set=fs, split_policy="legacy_v1")
                 p_l.generate_features(); p_t.generate_features()
                 p_l.generate_target(horizon=5); p_t.generate_target(horizon=5)
                 self.assertEqual(p_l.feature_names, p_t.feature_names)

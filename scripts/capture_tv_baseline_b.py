@@ -62,7 +62,7 @@ def _compute_df_content_sha256(df: pd.DataFrame) -> str:
 
 
 def _run_ml_eval(df: pd.DataFrame, feature_set: str) -> dict[str, Any]:
-    pipe = Pipeline(df.copy(), ticker="AMEX:SPY", feature_set=feature_set)
+    pipe = Pipeline(df.copy(), ticker="AMEX:SPY", feature_set=feature_set, split_policy="legacy_v1")
     pipe.generate_features()
     pipe.generate_target(horizon=5)
     pipe.clean_and_prepare()
@@ -130,6 +130,7 @@ def _evaluate_strategies(df: pd.DataFrame, *, dataset_id: str, cache: MarketData
                 "long_window": 50,
                 "model_type": "logistic_regression",
                 "feature_set": "basic",
+                "split_policy": "legacy_v1",
                 "n_epochs": 1000,
                 "threshold": 0.22,
                 "smooth_window": 3,

@@ -259,7 +259,7 @@ class TestAdversarialMilestone2(unittest.TestCase):
             'Volume': np.full(120, 1000000),
         }, index=dates)
 
-        pipe = Pipeline(df_flat, feature_set='basic')
+        pipe = Pipeline(df_flat, feature_set='basic', split_policy='legacy_v1')
         X_tr, X_val, X_te, y_tr, y_val, y_te = pipe.train_val_test_split_scale(0.65, 0.15)
 
         self.assertFalse(np.isnan(X_tr).any(), "Train scaled contains NaNs")

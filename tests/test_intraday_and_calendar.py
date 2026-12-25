@@ -1056,13 +1056,14 @@ class TestApiAllIntervalsAndCli(unittest.TestCase):
                 self.assertEqual(str(df_1h.index.tz), "UTC")
                 self.assertGreater(len(df_1h), 200)
 
-                # Phase 4 / blacklisted CLI flags still exit 2
-                for bad_args in (
-                    ["--tickers", "AMEX:SPY", "--intervals", "3h", "--start", "2025-01-02", "--end", "2025-03-31"],
-                    ["--tickers", "AMEX:SPY", "--with-fundamentals", "--start", "2025-01-02", "--end", "2025-03-31"],
-                    ["--tickers", "AMEX:SPY", "--with-calendar", "--start", "2025-01-02", "--end", "2025-03-31"],
-                ):
-                    self.assertEqual(cli_fetch.main(bad_args, cache=cache), 2)
+                # Blacklisted interval CLI flag still exits 2 (Phase 4 implemented --with-fundamentals / --with-calendar)
+                self.assertEqual(
+                    cli_fetch.main(
+                        ["--tickers", "AMEX:SPY", "--intervals", "3h", "--start", "2025-01-02", "--end", "2025-03-31"],
+                        cache=cache,
+                    ),
+                    2,
+                )
             finally:
                 app.state.job_manager.shutdown(wait=True)
                 app.state.history_store.close()

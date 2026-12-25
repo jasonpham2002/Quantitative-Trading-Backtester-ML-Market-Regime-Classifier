@@ -67,6 +67,9 @@ PHASE2_OFFLINE_TESTS: tuple[str, ...] = (
     "test_phase2_daily_migration.py",
     "test_phase2_hardening.py",
 )
+PHASE4_OFFLINE_TESTS: tuple[str, ...] = (
+    "test_ml_leakage_and_quant_features.py",
+)
 LIVE_TESTS: tuple[str, ...] = ("test_live_tv_integration.py",)
 STANDALONE_HARNESSES: tuple[str, ...] = (
     "tests/challenge_m1_harness.py",
@@ -1084,6 +1087,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="QuantBacktester unified isolation-safe test runner")
     parser.add_argument("--cwd", type=Path, default=REPO_ROOT, help="Repository root containing source/tests")
     parser.add_argument("--phase2-only", action="store_true", help="Run only Phase 2 offline daily migration & SQLite tests")
+    parser.add_argument("--phase4-only", action="store_true", help="Run only Phase 4 offline ML leakage, quant features & replay tests")
     parser.add_argument("--phase1-only", action="store_true", help="Run only Phase 1 offline provider/cache/calendar/concurrency tests")
     parser.add_argument("--phase0-only", action="store_true", help="Run only Phase 0 offline contract & baseline suites")
     parser.add_argument("--live-only", action="store_true", help="Run only opt-in LIVE_TV_TESTS=1 integration tests")
@@ -1155,10 +1159,11 @@ def main() -> int:
     # --evaluate-phase1-readiness runs Phase 0 + Phase 1 deterministic offline suites fresh
     # while skipping the ~120s isolated existing regression suites (verified via manifest).
     eval_p1_standalone = bool(args.evaluate_phase1_readiness)
-    run_existing = not args.phase0_only and not args.phase1_only and not args.phase2_only and not args.live_only and not eval_p1_standalone
-    run_phase0 = not args.existing_only and not args.phase1_only and not args.phase2_only and not args.live_only
+    run_existing = not args.phase0_only and not args.phase1_only and not args.phase2_only and not args.phase4_only and not args.live_only and not eval_p1_standalone
+    run_phase0 = not args.existing_only and not args.phase1_only and not args.phase2_only and not args.phase4_only and not args.live_only
     run_phase1 = args.phase1_only
     run_phase2 = args.phase2_only
+    run_phase4 = args.phase4_only
     live_env_enabled = os.environ.get("LIVE_TV_TESTS") == "1"
     run_live = bool(args.include_live and live_env_enabled)
 
@@ -1308,6 +1313,17 @@ def main() -> int:
             results["suites"]["phase2_offline_contracts"] = _run_unittest_group(
                 "phase2_offline_contracts",
                 list(PHASE2_OFFLINE_TESTS),
+                cwd,
+                timeout=args.timeout,
+                tmpdir=Path(tmp_s),
+            )
+
+    if run_phase4:
+        print(f"[Phase 4] ML leakage, purged_v2, lookbacks, macro/fund features & replay ({len(PHASE4_OFFLINE_TESTS)} file)...", flush=True)
+        with tempfile.TemporaryDirectory(prefix="qb_phase4_tmp_") as tmp_s:
+            results["suites"]["phase4_offline_contracts"] = _run_unittest_group(
+                "phase4_offline_contracts",
+                list(PHASE4_OFFLINE_TESTS),
                 cwd,
                 timeout=args.timeout,
                 tmpdir=Path(tmp_s),

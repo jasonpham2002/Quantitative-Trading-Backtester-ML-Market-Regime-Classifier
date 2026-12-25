@@ -69,7 +69,7 @@ class TestOhlcvAndPipelineSplits(unittest.TestCase):
 
     def test_four_way_hpo_split_enforces_purge_gap_and_zero_leakage(self):
         df = _make_ohlcv(260)
-        pipe = Pipeline(df, feature_set="extended")
+        pipe = Pipeline(df, feature_set="extended", split_policy="legacy_v1")
         pipe.generate_features()
         pipe.generate_target(horizon=5)
         clean = pipe.clean_and_prepare()
@@ -85,14 +85,14 @@ class TestOhlcvAndPipelineSplits(unittest.TestCase):
         np.testing.assert_allclose(np.mean(X_tr, axis=0), 0.0, atol=1e-8)
 
         # Too-short dataset raises clean ValueError
-        tiny_pipe = Pipeline(_make_ohlcv(75), feature_set="basic")
+        tiny_pipe = Pipeline(_make_ohlcv(75), feature_set="basic", split_policy="legacy_v1")
         tiny_pipe.clean_and_prepare()
         with self.assertRaises(ValueError):
             tiny_pipe.train_val_tune_test_split_scale()
 
     def test_walk_forward_cv_expanding_and_rolling(self):
         df = _make_ohlcv(260)
-        pipe = Pipeline(df, feature_set="basic")
+        pipe = Pipeline(df, feature_set="basic", split_policy="legacy_v1")
         pipe.generate_features()
         pipe.generate_target(horizon=5)
         pipe.clean_and_prepare()
@@ -117,7 +117,7 @@ class TestOhlcvAndPipelineSplits(unittest.TestCase):
 class TestPyTorchHpoAndEngineV2(unittest.TestCase):
     def test_hpo_tune_pytorch_mlp_and_lstm_on_separated_set(self):
         df = _make_ohlcv(260)
-        pipe = Pipeline(df, feature_set="extended")
+        pipe = Pipeline(df, feature_set="extended", split_policy="legacy_v1")
         pipe.clean_and_prepare()
         X_tr, X_val, X_tune, _, y_tr, y_val, y_tune, _ = pipe.train_val_tune_test_split_scale(
             train_ratio=0.55, val_ratio=0.12, tune_ratio=0.13, purge_gap=5
@@ -168,6 +168,7 @@ class TestPyTorchHpoAndEngineV2(unittest.TestCase):
                 "base_strategy": "MACrossover",
                 "model_type": "mlp",
                 "feature_set": "extended",
+                "split_policy": "legacy_v1",
                 "enable_hpo": True,
                 "hpo_budget": "quick",
                 "hpo_metric": "roc_auc",

@@ -64,7 +64,7 @@ class TestTier4RealSPYDataset(unittest.TestCase):
 
     def test_spy_out_of_sample_test_window_240_days(self):
         """Test 4.3: 80/20 split produces exactly 240 out-of-sample test trading days."""
-        pipe = Pipeline(self.df_raw, ticker='SPY')
+        pipe = Pipeline(self.df_raw, ticker='SPY', split_policy='legacy_v1')
         _, _, _, _ = pipe.train_test_split_scale(0.8)
         test_df = pipe.get_test_dataframe()
         self.assertEqual(len(test_df), 240)
@@ -74,11 +74,11 @@ class TestTier4RealSPYDataset(unittest.TestCase):
     @unittest.skipUnless(HAS_TRAIN_VAL_TEST, "train_val_test_split_scale required")
     def test_spy_65_15_20_split_matches_existing_chapter4_test_dates(self):
         """Test 4.4: 65/15/20 split test dates match existing 80/20 test dates 100% verbatim."""
-        p_basic = Pipeline(self.df_raw, ticker='SPY')
+        p_basic = Pipeline(self.df_raw, ticker='SPY', split_policy='legacy_v1')
         p_basic.train_test_split_scale(0.8)
         test_dates_8020 = p_basic.get_test_dataframe().index
 
-        p_ext = Pipeline(self.df_raw, ticker='SPY', feature_set='extended' if HAS_EXTENDED_PIPELINE else 'basic')
+        p_ext = Pipeline(self.df_raw, ticker='SPY', feature_set='extended' if HAS_EXTENDED_PIPELINE else 'basic', split_policy='legacy_v1')
         p_ext.train_val_test_split_scale(0.65, 0.15)
         test_dates_651520 = p_ext.test_df.index
 
@@ -91,7 +91,7 @@ class TestTier4RealWorldBacktestBenchmarks(unittest.TestCase):
 
     def setUp(self):
         self.df_raw = load_real_spy_data()
-        pipe = Pipeline(self.df_raw, ticker='SPY')
+        pipe = Pipeline(self.df_raw, ticker='SPY', split_policy='legacy_v1')
         pipe.clean_and_prepare()
         pipe.train_test_split_scale(0.8)
         self.test_df = pipe.get_test_dataframe()
@@ -126,7 +126,7 @@ class TestTier4RealWorldBacktestBenchmarks(unittest.TestCase):
     @unittest.skipUnless(HAS_BACKTESTER and HAS_LOGISTIC_REGRESSION, "Backtester and LR required")
     def test_real_spy_logistic_regression_hybrid_backtest(self):
         """Test 4.7: Full Chapter 4 LogisticRegression MLHybridStrategy backtest on real SPY."""
-        pipe = Pipeline(self.df_raw, ticker='SPY')
+        pipe = Pipeline(self.df_raw, ticker='SPY', split_policy='legacy_v1')
         X_tr, X_te, y_tr, y_te = pipe.train_test_split_scale(0.8)
         test_df = pipe.get_test_dataframe()
 

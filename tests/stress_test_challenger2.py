@@ -63,7 +63,7 @@ class TestStressConstantPriceAndVol(unittest.TestCase):
             'Volume': 1e6
         }, index=dates)
 
-        pipe = Pipeline(df, feature_set='extended')
+        pipe = Pipeline(df, feature_set='extended', split_policy='legacy_v1')
         X_tr, X_val, X_te, y_tr, y_val, y_te = pipe.train_val_test_split_scale(0.65, 0.15)
 
         self.assertFalse(np.isnan(X_tr).any(), "X_tr contains NaN under constant price scaling")
@@ -426,7 +426,7 @@ class TestStressSplitAndScalingBoundaries(unittest.TestCase):
             'Volume': 1e6
         }, index=dates)
 
-        pipe_normal = Pipeline(df, feature_set='extended')
+        pipe_normal = Pipeline(df, feature_set='extended', split_policy='legacy_v1')
         X_tr1, X_val1, X_te1, _, _, _ = pipe_normal.train_val_test_split_scale(0.65, 0.15)
         mean_normal = pipe_normal.mean_.copy()
         std_normal = pipe_normal.std_.copy()
@@ -434,7 +434,7 @@ class TestStressSplitAndScalingBoundaries(unittest.TestCase):
         df_contaminated = df.copy()
         df_contaminated.iloc[-5:, df_contaminated.columns.get_loc('Close')] = 999999.0
 
-        pipe_outlier = Pipeline(df_contaminated, feature_set='extended')
+        pipe_outlier = Pipeline(df_contaminated, feature_set='extended', split_policy='legacy_v1')
         X_tr2, X_val2, X_te2, _, _, _ = pipe_outlier.train_val_test_split_scale(0.65, 0.15)
 
         np.testing.assert_array_equal(mean_normal, pipe_outlier.mean_)

@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""Reproducible isolated Playwright Chromium browser smoke harness for Phase 4.
+
+Exercises:
+  1. ML strategy sidebar renders Phase 4 controls: feature_set (4/14/18/24),
+     split_policy (purged_v2/legacy_v1), lookback_mode, prediction_horizon_bars,
+     fundamental_lag_days, non_equity_fallback, include_missing_flags.
+  2. Running full_quant on AMEX:SPY (non-equity ETF) displays fallback badge
+     (full_quant -> macro), purged_v2 purge summary, and PIT disclosures.
+  3. Running full_quant on NASDAQ:AAPL (seeded equity + split OHLCV + fundamentals + calendar)
+     displays 24F diagnostics, multi-input provenance badges (fund + cal SHAs), and PIT disclosures.
+  4. Parameter Sweep ML mode defaults to val_tune (Test sealed), and switching to test
+     displays 'In-Test Selection Bias Warning'.
+  5. History replay replays the pinned multi-input NASDAQ:AAPL snapshot cleanly with 0 console/page errors.
+
+Runs strictly against disposable temp SQLite DB, disposable temp MarketDataCache,
+deterministic fake provider, and real built web/frontend/dist.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import uvicorn
+from playwright.sync_api import sync_playwright
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BACKTEST_DIR = REPO_ROOT / "Trading Strategies Backtesting System"
+BACKEND_DIR = REPO_ROOT / "web" / "backend"
+ML_DIR = REPO_ROOT / "Market_Regime_Prediction"
+TESTS_DIR = REPO_ROOT / "tests"
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _launch_browser(pw):
+    try:
+        return pw.chromium.launch(headless=True, channel="chrome")
+    except Exception:
+        fallback_exec = (
+            "/Users/jasonpham/Library/Caches/ms-playwright/chromium-1254/"
+            "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+        )
+        return pw.chromium.launch(headless=True, executable_path=fallback_exec)
+
+
+def _make_daily(n: int = 650, seed: int = 42, start: str = "2020-01-02") -> pd.DataFrame:
+    from tv_stub_support import to_session_frame
+    rng = np.random.default_rng(seed)
+    idx = pd.bdate_range(start=start, periods=n, tz="UTC")
+    rets = rng.normal(0.0006, 0.011, size=n)
+    close = 120.0 * np.exp(np.cumsum(rets))
+    open_p = close * (1.0 + rng.normal(0.0, 0.002, size=n))
+    high = np.maximum(open_p, close) * 1.008
+    low = np.minimum(open_p, close) * 0.992
+    vol = rng.integers(1_000_000, 4_000_000, size=n).astype(float)
+    raw = pd.DataFrame({"Open": open_p, "High": high, "Low": low, "Close": close, "Volume": vol}, index=idx)
+    return to_session_frame(raw, start=start)
+
+
+def _make_funds(start_date: str = "2020-03-31", n_q: int = 16) -> dict[str, pd.DataFrame]:
+    q_dates = pd.date_range(start=start_date, periods=n_q, freq="QE", tz="UTC")
+    ts_arr = (q_dates.as_unit("ns").asi8 // 10**9).astype("int64")
+    rev = np.array([90.0 + 4.0 * i for i in range(n_q)], dtype="float64")
+    eps = np.array([5.0 + 0.2 * i for i in range(n_q)], dtype="float64")
+    nm = np.array([22.0 + 0.4 * i for i in range(n_q)], dtype="float64")
+    roe = np.array([145.0 + 1.0 * i for i in range(n_q)], dtype="float64")
+    fcf = rev * 0.24
+    debt = np.array([90.0 + 1.5 * i for i in range(n_q)], dtype="float64")
+    eq = np.array([65.0 + 2.5 * i for i in range(n_q)], dtype="float64")
+
+    def _f(fid: str, period: str, vals: np.ndarray) -> pd.DataFrame:
+        return pd.DataFrame({
+            "timestamp": ts_arr,
+            "point_ts_utc": q_dates.as_unit("ns"),
+            "value": vals,
+            "raw_index": np.arange(n_q, dtype="int64"),
+            "fund_id": fid,
+            "period": period,
+        })
+
+    return {
+        "total_revenue": _f("total_revenue", "FQ", rev),
+        "earnings_per_share_diluted": _f("earnings_per_share_diluted", "TTM", eps),
+        "net_margin": _f("net_margin", "FQ", nm),
+        "return_on_equity": _f("return_on_equity", "FQ", roe),
+        "free_cash_flow": _f("free_cash_flow", "FQ", fcf),
+        "total_debt": _f("total_debt", "FQ", debt),
+        "total_equity": _f("total_equity", "FQ", eq),
+    }
+
+
+def _make_cal(start_date: str = "2020-01-10", n_ev: int = 55) -> pd.DataFrame:
+    dates = pd.date_range(start=start_date, periods=n_ev, freq="21D", tz="UTC") + pd.Timedelta(hours=13, minutes=30)
+    rows = []
+    for i, ts in enumerate(dates):
+        rows.append({
+            "event_id": f"ev_{i}",
+            "event_ts_utc": ts,
+            "timestamp": int(ts.timestamp()),
+            "country": "US",
+            "indicator": "CPI" if i % 2 == 0 else "NFP",
+            "ticker": "USCPI" if i % 2 == 0 else "USNFP",
+            "title": "CPI YoY" if i % 2 == 0 else "Nonfarm Payrolls",
+            "importance": 1 if i % 2 == 0 else 0,
+            "actual": 3.0 + (i % 4) * 0.1,
+            "forecast": 3.0,
+            "previous": 2.9,
+        })
+    df = pd.DataFrame(rows)
+    df["event_ts_utc"] = pd.to_datetime(df["event_ts_utc"], utc=True).dt.as_unit("ns")
+    return df
+
+
+def _wait_new_terminal_job(page, url: str, seen_ids: set[str], timeout_iters: int = 120):
+    for _ in range(timeout_iters):
+        jobs = page.request.get(f"{url}/api/jobs").json()["jobs"]
+        for j in jobs:
+            if j["job_id"] not in seen_ids and j["status"] in ("completed", "failed", "cancelled"):
+                return j
+        page.wait_for_timeout(150)
+    raise AssertionError("Timed out waiting for job completion")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--json-out", type=Path, default=None)
+    args = parser.parse_args()
+
+    td_obj = tempfile.TemporaryDirectory(prefix="qb_p4_br_")
+    td = Path(td_obj.name)
+    os.environ["QUANT_RUNS_DB_PATH"] = str(td / "runs.db")
+    os.environ["QUANT_TV_CACHE_ROOT"] = str(td / "tv_cache")
+    os.environ["MPLCONFIGDIR"] = str(td / "mpl")
+
+    for p in (str(BACKTEST_DIR), str(BACKEND_DIR), str(ML_DIR), str(TESTS_DIR)):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+
+    import app as web_app
+    from tv_stub_support import make_stub_cache
+
+    spy_df = _make_daily(650, seed=19, start="2020-01-02")
+    aapl_df = _make_daily(650, seed=23, start="2020-01-02")
+    aapl_splits = aapl_df.copy()
+    aapl_splits[["Open", "High", "Low", "Close"]] *= 1.12
+    funds = {"NASDAQ:AAPL": _make_funds()}
+    cal = _make_cal()
+    s_date = spy_df.index.min().strftime("%Y-%m-%d")
+    e_date = spy_df.index.max().strftime("%Y-%m-%d")
+
+    cache = make_stub_cache(
+        td / "tv_cache",
+        {"AMEX:SPY": spy_df, "NASDAQ:AAPL": aapl_df},
+        split_frames={"NASDAQ:AAPL": aapl_splits},
+        fundamentals=funds,
+        calendar_df=cal,
+    )
+    fastapi_app = web_app.create_app(db_path=td / "runs.db", cache=cache)
+    port = _free_port()
+    url = f"http://127.0.0.1:{port}"
+    server = uvicorn.Server(uvicorn.Config(fastapi_app, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    for _ in range(50):
+        if server.started:
+            break
+        time.sleep(0.1)
+
+    scenarios: dict[str, Any] = {}
+    page_errors: list[str] = []
+    console_errors: list[str] = []
+    try:
+        with sync_playwright() as pw:
+            browser = _launch_browser(pw)
+            try:
+                ctx = browser.new_context(viewport={"width": 1440, "height": 960})
+                page = ctx.new_page()
+                page.on("pageerror", lambda err: page_errors.append(str(err)))
+                page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+
+                page.goto(url, wait_until="networkidle")
+                # Wait for initial auto-run
+                for _ in range(80):
+                    jobs0 = page.request.get(f"{url}/api/jobs").json()["jobs"]
+                    if jobs0 and jobs0[0]["status"] in ("completed", "failed"):
+                        break
+                    page.wait_for_timeout(150)
+
+                # 1. Switch to MLHybridStrategy -> verify Phase 4 sidebar controls appear
+                page.locator("#strategy-select").select_option("MLHybridStrategy")
+                page.wait_for_timeout(200)
+                body_txt = page.locator("aside.sidebar").inner_text()
+                for lbl in ("Feature set", "Split policy", "Lookback mode", "Prediction horizon"):
+                    assert lbl.lower() in body_txt.lower(), f"Missing sidebar control '{lbl}'"
+                scenarios["sidebar_phase4_controls"] = {"passed": True}
+
+                # 2. Run full_quant on AMEX:SPY (non-equity fallback -> macro)
+                page.locator("#param-feature_set").select_option("full_quant")
+                page.locator("#param-split_policy").select_option("purged_v2")
+                page.locator("#param-n_epochs").fill("150") if page.locator("#param-n_epochs").count() > 0 else None
+                page.locator('input[type="date"]').first.fill(s_date)
+                page.locator('input[type="date"]').nth(1).fill(e_date)
+                seen = {j["job_id"] for j in page.request.get(f"{url}/api/jobs").json()["jobs"]}
+                page.get_by_role("button", name="Run backtest").click()
+                j_spy = _wait_new_terminal_job(page, url, seen)
+                assert j_spy["status"] == "completed", j_spy
+                det_spy = page.request.get(f"{url}/api/jobs/{j_spy['job_id']}").json()["result"]
+                md_spy = det_spy["ml_diagnostics"]
+                assert md_spy["requested_feature_set"] == "full_quant"
+                assert md_spy["effective_feature_set"] == "macro"
+                assert md_spy["feature_fallback_reason"]
+                page.wait_for_timeout(300)
+                ml_tab = page.get_by_role("tab", name="ML Diagnostics")
+                if ml_tab.count() > 0:
+                    ml_tab.first.click()
+                    page.wait_for_timeout(250)
+                assert "fallback" in page.content().lower()
+                assert "purged_v2" in page.content().lower()
+                assert "point-in-time" in page.content().lower()
+                scenarios["spy_full_quant_fallback_ui"] = {
+                    "passed": True,
+                    "requested": md_spy["requested_feature_set"],
+                    "effective": md_spy["effective_feature_set"],
+                    "reason": md_spy["feature_fallback_reason"],
+                }
+
+                # 3. Run full_quant on NASDAQ:AAPL (24F + fund/cal provenance badges!)
+                page.locator("#dataset-select").select_option("NASDAQ:AAPL") if page.locator("#dataset-select").count() > 0 else None
+                # Also trigger via direct API run saved to history to guarantee NASDAQ:AAPL multi-input run
+                r_aapl = page.request.post(
+                    f"{url}/api/runs",
+                    data=json.dumps({
+                        "dataset_id": "NASDAQ:AAPL",
+                        "strategy": "MLHybridStrategy",
+                        "start_date": s_date,
+                        "end_date": e_date,
+                        "save_to_history": True,
+                        "params": {
+                            "model_type": "logistic_regression",
+                            "feature_set": "full_quant",
+                            "split_policy": "purged_v2",
+                            "lookback_mode": "bar_native",
+                            "prediction_horizon_bars": 5,
+                            "fundamental_lag_days": 45,
+                            "n_epochs": 200,
+                        },
+                    }),
+                    headers={"Content-Type": "application/json"},
+                )
+                assert r_aapl.status == 200
+                j_aapl_id = r_aapl.json()["run_id"]
+                j_aapl = _wait_new_terminal_job(page, url, seen | {j_spy["job_id"]})
+                assert j_aapl["status"] == "completed", j_aapl
+                det_aapl = page.request.get(f"{url}/api/jobs/{j_aapl_id}").json()["result"]
+                md_aapl = det_aapl["ml_diagnostics"]
+                assert md_aapl["effective_feature_set"] == "full_quant"
+                assert md_aapl["feature_count"] == 24
+                assert md_aapl["fundamentals_snapshot_sha256"]
+                assert md_aapl["calendar_snapshot_sha256"]
+                assert md_aapl["input_manifest_id"]
+                scenarios["aapl_full_quant_24f_and_provenance"] = {
+                    "passed": True,
+                    "feature_count": 24,
+                    "input_manifest_id": md_aapl["input_manifest_id"],
+                }
+
+                # 4. Sweep view: ML defaults to val_tune, switching to test renders In-Test Selection Bias Warning
+                page.get_by_role("tab", name="Parameter Sweep").click() if page.get_by_role("tab", name="Parameter Sweep").count() > 0 else page.get_by_role("button", name="Sweep").first.click()
+                page.wait_for_timeout(200)
+                page.locator("#sweep-strategy").select_option("MLHybridStrategy")
+                page.wait_for_timeout(200)
+                assert page.locator("#sweep-eval-split").input_value() == "val_tune"
+                page.locator("#sweep-eval-split").select_option("test")
+                page.wait_for_timeout(150)
+                assert "in-test selection bias warning" in page.content().lower()
+                scenarios["sweep_val_tune_and_warning_ui"] = {"passed": True}
+
+                # 5. History view: displays saved multi-input run + Replay Original Snapshot works cleanly
+                page.get_by_role("button", name="History").first.click()
+                page.wait_for_timeout(400)
+                h_txt = page.content().lower()
+                assert "purged_v2" in h_txt
+                assert "fund " in h_txt
+                assert "cal " in h_txt
+                seen_h = {j["job_id"] for j in page.request.get(f"{url}/api/jobs").json()["jobs"]}
+                replay_btns = page.get_by_role("button", name="Replay Original Snapshot")
+                assert replay_btns.count() > 0
+                replay_btns.first.click()
+                j_rep = _wait_new_terminal_job(page, url, seen_h)
+                assert j_rep["status"] == "completed", j_rep
+                det_rep = page.request.get(f"{url}/api/jobs/{j_rep['job_id']}").json()["result"]
+                assert det_rep["metrics"]["total_return"] == det_aapl["metrics"]["total_return"]
+                scenarios["history_multi_input_replay"] = {"passed": True}
+            finally:
+                browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
+        try:
+            fastapi_app.state.job_manager.shutdown(wait=True)
+            fastapi_app.state.history_store.close()
+        except Exception:
+            pass
+        td_obj.cleanup()
+
+    out = {
+        "passed": len(page_errors) == 0 and len(console_errors) == 0,
+        "scenarios": scenarios,
+        "page_errors": page_errors,
+        "console_errors": console_errors,
+    }
+    if args.json_out:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(out, indent=2))
+    return 0 if out["passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

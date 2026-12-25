@@ -213,7 +213,7 @@ def run_tests():
     # SUITE 3: ZERO-LEAKAGE INVARIANCE UNDER FUTURE DATA PERTURBATIONS
     # -------------------------------------------------------------------------
     print("\n[SUITE 3] Zero-Leakage Invariance Under Future Data Perturbations...")
-    pipe_baseline = Pipeline(df_raw, ticker='SPY', feature_set='extended')
+    pipe_baseline = Pipeline(df_raw, ticker='SPY', feature_set='extended', split_policy='legacy_v1')
     X_tr_base, X_val_base, X_te_base, y_tr_base, y_val_base, y_te_base = pipe_baseline.train_val_test_split_scale(0.65, 0.15)
     mean_base = pipe_baseline.mean_.copy()
     std_base = pipe_baseline.std_.copy()
@@ -226,7 +226,7 @@ def run_tests():
     clean_tampered.loc[tampered_indices, pipe_baseline.feature_names] = np.random.randn(len(tampered_indices), len(pipe_baseline.feature_names)) * 1000.0
 
     # Build a tampered pipeline instance
-    pipe_tampered = Pipeline(df_raw, ticker='SPY', feature_set='extended')
+    pipe_tampered = Pipeline(df_raw, ticker='SPY', feature_set='extended', split_policy='legacy_v1')
     pipe_tampered.clean_df = clean_tampered
 
     X_tr_tamp, X_val_tamp, X_te_tamp, _, _, _ = pipe_tampered.train_val_test_split_scale(0.65, 0.15)
@@ -256,7 +256,7 @@ def run_tests():
     clean_val_tampered = pipe_baseline.clean_df.copy()
     val_indices = clean_val_tampered.index[780:960]
     clean_val_tampered.loc[val_indices, pipe_baseline.feature_names] = 888888.0
-    pipe_val_tampered = Pipeline(df_raw, ticker='SPY', feature_set='extended')
+    pipe_val_tampered = Pipeline(df_raw, ticker='SPY', feature_set='extended', split_policy='legacy_v1')
     pipe_val_tampered.clean_df = clean_val_tampered
     pipe_val_tampered.train_val_test_split_scale(0.65, 0.15)
 
@@ -361,7 +361,7 @@ def run_tests():
         'Close': 100.0,
         'Volume': 1000.0
     }, index=flat_dates)
-    pipe_flat = Pipeline(flat_df, feature_set='extended')
+    pipe_flat = Pipeline(flat_df, feature_set='extended', split_policy='legacy_v1')
     feat_flat = pipe_flat.generate_features()
     clean_flat = pipe_flat.clean_and_prepare()
     X_tr_flat, X_val_flat, X_te_flat, _, _, _ = pipe_flat.train_val_test_split_scale(0.65, 0.15)
@@ -435,7 +435,7 @@ def run_tests():
     # SUITE 8: BACKWARD COMPATIBILITY VERIFICATION
     # -------------------------------------------------------------------------
     print("\n[SUITE 8] Backward Compatibility Verification (feature_set='basic')...")
-    pipe_basic = Pipeline(df_raw, ticker='SPY', feature_set='basic')
+    pipe_basic = Pipeline(df_raw, ticker='SPY', feature_set='basic', split_policy='legacy_v1')
     clean_basic = pipe_basic.clean_and_prepare()
     X_tr_b, X_te_b, y_tr_b, y_te_b = pipe_basic.train_test_split_scale(0.8)
     print(f"  - Basic feature names ({len(pipe_basic.feature_names)}): {pipe_basic.feature_names}")

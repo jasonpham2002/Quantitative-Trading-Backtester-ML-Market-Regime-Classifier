@@ -1,0 +1,79 @@
+{
+  "baseline_name": "Baseline B Phase 4 \u2014 AMEX:SPY purged_v2",
+  "captured_at_utc": "2026-12-25T02:19:38.474267+00:00",
+  "source_fixture": "tests/fixtures/tv_daily_baseline_b.json",
+  "split_policy": "purged_v2",
+  "feature_schema_version": "phase4_quant_v1",
+  "lookback_mode": "bar_native",
+  "prediction_horizon_bars": 5,
+  "row_count": 1254,
+  "start_date": "2021-09-02",
+  "end_date": "2026-09-01",
+  "ml_eval": {
+    "basic_purged_v2_80_20": {
+      "feature_set": "basic",
+      "feature_count": 4,
+      "feature_names": [
+        "ret_5d",
+        "vol_20d",
+        "rsi_14",
+        "sma50_ratio"
+      ],
+      "train_rows": 955,
+      "test_rows": 240,
+      "purged_train_to_test": 5,
+      "accuracy": 0.825,
+      "baseline_accuracy": 0.8083333333333333,
+      "roc_auc": 0.8459211116091438
+    },
+    "extended_purged_v2_80_20": {
+      "feature_set": "extended",
+      "feature_count": 14,
+      "feature_names": [
+        "candle_body",
+        "intraday_range",
+        "volume_ratio",
+        "ret_1d",
+        "ret_5d",
+        "ret_10d",
+        "vol_10d",
+        "vol_20d",
+        "sma20_ratio",
+        "sma50_ratio",
+        "rsi_14",
+        "macd_norm",
+        "macd_hist_norm",
+        "vol_regime"
+      ],
+      "train_rows": 955,
+      "test_rows": 240,
+      "purged_train_to_test": 5,
+      "accuracy": 0.8416666666666667,
+      "baseline_accuracy": 0.8083333333333333,
+      "roc_auc": 0.8678843567906769
+    }
+  },
+  "hpo_4way_purged_v2": {
+    "train_rows": 655,
+    "val_rows": 139,
+    "tune_rows": 151,
+    "test_rows": 240,
+    "purged_train_to_val": 5,
+    "purged_val_to_tune": 5,
+    "purged_tune_to_test": 5,
+    "total_purged_rows": 15
+  },
+  "full_quant_non_equity_fallback": {
+    "requested_feature_set": "full_quant",
+    "effective_feature_set": "macro",
+    "feature_fallback_reason": "non_equity_asset_class:etf",
+    "feature_count": 18,
+    "split_policy": "purged_v2",
+    "purged_train_to_test": 5,
+    "total_return": 0.15226845896009997,
+    "sharpe_ratio": 1.3832190548567695,
+    "max_drawdown": -0.055591829435080384,
+    "total_trades": 3,
+    "pit_disclosure_count": 6
+  }
+}

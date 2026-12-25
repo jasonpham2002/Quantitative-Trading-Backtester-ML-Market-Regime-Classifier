@@ -124,7 +124,7 @@ class TestQuantMlMetrics(unittest.TestCase):
 
     def test_pytorch_2d_and_3d_permutation_importance(self):
         df = _make_ohlcv(220)
-        pipe = Pipeline(df, feature_set="extended")
+        pipe = Pipeline(df, feature_set="extended", split_policy="legacy_v1")
         pipe.generate_features()
         pipe.generate_target(horizon=5)
         pipe.clean_and_prepare()

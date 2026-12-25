@@ -227,7 +227,7 @@ def _evaluate_lr_case(
     class_weight: str = "balanced",
     previous_invalid_roc_auc: float = 0.0,
 ) -> dict[str, Any]:
-    pipe = Pipeline(df_legacy.copy(), feature_set=feature_set)
+    pipe = Pipeline(df_legacy.copy(), feature_set=feature_set, split_policy="legacy_v1")
     pipe.generate_features()
     pipe.generate_target(horizon=5)
     pipe.clean_and_prepare()
@@ -457,7 +457,7 @@ def compute_baseline_snapshot(
     }
 
     # Splits on LEGACY:SPY_5Y
-    pb = Pipeline(df_legacy.copy(), feature_set="basic")
+    pb = Pipeline(df_legacy.copy(), feature_set="basic", split_policy="legacy_v1")
     pb.clean_and_prepare()
     pb.train_test_split_scale(train_ratio=0.8)
     s80_20 = {
@@ -468,7 +468,7 @@ def compute_baseline_snapshot(
         "test_always_bullish_acc": float(np.mean(pb.test_df["target"].values == 1)),
     }
 
-    pb65 = Pipeline(df_legacy.copy(), feature_set="basic")
+    pb65 = Pipeline(df_legacy.copy(), feature_set="basic", split_policy="legacy_v1")
     pb65.clean_and_prepare()
     pb65.train_val_test_split_scale(train_ratio=0.65, val_ratio=0.15)
     s65 = {
@@ -480,7 +480,7 @@ def compute_baseline_snapshot(
         "test_range": [pb65.test_df.index.min().strftime("%Y-%m-%d"), pb65.test_df.index.max().strftime("%Y-%m-%d")],
     }
 
-    phpo = Pipeline(df_legacy.copy(), feature_set="extended")
+    phpo = Pipeline(df_legacy.copy(), feature_set="extended", split_policy="legacy_v1")
     phpo.clean_and_prepare()
     phpo.train_val_tune_test_split_scale(train_ratio=0.55, val_ratio=0.12, tune_ratio=0.13, purge_gap=5)
     shpo = {
@@ -493,7 +493,7 @@ def compute_baseline_snapshot(
         "test_range": [phpo.test_df.index.min().strftime("%Y-%m-%d"), phpo.test_df.index.max().strftime("%Y-%m-%d")],
     }
 
-    pwf = Pipeline(df_legacy.copy(), feature_set="basic")
+    pwf = Pipeline(df_legacy.copy(), feature_set="basic", split_policy="legacy_v1")
     pwf.clean_and_prepare()
     wf_folds = [
         {
@@ -550,6 +550,7 @@ def compute_baseline_snapshot(
                     "params": {
                         "model_type": "logistic_regression",
                         "feature_set": "basic",
+                        "split_policy": "legacy_v1",
                         "n_epochs": 3000,
                         "entry_threshold": 0.45,
                         "exit_threshold": 0.35,

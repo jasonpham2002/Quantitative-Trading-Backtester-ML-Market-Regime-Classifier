@@ -57,7 +57,7 @@ class TestTier3PipelineToModels(unittest.TestCase):
     @unittest.skipUnless(HAS_PREPROCESSING and HAS_LOGISTIC_REGRESSION, "Pipeline and LogisticRegression required")
     def test_pipeline_basic_to_logistic_regression(self):
         """Test 3.1: Basic pipeline -> 80/20 split -> LogisticRegression fit -> probability output."""
-        pipe = Pipeline(self.df)
+        pipe = Pipeline(self.df, split_policy='legacy_v1')
         X_tr, X_te, y_tr, y_te = pipe.train_test_split_scale(0.8)
         clf = LogisticRegression(learning_rate=0.05, n_epochs=50, class_weight='balanced')
         clf.fit(X_tr, y_tr)
@@ -68,7 +68,7 @@ class TestTier3PipelineToModels(unittest.TestCase):
     @unittest.skipUnless(HAS_EXTENDED_PIPELINE and HAS_TRAIN_VAL_TEST, "Extended pipeline required")
     def test_extended_pipeline_to_train_val_test_scaling(self):
         """Test 3.2: Extended pipeline -> 65/15/20 split -> zero-leakage scaling across all 3 sets."""
-        pipe = Pipeline(self.df, feature_set='extended')
+        pipe = Pipeline(self.df, feature_set='extended', split_policy='legacy_v1')
         X_tr, X_va, X_te, y_tr, y_va, y_te = pipe.train_val_test_split_scale(0.65, 0.15)
         self.assertEqual(X_tr.shape, (780, 14))
         self.assertEqual(X_va.shape, (180, 14))
@@ -80,7 +80,7 @@ class TestTier3PipelineToModels(unittest.TestCase):
     @unittest.skipUnless(HAS_EXTENDED_PIPELINE and HAS_TRAIN_VAL_TEST and HAS_CREATE_SEQUENCES, "Sequences required")
     def test_pipeline_to_3d_sequences_with_warmup(self):
         """Test 3.3: Extended split -> create_sequences with warmup -> exact 180 and 240 window shapes."""
-        pipe = Pipeline(self.df, feature_set='extended')
+        pipe = Pipeline(self.df, feature_set='extended', split_policy='legacy_v1')
         X_tr, X_va, X_te, y_tr, y_va, y_te = pipe.train_val_test_split_scale(0.65, 0.15)
         X_va_seq, y_va_seq = Pipeline.create_sequences(X_va, y_va, seq_len=20, prev_features_2d=X_tr)
         X_te_seq, y_te_seq = Pipeline.create_sequences(X_te, y_te, seq_len=20, prev_features_2d=X_va)
@@ -253,7 +253,7 @@ class TestTier3StrategyToBacktester(unittest.TestCase):
     @unittest.skipUnless(HAS_BACKTESTER and HAS_LOGISTIC_REGRESSION, "Backtester and LR required")
     def test_end_to_end_pipeline_train_predict_backtest(self):
         """Test 3.13: Complete End-to-End Pipeline: Raw Data -> Split -> LR -> Hybrid -> Backtest."""
-        pipe = Pipeline(self.df)
+        pipe = Pipeline(self.df, split_policy='legacy_v1')
         X_tr, X_te, y_tr, y_te = pipe.train_test_split_scale(0.8)
         test_df = pipe.get_test_dataframe()
 

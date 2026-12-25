@@ -76,6 +76,8 @@ class TestLegacyBaselineAEnforcement(unittest.TestCase):
             "Trading Strategies Backtesting System/pipeline.py",
             "Trading Strategies Backtesting System/backtester.py",
             "Trading Strategies Backtesting System/strategy.py",
+            "Market_Regime_Prediction/preprocessing_pipeline.py",
+            "Market_Regime_Prediction/ensemble_models.py",
         }
         unexpected = set(prov["modified_production_files"]) - allowed_phase2_modified
         self.assertEqual(unexpected, set(), f"Unexpected modifications to frozen v3 math/ML files: {prov}")
