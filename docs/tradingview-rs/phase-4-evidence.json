@@ -1,8 +1,11 @@
 {
   "phase": 4,
+  "pass": "audit_remediation_on_4945d50",
   "branch": "codex/tradingview-rs-migration",
   "starting_commit": "d210f4cf3e3a6196582a1c27598925f35949a1bb",
   "phase3_approved_code_commit": "07be8d3ef32ae0ccd4a349724afb0000c26293f8",
+  "audited_prior_head": "4945d506bb71c54d39ba1dc3daafa36f3782974a",
+  "candidate_code_commit": "28622784000b7a9c34d632ba814d64fcedfd2829",
   "frozen_v3_commit": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
   "upstream_tradingview_rs": {
     "path": "/Users/jasonpham/tradingview-rs/tradingview-rs",
@@ -11,13 +14,145 @@
     "clean": true
   },
   "commits": [
+    "28622784000b7a9c34d632ba814d64fcedfd2829 phase4: guard basic/extended legacy venv ex_dates and fix sweep smoke button label",
+    "d7beb3ad9897c1ed86a1d8043a8e6c48220e1e1a phase4: lazy-import SnapshotIdentityMismatchError in engine.py for legacy venv parity",
+    "09fffc1b3540a083f05a335ffd9460853d314ca4 phase4: remediate Codex and Carbon audit findings (validation, purging, macro cutoffs, replay, GC, UI)",
+    "4945d506bb71c54d39ba1dc3daafa36f3782974a docs(phase4): record verification report and evidence",
     "755273add56b200754c779e1063ceff2d3f4fb76 Phase 4: reload page before History check in browser smoke harness",
     "ba7ee010ffc9e9c2335b285ab3e12efd0141d44b Phase 4: add leakage/quant tests, frozen Baseline B, browser smoke, and legacy_v1 opt-ins",
     "9aef685511bde36ab2eec771131a60aa1aeb7af4 Phase 4: wire purged_v2, 4/14/18/24 schemas, val_tune sweeps, manifests, CLI, API, and UI",
     "b26ee7adef3308651486f2a0d9dbf72dc68ca9d3 Phase 4: add PIT macro/fundamental features, purged_v2 splits, and multi-input cache manifests"
   ],
+  "audit_findings_remediated": [
+    {
+      "id": "Codex-1",
+      "summary": "Unified effective Phase 4 option resolution and strict validation across API/job/sweep/WFA/direct paths; fixed top-level feature_set drop and legacy_v1 override on new TV datasets; zero side effects on rejection.",
+      "files": [
+        "Trading Strategies Backtesting System/pipeline.py",
+        "Trading Strategies Backtesting System/engine.py",
+        "Trading Strategies Backtesting System/sweep.py",
+        "Trading Strategies Backtesting System/walk_forward.py",
+        "web/backend/schemas.py",
+        "web/backend/app.py",
+        "web/backend/jobs.py"
+      ],
+      "tests": [
+        "TestPhase4AuditOptionValidation.test_codex_repro_top_level_feature_set_preserved_and_legacy_blocked",
+        "TestPhase4AuditOptionValidation.test_malformed_conflicts_strict_types_and_legitimate_nested_retention",
+        "TestPhase4AuditOptionValidation.test_rejected_requests_zero_side_effects_and_top_level_feature_set_e2e"
+      ]
+    },
+    {
+      "id": "Codex-2",
+      "summary": "Independent section 9.4 Val, Tune, and Sealed Test perturbations across all 7 ML paths plus variable-length 1h early-close target cutoffs.",
+      "files": [
+        "tests/test_ml_leakage_and_quant_features.py"
+      ],
+      "tests": [
+        "TestSection94IndependentPerturbationMatrix.test_path1_train_test_sealed_test_perturbation_logreg_and_rf",
+        "TestSection94IndependentPerturbationMatrix.test_path2_train_val_test_independent_val_and_sealed_test_lstm_xgb_ensemble",
+        "TestSection94IndependentPerturbationMatrix.test_path3_four_way_hpo_independent_val_tune_and_sealed_test",
+        "TestSection94IndependentPerturbationMatrix.test_path4_and_path6_wfcv_and_inner_hpo_independent_perturbations",
+        "TestSection94IndependentPerturbationMatrix.test_path5_wfa_and_path7_sweep_independent_perturbations",
+        "TestSection94IndependentPerturbationMatrix.test_variable_length_target_cutoffs_1h_early_close_invariance"
+      ]
+    },
+    {
+      "id": "Carbon-P0-1",
+      "summary": "Inner HPO Path #7 fits full inner_state on inner_train only, enforces contiguous iv_ctx/tu_ctx, uses consistent scaler coordinates at OOS prediction time, and fails closed on insufficient bars under purged_v2.",
+      "files": [
+        "Market_Regime_Prediction/preprocessing_pipeline.py",
+        "Trading Strategies Backtesting System/engine.py"
+      ],
+      "tests": [
+        "TestReplaySweepHistoryApiAndCli.test_inner_hpo_purged_split_and_contiguous_context",
+        "TestSection94IndependentPerturbationMatrix.test_path4_and_path6_wfcv_and_inner_hpo_independent_perturbations"
+      ]
+    },
+    {
+      "id": "Carbon-P0-2",
+      "summary": "Eliminated future-fold leakage from single-split HPO cv_params into _run_walk_forward_cv under purged_v2; added causal per-fold HPO with insufficient-rows baseline fallback metadata.",
+      "files": [
+        "Trading Strategies Backtesting System/engine.py"
+      ],
+      "tests": [
+        "TestCarbonAuditRegressions.test_p0_2_cv_hpo_no_future_fold_leakage"
+      ]
+    },
+    {
+      "id": "Carbon-P0-3",
+      "summary": "Delegated macro compute_decision_cutoffs via _compute_cutoffs_and_spans to MarketCalendar across all 7 intervals, early closes, 1W weekly closes, FX_24_5 17:00 ET rollover, CRYPTO_24_7 UTC midnight; decayed pre-window events across elapsed sessions; scaled day-distance features to [0, 1]; guarded basic/extended legacy venv lacking exchange_calendars.",
+      "files": [
+        "Market_Regime_Prediction/macro_features.py",
+        "Market_Regime_Prediction/preprocessing_pipeline.py"
+      ],
+      "tests": [
+        "TestCarbonAuditRegressions.test_p0_3_macro_cutoffs_early_close_weekly_fx_prewindow_and_scaling"
+      ]
+    },
+    {
+      "id": "Carbon-P0-4",
+      "summary": "Resolved primary_ohlcv pins from input_manifest_id in sweep.py and walk_forward.py, validated full identity raising SnapshotIdentityMismatchError (409), sliced replayed calendar partitions to window bounds, supported manifest-only non-SPY API requests, guarded provisional-bar drift, and lazy-imported SnapshotIdentityMismatchError for legacy venv parity.",
+      "files": [
+        "Trading Strategies Backtesting System/tv_cache.py",
+        "Trading Strategies Backtesting System/engine.py",
+        "Trading Strategies Backtesting System/sweep.py",
+        "Trading Strategies Backtesting System/walk_forward.py",
+        "Trading Strategies Backtesting System/pipeline.py",
+        "web/backend/schemas.py"
+      ],
+      "tests": [
+        "TestCarbonAuditRegressions.test_p0_4_manifest_replay_sweep_wfa_identity_calendar_window_and_api"
+      ]
+    },
+    {
+      "id": "Carbon-P1-1",
+      "summary": "Validated secondary and input_manifest files under Level 2 LOCK_SH inside register_snapshot_reference, recorded atomic kind=input_manifest refs inside BEGIN IMMEDIATE, deferred manifest write to single enriched JSON per backtest, updated mtime on write_once reuse, added Level 1 LOCK_EX writer locks and canonical symbol resolution on fundamentals/calendar, and extended GC pruning and keep_latest_per_key across all 4 families.",
+      "files": [
+        "web/backend/history.py",
+        "Trading Strategies Backtesting System/tv_cache.py",
+        "Trading Strategies Backtesting System/engine.py"
+      ],
+      "tests": [
+        "TestCarbonAuditRegressions.test_p1_1_atomic_secondary_validation_single_manifest_gc_and_canonical_aux"
+      ]
+    },
+    {
+      "id": "Carbon-P1-2",
+      "summary": "Cleared stuck input_manifest_id on config/dataset/interval/history/rerun-latest edits; disabled legacy_v1 on non-legacy TV datasets; exposed and forwarded Phase 4 controls including lookback_mode in Sweep and WFA views with dynamic purge_gap validation.",
+      "files": [
+        "web/frontend/src/types/backtest.ts",
+        "web/frontend/src/App.tsx",
+        "web/frontend/src/components/ConfigSidebar.tsx",
+        "web/frontend/src/components/DynamicParamField.tsx",
+        "web/frontend/src/components/ParameterSweepView.tsx",
+        "web/frontend/src/components/WalkForwardView.tsx",
+        "scripts/run_phase4_browser_smoke.py"
+      ],
+      "tests": [
+        "browser_smoke.phase4.replay_then_rerun_clears_manifest_id",
+        "browser_smoke.phase4.sweep_phase4_lookback_forwarded",
+        "browser_smoke.phase4.wfa_phase4_lookback_and_purge_forwarded"
+      ]
+    },
+    {
+      "id": "Carbon-P2-1",
+      "summary": "Honored explicit purge_gap > horizon across all 3 lookback_modes in all 4 splitters, fixed horizon-aware cv_purge_gap reporting, and raised WFA purge_gap max from 50 to 60.",
+      "files": [
+        "Market_Regime_Prediction/preprocessing_pipeline.py",
+        "Trading Strategies Backtesting System/engine.py",
+        "Trading Strategies Backtesting System/walk_forward.py",
+        "Trading Strategies Backtesting System/pipeline.py",
+        "web/backend/schemas.py"
+      ],
+      "tests": [
+        "TestCarbonAuditRegressions.test_p2_1_explicit_purge_gap_cv_reporting_and_wfa_horizon_60"
+      ]
+    }
+  ],
   "verification_suites": {
     "phase0_strict": {
+      "commit": "09fffc1b3540a083f05a335ffd9460853d314ca4",
       "passed": 68,
       "executed": 68,
       "failed": 0,
@@ -26,6 +161,7 @@
       "verdict": "PASS"
     },
     "phase1_offline": {
+      "commit": "09fffc1b3540a083f05a335ffd9460853d314ca4",
       "passed": 47,
       "executed": 47,
       "failed": 0,
@@ -33,6 +169,7 @@
       "skipped": 0
     },
     "phase2_offline": {
+      "commit": "09fffc1b3540a083f05a335ffd9460853d314ca4",
       "passed": 53,
       "executed": 53,
       "failed": 0,
@@ -40,6 +177,7 @@
       "skipped": 0
     },
     "phase3_intraday_and_calendar": {
+      "commit": "09fffc1b3540a083f05a335ffd9460853d314ca4",
       "passed": 10,
       "executed": 10,
       "failed": 0,
@@ -47,19 +185,26 @@
       "skipped": 0
     },
     "phase4_offline": {
-      "passed": 22,
-      "executed": 22,
+      "commit": "28622784000b7a9c34d632ba814d64fcedfd2829",
+      "also_passed_on": [
+        "09fffc1b3540a083f05a335ffd9460853d314ca4",
+        "d7beb3ad9897c1ed86a1d8043a8e6c48220e1e1a"
+      ],
+      "passed": 36,
+      "executed": 36,
       "failed": 0,
       "errors": 0,
       "skipped": 0
     },
     "frontend_build": {
+      "commit": "09fffc1b3540a083f05a335ffd9460853d314ca4",
       "tsc_no_emit_exit": 0,
       "vite_build_exit": 0,
-      "duration": "956ms"
+      "duration": "1.39s"
     }
   },
   "baseline_a_dual_venv": {
+    "commit": "28622784000b7a9c34d632ba814d64fcedfd2829",
     "venv_tv_migration": {
       "status": "PASS",
       "checks": 313,
@@ -75,6 +220,8 @@
     "fixture_path": "tests/fixtures/tv_phase4_baseline_b.json",
     "fixture_file_sha256": "fbb3eec97905321edb9012d215644e44be4f90ff3ceb957b2e9f4b4107b958ca",
     "capture_script_no_write_exit_code": 2,
+    "capture_script_checked_at_commit": "09fffc1b3540a083f05a335ffd9460853d314ca4",
+    "parity_verified_at_commit": "28622784000b7a9c34d632ba814d64fcedfd2829",
     "keys": [
       "baseline_name",
       "captured_at_utc",
@@ -92,9 +239,13 @@
     ]
   },
   "regression_comparison": {
-    "candidate_commit": "ba7ee010ffc9e9c2335b285ab3e12efd0141d44b",
+    "candidate_commit": "09fffc1b3540a083f05a335ffd9460853d314ca4",
+    "has_new_regression": false,
+    "new_regressions": [],
+    "changed_signatures": [],
+    "reduced_discovery": [],
     "candidate_ws_a": {
-      "existing_unit_and_api": "169/169",
+      "existing_unit_and_api": "183/183",
       "e2e_4tier": "89/89",
       "challenge_m1": 0,
       "challenge_m2": 1,
@@ -103,7 +254,7 @@
       "stress_test_challenger2": 0
     },
     "candidate_ws_b": {
-      "existing_unit_and_api": "169/169",
+      "existing_unit_and_api": "183/183",
       "e2e_4tier": "89/89",
       "challenge_m1": 0,
       "challenge_m2": 1,
@@ -111,7 +262,8 @@
       "challenge_m4": 0,
       "stress_test_challenger2": 0
     },
-    "frozen_v3_ws_a": {
+    "historical_prior_candidate_ba7ee01_unit_and_api": "169/169",
+    "historical_frozen_v3_ws_a": {
       "existing_unit_and_api": "135/136",
       "e2e_4tier": "89/89",
       "challenge_m1": 0,
@@ -121,7 +273,7 @@
       "stress_test_challenger2": 0,
       "ws_a_only_failure": "tests.test_web_engine_and_api.TestEngineFacade.test_run_backtest_macrossover_spy_baseline"
     },
-    "frozen_v3_ws_b": {
+    "historical_frozen_v3_ws_b": {
       "existing_unit_and_api": "136/136",
       "e2e_4tier": "89/89",
       "challenge_m1": 0,
@@ -135,8 +287,11 @@
       "tests/challenge_m3_harness.py:445 GRU ROC-AUC 0.8482743164500225 < 0.85"
     ]
   },
-  "live_integration": {
+  "live_integration_rerun_in_remediation_pass": false,
+  "historical_live_integration_ba7ee01": {
     "status": "passed",
+    "captured_on_commit": "ba7ee010ffc9e9c2335b285ab3e12efd0141d44b",
+    "note": "Historical bounded live probe from prior Phase 4 submission; not re-run during offline audit remediation pass.",
     "input_manifest_id": "907f9c3e811a633309c0a475f4b45f0b577460a599b5c424eb7b4a39448dc823",
     "primary_rows": 208,
     "primary_snapshot_sha256": "cc8e50ef31f9c51e139def24c2e1b1255415ff07b8c4dd052bfed4f4f693cf0e",
@@ -216,7 +371,9 @@
   },
   "browser_smoke": {
     "phase4": {
+      "candidate_commit": "28622784000b7a9c34d632ba814d64fcedfd2829",
       "passed": true,
+      "scenarios_count": 8,
       "scenarios": {
         "sidebar_phase4_controls": {
           "passed": true
@@ -230,12 +387,21 @@
         "aapl_full_quant_24f_and_provenance": {
           "passed": true,
           "feature_count": 24,
-          "input_manifest_id": "1aec418f0d50e51f7c71a13a2b712e9c6fa515c64da1e474f9268cd99b2e1e63"
+          "input_manifest_id": "15eb7da9c6225c3b8e63dbc2eb6bbb7709095c51570451eac02f677785108ef4"
         },
         "sweep_val_tune_and_warning_ui": {
           "passed": true
         },
         "history_multi_input_replay": {
+          "passed": true
+        },
+        "replay_then_rerun_clears_manifest_id": {
+          "passed": true
+        },
+        "sweep_phase4_lookback_forwarded": {
+          "passed": true
+        },
+        "wfa_phase4_lookback_and_purge_forwarded": {
           "passed": true
         }
       },
@@ -243,7 +409,7 @@
       "console_errors": []
     },
     "phase3_regression": {
-      "candidate_commit": "ba7ee010ffc9e9c2335b285ab3e12efd0141d44b",
+      "candidate_commit": "d7beb3ad9897c1ed86a1d8043a8e6c48220e1e1a",
       "passed": true,
       "scenarios_count": 9,
       "scenarios_passed": [
