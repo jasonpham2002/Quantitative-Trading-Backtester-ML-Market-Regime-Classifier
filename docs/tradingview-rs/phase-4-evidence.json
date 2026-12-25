@@ -1,0 +1,388 @@
+{
+  "phase": 4,
+  "branch": "codex/tradingview-rs-migration",
+  "starting_commit": "d210f4cf3e3a6196582a1c27598925f35949a1bb",
+  "phase3_approved_code_commit": "07be8d3ef32ae0ccd4a349724afb0000c26293f8",
+  "frozen_v3_commit": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
+  "upstream_tradingview_rs": {
+    "path": "/Users/jasonpham/tradingview-rs/tradingview-rs",
+    "head": "5794fe4a6f0cfc94383d588f59a389b2ab193389",
+    "binding_version": "0.4.7",
+    "clean": true
+  },
+  "commits": [
+    "755273add56b200754c779e1063ceff2d3f4fb76 Phase 4: reload page before History check in browser smoke harness",
+    "ba7ee010ffc9e9c2335b285ab3e12efd0141d44b Phase 4: add leakage/quant tests, frozen Baseline B, browser smoke, and legacy_v1 opt-ins",
+    "9aef685511bde36ab2eec771131a60aa1aeb7af4 Phase 4: wire purged_v2, 4/14/18/24 schemas, val_tune sweeps, manifests, CLI, API, and UI",
+    "b26ee7adef3308651486f2a0d9dbf72dc68ca9d3 Phase 4: add PIT macro/fundamental features, purged_v2 splits, and multi-input cache manifests"
+  ],
+  "verification_suites": {
+    "phase0_strict": {
+      "passed": 68,
+      "executed": 68,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0,
+      "verdict": "PASS"
+    },
+    "phase1_offline": {
+      "passed": 47,
+      "executed": 47,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    "phase2_offline": {
+      "passed": 53,
+      "executed": 53,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    "phase3_intraday_and_calendar": {
+      "passed": 10,
+      "executed": 10,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    "phase4_offline": {
+      "passed": 22,
+      "executed": 22,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    "frontend_build": {
+      "tsc_no_emit_exit": 0,
+      "vite_build_exit": 0,
+      "duration": "956ms"
+    }
+  },
+  "baseline_a_dual_venv": {
+    "venv_tv_migration": {
+      "status": "PASS",
+      "checks": 313,
+      "mismatches": 0
+    },
+    "legacy_venv": {
+      "status": "PASS",
+      "checks": 313,
+      "mismatches": 0
+    }
+  },
+  "phase4_baseline_b": {
+    "fixture_path": "tests/fixtures/tv_phase4_baseline_b.json",
+    "fixture_file_sha256": "fbb3eec97905321edb9012d215644e44be4f90ff3ceb957b2e9f4b4107b958ca",
+    "capture_script_no_write_exit_code": 2,
+    "keys": [
+      "baseline_name",
+      "captured_at_utc",
+      "end_date",
+      "feature_schema_version",
+      "full_quant_non_equity_fallback",
+      "hpo_4way_purged_v2",
+      "lookback_mode",
+      "ml_eval",
+      "prediction_horizon_bars",
+      "row_count",
+      "source_fixture",
+      "split_policy",
+      "start_date"
+    ]
+  },
+  "regression_comparison": {
+    "candidate_commit": "ba7ee010ffc9e9c2335b285ab3e12efd0141d44b",
+    "candidate_ws_a": {
+      "existing_unit_and_api": "169/169",
+      "e2e_4tier": "89/89",
+      "challenge_m1": 0,
+      "challenge_m2": 1,
+      "challenge_m3": 1,
+      "challenge_m4": 0,
+      "stress_test_challenger2": 0
+    },
+    "candidate_ws_b": {
+      "existing_unit_and_api": "169/169",
+      "e2e_4tier": "89/89",
+      "challenge_m1": 0,
+      "challenge_m2": 1,
+      "challenge_m3": 1,
+      "challenge_m4": 0,
+      "stress_test_challenger2": 0
+    },
+    "frozen_v3_ws_a": {
+      "existing_unit_and_api": "135/136",
+      "e2e_4tier": "89/89",
+      "challenge_m1": 0,
+      "challenge_m2": 1,
+      "challenge_m3": 1,
+      "challenge_m4": 0,
+      "stress_test_challenger2": 0,
+      "ws_a_only_failure": "tests.test_web_engine_and_api.TestEngineFacade.test_run_backtest_macrossover_spy_baseline"
+    },
+    "frozen_v3_ws_b": {
+      "existing_unit_and_api": "136/136",
+      "e2e_4tier": "89/89",
+      "challenge_m1": 0,
+      "challenge_m2": 1,
+      "challenge_m3": 1,
+      "challenge_m4": 0,
+      "stress_test_challenger2": 0
+    },
+    "known_pre_existing_failures_kept_separate": [
+      "tests/challenge_m2_harness.py:383 SyntaxError: invalid decimal literal",
+      "tests/challenge_m3_harness.py:445 GRU ROC-AUC 0.8482743164500225 < 0.85"
+    ]
+  },
+  "live_integration": {
+    "status": "passed",
+    "input_manifest_id": "907f9c3e811a633309c0a475f4b45f0b577460a599b5c424eb7b4a39448dc823",
+    "primary_rows": 208,
+    "primary_snapshot_sha256": "cc8e50ef31f9c51e139def24c2e1b1255415ff07b8c4dd052bfed4f4f693cf0e",
+    "primary_replay_manifest_id": "e0cba11a7c1c87b031eec0b6ef79df5e695750ef2676dfb22693b6b7a0dc87db",
+    "primary_served_from": "cache",
+    "split_rows": 208,
+    "split_snapshot_sha256": "8a1e583d173b624441e5d8ba3888a430b5db1d838bec98d3cc3ad40884db82bd",
+    "split_replay_manifest_id": "beae468536e98e541acb751236c0d6a34fbe0789fcb985926ef9880464084cdb",
+    "fundamentals": {
+      "total_revenue": {
+        "period": "FQ",
+        "rows": 8,
+        "snapshot_sha256": "e118e6fb8511b0428055bf227ec42f77c218f00acc220f840b3bbdac09321ee4",
+        "series_structure": "sparse_periodic",
+        "spacing_median_days": 91.0,
+        "data_server": "prodata",
+        "served_from": "cache"
+      },
+      "earnings_per_share_diluted": {
+        "period": "TTM",
+        "rows": 8,
+        "snapshot_sha256": "1df1e5339b51548cb6bfb760a1cd1e7e8d93e395666b3f3dec9d2fc2031f702b",
+        "series_structure": "sparse_periodic",
+        "spacing_median_days": 91.0,
+        "data_server": "prodata",
+        "served_from": "cache"
+      },
+      "return_on_equity": {
+        "period": "FQ",
+        "rows": 8,
+        "snapshot_sha256": "db7f6188c4f5a67cc8874dde854c278896f8df1d150c58651b3626a3d2728738",
+        "series_structure": "sparse_periodic",
+        "spacing_median_days": 91.0,
+        "data_server": "prodata",
+        "served_from": "cache"
+      }
+    },
+    "calendar": {
+      "rows_in_90d_window": 593,
+      "rows_in_full_year_partition": 2277,
+      "partitions": 1,
+      "overlap_conflicts": [
+        0
+      ],
+      "chunks_fetched": [
+        null
+      ],
+      "subdivisions": [
+        0
+      ],
+      "calendar_snapshot_sha256": "3b2192d460fe3375ada9904d8326e4cbe9a99fe9eab86ab2596031379f4c3183",
+      "partition_snapshot_sha256s": [
+        "5953f3d3b4d5fe7522299c949bff68a97d15f3544f881b0f3512f2d8e8aadc2e"
+      ],
+      "partition_keys": [
+        "cache_status",
+        "chunk_count",
+        "countries",
+        "event_count",
+        "fetched_at_utc",
+        "kind",
+        "min_importance",
+        "overlap_conflict_count",
+        "overlap_conflicts",
+        "role",
+        "snapshot_sha256",
+        "subdivisions",
+        "warnings",
+        "year"
+      ]
+    },
+    "offline_replay_provider": null,
+    "offline_replay_served_from": "manifest_replay",
+    "offline_replay_parity": true,
+    "calendar_2025_cache_meta_chunk_count": 9,
+    "calendar_2025_cache_meta_event_count": 2277
+  },
+  "browser_smoke": {
+    "phase4": {
+      "passed": true,
+      "scenarios": {
+        "sidebar_phase4_controls": {
+          "passed": true
+        },
+        "spy_full_quant_fallback_ui": {
+          "passed": true,
+          "requested": "full_quant",
+          "effective": "macro",
+          "reason": "non_equity_asset_class:etf"
+        },
+        "aapl_full_quant_24f_and_provenance": {
+          "passed": true,
+          "feature_count": 24,
+          "input_manifest_id": "1aec418f0d50e51f7c71a13a2b712e9c6fa515c64da1e474f9268cd99b2e1e63"
+        },
+        "sweep_val_tune_and_warning_ui": {
+          "passed": true
+        },
+        "history_multi_input_replay": {
+          "passed": true
+        }
+      },
+      "page_errors": [],
+      "console_errors": []
+    },
+    "phase3_regression": {
+      "candidate_commit": "ba7ee010ffc9e9c2335b285ab3e12efd0141d44b",
+      "passed": true,
+      "scenarios_count": 9,
+      "scenarios_passed": [
+        "extended_session_1h",
+        "history_compare_mixed_interval_overlay",
+        "intraday_15m_backtest",
+        "intraday_1h_backtest_and_ranges",
+        "mixed_calendar_portfolio_reconciliation",
+        "stress_mc_and_friction_1h",
+        "sweep_and_wfa_preserve_interval_and_exec",
+        "trade_log_and_regime_bar_units",
+        "weekly_1w_backtest"
+      ],
+      "scenarios": {
+        "intraday_1h_backtest_and_ranges": {
+          "passed": true,
+          "bars": 567
+        },
+        "trade_log_and_regime_bar_units": {
+          "passed": true
+        },
+        "stress_mc_and_friction_1h": {
+          "passed": true
+        },
+        "extended_session_1h": {
+          "passed": true,
+          "annualization_factor": 4032.0
+        },
+        "intraday_15m_backtest": {
+          "passed": true
+        },
+        "weekly_1w_backtest": {
+          "passed": true
+        },
+        "sweep_and_wfa_preserve_interval_and_exec": {
+          "passed": true
+        },
+        "mixed_calendar_portfolio_reconciliation": {
+          "passed": true,
+          "offset_status": 422
+        },
+        "history_compare_mixed_interval_overlay": {
+          "passed": true
+        }
+      },
+      "console_errors": [],
+      "page_errors": []
+    }
+  },
+  "integrity": {
+    "protected_passed": 14,
+    "protected_total": 14,
+    "checks": [
+      {
+        "group": "accepted_post_migration_identities",
+        "path": "data/runs.db",
+        "ok": true,
+        "sha256": "84753203b6c087b194e0d805e811ac3c39f5400b502b007712e2ea8d277d672c"
+      },
+      {
+        "group": "accepted_post_migration_identities",
+        "path": "data/runs.db-wal",
+        "ok": true,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "group": "accepted_post_migration_identities",
+        "path": "data/runs.db-shm",
+        "ok": true,
+        "sha256": "fd4c9fda9cd3f9ae7c962b0ddf37232294d55580e1aa165aa06129b8549389eb"
+      },
+      {
+        "group": "retained_backup_identities",
+        "path": "data/runs.db.pre_v1.20261222T071633978371Z.bak",
+        "ok": true,
+        "sha256": "8c52ffde65d622f82f5f91f74a7e96ea8361378ac9271b9624dba92074d1c9c4"
+      },
+      {
+        "group": "retained_backup_identities",
+        "path": "data/runs.db.pre_v1.20261222T071633978371Z.bak-wal",
+        "ok": true,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      {
+        "group": "retained_backup_identities",
+        "path": "data/runs.db.pre_v1.20261222T071633978371Z.bak-shm",
+        "ok": true,
+        "sha256": "fd4c9fda9cd3f9ae7c962b0ddf37232294d55580e1aa165aa06129b8549389eb"
+      },
+      {
+        "group": "untouched_protected_files_8",
+        "path": "Trading Strategies Backtesting System/SPY_5_years",
+        "ok": true,
+        "sha256": "b064ed66db2296ff6d4d8f1751c28d531bf955f110a57da26ea8821352d04237"
+      },
+      {
+        "group": "untouched_protected_files_8",
+        "path": "data/SPY.csv",
+        "ok": true,
+        "sha256": "2adb569c1a52751aa43799cd85ca427f2943af88ceb543102e9cf92e849ea248"
+      },
+      {
+        "group": "untouched_protected_files_8",
+        "path": "data/AAPL.csv",
+        "ok": true,
+        "sha256": "10944d1fe692f4b1dac6891ec9ef0b18966ccc35ed56060d0bc9c0119cc0e07e"
+      },
+      {
+        "group": "untouched_protected_files_8",
+        "path": "data/NVDA.csv",
+        "ok": true,
+        "sha256": "4038960e12e1f3a89727f7830a9129f9c3573c10235eedbd1bbc8efe0a12e890"
+      },
+      {
+        "group": "untouched_protected_files_8",
+        "path": "data/AMZN.csv",
+        "ok": true,
+        "sha256": "dd0587e17eea41a3f8cc08400348cca1c1a65e7e9c0a1c9a26bc9803d776891e"
+      },
+      {
+        "group": "untouched_protected_files_8",
+        "path": "data/GOOGL.csv",
+        "ok": true,
+        "sha256": "f9db90a66d1a976af33d17996a427e334adf07809f8de0927a0213b10a9fe516"
+      },
+      {
+        "group": "untouched_protected_files_8",
+        "path": "data/TSLA.csv",
+        "ok": true,
+        "sha256": "1f92ea3c65381ba8846de4eefbcc49040c50381cf03e4804f501c134fdd0daeb"
+      },
+      {
+        "group": "untouched_protected_files_8",
+        "path": ".venv/pyvenv.cfg",
+        "ok": true,
+        "sha256": "408a219bbb15862f688619159bdb67d0a9ab3ed15791e3d99955d16dbd319168"
+      }
+    ],
+    "v3_sha": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
+    "immutable_files_diff_empty": true
+  }
+}
