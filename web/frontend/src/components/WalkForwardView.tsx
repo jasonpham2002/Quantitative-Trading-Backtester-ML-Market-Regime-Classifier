@@ -14,6 +14,8 @@ import type {
   DatasetInfo,
   ExecutionMode,
   IntervalMode,
+  LookbackMode,
+  NonEquityFallback,
   ParamValue,
   ProgressState,
   ThemeMode,
@@ -143,19 +145,44 @@ export function WalkForwardView({
   const [mode, setMode] = useState<"rolling" | "expanding">("rolling");
   const [nFolds, setNFolds] = useState(5);
   const [trainRatio, setTrainRatio] = useState(0.55);
-  const [purgeGap, setPurgeGap] = useState(5);
+  const [predictionHorizonBars, setPredictionHorizonBars] = useState<number>(baseConfig.prediction_horizon_bars ?? 5);
+  const [purgeGap, setPurgeGap] = useState(Math.max(5, baseConfig.prediction_horizon_bars ?? 5));
   const [optimizeMetric, setOptimizeMetric] = useState<"sharpe_ratio" | "total_return">("sharpe_ratio");
-
-  useEffect(() => {
-    if (isMlStrategy && purgeGap < 5) {
-      setPurgeGap(5);
-    }
-  }, [isMlStrategy, purgeGap]);
 
   const [mlBase, setMlBase] = useState<"MACrossover" | "RSIMeanReversion">("MACrossover");
   const [mlModel, setMlModel] = useState<string>("xgboost");
   const [mlFeatureSet, setMlFeatureSet] = useState<string>("extended");
   const [splitPolicy, setSplitPolicy] = useState<"purged_v2" | "legacy_v1">("purged_v2");
+  const [lookbackMode, setLookbackMode] = useState<LookbackMode>(baseConfig.lookback_mode ?? "bar_native");
+  const [fundamentalLagDays, setFundamentalLagDays] = useState<number>(baseConfig.fundamental_lag_days ?? 45);
+  const [includeMissingFlags, setIncludeMissingFlags] = useState<boolean>(Boolean(baseConfig.include_missing_flags));
+  const [nonEquityFallback, setNonEquityFallback] = useState<NonEquityFallback>(baseConfig.non_equity_fallback ?? "macro");
+
+  useEffect(() => {
+    if (baseConfig.lookback_mode) setLookbackMode(baseConfig.lookback_mode);
+    if (baseConfig.prediction_horizon_bars != null) setPredictionHorizonBars(baseConfig.prediction_horizon_bars);
+    if (baseConfig.fundamental_lag_days != null) setFundamentalLagDays(baseConfig.fundamental_lag_days);
+    if (baseConfig.include_missing_flags != null) setIncludeMissingFlags(Boolean(baseConfig.include_missing_flags));
+    if (baseConfig.non_equity_fallback) setNonEquityFallback(baseConfig.non_equity_fallback);
+  }, [
+    baseConfig.lookback_mode,
+    baseConfig.prediction_horizon_bars,
+    baseConfig.fundamental_lag_days,
+    baseConfig.include_missing_flags,
+    baseConfig.non_equity_fallback,
+  ]);
+
+  useEffect(() => {
+    if (isMlStrategy && purgeGap < predictionHorizonBars) {
+      setPurgeGap(predictionHorizonBars);
+    }
+  }, [isMlStrategy, purgeGap, predictionHorizonBars]);
+
+  useEffect(() => {
+    if (!isLegacyDataset && splitPolicy === "legacy_v1") {
+      setSplitPolicy("purged_v2");
+    }
+  }, [isLegacyDataset, splitPolicy]);
   const [mlThreshold, setMlThreshold] = useState<number>(0.22);
   const [mlEntryThreshold, setMlEntryThreshold] = useState<number>(0.45);
   const [mlExitThreshold, setMlExitThreshold] = useState<number>(0.35);
@@ -179,6 +206,8 @@ export function WalkForwardView({
     setProgress({ stage: "queued", percent: 4, message: "Submitting Walk-Forward Analysis..." });
     try {
       const isMl = strategy === "MLHybridStrategy" || strategy === "PureMLStrategy";
+      const effSplitPolicy = !isLegacyDataset && splitPolicy === "legacy_v1" ? "purged_v2" : splitPolicy;
+      const effPurgeGap = isMl ? Math.max(purgeGap, predictionHorizonBars) : purgeGap;
       const params: Record<string, ParamValue> = isMl
         ? {
             ...(strategy === "MLHybridStrategy"
@@ -186,7 +215,12 @@ export function WalkForwardView({
               : { entry_threshold: mlEntryThreshold, exit_threshold: mlExitThreshold }),
             model_type: mlModel,
             feature_set: mlFeatureSet,
-            split_policy: splitPolicy,
+            split_policy: effSplitPolicy,
+            lookback_mode: lookbackMode,
+            prediction_horizon_bars: predictionHorizonBars,
+            fundamental_lag_days: fundamentalLagDays,
+            include_missing_flags: includeMissingFlags,
+            non_equity_fallback: nonEquityFallback,
             smooth_window: 3,
             enable_hpo: mlHpo,
             ...(mlModel === "voting_ensemble" ? { ensemble_members: mlMembers } : {}),
@@ -205,7 +239,7 @@ export function WalkForwardView({
           mode,
           n_folds: nFolds,
           train_ratio: trainRatio,
-          purge_gap: purgeGap,
+          purge_gap: effPurgeGap,
           optimize_metric: optimizeMetric,
           interval,
           execution_mode: executionMode,
@@ -214,7 +248,12 @@ export function WalkForwardView({
           drop_incomplete_last_bar: baseConfig.drop_incomplete_last_bar ?? true,
           allow_partial_history: baseConfig.allow_partial_history ?? false,
           cache_only: cacheOnly,
-          split_policy: splitPolicy,
+          split_policy: effSplitPolicy,
+          lookback_mode: lookbackMode,
+          prediction_horizon_bars: predictionHorizonBars,
+          fundamental_lag_days: fundamentalLagDays,
+          include_missing_flags: includeMissingFlags,
+          non_equity_fallback: nonEquityFallback,
           params,
         },
         (p) => setProgress(p)
@@ -522,18 +561,19 @@ export function WalkForwardView({
             </div>
             <div className="field">
               <label className="field__label" htmlFor="wfa-purge">
-                Purge (bars){isMlStrategy ? " ≥5" : ""}
+                Purge (bars){isMlStrategy ? ` ≥${predictionHorizonBars}` : ""}
               </label>
               <input
                 id="wfa-purge"
                 className="input"
                 type="number"
-                min={isMlStrategy ? 5 : 0}
-                max={50}
+                min={isMlStrategy ? predictionHorizonBars : 0}
+                max={60}
                 value={purgeGap}
                 onChange={(e) => {
-                  const minVal = isMlStrategy ? 5 : 0;
-                  setPurgeGap(Math.max(minVal, Math.min(50, Number(e.target.value) || minVal)));
+                  const minVal = isMlStrategy ? predictionHorizonBars : 0;
+                  const parsed = parseInt(e.target.value, 10);
+                  setPurgeGap(Math.max(minVal, Math.min(60, Number.isFinite(parsed) ? parsed : minVal)));
                 }}
               />
             </div>
@@ -570,10 +610,75 @@ export function WalkForwardView({
                   <label className="field__label" htmlFor="wfa-split-policy">Split policy</label>
                   <select id="wfa-split-policy" className="select" value={splitPolicy} onChange={(e) => setSplitPolicy(e.target.value as "purged_v2" | "legacy_v1")}>
                     <option value="purged_v2">purged_v2</option>
-                    <option value="legacy_v1">legacy_v1</option>
+                    <option value="legacy_v1" disabled={!isLegacyDataset}>
+                      legacy_v1{!isLegacyDataset ? " (legacy/replay only)" : ""}
+                    </option>
                   </select>
                 </div>
               </div>
+              <div className="field-row">
+                <div className="field">
+                  <label className="field__label" htmlFor="wfa-lookback-mode">Lookback mode</label>
+                  <select
+                    id="wfa-lookback-mode"
+                    className="select"
+                    value={lookbackMode}
+                    onChange={(e) => setLookbackMode(e.target.value as LookbackMode)}
+                  >
+                    <option value="bar_native">Bar native</option>
+                    <option value="trading_day_scaled">Trading day scaled</option>
+                    <option value="calendar_time_scaled">Calendar time scaled</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label className="field__label" htmlFor="wfa-non-equity-fallback">Non-equity fallback</label>
+                  <select
+                    id="wfa-non-equity-fallback"
+                    className="select"
+                    value={nonEquityFallback}
+                    onChange={(e) => setNonEquityFallback(e.target.value as NonEquityFallback)}
+                  >
+                    <option value="macro">Macro (18F)</option>
+                    <option value="fixed_width_imputed">Fixed-width imputed (24F)</option>
+                    <option value="error">Error</option>
+                  </select>
+                </div>
+              </div>
+              <div className="field-row">
+                <div className="field">
+                  <label className="field__label" htmlFor="wfa-prediction-horizon">Prediction horizon</label>
+                  <input
+                    id="wfa-prediction-horizon"
+                    className="input"
+                    type="number"
+                    min={1}
+                    max={60}
+                    value={predictionHorizonBars}
+                    onChange={(e) => setPredictionHorizonBars(Math.max(1, Math.min(60, parseInt(e.target.value, 10) || 5)))}
+                  />
+                </div>
+                <div className="field">
+                  <label className="field__label" htmlFor="wfa-fundamental-lag">Fund. lag (days)</label>
+                  <input
+                    id="wfa-fundamental-lag"
+                    className="input"
+                    type="number"
+                    min={0}
+                    max={180}
+                    value={fundamentalLagDays}
+                    onChange={(e) => setFundamentalLagDays(Math.max(0, Math.min(180, parseInt(e.target.value, 10) || 0)))}
+                  />
+                </div>
+              </div>
+              <label className="toggle-field" style={{ marginTop: 4 }}>
+                <input
+                  id="wfa-include-missing-flags"
+                  type="checkbox"
+                  checked={includeMissingFlags}
+                  onChange={(e) => setIncludeMissingFlags(e.target.checked)}
+                />
+                <span className="field__label">Include missingness flags</span>
+              </label>
               {mlModel === "voting_ensemble" && (
                 <div className="field">
                   <span className="field__label">Ensemble members (min 2)</span>

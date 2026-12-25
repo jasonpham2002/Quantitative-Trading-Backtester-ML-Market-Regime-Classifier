@@ -20,6 +20,7 @@ from engine import (
     _extract_phase4_ml_settings,
     _fit_regime_model_split,
     _prepare_phase4_ml_inputs,
+    _resolve_input_manifest_pins,
     _safe_calendar,
     _sanitize_value,
     _slice_window_df,
@@ -28,7 +29,12 @@ from engine import (
     load_dataset_with_provenance,
 )
 from market_calendar import format_series_timestamp, get_annualization_factor, is_intraday_interval
-from pipeline import normalize_phase2_session, normalize_supported_interval
+from pipeline import (
+    normalize_phase2_session,
+    normalize_supported_interval,
+    resolve_and_validate_phase4_options,
+    sync_phase4_options_into_config,
+)
 from tv_cache import MarketDataCache
 from preprocessing_pipeline import Pipeline
 
@@ -134,15 +140,15 @@ def run_parameter_sweep(
     """
     t0 = time.perf_counter()
 
-    dataset_id = str(config.get("dataset_id", "SPY"))
+    dataset_id = str(config.get("dataset_id") or "SPY")
     strategy_id = str(config.get("strategy", "MACrossover"))
     start_date = config.get("start_date")
     end_date = config.get("end_date")
     starting_capital = float(config.get("starting_capital", 100_000.0))
     commission_pct = float(config.get("commission_pct", 0.0))
     slippage_bps = float(config.get("slippage_bps", 0.0))
-    canon_interval = normalize_supported_interval(config.get("interval", "1D"))
-    canon_sess = normalize_phase2_session(config.get("session_type", "regular"))
+    canon_interval = normalize_supported_interval(config.get("interval") or "1D")
+    canon_sess = normalize_phase2_session(config.get("session_type") or "regular")
     execution_mode = str(config.get("execution_mode", "same_bar_close_legacy"))
     base_params = dict(config.get("params") or {})
     x_axis = dict(config.get("x_axis") or {})
@@ -161,6 +167,23 @@ def run_parameter_sweep(
     if total_cells > 144:
         raise ValueError(f"Grid size ({total_cells} cells) exceeds maximum 144.")
 
+    # Unified strict validation & conflict rejection BEFORE any manifest read / cache / provider access!
+    phase4_opts = resolve_and_validate_phase4_options(config, base_params, is_sweep=True)
+    pin_info = _resolve_input_manifest_pins(config=config, phase4_opts=phase4_opts, cache=cache)
+    dataset_id = pin_info["dataset_id"]
+    canon_interval = pin_info["interval"]
+    adjustment = pin_info["adjustment"]
+    canon_sess = pin_info["session_type"]
+    start_date = pin_info["start_date"]
+    end_date = pin_info["end_date"]
+    phase4_opts["fundamental_lag_days"] = pin_info["fundamental_lag_days"]
+    base_params = sync_phase4_options_into_config(config, phase4_opts, is_sweep=True)["params"]
+    snapshot_sha256 = pin_info["snapshot_sha256"]
+    replay_manifest_id = pin_info["replay_manifest_id"]
+    expected_dataset_version = pin_info["expected_dataset_version"]
+    cache_only = pin_info["cache_only"]
+    force_refresh = pin_info["force_refresh"]
+
     _emit(progress_cb, {"stage": "loading", "percent": 6, "message": f"Resolving {dataset_id} market data..."})
     ticker, full_df, data_provenance = load_dataset_with_provenance(
         dataset_id,
@@ -169,15 +192,15 @@ def run_parameter_sweep(
         progress_cb=progress_cb,
         loader_fn=load_dataset,
         interval=canon_interval,
-        adjustment=str(config.get("adjustment", "dividends")),
+        adjustment=adjustment,
         session_type=canon_sess,
         drop_incomplete_last_bar=bool(config.get("drop_incomplete_last_bar", True)),
         allow_partial_history=bool(config.get("allow_partial_history", False)),
-        force_refresh=bool(config.get("force_refresh", False)),
-        cache_only=bool(config.get("cache_only", False)),
-        snapshot_sha256=config.get("snapshot_sha256"),
-        replay_manifest_id=config.get("replay_manifest_id"),
-        expected_dataset_version=config.get("expected_dataset_version"),
+        force_refresh=force_refresh,
+        cache_only=cache_only,
+        snapshot_sha256=snapshot_sha256,
+        replay_manifest_id=replay_manifest_id,
+        expected_dataset_version=expected_dataset_version,
         cache=cache,
     )
     _check_cancel(cancel_event)
@@ -197,9 +220,7 @@ def run_parameter_sweep(
 
     ml_probs: np.ndarray | None = None
     sim_df = window_df.copy()
-    sweep_eval_split = str(config.get("sweep_eval_split") or base_params.get("sweep_eval_split") or "val_tune").strip().lower()
-    if sweep_eval_split not in {"val_tune", "test"}:
-        raise ValueError(f"Unsupported sweep_eval_split={sweep_eval_split!r}. Allowed: 'val_tune', 'test'.")
+    sweep_eval_split = phase4_opts["sweep_eval_split"]
     selection_bias_warning: str | None = None
     sweep_warnings: list[str] = []
     phase4_meta: dict[str, Any] = {}
@@ -219,14 +240,15 @@ def run_parameter_sweep(
         _validate_ml_strategy_params(strategy_id, check_params)
 
         default_feat = "basic" if model_type == "logistic_regression" else "extended"
-        feature_set = str(base_params.get("feature_set", default_feat))
+        feature_set = phase4_opts["feature_set"] or default_feat
+        base_params["feature_set"] = feature_set
         uses_val = model_type in VAL_SPLIT_MODELS
         train_ratio = float(base_params.get("train_ratio", 0.65 if uses_val else 0.80))
         val_ratio = float(base_params.get("val_ratio", 0.15))
         if uses_val and (train_ratio + val_ratio >= 0.95):
             train_ratio = 0.65
 
-        phase4_cfg = _extract_phase4_ml_settings(config, base_params)
+        phase4_cfg = phase4_opts
         cal_df, fund_series, split_close, input_meta = _prepare_phase4_ml_inputs(
             dataset_id=dataset_id,
             ticker=ticker,
@@ -235,12 +257,12 @@ def run_parameter_sweep(
             data_provenance=data_provenance,
             feature_set=feature_set,
             interval=canon_interval,
-            adjustment=str(config.get("adjustment", "dividends")),
+            adjustment=adjustment,
             session_type=canon_sess,
             phase4_cfg=phase4_cfg,
             cache=cache,
-            cache_only=bool(config.get("cache_only", False)),
-            force_refresh=bool(config.get("force_refresh", False)),
+            cache_only=cache_only,
+            force_refresh=force_refresh,
             drop_incomplete_last_bar=bool(config.get("drop_incomplete_last_bar", True)),
         )
         horizon_bars = int(phase4_cfg["prediction_horizon_bars"])
@@ -314,9 +336,19 @@ def run_parameter_sweep(
                 seq_len = int(check_params.get("seq_len", 20))
                 if model_type in SEQUENTIAL_MODELS:
                     X_tr_in, y_tr_in = Pipeline.create_sequences(X_tr_s, y_tr_s, seq_len=seq_len)
-                    v_ctx = val_ctx if (val_ctx is not None and len(val_ctx) >= seq_len - 1) else X_tr_s
+                    if val_ctx is not None and len(val_ctx) >= seq_len - 1:
+                        v_ctx = val_ctx
+                    elif phase4_cfg["split_policy"] == "legacy_v1":
+                        v_ctx = X_tr_s
+                    else:
+                        raise ValueError(f"purged_v2 sweep requires >= {seq_len - 1} prior rows before val start.")
                     X_val_in, y_val_in = Pipeline.create_sequences(X_val_s, y_val_s, seq_len=seq_len, prev_features_2d=v_ctx)
-                    t_ctx = tune_ctx if (tune_ctx is not None and len(tune_ctx) >= seq_len - 1) else np.vstack([X_tr_s, X_val_s])
+                    if tune_ctx is not None and len(tune_ctx) >= seq_len - 1:
+                        t_ctx = tune_ctx
+                    elif phase4_cfg["split_policy"] == "legacy_v1":
+                        t_ctx = np.vstack([X_tr_s, X_val_s])
+                    else:
+                        raise ValueError(f"purged_v2 sweep requires >= {seq_len - 1} prior rows before tune start.")
                     X_tu_in, _ = Pipeline.create_sequences(X_tune_s, y_tune_s, seq_len=seq_len, prev_features_2d=t_ctx)
                 else:
                     X_tr_in, y_tr_in = X_tr_s, y_tr_s

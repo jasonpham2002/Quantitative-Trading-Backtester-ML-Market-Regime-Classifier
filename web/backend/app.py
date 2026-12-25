@@ -222,7 +222,14 @@ def _configure_app_routes(
 
     @fastapi_app.post("/api/runs")
     def api_create_run(request: BacktestConfigRequest):
-        run_id = get_jm().submit(request.model_dump(), kind="backtest")
+        try:
+            run_id = get_jm().submit(request.model_dump(), kind="backtest")
+        except (SnapshotNotFoundError, CacheMissError) as exc:
+            raise HTTPException(status_code=404, detail=redact_secrets(str(exc))) from exc
+        except (SnapshotIdentityMismatchError, AmbiguousSnapshotError, CacheCorruptionError) as exc:
+            raise HTTPException(status_code=409, detail=redact_secrets(str(exc))) from exc
+        except (ValueError, InvalidSymbolError) as exc:
+            raise HTTPException(status_code=422, detail=redact_secrets(str(exc))) from exc
         return {"run_id": run_id}
 
     @fastapi_app.get("/api/runs/{run_id}")
@@ -263,7 +270,14 @@ def _configure_app_routes(
             raise HTTPException(status_code=422, detail="Axis X and Axis Y must be different parameters.")
         if request.x_axis.min >= request.x_axis.max or request.y_axis.min >= request.y_axis.max:
             raise HTTPException(status_code=422, detail="Axis min must be strictly less than max.")
-        run_id = get_jm().submit(request.model_dump(), kind="sweep")
+        try:
+            run_id = get_jm().submit(request.model_dump(), kind="sweep")
+        except (SnapshotNotFoundError, CacheMissError) as exc:
+            raise HTTPException(status_code=404, detail=redact_secrets(str(exc))) from exc
+        except (SnapshotIdentityMismatchError, AmbiguousSnapshotError, CacheCorruptionError) as exc:
+            raise HTTPException(status_code=409, detail=redact_secrets(str(exc))) from exc
+        except (ValueError, InvalidSymbolError) as exc:
+            raise HTTPException(status_code=422, detail=redact_secrets(str(exc))) from exc
         return {"run_id": run_id}
 
     @fastapi_app.get("/api/sweeps/{run_id}")
@@ -311,7 +325,14 @@ def _configure_app_routes(
 
     @fastapi_app.post("/api/wfa")
     def api_create_wfa(request: WalkForwardRequest):
-        run_id = get_jm().submit(request.model_dump(), kind="wfa")
+        try:
+            run_id = get_jm().submit(request.model_dump(), kind="wfa")
+        except (SnapshotNotFoundError, CacheMissError) as exc:
+            raise HTTPException(status_code=404, detail=redact_secrets(str(exc))) from exc
+        except (SnapshotIdentityMismatchError, AmbiguousSnapshotError, CacheCorruptionError) as exc:
+            raise HTTPException(status_code=409, detail=redact_secrets(str(exc))) from exc
+        except (ValueError, InvalidSymbolError) as exc:
+            raise HTTPException(status_code=422, detail=redact_secrets(str(exc))) from exc
         return {"run_id": run_id}
 
     @fastapi_app.get("/api/wfa/{job_id}")

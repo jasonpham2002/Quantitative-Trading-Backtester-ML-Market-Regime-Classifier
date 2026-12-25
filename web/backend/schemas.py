@@ -12,6 +12,8 @@ from pipeline import (
     normalize_phase2_adjustment,
     normalize_phase2_session,
     normalize_supported_interval,
+    resolve_and_validate_phase4_options,
+    sync_phase4_options_into_config,
 )
 from tv_provider import UnsupportedIntervalError
 from tv_symbols import InvalidSymbolError, validate_symbol_input
@@ -85,9 +87,9 @@ def _assert_finite_nested(obj: Any, path: str = "value") -> None:
 
 
 class _DailyDataOptionsMixin(BaseModel):
-    interval: str = Field(default="1D")
-    adjustment: Literal["dividends", "splits", "unadjusted", "none"] = "dividends"
-    session_type: Literal["regular", "extended", "premarket", "postmarket", "pre_market", "post_market"] = "regular"
+    interval: str | None = Field(default=None)
+    adjustment: Literal["dividends", "splits", "unadjusted", "none"] | None = None
+    session_type: Literal["regular", "extended", "premarket", "postmarket", "pre_market", "post_market"] | None = None
     drop_incomplete_last_bar: bool = True
     allow_partial_history: bool = False
     force_refresh: bool = False
@@ -97,26 +99,50 @@ class _DailyDataOptionsMixin(BaseModel):
     input_manifest_id: str | None = None
     expected_dataset_version: int | None = Field(default=None, ge=1)
     # Phase 4 ML leakage/quant controls
+    feature_set: Literal["basic", "extended", "macro", "full_quant"] | None = None
     split_policy: Literal["purged_v2", "legacy_v1"] = "purged_v2"
     lookback_mode: Literal["bar_native", "trading_day_scaled", "calendar_time_scaled"] = "bar_native"
     prediction_horizon_bars: int = Field(default=5, ge=1, le=60)
-    fundamental_lag_days: int = Field(default=45, ge=0, le=180)
+    target_horizon: int | None = Field(default=None, ge=1, le=60)
+    fundamental_lag_days: int | None = Field(default=None, ge=0, le=180)
     include_missing_flags: bool = False
     non_equity_fallback: Literal["macro", "fixed_width_imputed", "error"] = "macro"
 
+    @field_validator("prediction_horizon_bars", "target_horizon", "fundamental_lag_days", "expected_dataset_version", mode="before")
+    @classmethod
+    def validate_strict_int_fields(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"Expected a strict integer value, got {type(value).__name__}: {value!r}.")
+        return value
+
+    @field_validator("include_missing_flags", "cache_only", "force_refresh", "drop_incomplete_last_bar", "allow_partial_history", mode="before")
+    @classmethod
+    def validate_strict_bool_fields(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            return value
+        raise ValueError(f"Expected a strict boolean value, got {type(value).__name__}: {value!r}.")
+
     @field_validator("interval")
     @classmethod
-    def validate_interval(cls, value: str) -> str:
+    def validate_interval(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         return _check_interval(value)
 
     @field_validator("adjustment")
     @classmethod
-    def validate_adjustment(cls, value: str) -> str:
+    def validate_adjustment(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         return _check_adjustment(value)
 
     @field_validator("session_type")
     @classmethod
-    def validate_session_type(cls, value: str) -> str:
+    def validate_session_type(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         return _check_session(value)
 
     @field_validator("snapshot_sha256")
@@ -134,6 +160,54 @@ class _DailyDataOptionsMixin(BaseModel):
     def validate_input_manifest_id(cls, value: str | None) -> str | None:
         return _check_optional_sha64(value, "input_manifest_id")
 
+    def _apply_unified_phase4(self, *, is_sweep: bool = False, is_wfa: bool = False) -> None:
+        raw_top = {k: getattr(self, k) for k in self.__class__.model_fields}
+        fields_set = set(self.model_fields_set)
+        if self.input_manifest_id is None:
+            if "dataset_id" in fields_set and self.dataset_id is None:
+                raise ValueError("dataset_id cannot be null unless input_manifest_id is specified.")
+            if raw_top.get("dataset_id") is None:
+                raw_top["dataset_id"] = "AMEX:SPY"
+            if raw_top.get("interval") is None:
+                raw_top["interval"] = "1D"
+            if raw_top.get("adjustment") is None:
+                raw_top["adjustment"] = "dividends"
+            if raw_top.get("session_type") is None:
+                raw_top["session_type"] = "regular"
+        resolved = resolve_and_validate_phase4_options(
+            raw_top,
+            self.params,
+            explicit_top_keys=fields_set,
+            is_sweep=is_sweep,
+            is_wfa=is_wfa,
+        )
+        synced = sync_phase4_options_into_config(raw_top, resolved, is_sweep=is_sweep)
+        if self.input_manifest_id is None:
+            object.__setattr__(self, "dataset_id", synced.get("dataset_id") or "AMEX:SPY")
+            object.__setattr__(self, "interval", synced.get("interval") or "1D")
+            object.__setattr__(self, "adjustment", synced.get("adjustment") or "dividends")
+            object.__setattr__(self, "session_type", synced.get("session_type") or "regular")
+        for key in (
+            "feature_set",
+            "split_policy",
+            "lookback_mode",
+            "prediction_horizon_bars",
+            "target_horizon",
+            "fundamental_lag_days",
+            "include_missing_flags",
+            "non_equity_fallback",
+            "snapshot_sha256",
+            "replay_manifest_id",
+            "input_manifest_id",
+            "expected_dataset_version",
+            "cache_only",
+            "force_refresh",
+        ):
+            object.__setattr__(self, key, synced.get(key))
+        if is_sweep:
+            object.__setattr__(self, "sweep_eval_split", synced.get("sweep_eval_split", "val_tune"))
+        object.__setattr__(self, "params", synced["params"])
+
     @model_validator(mode="after")
     def validate_replay_conflicts(self) -> "_DailyDataOptionsMixin":
         if self.cache_only and self.force_refresh:
@@ -146,7 +220,7 @@ class _DailyDataOptionsMixin(BaseModel):
 class BacktestConfigRequest(_DailyDataOptionsMixin):
     """Config dictionary passed from the UI/API into the Python backtester engine."""
 
-    dataset_id: str = Field(default="AMEX:SPY")
+    dataset_id: str | None = Field(default=None)
     strategy: Literal["MACrossover", "RSIMeanReversion", "MLHybridStrategy", "PureMLStrategy"] = "MACrossover"
     start_date: str | None = None
     end_date: str | None = None
@@ -164,7 +238,9 @@ class BacktestConfigRequest(_DailyDataOptionsMixin):
 
     @field_validator("dataset_id")
     @classmethod
-    def validate_dataset_id(cls, value: str) -> str:
+    def validate_dataset_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         return _check_dataset_id(value)
 
     @field_validator("params")
@@ -172,6 +248,11 @@ class BacktestConfigRequest(_DailyDataOptionsMixin):
     def validate_params_finite(cls, value: dict[str, Any]) -> dict[str, Any]:
         _assert_finite_nested(value, "params")
         return value
+
+    @model_validator(mode="after")
+    def validate_unified_phase4_options(self) -> "BacktestConfigRequest":
+        self._apply_unified_phase4(is_sweep=False, is_wfa=False)
+        return self
 
 
 class SweepAxisSpec(BaseModel):
@@ -184,7 +265,7 @@ class SweepAxisSpec(BaseModel):
 
 
 class ParameterSweepRequest(_DailyDataOptionsMixin):
-    dataset_id: str = Field(default="AMEX:SPY")
+    dataset_id: str | None = Field(default=None)
     strategy: Literal["MACrossover", "RSIMeanReversion", "MLHybridStrategy", "PureMLStrategy"] = "MACrossover"
     start_date: str | None = None
     end_date: str | None = None
@@ -199,7 +280,9 @@ class ParameterSweepRequest(_DailyDataOptionsMixin):
 
     @field_validator("dataset_id")
     @classmethod
-    def validate_dataset_id(cls, value: str) -> str:
+    def validate_dataset_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         return _check_dataset_id(value)
 
     @field_validator("params")
@@ -207,6 +290,11 @@ class ParameterSweepRequest(_DailyDataOptionsMixin):
     def validate_params_finite(cls, value: dict[str, Any]) -> dict[str, Any]:
         _assert_finite_nested(value, "params")
         return value
+
+    @model_validator(mode="after")
+    def validate_unified_phase4_options(self) -> "ParameterSweepRequest":
+        self._apply_unified_phase4(is_sweep=True, is_wfa=False)
+        return self
 
 
 class CompareRunsRequest(BaseModel):
@@ -218,7 +306,7 @@ class UpdateRunLabelRequest(BaseModel):
 
 
 class WalkForwardRequest(_DailyDataOptionsMixin):
-    dataset_id: str = Field(default="AMEX:SPY")
+    dataset_id: str | None = Field(default=None)
     strategy: Literal["MACrossover", "RSIMeanReversion", "MLHybridStrategy", "PureMLStrategy"] = "MACrossover"
     start_date: str | None = None
     end_date: str | None = None
@@ -229,13 +317,15 @@ class WalkForwardRequest(_DailyDataOptionsMixin):
     mode: Literal["rolling", "expanding"] = "rolling"
     n_folds: int = Field(default=5, ge=3, le=8)
     train_ratio: FiniteFloat = Field(default=0.55, ge=0.35, le=0.75)
-    purge_gap: int = Field(default=5, ge=0, le=50)
+    purge_gap: int = Field(default=5, ge=0, le=60)
     optimize_metric: Literal["sharpe_ratio", "total_return"] = "sharpe_ratio"
     params: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("dataset_id")
     @classmethod
-    def validate_dataset_id(cls, value: str) -> str:
+    def validate_dataset_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         return _check_dataset_id(value)
 
     @field_validator("params")
@@ -244,14 +334,16 @@ class WalkForwardRequest(_DailyDataOptionsMixin):
         _assert_finite_nested(value, "params")
         return value
 
+    @field_validator("purge_gap", mode="before")
+    @classmethod
+    def validate_strict_purge_gap(cls, value: Any) -> Any:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"purge_gap must be a strict integer, got {type(value).__name__}: {value!r}.")
+        return value
+
     @model_validator(mode="after")
     def validate_ml_purge_gap(self) -> "WalkForwardRequest":
-        if self.strategy in {"MLHybridStrategy", "PureMLStrategy"}:
-            horizon = int(self.params.get("prediction_horizon_bars", self.params.get("target_horizon", self.prediction_horizon_bars)))
-            if self.purge_gap < horizon:
-                raise ValueError(
-                    f"ML Walk-Forward purge_gap ({self.purge_gap} bars) must be >= target_horizon ({horizon} bars)."
-                )
+        self._apply_unified_phase4(is_sweep=False, is_wfa=True)
         return self
 
 
@@ -262,7 +354,9 @@ class _StressTiming(BaseModel):
 
     @field_validator("interval")
     @classmethod
-    def validate_interval(cls, value: str) -> str:
+    def validate_interval(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         return _check_interval(value)
 
     @model_validator(mode="after")

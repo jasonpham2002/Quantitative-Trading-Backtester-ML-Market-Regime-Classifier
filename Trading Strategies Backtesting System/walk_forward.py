@@ -20,6 +20,7 @@ from engine import (
     _extract_phase4_ml_settings,
     _fit_predict_fold_ml,
     _prepare_phase4_ml_inputs,
+    _resolve_input_manifest_pins,
     _safe_calendar,
     _sanitize_value,
     _slice_window_df,
@@ -28,7 +29,12 @@ from engine import (
     load_dataset_with_provenance,
 )
 from market_calendar import annualize_return, format_series_timestamp, get_annualization_factor, is_intraday_interval
-from pipeline import normalize_phase2_session, normalize_supported_interval
+from pipeline import (
+    normalize_phase2_session,
+    normalize_supported_interval,
+    resolve_and_validate_phase4_options,
+    sync_phase4_options_into_config,
+)
 from tv_cache import MarketDataCache
 from preprocessing_pipeline import Pipeline
 
@@ -101,15 +107,15 @@ def run_walk_forward_analysis(
     t0 = time.perf_counter()
     _check_cancel(cancel_event)
 
-    dataset_id = str(config.get("dataset_id", "SPY"))
+    dataset_id = str(config.get("dataset_id") or "SPY")
     strategy_id = str(config.get("strategy", "MACrossover"))
     start_date = config.get("start_date")
     end_date = config.get("end_date")
     starting_capital = float(config.get("starting_capital", 100_000.0))
     commission_pct = float(config.get("commission_pct", 0.0))
     slippage_bps = float(config.get("slippage_bps", 0.0))
-    canon_interval = normalize_supported_interval(config.get("interval", "1D"))
-    canon_sess = normalize_phase2_session(config.get("session_type", "regular"))
+    canon_interval = normalize_supported_interval(config.get("interval") or "1D")
+    canon_sess = normalize_phase2_session(config.get("session_type") or "regular")
     execution_mode = str(config.get("execution_mode", "same_bar_close_legacy"))
     mode = str(config.get("mode", "rolling")).lower()
     n_folds = int(config.get("n_folds", 5))
@@ -118,7 +124,8 @@ def run_walk_forward_analysis(
     optimize_metric = str(config.get("optimize_metric", "sharpe_ratio")).lower()
     params = dict(config.get("params") or {})
     is_ml = strategy_id in {"MLHybridStrategy", "PureMLStrategy"}
-    phase4_cfg = _extract_phase4_ml_settings(config, params) if is_ml else {}
+    phase4_cfg = resolve_and_validate_phase4_options(config, params, is_wfa=True)
+    params = sync_phase4_options_into_config(config, phase4_cfg)["params"]
     target_horizon = int(phase4_cfg.get("prediction_horizon_bars", 5)) if is_ml else 0
     phase4_meta: dict[str, Any] = {}
 
@@ -137,10 +144,25 @@ def run_walk_forward_analysis(
         raise ValueError(f"n_folds must be between 3 and 8 (got {n_folds}).")
     if not (0.35 <= train_ratio <= 0.75):
         raise ValueError(f"train_ratio must be between 0.35 and 0.75 (got {train_ratio}).")
-    if not (0 <= purge_gap <= 50):
-        raise ValueError(f"purge_gap must be between 0 and 50 (got {purge_gap}).")
+    if not (0 <= purge_gap <= 60):
+        raise ValueError(f"purge_gap must be between 0 and 60 (got {purge_gap}).")
     if optimize_metric not in {"sharpe_ratio", "total_return"}:
         raise ValueError(f"Unsupported optimize_metric '{optimize_metric}'.")
+
+    pin_info = _resolve_input_manifest_pins(config=config, phase4_opts=phase4_cfg, cache=cache)
+    dataset_id = pin_info["dataset_id"]
+    canon_interval = pin_info["interval"]
+    adjustment = pin_info["adjustment"]
+    canon_sess = pin_info["session_type"]
+    start_date = pin_info["start_date"]
+    end_date = pin_info["end_date"]
+    phase4_cfg["fundamental_lag_days"] = pin_info["fundamental_lag_days"]
+    params = sync_phase4_options_into_config(config, phase4_cfg)["params"]
+    snapshot_sha256 = pin_info["snapshot_sha256"]
+    replay_manifest_id = pin_info["replay_manifest_id"]
+    expected_dataset_version = pin_info["expected_dataset_version"]
+    cache_only = pin_info["cache_only"]
+    force_refresh = pin_info["force_refresh"]
 
     _emit(progress_cb, {"stage": "loading", "percent": 6, "message": f"Loading {dataset_id} for Walk-Forward Analysis..."})
     ticker, full_df, data_provenance = load_dataset_with_provenance(
@@ -150,15 +172,15 @@ def run_walk_forward_analysis(
         progress_cb=progress_cb,
         loader_fn=load_dataset,
         interval=canon_interval,
-        adjustment=str(config.get("adjustment", "dividends")),
+        adjustment=adjustment,
         session_type=canon_sess,
         drop_incomplete_last_bar=bool(config.get("drop_incomplete_last_bar", True)),
         allow_partial_history=bool(config.get("allow_partial_history", False)),
-        force_refresh=bool(config.get("force_refresh", False)),
-        cache_only=bool(config.get("cache_only", False)),
-        snapshot_sha256=config.get("snapshot_sha256"),
-        replay_manifest_id=config.get("replay_manifest_id"),
-        expected_dataset_version=config.get("expected_dataset_version"),
+        force_refresh=force_refresh,
+        cache_only=cache_only,
+        snapshot_sha256=snapshot_sha256,
+        replay_manifest_id=replay_manifest_id,
+        expected_dataset_version=expected_dataset_version,
         cache=cache,
     )
     _check_cancel(cancel_event)
@@ -298,7 +320,8 @@ def run_walk_forward_analysis(
         # MLHybridStrategy or PureMLStrategy: per-fold retrain with strict zero-leakage scaling & purge gap
         model_type = str(params.get("model_type", "xgboost" if strategy_id == "PureMLStrategy" else "logistic_regression")).lower()
         default_feat = "basic" if model_type == "logistic_regression" else "extended"
-        feature_set = str(params.get("feature_set", default_feat))
+        feature_set = phase4_cfg["feature_set"] or default_feat
+        params["feature_set"] = feature_set
         eval_threshold = float(params.get("entry_threshold", 0.45)) if strategy_id == "PureMLStrategy" else float(params.get("threshold", 0.22))
         smooth_window = int(params.get("smooth_window", 3))
         enable_hpo = bool(params.get("enable_hpo", False)) and (model_type in HPO_CAPABLE_MODELS)
@@ -312,12 +335,12 @@ def run_walk_forward_analysis(
             data_provenance=data_provenance,
             feature_set=feature_set,
             interval=canon_interval,
-            adjustment=str(config.get("adjustment", "dividends")),
+            adjustment=adjustment,
             session_type=canon_sess,
             phase4_cfg=phase4_cfg,
             cache=cache,
-            cache_only=bool(config.get("cache_only", False)),
-            force_refresh=bool(config.get("force_refresh", False)),
+            cache_only=cache_only,
+            force_refresh=force_refresh,
             drop_incomplete_last_bar=bool(config.get("drop_incomplete_last_bar", True)),
         )
 
@@ -392,6 +415,11 @@ def run_walk_forward_analysis(
                 transform_state=fold.get("transform_state"),
                 split_policy=str(fold.get("split_policy", phase4_cfg["split_policy"])),
                 horizon=target_horizon,
+                train_clean_positions=fold.get("train_clean_positions"),
+                val_clean_positions=fold.get("val_clean_positions"),
+                test_clean_positions=fold.get("test_clean_positions"),
+                test_start_pos=fold.get("test_start_pos"),
+                f_train_target_ref_ts=fold.get("train_target_ref_ts"),
             )
 
             best_fold_params = dict(fold_res["best_fold_params"])

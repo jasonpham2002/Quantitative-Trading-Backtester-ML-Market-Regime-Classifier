@@ -1250,15 +1250,42 @@ class RunHistoryStore:
                     if on_after_ref_insert is not None:
                         on_after_ref_insert()
                 # Phase 4: Atomically persist ALL additional multi-input snapshot refs
-                # (ohlcv_splits, fundamentals, calendar) in the same BEGIN IMMEDIATE transaction!
+                # (ohlcv_splits, fundamentals, calendar, input_manifest) in the same BEGIN IMMEDIATE transaction!
                 extra_refs = (prov.get("snapshot_refs") if isinstance(prov, dict) else None) or []
                 seen_refs: set[tuple[str, str]] = {("ohlcv", ref_snap_sha)} if _is_sha64(ref_snap_sha) else set()
+                in_mid = prov.get("input_manifest_id") if isinstance(prov, dict) else None
+                if _is_sha64(in_mid) and ("input_manifest", in_mid) not in seen_refs:
+                    seen_refs.add(("input_manifest", in_mid))
+                    self._conn.execute(
+                        """
+                        INSERT INTO snapshot_refs (
+                            run_id, kind, snapshot_sha256, replay_manifest_id,
+                            logical_key_json, dataset_version, created_at_utc
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            run_id,
+                            "input_manifest",
+                            in_mid,
+                            in_mid,
+                            json.dumps(
+                                {
+                                    "role": "input_manifest",
+                                    "canonical_symbol": canonical_symbol,
+                                    "interval": interval,
+                                },
+                                sort_keys=True,
+                            ),
+                            int(ds_ver) if ds_ver is not None else None,
+                            _utc_now_iso(),
+                        ),
+                    )
                 for er in extra_refs:
                     if not isinstance(er, dict):
                         continue
                     ekind = str(er.get("kind") or "").strip()
                     esha = er.get("snapshot_sha256")
-                    if ekind not in {"ohlcv", "ohlcv_splits", "fundamentals", "calendar"} or not _is_sha64(esha):
+                    if ekind not in {"ohlcv", "ohlcv_splits", "fundamentals", "calendar", "input_manifest"} or not _is_sha64(esha):
                         continue
                     if (ekind, esha) in seen_refs:
                         continue
@@ -1536,12 +1563,14 @@ class RunHistoryStore:
                 )
                 return run_id
 
-            # Hold Level 2 _snapshots_gc.lock LOCK_SH across validation + SINGLE atomic SQLite transaction
+            # Hold Level 2 _snapshots_gc.lock LOCK_SH across ALL primary/secondary/manifest validation + SINGLE atomic SQLite transaction
             cache.register_snapshot_reference(
                 snapshot_sha256=snap_sha,
                 replay_manifest_id=manifest_id,
                 logical_key=expected_lk,
                 expected_dataset_version=int(ds_ver),
+                extra_refs=prov.get("snapshot_refs") or (),
+                input_manifest_id=prov.get("input_manifest_id"),
                 register_with_meta_fn=_reg_cb,
             )
             return run_id

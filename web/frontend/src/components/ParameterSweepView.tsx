@@ -6,6 +6,8 @@ import type {
   DatasetInfo,
   ExecutionMode,
   IntervalMode,
+  LookbackMode,
+  NonEquityFallback,
   ParamValue,
   ProgressState,
   SweepCell,
@@ -146,11 +148,36 @@ export function ParameterSweepView({
   const [mlFeatureSet, setMlFeatureSet] = useState<string>("extended");
   const [sweepEvalSplit, setSweepEvalSplit] = useState<"val_tune" | "test">("val_tune");
   const [splitPolicy, setSplitPolicy] = useState<"purged_v2" | "legacy_v1">("purged_v2");
+  const [lookbackMode, setLookbackMode] = useState<LookbackMode>(baseConfig.lookback_mode ?? "bar_native");
+  const [predictionHorizonBars, setPredictionHorizonBars] = useState<number>(baseConfig.prediction_horizon_bars ?? 5);
+  const [fundamentalLagDays, setFundamentalLagDays] = useState<number>(baseConfig.fundamental_lag_days ?? 45);
+  const [includeMissingFlags, setIncludeMissingFlags] = useState<boolean>(Boolean(baseConfig.include_missing_flags));
+  const [nonEquityFallback, setNonEquityFallback] = useState<NonEquityFallback>(baseConfig.non_equity_fallback ?? "macro");
   const [ensembleMembers, setEnsembleMembers] = useState<string[]>([
     "xgboost",
     "lightgbm",
     "logistic_regression",
   ]);
+
+  useEffect(() => {
+    if (baseConfig.lookback_mode) setLookbackMode(baseConfig.lookback_mode);
+    if (baseConfig.prediction_horizon_bars != null) setPredictionHorizonBars(baseConfig.prediction_horizon_bars);
+    if (baseConfig.fundamental_lag_days != null) setFundamentalLagDays(baseConfig.fundamental_lag_days);
+    if (baseConfig.include_missing_flags != null) setIncludeMissingFlags(Boolean(baseConfig.include_missing_flags));
+    if (baseConfig.non_equity_fallback) setNonEquityFallback(baseConfig.non_equity_fallback);
+  }, [
+    baseConfig.lookback_mode,
+    baseConfig.prediction_horizon_bars,
+    baseConfig.fundamental_lag_days,
+    baseConfig.include_missing_flags,
+    baseConfig.non_equity_fallback,
+  ]);
+
+  useEffect(() => {
+    if (!isLegacyDataset && splitPolicy === "legacy_v1") {
+      setSplitPolicy("purged_v2");
+    }
+  }, [isLegacyDataset, splitPolicy]);
 
   const activeSchema = useMemo(
     () => sweepSchemas.find((s) => s.strategy === strategy) ?? sweepSchemas[0] ?? null,
@@ -234,6 +261,7 @@ export function ParameterSweepView({
     setProgress({ stage: "starting", percent: 4, message: "Submitting parameter sweep..." });
 
     const isMlSweep = strategy === "MLHybridStrategy" || strategy === "PureMLStrategy";
+    const effSplitPolicy = !isLegacyDataset && splitPolicy === "legacy_v1" ? "purged_v2" : splitPolicy;
     const fixedParams: Record<string, ParamValue> = isMlSweep
       ? {
           ...(strategy === "MLHybridStrategy"
@@ -241,7 +269,12 @@ export function ParameterSweepView({
             : { entry_threshold: 0.45, exit_threshold: 0.35 }),
           model_type: mlModelType,
           feature_set: mlFeatureSet,
-          split_policy: splitPolicy,
+          split_policy: effSplitPolicy,
+          lookback_mode: lookbackMode,
+          prediction_horizon_bars: predictionHorizonBars,
+          fundamental_lag_days: fundamentalLagDays,
+          include_missing_flags: includeMissingFlags,
+          non_equity_fallback: nonEquityFallback,
           smooth_window: 3,
           ...(mlModelType === "voting_ensemble" ? { ensemble_members: ensembleMembers } : {}),
         }
@@ -266,7 +299,12 @@ export function ParameterSweepView({
           drop_incomplete_last_bar: baseConfig.drop_incomplete_last_bar ?? true,
           allow_partial_history: baseConfig.allow_partial_history ?? false,
           cache_only: cacheOnly,
-          split_policy: splitPolicy,
+          split_policy: effSplitPolicy,
+          lookback_mode: lookbackMode,
+          prediction_horizon_bars: predictionHorizonBars,
+          fundamental_lag_days: fundamentalLagDays,
+          include_missing_flags: includeMissingFlags,
+          non_equity_fallback: nonEquityFallback,
           sweep_eval_split: sweepEvalSplit,
           params: fixedParams,
           x_axis: {
@@ -464,10 +502,83 @@ export function ParameterSweepView({
                       onChange={(e) => setSplitPolicy(e.target.value as "purged_v2" | "legacy_v1")}
                     >
                       <option value="purged_v2">purged_v2</option>
-                      <option value="legacy_v1">legacy_v1</option>
+                      <option value="legacy_v1" disabled={!isLegacyDataset}>
+                        legacy_v1{!isLegacyDataset ? " (legacy/replay only)" : ""}
+                      </option>
                     </select>
                   </div>
                 </div>
+                <div className="field-row-2">
+                  <div className="field">
+                    <label className="field__label" htmlFor="sweep-lookback-mode">
+                      Lookback mode
+                    </label>
+                    <select
+                      id="sweep-lookback-mode"
+                      className="select"
+                      value={lookbackMode}
+                      onChange={(e) => setLookbackMode(e.target.value as LookbackMode)}
+                    >
+                      <option value="bar_native">Bar native</option>
+                      <option value="trading_day_scaled">Trading day scaled</option>
+                      <option value="calendar_time_scaled">Calendar time scaled</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label className="field__label" htmlFor="sweep-non-equity-fallback">
+                      Non-equity fallback
+                    </label>
+                    <select
+                      id="sweep-non-equity-fallback"
+                      className="select"
+                      value={nonEquityFallback}
+                      onChange={(e) => setNonEquityFallback(e.target.value as NonEquityFallback)}
+                    >
+                      <option value="macro">Macro (18F)</option>
+                      <option value="fixed_width_imputed">Fixed-width imputed (24F)</option>
+                      <option value="error">Error</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="field-row-2">
+                  <div className="field">
+                    <label className="field__label" htmlFor="sweep-prediction-horizon">
+                      Prediction horizon
+                    </label>
+                    <input
+                      id="sweep-prediction-horizon"
+                      type="number"
+                      className="input input--mono"
+                      min={1}
+                      max={60}
+                      value={predictionHorizonBars}
+                      onChange={(e) => setPredictionHorizonBars(Math.max(1, Math.min(60, parseInt(e.target.value, 10) || 5)))}
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="field__label" htmlFor="sweep-fundamental-lag">
+                      Fund. lag (days)
+                    </label>
+                    <input
+                      id="sweep-fundamental-lag"
+                      type="number"
+                      className="input input--mono"
+                      min={0}
+                      max={180}
+                      value={fundamentalLagDays}
+                      onChange={(e) => setFundamentalLagDays(Math.max(0, Math.min(180, parseInt(e.target.value, 10) || 0)))}
+                    />
+                  </div>
+                </div>
+                <label className="toggle-field">
+                  <input
+                    id="sweep-include-missing-flags"
+                    type="checkbox"
+                    checked={includeMissingFlags}
+                    onChange={(e) => setIncludeMissingFlags(e.target.checked)}
+                  />
+                  <span className="field__label">Include missingness flags</span>
+                </label>
                 <div className="field">
                   <label className="field__label" htmlFor="sweep-eval-split">
                     Evaluation split

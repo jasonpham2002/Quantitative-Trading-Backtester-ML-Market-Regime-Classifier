@@ -903,7 +903,8 @@ class TestPhase2BaselinesCliAndNotebook(unittest.TestCase):
             self.assertEqual(int(rsi.metrics["total_trades"]), int(exp_rsi["total_trades"]))
             checked_count += 1
 
-            # 3. MLHybrid_LogReg_Basic (5 values)
+            # 3. MLHybrid_LogReg_Basic (5 values — explicit pinned offline legacy_v1 replay)
+            ma_prov = ma.metadata["data_provenance"]
             hyb = engine.run_backtest(
                 {
                     "dataset_id": "AMEX:SPY",
@@ -913,6 +914,9 @@ class TestPhase2BaselinesCliAndNotebook(unittest.TestCase):
                     "starting_capital": 100_000.0,
                     "commission_pct": 0.0,
                     "slippage_bps": 0.0,
+                    "cache_only": True,
+                    "snapshot_sha256": ma_prov["snapshot_sha256"],
+                    "replay_manifest_id": ma_prov["replay_manifest_id"],
                     "params": {
                         "base_strategy": "MACrossover",
                         "short_window": 20,

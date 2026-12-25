@@ -233,6 +233,7 @@ export function App() {
         const pinChanged =
           next.snapshot_sha256 !== prev.snapshot_sha256 ||
           next.replay_manifest_id !== prev.replay_manifest_id ||
+          next.input_manifest_id !== prev.input_manifest_id ||
           next.expected_dataset_version !== prev.expected_dataset_version;
         const incompatibleChange =
           next.dataset_id !== prev.dataset_id ||
@@ -243,13 +244,21 @@ export function App() {
           next.end_date !== prev.end_date ||
           next.drop_incomplete_last_bar !== prev.drop_incomplete_last_bar ||
           next.allow_partial_history !== prev.allow_partial_history;
-        if (!pinChanged && incompatibleChange && (prev.snapshot_sha256 || prev.replay_manifest_id)) {
+        if (!pinChanged && incompatibleChange && (prev.snapshot_sha256 || prev.replay_manifest_id || prev.input_manifest_id)) {
+          const nextIsLegacy = next.dataset_id === "LEGACY:SPY_5Y" || next.dataset_id.startsWith("LEGACY_CSV:");
+          const nextParams =
+            !nextIsLegacy && next.params.split_policy === "legacy_v1"
+              ? { ...next.params, split_policy: "purged_v2" }
+              : next.params;
           return {
             ...next,
             snapshot_sha256: null,
             replay_manifest_id: null,
+            input_manifest_id: null,
             expected_dataset_version: null,
             cache_only: false,
+            params: nextParams,
+            ...(next.split_policy === "legacy_v1" && !nextIsLegacy ? { split_policy: "purged_v2" as const } : {}),
           };
         }
         return next;
@@ -297,8 +306,13 @@ export function App() {
       ...params,
     };
     const explicitCacheOnly = Boolean(
-      config.cache_only && !(config.snapshot_sha256 || config.replay_manifest_id)
+      config.cache_only && !(config.snapshot_sha256 || config.replay_manifest_id || config.input_manifest_id)
     );
+    const isLegacyLaunch = datasetId === "LEGACY:SPY_5Y" || datasetId.startsWith("LEGACY_CSV:");
+    const cleanParams =
+      !isLegacyLaunch && mergedParams.split_policy === "legacy_v1"
+        ? { ...mergedParams, split_policy: "purged_v2" }
+        : mergedParams;
     const nextCfg: BacktestConfig = {
       dataset_id: datasetId,
       strategy,
@@ -315,10 +329,11 @@ export function App() {
       allow_partial_history: dataSource?.allow_partial_history ?? config.allow_partial_history ?? false,
       snapshot_sha256: null,
       replay_manifest_id: null,
+      input_manifest_id: null,
       expected_dataset_version: null,
       cache_only: dataSource?.cache_only ?? explicitCacheOnly,
       force_refresh: false,
-      params: mergedParams,
+      params: cleanParams,
     };
     setConfig(nextCfg);
     setActiveMode("backtest");
@@ -336,6 +351,7 @@ export function App() {
       execution_mode: run.config.execution_mode ?? run.metadata?.execution_mode ?? "same_bar_close_legacy",
       snapshot_sha256: null,
       replay_manifest_id: null,
+      input_manifest_id: null,
       expected_dataset_version: null,
       cache_only: false,
       force_refresh: false,
@@ -353,14 +369,21 @@ export function App() {
     setPendingUnknownDatasetRun(null);
     setUnknownSelectionBlocked(false);
     setErrorMessage(null);
+    const isLegacyTarget = datasetId === "LEGACY:SPY_5Y" || datasetId.startsWith("LEGACY_CSV:");
     setConfig((prev) => ({
       ...prev,
       dataset_id: datasetId,
       snapshot_sha256: null,
       replay_manifest_id: null,
+      input_manifest_id: null,
       expected_dataset_version: null,
       cache_only: false,
       force_refresh: false,
+      split_policy: !isLegacyTarget && prev.split_policy === "legacy_v1" ? "purged_v2" : prev.split_policy,
+      params:
+        !isLegacyTarget && prev.params.split_policy === "legacy_v1"
+          ? { ...prev.params, split_policy: "purged_v2" }
+          : prev.params,
     }));
   };
 
@@ -408,6 +431,10 @@ export function App() {
     setUnknownSelectionBlocked(false);
     const targetDataset = explicitDatasetId || run.canonical_symbol || run.config.dataset_id;
     const isLegacyTarget = targetDataset === "LEGACY:SPY_5Y" || targetDataset.startsWith("LEGACY_CSV:");
+    const rerunParams =
+      !isLegacyTarget && run.config.params?.split_policy === "legacy_v1"
+        ? { ...run.config.params, split_policy: "purged_v2" }
+        : run.config.params;
     const rerunCfg: BacktestConfig = {
       ...run.config,
       dataset_id: targetDataset,
@@ -417,7 +444,10 @@ export function App() {
       cache_only: false,
       snapshot_sha256: null,
       replay_manifest_id: null,
+      input_manifest_id: null,
       expected_dataset_version: null,
+      split_policy: !isLegacyTarget && run.config.split_policy === "legacy_v1" ? "purged_v2" : run.config.split_policy,
+      params: rerunParams,
     };
     setConfig(rerunCfg);
     setActiveMode("backtest");

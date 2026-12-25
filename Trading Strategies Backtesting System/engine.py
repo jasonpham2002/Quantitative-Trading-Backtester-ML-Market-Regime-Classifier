@@ -39,6 +39,8 @@ from pipeline import (
     normalize_phase2_session,
     normalize_supported_interval,
     public_adjustment_label,
+    resolve_and_validate_phase4_options,
+    sync_phase4_options_into_config,
     to_daily_session_df,
     to_interval_frame,
 )
@@ -50,6 +52,7 @@ from market_calendar import (
     is_datetime_bound,
     is_intraday_interval,
 )
+from tv_cache import SnapshotIdentityMismatchError
 from tv_provider import ALLOWED_INTERVALS
 if TYPE_CHECKING:
     from tv_cache import MarketDataCache
@@ -709,6 +712,12 @@ def _load_dataset_impl(
         raise ValueError(f"No valid Close price data returned for '{key}'.")
     canon_sym = cache_res.provenance.canonical_symbol
     prov = _enrich_tv_provenance(cache_res.provenance.to_dict(), dataset_id=key)
+    if not drop_incomplete_last_bar and cache_res.provisional_df is not None and not cache_res.provisional_df.empty:
+        prov["provisional_bar_count"] = int(len(cache_res.provisional_df))
+        prov.setdefault("warnings", []).append(
+            f"INCLUDE_INCOMPLETE_LAST_BAR_EXPLICIT: {len(cache_res.provisional_df)} provisional bar(s) "
+            "observed at fetch time; finalized Parquet snapshots exclude provisional bars."
+        )
     _emit(progress_cb, {
         "stage": "loading",
         "percent": 16,
@@ -1585,22 +1594,149 @@ def _prior_scaled_context(
 
 
 def _extract_phase4_ml_settings(config: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
-    """Reads Phase 4 ML settings from top-level config or params dict with canonical defaults."""
-    def _pick(key: str, default: Any) -> Any:
-        if key in params and params[key] is not None:
-            return params[key]
-        if key in config and config[key] is not None:
-            return config[key]
-        return default
+    """Resolves and strictly validates unified Phase 4 ML/quant & replay settings."""
+    return resolve_and_validate_phase4_options(config, params)
+
+
+def _resolve_input_manifest_pins(
+    *,
+    phase4_opts: dict[str, Any],
+    cache: MarketDataCache | None = None,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolves & validates primary OHLCV and manifest identity pins from ``input_manifest_id``."""
+    cfg = dict(config or {})
+    snapshot_sha256 = phase4_opts["snapshot_sha256"]
+    replay_manifest_id = phase4_opts["replay_manifest_id"]
+    input_manifest_id = phase4_opts["input_manifest_id"]
+    expected_dataset_version = phase4_opts["expected_dataset_version"]
+    cache_only = bool(phase4_opts["cache_only"])
+    force_refresh = bool(phase4_opts["force_refresh"])
+    fund_lag = phase4_opts.get("fundamental_lag_days")
+
+    raw_ds = cfg.get("dataset_id")
+    raw_iv = cfg.get("interval")
+    raw_adj = cfg.get("adjustment")
+    raw_sess = cfg.get("session_type")
+    start_date = cfg.get("start_date")
+    end_date = cfg.get("end_date")
+    m_body: dict[str, Any] | None = None
+
+    if input_manifest_id:
+        _im_cache = cache
+        if _im_cache is None:
+            try:
+                _im_cache = get_shared_cache()
+            except Exception:
+                _im_cache = None
+        if _im_cache is None:
+            raise ValueError(f"Cannot resolve input_manifest_id={input_manifest_id!r} without an available cache.")
+        m_body = _im_cache.read_input_manifest(str(input_manifest_id))
+        _p_info = m_body.get("primary_ohlcv") or {}
+
+        if raw_ds is not None and str(raw_ds).strip():
+            req_raw = str(raw_ds).strip().upper()
+            try:
+                req_canon = _im_cache._resolve_aux_symbol(req_raw, cache_only=True)
+            except Exception:
+                req_canon = req_raw
+            m_sym = str(_p_info.get("canonical_symbol") or "").strip().upper()
+            if m_sym and req_canon != m_sym:
+                raise SnapshotIdentityMismatchError(
+                    f"Input manifest {input_manifest_id} binds symbol {m_sym!r}, not {req_canon!r}."
+                )
+        if raw_iv is not None and str(raw_iv).strip():
+            req_iv = normalize_supported_interval(str(raw_iv))
+            m_iv = normalize_supported_interval(_p_info["interval"]) if _p_info.get("interval") else None
+            if m_iv and req_iv != m_iv:
+                raise SnapshotIdentityMismatchError(
+                    f"Input manifest {input_manifest_id} binds interval {m_iv!r}, not {req_iv!r}."
+                )
+        if raw_adj is not None and str(raw_adj).strip():
+            req_adj = normalize_phase2_adjustment(str(raw_adj))
+            allowed_adjs = {
+                normalize_phase2_adjustment(x)
+                for x in (_p_info.get("adjustment"), _p_info.get("requested_adjustment"))
+                if x
+            }
+            if allowed_adjs and req_adj not in allowed_adjs:
+                raise SnapshotIdentityMismatchError(
+                    f"Input manifest {input_manifest_id} binds adjustment {sorted(allowed_adjs)!r}, not {req_adj!r}."
+                )
+        if raw_sess is not None and str(raw_sess).strip():
+            req_sess = normalize_phase2_session(str(raw_sess))
+            m_sess = normalize_phase2_session(_p_info["session_type"]) if _p_info.get("session_type") else None
+            if m_sess and req_sess != m_sess:
+                raise SnapshotIdentityMismatchError(
+                    f"Input manifest {input_manifest_id} binds session_type {m_sess!r}, not {req_sess!r}."
+                )
+        if snapshot_sha256 and _p_info.get("snapshot_sha256") and snapshot_sha256 != _p_info["snapshot_sha256"]:
+            raise SnapshotIdentityMismatchError(
+                f"Conflicting snapshot_sha256 pin ({snapshot_sha256}) vs input_manifest primary_ohlcv "
+                f"({_p_info['snapshot_sha256']})."
+            )
+        if replay_manifest_id and _p_info.get("replay_manifest_id") and replay_manifest_id != _p_info["replay_manifest_id"]:
+            raise SnapshotIdentityMismatchError(
+                f"Conflicting replay_manifest_id pin ({replay_manifest_id}) vs input_manifest primary_ohlcv "
+                f"({_p_info['replay_manifest_id']})."
+            )
+        if (
+            expected_dataset_version is not None
+            and _p_info.get("dataset_version") is not None
+            and int(expected_dataset_version) != int(_p_info["dataset_version"])
+        ):
+            raise SnapshotIdentityMismatchError(
+                f"Conflicting expected_dataset_version ({expected_dataset_version}) vs input_manifest "
+                f"primary_ohlcv ({_p_info['dataset_version']})."
+            )
+        if (
+            fund_lag is not None
+            and m_body.get("fundamental_lag_days") is not None
+            and int(fund_lag) != int(m_body["fundamental_lag_days"])
+        ):
+            raise SnapshotIdentityMismatchError(
+                f"Conflicting fundamental_lag_days ({fund_lag}) vs input_manifest "
+                f"({m_body['fundamental_lag_days']})."
+            )
+
+        dataset_id = _p_info.get("canonical_symbol") or (str(raw_ds) if raw_ds else "SPY")
+        canon_interval = normalize_supported_interval(_p_info.get("interval") or raw_iv or "1D")
+        adjustment = str(raw_adj or _p_info.get("adjustment") or "dividends")
+        session_type = normalize_phase2_session(raw_sess or _p_info.get("session_type") or "regular")
+        if not start_date and _p_info.get("start_date"):
+            start_date = _p_info["start_date"]
+        if not end_date and _p_info.get("end_date"):
+            end_date = _p_info["end_date"]
+        if fund_lag is None and m_body.get("fundamental_lag_days") is not None:
+            fund_lag = int(m_body["fundamental_lag_days"])
+        if not snapshot_sha256 and _p_info.get("snapshot_sha256"):
+            snapshot_sha256 = _p_info["snapshot_sha256"]
+        if not replay_manifest_id and _p_info.get("replay_manifest_id"):
+            replay_manifest_id = _p_info["replay_manifest_id"]
+        if expected_dataset_version is None and _p_info.get("dataset_version") is not None:
+            expected_dataset_version = int(_p_info["dataset_version"])
+        cache_only = True
+        force_refresh = False
+    else:
+        dataset_id = str(raw_ds if raw_ds not in (None, "") else "SPY")
+        canon_interval = normalize_supported_interval(raw_iv or "1D")
+        adjustment = str(raw_adj or "dividends")
+        session_type = normalize_phase2_session(raw_sess or "regular")
 
     return {
-        "split_policy": str(_pick("split_policy", "purged_v2")).strip().lower(),
-        "lookback_mode": str(_pick("lookback_mode", "bar_native")).strip().lower(),
-        "prediction_horizon_bars": int(_pick("prediction_horizon_bars", _pick("target_horizon", 5))),
-        "fundamental_lag_days": int(_pick("fundamental_lag_days", 45)),
-        "include_missing_flags": bool(_pick("include_missing_flags", False)),
-        "non_equity_fallback": str(_pick("non_equity_fallback", "macro")).strip().lower(),
-        "input_manifest_id": config.get("input_manifest_id") or params.get("input_manifest_id"),
+        "dataset_id": dataset_id,
+        "interval": canon_interval,
+        "adjustment": adjustment,
+        "session_type": session_type,
+        "start_date": start_date,
+        "end_date": end_date,
+        "fundamental_lag_days": int(fund_lag) if fund_lag is not None else 45,
+        "snapshot_sha256": snapshot_sha256,
+        "replay_manifest_id": replay_manifest_id,
+        "expected_dataset_version": expected_dataset_version,
+        "cache_only": cache_only,
+        "force_refresh": force_refresh,
+        "manifest_body": m_body,
     }
 
 
@@ -1620,6 +1756,7 @@ def _prepare_phase4_ml_inputs(
     cache_only: bool = False,
     force_refresh: bool = False,
     drop_incomplete_last_bar: bool = True,
+    defer_manifest_write: bool = False,
 ) -> tuple[pd.DataFrame | None, dict[str, pd.DataFrame] | None, pd.Series | None, dict[str, Any]]:
     """Loads/replays macro calendar, fundamentals & split-only Close and records composite input_manifest."""
     fs = str(feature_set or "basic").lower()
@@ -1658,8 +1795,34 @@ def _prepare_phase4_ml_inputs(
 
     # 1. Exact deterministic offline replay of a pinned composite input_manifest
     if pin_mid and tv_cache is not None:
-        replayed = tv_cache.replay_input_manifest(str(pin_mid))
+        replayed = tv_cache.replay_input_manifest(
+            str(pin_mid),
+            expected_symbol=data_provenance.get("canonical_symbol") or dataset_id,
+            expected_interval=interval,
+            expected_adjustment=adjustment,
+            expected_session_type=session_type,
+            expected_snapshot_sha256=phase4_cfg.get("snapshot_sha256"),
+            expected_replay_manifest_id=phase4_cfg.get("replay_manifest_id"),
+            expected_dataset_version=phase4_cfg.get("expected_dataset_version"),
+            expected_fundamental_lag_days=phase4_cfg.get("fundamental_lag_days"),
+        )
         m_body = replayed["manifest"]
+        p_info_rep = m_body.get("primary_ohlcv") or {}
+        if p_info_rep.get("incomplete_bar_policy") == "include_incomplete_last_bar_explicit":
+            obs_n = p_info_rep.get("observed_window_bar_count")
+            if p_info_rep.get("provisional_bar_included") is True:
+                raise SnapshotIdentityMismatchError(
+                    f"Input manifest {pin_mid} recorded include_incomplete_last_bar_explicit with provisional "
+                    "bar(s) included; finalized snapshot replay cannot reproduce those bars deterministically."
+                )
+            if obs_n is not None and int(obs_n) != int(len(window_df)):
+                raise SnapshotIdentityMismatchError(
+                    f"Input manifest {pin_mid} recorded {obs_n} bars under include_incomplete_last_bar_explicit, "
+                    f"but replay loaded {len(window_df)} bars."
+                )
+            input_meta["warnings"].append(
+                "Manifest used include_incomplete_last_bar_explicit; exact finalized bar count verified on replay."
+            )
         cal_df = replayed.get("calendar_df")
         fund_series = replayed.get("fundamental_series") or None
         split_close_raw = replayed.get("split_adjusted_close")
@@ -1842,6 +2005,7 @@ def _prepare_phase4_ml_inputs(
                     "kind": "ohlcv",
                     "canonical_symbol": data_provenance.get("canonical_symbol") or ticker,
                     "interval": interval,
+                    "requested_adjustment": adjustment,
                     "adjustment": data_provenance.get("effective_adjustment") or adjustment,
                     "session_type": session_type,
                     "snapshot_sha256": data_provenance.get("snapshot_sha256"),
@@ -1849,6 +2013,14 @@ def _prepare_phase4_ml_inputs(
                     "dataset_version": data_provenance.get("dataset_version"),
                     "start_date": win_start.strftime("%Y-%m-%d"),
                     "end_date": win_end.strftime("%Y-%m-%d"),
+                    "observed_window_bar_count": int(len(window_df)),
+                    "provisional_bar_included": bool(
+                        not drop_incomplete_last_bar
+                        and (
+                            data_provenance.get("finalized_only") is False
+                            or int(data_provenance.get("provisional_bar_count") or 0) > 0
+                        )
+                    ),
                     "incomplete_bar_policy": "drop_incomplete_last_bar" if drop_incomplete_last_bar else "include_incomplete_last_bar_explicit",
                 },
                 "split_adjusted_ohlcv": splits_meta,
@@ -1856,22 +2028,27 @@ def _prepare_phase4_ml_inputs(
                 "fundamentals_snapshot_sha256": fund_composite_sha,
                 "calendar": cal_parts_list,
                 "calendar_snapshot_sha256": input_meta["calendar_snapshot_sha256"],
+                "calendar_window_start_utc": s_utc.isoformat(),
+                "calendar_window_end_utc": e_utc.isoformat(),
                 "split_policy": phase4_cfg["split_policy"],
                 "lookback_mode": phase4_cfg["lookback_mode"],
                 "prediction_horizon_bars": phase4_cfg["prediction_horizon_bars"],
-                "fundamental_lag_days": phase4_cfg["fundamental_lag_days"],
+                "fundamental_lag_days": int(phase4_cfg["fundamental_lag_days"]),
                 "requested_feature_set": fs,
                 "include_missing_flags": phase4_cfg["include_missing_flags"],
                 "non_equity_fallback": phase4_cfg["non_equity_fallback"],
                 "snapshot_refs": refs,
             }
-            try:
-                mid, stored_body = tv_cache.write_input_manifest(m_body)
-                input_meta["input_manifest_id"] = mid
-                data_provenance["input_manifest_id"] = mid
-                data_provenance["input_manifest"] = stored_body
-            except Exception as exc:
-                input_meta["warnings"].append(f"Failed to persist input_manifest: {exc}")
+            if defer_manifest_write:
+                data_provenance["input_manifest"] = m_body
+            else:
+                try:
+                    mid, stored_body = tv_cache.write_input_manifest(m_body)
+                    input_meta["input_manifest_id"] = mid
+                    data_provenance["input_manifest_id"] = mid
+                    data_provenance["input_manifest"] = stored_body
+                except Exception as exc:
+                    input_meta["warnings"].append(f"Failed to persist input_manifest: {exc}")
 
         data_provenance["fundamentals_snapshot_sha256"] = input_meta["fundamentals_snapshot_sha256"]
         data_provenance["calendar_snapshot_sha256"] = input_meta["calendar_snapshot_sha256"]
@@ -1997,52 +2174,126 @@ def _inner_hpo_purged_split(
     horizon: int = 5,
     is_seq: bool = False,
     max_seq: int = 30,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
-    """Splits fold's X_tr into inner_train + inner_val with strict purging under purged_v2."""
+    lookback_mode: str = "bar_native",
+    ml_pipe: Pipeline | None = None,
+    train_clean_positions: list[int] | None = None,
+    val_clean_positions: list[int] | None = None,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray | None,
+    np.ndarray | None,
+    dict[str, Any] | None,
+]:
+    """Splits fold's X_tr into inner_train + inner_val with fail-closed purging & refitting under purged_v2."""
     n_tr = len(X_tr)
     split_t = max(15, int(n_tr * 0.8))
-    if split_policy == "legacy_v1" or f_train_df is None or len(f_train_df) != n_tr:
-        return X_tr[:split_t], y_tr[:split_t], X_tr[split_t:], y_tr[split_t:], X_val, y_val, None, None
+    if split_policy == "legacy_v1":
+        return X_tr[:split_t], y_tr[:split_t], X_tr[split_t:], y_tr[split_t:], X_val, y_val, None, None, None
 
-    # Purge inner_train -> inner_val strictly by target_ref_ts < f_train_df.index[split_t]
-    first_iv_ts = pd.Timestamp(f_train_df.index[split_t])
-    first_iv_utc = first_iv_ts.tz_localize("UTC") if first_iv_ts.tzinfo is None else first_iv_ts.tz_convert("UTC")
-    if f_train_target_ref_ts is not None and len(f_train_target_ref_ts) == n_tr:
-        ref_col = f_train_target_ref_ts
-    elif f_train_target_ref_ts is not None:
-        ref_col = f_train_target_ref_ts.reindex(f_train_df.index)
+    # purged_v2: FAIL CLOSED whenever required alignment or target_ref_ts metadata is absent/invalid!
+    if f_train_df is None or len(f_train_df) != n_tr:
+        raise ValueError(
+            f"purged_v2 inner HPO split requires f_train_df aligned with X_tr (got n_tr={n_tr}, "
+            f"f_train_df={'None' if f_train_df is None else len(f_train_df)})."
+        )
+    if split_t >= n_tr or (n_tr - split_t) < 5:
+        raise ValueError(
+            f"Insufficient rows for purged_v2 inner HPO split (n_tr={n_tr}, split_t={split_t}, "
+            f"inner_val={max(0, n_tr - split_t)}). Refusing unpurged fallback."
+        )
+    if f_train_target_ref_ts is not None:
+        if len(f_train_target_ref_ts) == n_tr and f_train_target_ref_ts.index.equals(f_train_df.index):
+            ref_col = f_train_target_ref_ts
+        else:
+            ref_col = f_train_target_ref_ts.reindex(f_train_df.index)
     elif "target_ref_ts" in f_train_df.columns:
         ref_col = f_train_df["target_ref_ts"]
     else:
         ref_col = None
+
+    if ref_col is None or len(ref_col) != n_tr:
+        raise ValueError("purged_v2 inner HPO split requires aligned target_ref_ts; refusing unpurged fallback.")
+    if ref_col.iloc[:split_t].isna().any():
+        raise ValueError("purged_v2 inner HPO split found missing/NaT target_ref_ts in inner_train.")
+
+    # Purge inner_train -> inner_val strictly by target_ref_ts < f_train_df.index[split_t]
+    first_iv_ts = pd.Timestamp(f_train_df.index[split_t])
+    first_iv_utc = first_iv_ts.tz_localize("UTC") if first_iv_ts.tzinfo is None else first_iv_ts.tz_convert("UTC")
+    bar_native_mode = str(lookback_mode or "bar_native").strip().lower() == "bar_native"
     kept_it: list[int] = []
     for i in range(split_t):
-        if i >= split_t - int(horizon):
+        if bar_native_mode and i >= split_t - int(horizon):
             continue
-        if ref_col is not None and pd.notna(ref_col.iloc[i]):
-            rt = pd.Timestamp(ref_col.iloc[i])
-            rt_utc = rt.tz_localize("UTC") if rt.tzinfo is None else rt.tz_convert("UTC")
-            if rt_utc >= first_iv_utc:
-                continue
+        rt = pd.Timestamp(ref_col.iloc[i])
+        rt_utc = rt.tz_localize("UTC") if rt.tzinfo is None else rt.tz_convert("UTC")
+        if rt_utc >= first_iv_utc:
+            continue
         kept_it.append(i)
     if len(kept_it) < 10 or (n_tr - split_t) < 5:
-        return X_tr[:split_t], y_tr[:split_t], X_tr[split_t:], y_tr[split_t:], X_val, y_val, None, None
+        raise ValueError(
+            f"Insufficient rows after purged_v2 inner HPO purge (inner_train={len(kept_it)}, "
+            f"inner_val={n_tr - split_t}, n_tr={n_tr}). Refusing unpurged fallback."
+        )
 
-    X_it_raw = X_tr[kept_it]
     y_it = y_tr[kept_it]
-    X_iv_raw = X_tr[split_t:]
     y_iv = y_tr[split_t:]
-    # Re-center/scale strictly on inner_train so inner_val / tune never leak into inner scaler!
+    inner_state: dict[str, Any] | None = None
+
+    # Full leak-free refit of ALL transforms (macro sigma, fund winsor/medians, Z-score) strictly on inner_train!
+    if (
+        ml_pipe is not None
+        and ml_pipe.clean_df is not None
+        and train_clean_positions is not None
+        and val_clean_positions is not None
+        and len(train_clean_positions) == n_tr
+    ):
+        inner_train_pos = [int(train_clean_positions[i]) for i in kept_it]
+        inner_val_pos = [int(train_clean_positions[i]) for i in range(split_t, n_tr)]
+        inner_state = ml_pipe._fit_transform_state(
+            ml_pipe.clean_df,
+            inner_train_pos,
+            macro_events=ml_pipe._clean_macro_aligned_events,
+            exchange_dates=ml_pipe._clean_exchange_dates,
+        )
+        X_it, _ = ml_pipe._apply_transform_state(
+            ml_pipe.clean_df, inner_train_pos, inner_state,
+            macro_events=ml_pipe._clean_macro_aligned_events,
+            exchange_dates=ml_pipe._clean_exchange_dates,
+        )
+        X_iv, _ = ml_pipe._apply_transform_state(
+            ml_pipe.clean_df, inner_val_pos, inner_state,
+            macro_events=ml_pipe._clean_macro_aligned_events,
+            exchange_dates=ml_pipe._clean_exchange_dates,
+        )
+        X_tu, _ = ml_pipe._apply_transform_state(
+            ml_pipe.clean_df, [int(p) for p in val_clean_positions], inner_state,
+            macro_events=ml_pipe._clean_macro_aligned_events,
+            exchange_dates=ml_pipe._clean_exchange_dates,
+        )
+        if is_seq:
+            iv_ctx = ml_pipe.get_prior_scaled_context(inner_val_pos[0], max_seq, inner_state)
+            tu_ctx = ml_pipe.get_prior_scaled_context(int(val_clean_positions[0]), max_seq, inner_state)
+        else:
+            iv_ctx, tu_ctx = None, None
+        return X_it, y_it, X_iv, y_iv, X_tu, y_val, iv_ctx, tu_ctx, inner_state
+
+    # Standalone array fallback (caller did not pass ml_pipe/positions): refit linear scaler strictly on inner_train
+    X_it_raw = X_tr[kept_it]
+    X_iv_raw = X_tr[split_t:]
     mu = np.mean(X_it_raw, axis=0)
     sd = np.std(X_it_raw, axis=0)
     sd[sd == 0] = 1e-10
     X_it = (X_it_raw - mu) / sd
     X_iv = (X_iv_raw - mu) / sd
     X_tu = (X_val - mu) / sd
-    # True contiguous prior context up to split_t includes purged rows' features ONLY (zero targets!)
     iv_ctx = (X_tr[:split_t] - mu) / sd if is_seq else None
-    tu_ctx = (X_tr - mu) / sd if is_seq else None
-    return X_it, y_it, X_iv, y_iv, X_tu, y_val, iv_ctx, tu_ctx
+    tu_ctx = None
+    return X_it, y_it, X_iv, y_iv, X_tu, y_val, iv_ctx, tu_ctx, {"standalone_mu": mu, "standalone_sd": sd}
 
 
 def _fit_predict_fold_ml(
@@ -2067,22 +2318,55 @@ def _fit_predict_fold_ml(
     transform_state: dict[str, Any] | None = None,
     split_policy: str = "purged_v2",
     horizon: int = 5,
+    train_clean_positions: list[int] | None = None,
+    val_clean_positions: list[int] | None = None,
+    test_clean_positions: list[int] | None = None,
+    test_start_pos: int | None = None,
+    f_train_target_ref_ts: pd.Series | None = None,
 ) -> dict[str, Any]:
     """Fits any supported ML classifier on a CV/WFA fold and computes IS & OOS probabilities/preds."""
     m = str(model_type).lower()
     is_seq = m in SEQUENTIAL_MODELS
     f_names = list((transform_state or {}).get("feature_names") or ml_pipe.feature_names)
+    inner_state: dict[str, Any] | None = None
 
-    def _resolve_te_ctx(sl: int) -> np.ndarray | None:
-        if prior_test_context is not None and len(prior_test_context) >= sl - 1:
+    if ml_pipe.clean_df is not None:
+        if train_clean_positions is None and f_train_df is not None and len(f_train_df) == len(X_tr):
+            idx_pos = ml_pipe.clean_df.index.get_indexer(f_train_df.index)
+            if (idx_pos >= 0).all():
+                train_clean_positions = [int(p) for p in idx_pos]
+        if test_clean_positions is None and f_test_df is not None and len(f_test_df) == len(X_te):
+            idx_pos = ml_pipe.clean_df.index.get_indexer(f_test_df.index)
+            if (idx_pos >= 0).all():
+                test_clean_positions = [int(p) for p in idx_pos]
+                if test_start_pos is None and len(test_clean_positions) > 0:
+                    test_start_pos = test_clean_positions[0]
+
+    def _resolve_te_ctx(sl: int, eff_state: dict[str, Any] | None = None) -> np.ndarray | None:
+        if eff_state is not None and "standalone_mu" in eff_state:
+            raw_ctx = _resolve_te_ctx(sl, eff_state=None)
+            if raw_ctx is None:
+                return None
+            return (raw_ctx - eff_state["standalone_mu"]) / eff_state["standalone_sd"]
+        if eff_state is None and prior_test_context is not None and len(prior_test_context) >= sl - 1:
             return prior_test_context
+        use_state = eff_state if eff_state is not None else transform_state
+        if test_start_pos is not None and ml_pipe.clean_df is not None and use_state is not None:
+            ctx_pos = ml_pipe.get_prior_scaled_context(int(test_start_pos), sl, use_state)
+            if ctx_pos is not None and len(ctx_pos) >= sl - 1:
+                return ctx_pos
         ctx = _prior_scaled_context(
             ml_pipe.clean_df, f_names, f_train_df, f_test_df.index[0], sl,
-            ml_pipe=ml_pipe, transform_state=transform_state,
+            ml_pipe=ml_pipe, transform_state=use_state,
         )
         if ctx is not None:
             return ctx
-        return np.vstack([X_tr, X_val]) if X_val is not None else X_tr
+        if split_policy == "legacy_v1":
+            return np.vstack([X_tr, X_val]) if X_val is not None else X_tr
+        raise ValueError(
+            f"purged_v2 requires >= {sl - 1} contiguous prior feature rows before fold test start; "
+            "refusing gap-skipping sequence context fallback."
+        )
 
     if m == "logistic_regression":
         clf = LogisticRegression(
@@ -2101,10 +2385,20 @@ def _fit_predict_fold_ml(
 
     elif m in TREE_MODELS:
         if enable_hpo and X_val is not None and len(X_tr) >= 35 and len(X_val) >= 12:
-            X_it, y_it, X_iv, y_iv, X_tu, y_tu, _, _ = _inner_hpo_purged_split(
+            X_it, y_it, X_iv, y_iv, X_tu, y_tu, _, _, inner_state = _inner_hpo_purged_split(
                 X_tr, y_tr, X_val, y_val, f_train_df,
-                f_train_target_ref_ts=ml_pipe.get_target_ref_ts(f_train_df.index),
-                split_policy=split_policy, horizon=horizon, is_seq=False,
+                f_train_target_ref_ts=(
+                    f_train_target_ref_ts
+                    if f_train_target_ref_ts is not None
+                    else ml_pipe.get_target_ref_ts(f_train_df.index)
+                ),
+                split_policy=split_policy,
+                horizon=horizon,
+                is_seq=False,
+                lookback_mode=getattr(ml_pipe, "lookback_mode", "bar_native"),
+                ml_pipe=ml_pipe,
+                train_clean_positions=train_clean_positions,
+                val_clean_positions=val_clean_positions,
             )
             tune_res = tune_tree_model(
                 m,
@@ -2125,6 +2419,22 @@ def _fit_predict_fold_ml(
                 "tree_lr": float(bp["learning_rate"]),
                 "trees": int(bp["n_estimators"]),
             }
+            if inner_state is not None and "standalone_mu" in inner_state:
+                mu, sd = inner_state["standalone_mu"], inner_state["standalone_sd"]
+                X_tr_eval, X_te_eval = (X_tr - mu) / sd, (X_te - mu) / sd
+            elif inner_state is not None and train_clean_positions is not None and test_clean_positions is not None:
+                X_tr_eval, _ = ml_pipe._apply_transform_state(
+                    ml_pipe.clean_df, train_clean_positions, inner_state,
+                    macro_events=ml_pipe._clean_macro_aligned_events,
+                    exchange_dates=ml_pipe._clean_exchange_dates,
+                )
+                X_te_eval, _ = ml_pipe._apply_transform_state(
+                    ml_pipe.clean_df, test_clean_positions, inner_state,
+                    macro_events=ml_pipe._clean_macro_aligned_events,
+                    exchange_dates=ml_pipe._clean_exchange_dates,
+                )
+            else:
+                X_tr_eval, X_te_eval = X_tr, X_te
         else:
             clf = _tree_instance(m, params)
             clf.fit(X_tr, y_tr, X_val=X_val, y_val=y_val)
@@ -2133,10 +2443,11 @@ def _fit_predict_fold_ml(
                 "max_depth": clf.max_depth,
                 "trees": clf.n_estimators,
             }
-        is_probs = clf.predict_proba(X_tr).ravel()
-        is_preds = clf.predict(X_tr, threshold=threshold, smooth_window=smooth_window).ravel()
-        oos_probs = clf.predict_proba(X_te).ravel()
-        oos_preds = clf.predict(X_te, threshold=threshold, smooth_window=smooth_window).ravel()
+            X_tr_eval, X_te_eval = X_tr, X_te
+        is_probs = clf.predict_proba(X_tr_eval).ravel()
+        is_preds = clf.predict(X_tr_eval, threshold=threshold, smooth_window=smooth_window).ravel()
+        oos_probs = clf.predict_proba(X_te_eval).ravel()
+        oos_preds = clf.predict(X_te_eval, threshold=threshold, smooth_window=smooth_window).ravel()
         eval_d = clf.evaluate(y_te, oos_preds, y_prob=oos_probs)
         roc_auc = float(eval_d.get("ROC-AUC", 0.5))
 
@@ -2182,10 +2493,20 @@ def _fit_predict_fold_ml(
             X_te_in, y_te_in = X_te, y_te
 
         if enable_hpo and X_val is not None and len(X_tr) >= 35 and len(X_val) >= 12:
-            X_it, y_it, X_iv, y_iv, X_tu, y_tu, iv_ctx, tu_ctx = _inner_hpo_purged_split(
+            X_it, y_it, X_iv, y_iv, X_tu, y_tu, iv_ctx, tu_ctx, inner_state = _inner_hpo_purged_split(
                 X_tr, y_tr, X_val, y_val, f_train_df,
-                f_train_target_ref_ts=ml_pipe.get_target_ref_ts(f_train_df.index),
-                split_policy=split_policy, horizon=horizon, is_seq=is_seq,
+                f_train_target_ref_ts=(
+                    f_train_target_ref_ts
+                    if f_train_target_ref_ts is not None
+                    else ml_pipe.get_target_ref_ts(f_train_df.index)
+                ),
+                split_policy=split_policy,
+                horizon=horizon,
+                is_seq=is_seq,
+                lookback_mode=getattr(ml_pipe, "lookback_mode", "bar_native"),
+                ml_pipe=ml_pipe,
+                train_clean_positions=train_clean_positions,
+                val_clean_positions=val_clean_positions,
             )
             tune_res = tune_pytorch_model(
                 m,
@@ -2204,10 +2525,28 @@ def _fit_predict_fold_ml(
             clf = tune_res["best_model"]
             bp = tune_res["best_params"]
             sl_win = int(bp.get("seq_len") or 20)
+            if inner_state is not None and "standalone_mu" in inner_state:
+                mu, sd = inner_state["standalone_mu"], inner_state["standalone_sd"]
+                X_tr_eval, X_te_eval = (X_tr - mu) / sd, (X_te - mu) / sd
+            elif inner_state is not None and train_clean_positions is not None and test_clean_positions is not None:
+                X_tr_eval, _ = ml_pipe._apply_transform_state(
+                    ml_pipe.clean_df, train_clean_positions, inner_state,
+                    macro_events=ml_pipe._clean_macro_aligned_events,
+                    exchange_dates=ml_pipe._clean_exchange_dates,
+                )
+                X_te_eval, _ = ml_pipe._apply_transform_state(
+                    ml_pipe.clean_df, test_clean_positions, inner_state,
+                    macro_events=ml_pipe._clean_macro_aligned_events,
+                    exchange_dates=ml_pipe._clean_exchange_dates,
+                )
+            else:
+                X_tr_eval, X_te_eval = X_tr, X_te
             if is_seq:
-                X_tr_in, _ = Pipeline.create_sequences(X_tr, y_tr, seq_len=sl_win)
-                te_ctx = _resolve_te_ctx(sl_win)
-                X_te_in, y_te_in = Pipeline.create_sequences(X_te, y_te, seq_len=sl_win, prev_features_2d=te_ctx)
+                X_tr_in, _ = Pipeline.create_sequences(X_tr_eval, y_tr, seq_len=sl_win)
+                te_ctx = _resolve_te_ctx(sl_win, eff_state=inner_state)
+                X_te_in, y_te_in = Pipeline.create_sequences(X_te_eval, y_te, seq_len=sl_win, prev_features_2d=te_ctx)
+            else:
+                X_tr_in, X_te_in = X_tr_eval, X_te_eval
             best_p = {
                 "model_type": m,
                 "hidden_dim": int(bp["hidden_dim"]),
@@ -2247,6 +2586,8 @@ def _fit_predict_fold_ml(
         "eval_oos": eval_d,
         "roc_auc": float(roc_auc),
         "best_fold_params": best_p,
+        "model": clf,
+        "inner_transform_state": inner_state,
     }
 
 
@@ -2375,7 +2716,12 @@ def _fit_regime_model_split(
                     ml_pipe=ml_pipe, split_name="test",
                 )
                 if te_ctx is None:
-                    te_ctx = np.vstack([X_tr, X_val, X_tune])
+                    if getattr(ml_pipe, "split_policy", "purged_v2") == "legacy_v1":
+                        te_ctx = np.vstack([X_tr, X_val, X_tune])
+                    else:
+                        raise ValueError(
+                            f"purged_v2 requires >= {seq_len - 1} contiguous prior feature rows before test start."
+                        )
                 X_te_in, y_te_in = Pipeline.create_sequences(X_te, y_te, seq_len=seq_len, prev_features_2d=te_ctx)
             else:
                 X_te_in, y_te_in = X_te, y_te
@@ -2469,7 +2815,12 @@ def _fit_regime_model_split(
                 ml_pipe=ml_pipe, split_name="test",
             )
             if te_ctx is None:
-                te_ctx = np.vstack([X_tr, X_val])
+                if getattr(ml_pipe, "split_policy", "purged_v2") == "legacy_v1":
+                    te_ctx = np.vstack([X_tr, X_val])
+                else:
+                    raise ValueError(
+                        f"purged_v2 requires >= {seq_len - 1} contiguous prior feature rows before test start."
+                    )
             X_te_in, y_te_in = X_te, y_te
             probs = clf.predict_proba(X_te_in, prev_ctx_2d=te_ctx).ravel()
             preds = clf.predict(X_te_in, threshold=eval_threshold, smooth_window=smooth_window, prev_ctx_2d=te_ctx).ravel()
@@ -2502,7 +2853,12 @@ def _fit_regime_model_split(
                     ml_pipe=ml_pipe, split_name="test",
                 )
                 if test_ctx is None:
-                    test_ctx = np.vstack([X_tr, X_val])
+                    if getattr(ml_pipe, "split_policy", "purged_v2") == "legacy_v1":
+                        test_ctx = np.vstack([X_tr, X_val])
+                    else:
+                        raise ValueError(
+                            f"purged_v2 requires >= {seq_len - 1} contiguous prior feature rows before test start."
+                        )
                 X_te_in, y_te_in = Pipeline.create_sequences(X_te, y_te, seq_len=seq_len, prev_features_2d=test_ctx)
             else:
                 X_tr_in, y_tr_in = X_tr, y_tr
@@ -2736,6 +3092,7 @@ def _fit_regime_model_split(
         "ml_diagnostics": ml_diagnostics,
         "cv_params": cv_params,
         "resolved_ml_params": resolved_ml_params,
+        "model": clf,
     }
 
 
@@ -2758,11 +3115,15 @@ def _run_walk_forward_cv(
     annualization_factor: float | None = None,
     annualization_basis: str | None = None,
     execution_mode: str = "same_bar_close_legacy",
+    enable_hpo: bool = False,
     progress_cb: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Evaluates ML (Hybrid or Pure) performance chronologically across walk-forward folds."""
-    uses_val = model_type in VAL_SPLIT_MODELS
+    policy = str(getattr(ml_pipe, "split_policy", "purged_v2"))
+    uses_val = (model_type in VAL_SPLIT_MODELS) or (
+        enable_hpo and policy != "legacy_v1" and model_type in HPO_CAPABLE_MODELS
+    )
     folds = ml_pipe.generate_walk_forward_splits(
         n_folds=cv_folds,
         mode=cv_mode,
@@ -2782,28 +3143,69 @@ def _run_walk_forward_cv(
 
         f_train_df = fold["train_df"]
         f_test_df = fold["test_df"]
-        fold_res = _fit_predict_fold_ml(
-            ml_pipe=ml_pipe,
-            model_type=model_type,
-            params=params,
-            threshold=threshold,
-            smooth_window=smooth_window,
-            X_tr=fold["X_train"],
-            y_tr=fold["y_train"],
-            X_val=fold["X_val"],
-            y_val=fold["y_val"],
-            X_te=fold["X_test"],
-            y_te=fold["y_test"],
-            f_train_df=f_train_df,
-            f_test_df=f_test_df,
-            enable_hpo=False,
-            cancel_event=cancel_event,
-            prior_val_context=fold.get("prior_val_context"),
-            prior_test_context=fold.get("prior_test_context"),
-            transform_state=fold.get("transform_state"),
-            split_policy=str(fold.get("split_policy", getattr(ml_pipe, "split_policy", "purged_v2"))),
-            horizon=int(getattr(ml_pipe, "_last_horizon", 5)),
-        )
+        run_fold_hpo = bool(enable_hpo and policy != "legacy_v1" and model_type in HPO_CAPABLE_MODELS)
+        hpo_applied = False
+        hpo_fb_reason: str | None = None
+        try:
+            fold_res = _fit_predict_fold_ml(
+                ml_pipe=ml_pipe,
+                model_type=model_type,
+                params=params,
+                threshold=threshold,
+                smooth_window=smooth_window,
+                X_tr=fold["X_train"],
+                y_tr=fold["y_train"],
+                X_val=fold["X_val"],
+                y_val=fold["y_val"],
+                X_te=fold["X_test"],
+                y_te=fold["y_test"],
+                f_train_df=f_train_df,
+                f_test_df=f_test_df,
+                enable_hpo=run_fold_hpo,
+                cancel_event=cancel_event,
+                prior_val_context=fold.get("prior_val_context"),
+                prior_test_context=fold.get("prior_test_context"),
+                transform_state=fold.get("transform_state"),
+                split_policy=str(fold.get("split_policy", policy)),
+                horizon=int(getattr(ml_pipe, "_last_horizon", 5)),
+                train_clean_positions=fold.get("train_clean_positions"),
+                val_clean_positions=fold.get("val_clean_positions"),
+                test_clean_positions=fold.get("test_clean_positions"),
+                test_start_pos=fold.get("test_start_pos"),
+                f_train_target_ref_ts=fold.get("train_target_ref_ts"),
+            )
+            hpo_applied = bool(run_fold_hpo and fold_res.get("inner_transform_state") is not None)
+        except ValueError as exc:
+            if not run_fold_hpo or "Insufficient rows" not in str(exc):
+                raise
+            hpo_fb_reason = str(exc)
+            fold_res = _fit_predict_fold_ml(
+                ml_pipe=ml_pipe,
+                model_type=model_type,
+                params=params,
+                threshold=threshold,
+                smooth_window=smooth_window,
+                X_tr=fold["X_train"],
+                y_tr=fold["y_train"],
+                X_val=fold["X_val"],
+                y_val=fold["y_val"],
+                X_te=fold["X_test"],
+                y_te=fold["y_test"],
+                f_train_df=f_train_df,
+                f_test_df=f_test_df,
+                enable_hpo=False,
+                cancel_event=cancel_event,
+                prior_val_context=fold.get("prior_val_context"),
+                prior_test_context=fold.get("prior_test_context"),
+                transform_state=fold.get("transform_state"),
+                split_policy=str(fold.get("split_policy", policy)),
+                horizon=int(getattr(ml_pipe, "_last_horizon", 5)),
+                train_clean_positions=fold.get("train_clean_positions"),
+                val_clean_positions=fold.get("val_clean_positions"),
+                test_clean_positions=fold.get("test_clean_positions"),
+                test_start_pos=fold.get("test_start_pos"),
+                f_train_target_ref_ts=fold.get("train_target_ref_ts"),
+            )
 
         strat, _ = _build_ml_strategy(
             strategy_id,
@@ -2828,6 +3230,13 @@ def _run_walk_forward_cv(
         f_metrics = f_bt.cal_metrics()
         f_trades = f_bt.get_trades_dataframe()
         eval_d = fold_res["eval_oos"]
+        fold_eff_purge = int(
+            max(
+                cv_purge_gap,
+                int(fold.get("purged_val_to_test", 0) or 0),
+                int(fold.get("purged_train_to_val", 0) or 0),
+            )
+        )
 
         fold_rows.append({
             "fold": idx,
@@ -2836,10 +3245,13 @@ def _run_walk_forward_cv(
             "train_end": _sanitize_value(
                 fold["val_df"].index.max() if fold["val_df"] is not None else f_train_df.index.max()
             ),
-            "purge_gap": int(cv_purge_gap),
+            "purge_gap": fold_eff_purge,
             "test_days": int(len(f_test_df)),
             "test_start": _sanitize_value(f_test_df.index.min()),
             "test_end": _sanitize_value(f_test_df.index.max()),
+            "best_params": fold_res["best_fold_params"],
+            **({"hpo_applied": hpo_applied} if enable_hpo else {}),
+            **({"hpo_fallback_reason": hpo_fb_reason} if hpo_fb_reason is not None else {}),
             "accuracy": float(eval_d["Accuracy"]),
             "baseline_accuracy": float(eval_d["Baseline (Always Bullish)"]),
             "f1_score": float(eval_d["F1-Score"]),
@@ -2856,10 +3268,11 @@ def _run_walk_forward_cv(
         vals = [r[key] for r in fold_rows]
         return {"mean": float(np.mean(vals)), "std": float(np.std(vals))}
 
+    eff_top_purge = int(max([cv_purge_gap] + [r["purge_gap"] for r in fold_rows]))
     return {
         "mode": cv_mode,
         "n_folds": len(fold_rows),
-        "purge_gap": int(cv_purge_gap),
+        "purge_gap": eff_top_purge,
         "folds": fold_rows,
         "summary": {
             "accuracy": _agg("accuracy"),
@@ -2908,7 +3321,7 @@ def run_backtest(
     t0 = time.perf_counter()
     _check_cancel(cancel_event)
 
-    dataset_id = str(config.get("dataset_id", "SPY"))
+    dataset_id = str(config.get("dataset_id") or "SPY")
     strategy_id = str(config.get("strategy", "MACrossover"))
     start_date = config.get("start_date")
     end_date = config.get("end_date")
@@ -2917,10 +3330,10 @@ def run_backtest(
     slippage_bps = float(config.get("slippage_bps", 0.0))
     params = dict(config.get("params") or {})
 
-    interval = str(config.get("interval", "1D"))
+    interval = str(config.get("interval") or "1D")
     canon_interval = normalize_supported_interval(interval)
-    adjustment = str(config.get("adjustment", "dividends"))
-    session_type = str(config.get("session_type", "regular"))
+    adjustment = str(config.get("adjustment") or "dividends")
+    session_type = str(config.get("session_type") or "regular")
     canon_sess = normalize_phase2_session(session_type)
     execution_mode = str(config.get("execution_mode", "same_bar_close_legacy"))
     fractional_qty_allowed = bool(config.get("fractional_qty_allowed", False))
@@ -2929,32 +3342,6 @@ def run_backtest(
     fallback_half_spread_bps = float(config.get("fallback_half_spread_bps", 0.0))
     drop_incomplete_last_bar = bool(config.get("drop_incomplete_last_bar", True))
     allow_partial_history = bool(config.get("allow_partial_history", False))
-    force_refresh = bool(config.get("force_refresh", False))
-    cache_only = bool(config.get("cache_only", False))
-    snapshot_sha256 = config.get("snapshot_sha256")
-    replay_manifest_id = config.get("replay_manifest_id")
-    input_manifest_id = config.get("input_manifest_id") or params.get("input_manifest_id")
-    expected_dataset_version = config.get("expected_dataset_version")
-
-    # Deterministic input_manifest_id-only offline replay: resolve primary OHLCV pins BEFORE loading!
-    if input_manifest_id and not (snapshot_sha256 and replay_manifest_id):
-        _im_cache = cache
-        if _im_cache is None:
-            try:
-                _im_cache = get_shared_cache()
-            except Exception:
-                _im_cache = None
-        if _im_cache is not None:
-            _m_body = _im_cache.read_input_manifest(str(input_manifest_id))
-            _p_info = _m_body.get("primary_ohlcv") or {}
-            if not snapshot_sha256 and _p_info.get("snapshot_sha256"):
-                snapshot_sha256 = _p_info["snapshot_sha256"]
-            if not replay_manifest_id and _p_info.get("replay_manifest_id"):
-                replay_manifest_id = _p_info["replay_manifest_id"]
-            if expected_dataset_version is None and _p_info.get("dataset_version") is not None:
-                expected_dataset_version = int(_p_info["dataset_version"])
-            cache_only = True
-            force_refresh = False
 
     if starting_capital <= 0:
         raise ValueError("Starting capital must be greater than $0.")
@@ -2962,6 +3349,24 @@ def run_backtest(
         raise ValueError("Commission and slippage cannot be negative.")
     if strategy_id not in {"MACrossover", "RSIMeanReversion", "MLHybridStrategy", "PureMLStrategy"}:
         raise ValueError(f"Unsupported strategy '{strategy_id}'.")
+
+    # Unified strict validation & conflict rejection BEFORE any manifest read / cache / provider access!
+    phase4_opts = resolve_and_validate_phase4_options(config, params)
+    pin_info = _resolve_input_manifest_pins(config=config, phase4_opts=phase4_opts, cache=cache)
+    dataset_id = pin_info["dataset_id"]
+    canon_interval = pin_info["interval"]
+    adjustment = pin_info["adjustment"]
+    canon_sess = pin_info["session_type"]
+    start_date = pin_info["start_date"]
+    end_date = pin_info["end_date"]
+    phase4_opts["fundamental_lag_days"] = pin_info["fundamental_lag_days"]
+    params = sync_phase4_options_into_config(config, phase4_opts)["params"]
+    input_manifest_id = phase4_opts["input_manifest_id"]
+    snapshot_sha256 = pin_info["snapshot_sha256"]
+    replay_manifest_id = pin_info["replay_manifest_id"]
+    expected_dataset_version = pin_info["expected_dataset_version"]
+    cache_only = pin_info["cache_only"]
+    force_refresh = pin_info["force_refresh"]
 
     _emit(progress_cb, {"stage": "loading", "percent": 6, "message": f"Resolving {dataset_id} market data..."})
     ticker, full_df, data_provenance = load_dataset_with_provenance(
@@ -3021,7 +3426,8 @@ def run_backtest(
         _validate_ml_strategy_params(strategy_id, params)
         model_type = str(params.get("model_type", "xgboost" if strategy_id == "PureMLStrategy" else "logistic_regression")).lower()
         default_feat = "basic" if model_type == "logistic_regression" else "extended"
-        feature_set = str(params.get("feature_set", default_feat))
+        feature_set = phase4_opts["feature_set"] or default_feat
+        params["feature_set"] = feature_set
         eval_threshold = float(params.get("entry_threshold", 0.45)) if strategy_id == "PureMLStrategy" else float(params.get("threshold", 0.22))
         smooth_window = int(params.get("smooth_window", 3))
 
@@ -3029,7 +3435,9 @@ def run_backtest(
         enable_cv = bool(params.get("enable_cv", False))
         cv_mode = str(params.get("cv_mode", "expanding")).lower()
         cv_folds = int(params.get("cv_folds", 4))
-        cv_purge_gap = int(params.get("cv_purge_gap", 5))
+        raw_cv_purge = int(params.get("cv_purge_gap", 5))
+        horizon_bars = int(phase4_opts["prediction_horizon_bars"])
+        cv_purge_gap = raw_cv_purge if phase4_opts["split_policy"] == "legacy_v1" else max(raw_cv_purge, horizon_bars)
 
         enable_hpo = bool(params.get("enable_hpo", False)) and (model_type in HPO_CAPABLE_MODELS)
         hpo_budget = str(params.get("hpo_budget", "quick")).lower()
@@ -3047,7 +3455,7 @@ def run_backtest(
                     f"Train ({train_ratio:.2f}) + Validation ({val_ratio:.2f}) split must be < 0.95 to leave test rows."
                 )
 
-        phase4_cfg = _extract_phase4_ml_settings(config, params)
+        phase4_cfg = phase4_opts
         cal_df, fund_series, split_close, input_meta = _prepare_phase4_ml_inputs(
             dataset_id=dataset_id,
             ticker=ticker,
@@ -3063,6 +3471,7 @@ def run_backtest(
             cache_only=cache_only,
             force_refresh=force_refresh,
             drop_incomplete_last_bar=drop_incomplete_last_bar,
+            defer_manifest_write=True,
         )
 
         _emit(progress_cb, {"stage": "features", "percent": 18, "message": f"Engineering {feature_set} regime features..."})
@@ -3166,13 +3575,14 @@ def run_backtest(
         resolved_params["enable_cv"] = enable_cv
 
         if enable_cv and ml_diagnostics is not None:
+            is_legacy_pol = phase4_opts["split_policy"] == "legacy_v1"
             ml_diagnostics["cross_validation"] = _run_walk_forward_cv(
                 ml_pipe=ml_pipe,
                 full_df=full_df,
                 ticker=ticker,
                 strategy_id=strategy_id,
                 model_type=model_type,
-                params=split_res["cv_params"],
+                params=split_res["cv_params"] if is_legacy_pol else dict(params),
                 cv_mode=cv_mode,
                 cv_folds=cv_folds,
                 cv_purge_gap=cv_purge_gap,
@@ -3184,13 +3594,14 @@ def run_backtest(
                 annualization_factor=ann_factor,
                 annualization_basis=ann_basis,
                 execution_mode=execution_mode,
+                enable_hpo=False if is_legacy_pol else enable_hpo,
                 progress_cb=progress_cb,
                 cancel_event=cancel_event,
             )
             resolved_params.update({
                 "cv_mode": cv_mode,
                 "cv_folds": cv_folds,
-                "cv_purge_gap": cv_purge_gap,
+                "cv_purge_gap": ml_diagnostics["cross_validation"]["purge_gap"],
             })
 
         strat, strat_resolved = _build_ml_strategy(strategy_id, test_df, full_df, ticker, params, probs, preds)

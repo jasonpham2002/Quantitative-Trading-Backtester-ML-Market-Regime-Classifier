@@ -117,6 +117,7 @@ def _evaluate_strategies(df: pd.DataFrame, *, dataset_id: str, cache: MarketData
         },
         cache=cache,
     )
+    ma_prov = ma_res.metadata["data_provenance"]
     hyb_res = engine.run_backtest(
         {
             "dataset_id": dataset_id,
@@ -124,6 +125,9 @@ def _evaluate_strategies(df: pd.DataFrame, *, dataset_id: str, cache: MarketData
             "starting_capital": 100_000.0,
             "commission_pct": 0.0,
             "slippage_bps": 0.0,
+            "cache_only": True,
+            "snapshot_sha256": ma_prov["snapshot_sha256"],
+            "replay_manifest_id": ma_prov["replay_manifest_id"],
             "params": {
                 "base_strategy": "MACrossover",
                 "short_window": 20,
@@ -135,7 +139,6 @@ def _evaluate_strategies(df: pd.DataFrame, *, dataset_id: str, cache: MarketData
                 "threshold": 0.22,
                 "smooth_window": 3,
             },
-            "cache_only": cache is not None,
         },
         cache=cache,
     )

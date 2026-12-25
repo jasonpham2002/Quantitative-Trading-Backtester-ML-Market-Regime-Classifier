@@ -118,6 +118,7 @@ export interface DatasetInfo {
 export interface StrategyParamOption {
   value: string;
   label: string;
+  disabled?: boolean;
 }
 
 export type StrategyId = "MACrossover" | "RSIMeanReversion" | "MLHybridStrategy" | "PureMLStrategy";
@@ -171,6 +172,7 @@ export interface BacktestConfig {
   replay_manifest_id?: string | null;
   input_manifest_id?: string | null;
   expected_dataset_version?: number | null;
+  feature_set?: string | null;
   split_policy?: SplitPolicy;
   lookback_mode?: LookbackMode;
   prediction_horizon_bars?: number;

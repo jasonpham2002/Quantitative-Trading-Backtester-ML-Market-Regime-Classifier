@@ -99,7 +99,7 @@ export function DynamicParamField({
           onChange={(e) => onChange(param.name, e.target.value)}
         >
           {param.options.map((opt) => (
-            <option key={opt.value} value={opt.value}>
+            <option key={opt.value} value={opt.value} disabled={Boolean(opt.disabled)}>
               {opt.label}
             </option>
           ))}

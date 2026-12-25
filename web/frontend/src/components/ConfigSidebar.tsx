@@ -206,7 +206,15 @@ export function ConfigSidebar({
       const candidate = addYearsIso(end, 3);
       start = activeDataset?.start_date && candidate < floorStart ? floorStart : candidate;
     }
-    onChangeConfig((prev) => ({ ...prev, start_date: start, end_date: end }));
+    onChangeConfig((prev) => ({
+      ...prev,
+      start_date: start,
+      end_date: end,
+      snapshot_sha256: null,
+      replay_manifest_id: null,
+      input_manifest_id: null,
+      expected_dataset_version: null,
+    }));
   };
 
   const handleParamChange = (name: string, next: ParamValue) => {
@@ -245,8 +253,14 @@ export function ConfigSidebar({
       interval: targetLegacy ? "1D" : (prev.interval ?? "1D"),
       snapshot_sha256: null,
       replay_manifest_id: null,
+      input_manifest_id: null,
       expected_dataset_version: null,
-      cache_only: (prev.snapshot_sha256 || prev.replay_manifest_id) ? false : prev.cache_only,
+      cache_only: (prev.snapshot_sha256 || prev.replay_manifest_id || prev.input_manifest_id) ? false : prev.cache_only,
+      split_policy: !targetLegacy && prev.split_policy === "legacy_v1" ? "purged_v2" : prev.split_policy,
+      params:
+        !targetLegacy && prev.params.split_policy === "legacy_v1"
+          ? { ...prev.params, split_policy: "purged_v2" }
+          : prev.params,
       start_date: ds && ds.start_date ? ds.start_date : prev.start_date,
       end_date: ds && ds.end_date ? ds.end_date : prev.end_date,
     }));
@@ -262,8 +276,14 @@ export function ConfigSidebar({
       interval: targetLegacy ? "1D" : (prev.interval ?? "1D"),
       snapshot_sha256: null,
       replay_manifest_id: null,
+      input_manifest_id: null,
       expected_dataset_version: null,
-      cache_only: (prev.snapshot_sha256 || prev.replay_manifest_id) ? false : prev.cache_only,
+      cache_only: (prev.snapshot_sha256 || prev.replay_manifest_id || prev.input_manifest_id) ? false : prev.cache_only,
+      split_policy: !targetLegacy && prev.split_policy === "legacy_v1" ? "purged_v2" : prev.split_policy,
+      params:
+        !targetLegacy && prev.params.split_policy === "legacy_v1"
+          ? { ...prev.params, split_policy: "purged_v2" }
+          : prev.params,
       start_date: ds && ds.start_date ? ds.start_date : prev.start_date,
       end_date: ds && ds.end_date ? ds.end_date : prev.end_date,
     }));
@@ -280,6 +300,22 @@ export function ConfigSidebar({
 
   const isCached = Boolean(activeDataset?.cached);
   const isLegacyDataset = config.dataset_id === "LEGACY:SPY_5Y" || config.dataset_id.startsWith("LEGACY_CSV:");
+  const hasReplayPin = Boolean(
+    config.input_manifest_id || (config.cache_only && config.snapshot_sha256 && config.replay_manifest_id)
+  );
+  const decorateParam = (param: StrategyParamSchema): StrategyParamSchema => {
+    if (param.name === "split_policy" && param.options && !isLegacyDataset && !hasReplayPin) {
+      return {
+        ...param,
+        options: param.options.map((opt) =>
+          opt.value === "legacy_v1"
+            ? { ...opt, disabled: true, label: `${opt.label} (legacy/pinned replay only)` }
+            : opt
+        ),
+      };
+    }
+    return param;
+  };
   const coverageWarn = provenance?.coverage_report?.decision === "WARN";
   const provWarnings = provenance?.warnings ?? [];
 
@@ -654,7 +690,7 @@ export function ConfigSidebar({
           {coreParams.map((param) => (
             <DynamicParamField
               key={param.name}
-              param={param}
+              param={decorateParam(param)}
               value={config.params[param.name] ?? param.default}
               onChange={handleParamChange}
               disabled={hpoEnabled && (param.name === "train_ratio" || param.name === "val_ratio")}

@@ -690,11 +690,19 @@ class Pipeline:
         if self._macro_state is not None:
             raw_ev = self._macro_state["aligned_events"]
             raw_ed = self._macro_state["exchange_dates"]
+            pre_evs = list(self._macro_state.get("pre_window_events") or [])
+            if len(orig_pos) > 0:
+                first_kept = int(orig_pos[0])
+                for p_drop in range(first_kept):
+                    for ctry, ind, raw_s in raw_ev[p_drop]:
+                        pre_evs.append((raw_ed[p_drop], ctry, ind, raw_s))
             self._clean_macro_aligned_events = [raw_ev[int(p)] for p in orig_pos]
             self._clean_exchange_dates = [raw_ed[int(p)] for p in orig_pos]
+            self._clean_macro_pre_window_events = pre_evs
         else:
             self._clean_macro_aligned_events = None
             self._clean_exchange_dates = None
+            self._clean_macro_pre_window_events = None
         return self.clean_df
 
     def _fit_transform_state(
@@ -777,6 +785,7 @@ class Pipeline:
         macro_events: Sequence[Sequence[tuple[str, str, float]]] | None = None,
         exchange_dates: Sequence[str] | None = None,
         full_df_for_ewm: pd.DataFrame | None = None,
+        pre_window_events: Sequence[tuple[str, str, str, float]] | None = None,
     ) -> np.ndarray:
         """Constructs the un-Z-scored numeric matrix using frozen Train-only macro/fund transforms."""
         idx_list = [int(i) for i in indices]
@@ -787,11 +796,18 @@ class Pipeline:
             # Causal EWM from start of series through requested indices using frozen Train-only sigma_train!
             max_i = max(idx_list) if idx_list else -1
             if max_i >= 0:
+                eff_pre = (
+                    pre_window_events
+                    if pre_window_events is not None
+                    else getattr(self, "_clean_macro_pre_window_events", None)
+                )
                 ewm_all = transform_macro_surprise_ewm(
                     macro_events,
                     state["macro_scale_state"],
                     indices=range(max_i + 1),
                     exchange_dates=exchange_dates,
+                    pre_window_events=eff_pre,
+                    calendar_id=self.calendar_id,
                 )
                 work["macro_surprise_ewm"] = ewm_all[idx_list]
             else:
@@ -820,6 +836,7 @@ class Pipeline:
         *,
         macro_events: Sequence[Sequence[tuple[str, str, float]]] | None = None,
         exchange_dates: Sequence[str] | None = None,
+        pre_window_events: Sequence[tuple[str, str, str, float]] | None = None,
     ) -> tuple[np.ndarray, pd.DataFrame]:
         idx_list = [int(i) for i in indices]
         raw_mat = self._extract_transformed_matrix(
@@ -828,6 +845,7 @@ class Pipeline:
             state,
             macro_events=macro_events,
             exchange_dates=exchange_dates,
+            pre_window_events=pre_window_events,
         )
         mean_ = np.asarray(state["mean_"], dtype="float64")
         std_ = np.asarray(state["std_"], dtype="float64")
@@ -1001,9 +1019,12 @@ class Pipeline:
             te_idx = list(range(split_idx, n))
             purged_cnt = 0
         else:
-            gap = self._last_horizon if purge_gap is None else int(purge_gap)
+            if purge_gap is not None:
+                bar_gap = max(0, int(purge_gap))
+            else:
+                bar_gap = self._last_horizon if self.lookback_mode == "bar_native" else 0
             tr_idx, purged_cnt = self._purge_prefix_before(
-                self.clean_df, 0, split_idx, split_idx, min_bar_purge=gap if self.lookback_mode == "bar_native" else 0
+                self.clean_df, 0, split_idx, split_idx, min_bar_purge=bar_gap
             )
             te_idx = list(range(split_idx, n))
             if len(tr_idx) < 5 or len(te_idx) < 1:
@@ -1077,8 +1098,10 @@ class Pipeline:
             p_tv = 0
             p_vt = 0
         else:
-            gap = self._last_horizon if purge_gap is None else int(purge_gap)
-            bar_gap = gap if self.lookback_mode == "bar_native" else 0
+            if purge_gap is not None:
+                bar_gap = max(0, int(purge_gap))
+            else:
+                bar_gap = self._last_horizon if self.lookback_mode == "bar_native" else 0
             tr_idx, p_tv = self._purge_prefix_before(self.clean_df, 0, train_end, train_end, min_bar_purge=bar_gap)
             va_idx, p_vt = self._purge_prefix_before(self.clean_df, train_end, val_end, val_end, min_bar_purge=bar_gap)
             te_idx = list(range(val_end, n))
@@ -1183,10 +1206,14 @@ class Pipeline:
             p_tv, p_vt, p_tt = 0, 0, eff_gap
             val_start_pos, tune_start_pos, test_start_pos = train_end, val_end, test_start
         else:
-            eff_gap = self._last_horizon if purge_gap is None else int(purge_gap)
-            if eff_gap < 0:
-                raise ValueError("purge_gap must be >= 0.")
-            bar_gap = eff_gap if self.lookback_mode == "bar_native" else 0
+            if purge_gap is not None:
+                eff_gap = int(purge_gap)
+                if eff_gap < 0:
+                    raise ValueError("purge_gap must be >= 0.")
+                bar_gap = eff_gap
+            else:
+                eff_gap = self._last_horizon
+                bar_gap = eff_gap if self.lookback_mode == "bar_native" else 0
             val_start_pos, tune_start_pos, test_start_pos = train_end, val_end, tune_end
             tr_idx, p_tv = self._purge_prefix_before(self.clean_df, 0, train_end, val_start_pos, min_bar_purge=bar_gap)
             va_idx, p_vt = self._purge_prefix_before(self.clean_df, train_end, val_end, tune_start_pos, min_bar_purge=bar_gap)
@@ -1297,7 +1324,7 @@ class Pipeline:
             )
 
         rolling_width = max(15, min_train_end - eff_gap)
-        bar_gap = eff_gap if self.lookback_mode == "bar_native" else 0
+        bar_gap = eff_gap if (purge_gap is not None or self.lookback_mode == "bar_native") else 0
         folds = []
 
         for k in range(n_folds):
@@ -1415,6 +1442,9 @@ class Pipeline:
                 "train_start_pos": int(raw_train_start),
                 "val_start_pos": int(val_start_pos) if val_start_pos is not None else None,
                 "test_start_pos": int(test_start),
+                "train_clean_positions": list(tr_idx),
+                "val_clean_positions": list(va_idx) if va_idx is not None else None,
+                "test_clean_positions": list(te_idx),
             })
 
         return folds
@@ -1450,6 +1480,7 @@ class Pipeline:
         feat_df, ex_dates = self._compute_ohlcv_features_on(work_src)
 
         macro_events = None
+        inf_pre_events = None
         if self.feature_set in {"macro", "full_quant"}:
             m_df, m_state = prepare_macro_raw_features(
                 pd.DatetimeIndex(feat_df.index),
@@ -1462,6 +1493,7 @@ class Pipeline:
                 feat_df[col] = m_df[col].to_numpy()
             macro_events = m_state["aligned_events"]
             ex_dates = m_state["exchange_dates"]
+            inf_pre_events = list(m_state.get("pre_window_events") or [])
 
         if self.feature_set == "full_quant":
             f_df, _ = prepare_raw_fundamental_features(
@@ -1485,16 +1517,25 @@ class Pipeline:
         # Drop ONLY warmup rows (NO target, NO tail drop!)
         valid_pos = np.flatnonzero(feat_df[needed_check + ["Close"]].notna().all(axis=1).to_numpy())
         valid_df = feat_df.iloc[valid_pos].copy()
-        valid_events = [macro_events[int(p)] for p in valid_pos] if macro_events is not None else None
+        if macro_events is not None and len(valid_pos) > 0:
+            eff_pre_inf = list(inf_pre_events or [])
+            for p_drop in range(int(valid_pos[0])):
+                for ctry, ind, raw_s in macro_events[p_drop]:
+                    eff_pre_inf.append((ex_dates[p_drop], ctry, ind, raw_s))
+            valid_events = [macro_events[int(p)] for p in valid_pos]
+        else:
+            eff_pre_inf = inf_pre_events
+            valid_events = None
         valid_dates = [ex_dates[int(p)] for p in valid_pos]
 
-        # Wait: macro EWM must match training-mode indices (same warmup-cleaned sequence starting at first valid row!)
+        # Macro EWM matches training-mode indices & pre-window elapsed-session decay bit-for-bit!
         X_scaled, infer_df = self._apply_transform_state(
             valid_df,
             range(len(valid_df)),
             state,
             macro_events=valid_events,
             exchange_dates=valid_dates,
+            pre_window_events=eff_pre_inf,
         )
         info = {
             "effective_feature_set": state["effective_feature_set"],

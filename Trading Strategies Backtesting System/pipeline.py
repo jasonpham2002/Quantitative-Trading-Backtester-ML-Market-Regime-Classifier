@@ -527,3 +527,277 @@ class DataPipeline:
             level_tickers = self.data.columns.get_level_values(ticker_level)
             target_ticker = self.ticker[0] if self.ticker[0] in level_tickers else level_tickers[0]
             self.data = self.data.xs(target_ticker, axis=1, level=ticker_level).copy()
+
+
+# ── Unified Phase 4 ML/Quant Option Resolution & Validation ─────────────────
+
+import re as _re
+
+_PHASE4_SHA64_RE = _re.compile(r"\A[0-9a-f]{64}\Z", _re.ASCII)
+PHASE4_FEATURE_SETS: frozenset[str] = frozenset({"basic", "extended", "macro", "full_quant"})
+PHASE4_SPLIT_POLICIES: frozenset[str] = frozenset({"purged_v2", "legacy_v1"})
+PHASE4_LOOKBACK_MODES: frozenset[str] = frozenset({"bar_native", "trading_day_scaled", "calendar_time_scaled"})
+PHASE4_NON_EQUITY_FALLBACKS: frozenset[str] = frozenset({"macro", "fixed_width_imputed", "error"})
+PHASE4_SWEEP_EVAL_SPLITS: frozenset[str] = frozenset({"val_tune", "test"})
+_PHASE4_ML_STRATEGIES: frozenset[str] = frozenset({"MLHybridStrategy", "PureMLStrategy"})
+
+
+def _p4_strict_int(val: Any, name: str, *, min_v: int, max_v: int | None = None) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{name} must be a strict integer (got {type(val).__name__}: {val!r}).")
+    if val < min_v or (max_v is not None and val > max_v):
+        hi = f" and <= {max_v}" if max_v is not None else ""
+        raise ValueError(f"{name} must be >= {min_v}{hi} (got {val}).")
+    return val
+
+
+def _p4_strict_bool(val: Any, name: str) -> bool:
+    if not isinstance(val, bool):
+        raise ValueError(f"{name} must be a strict boolean (got {type(val).__name__}: {val!r}).")
+    return val
+
+
+def _p4_strict_enum(val: Any, name: str, allowed: frozenset[str]) -> str:
+    if not isinstance(val, str):
+        raise ValueError(f"{name} must be a string in {sorted(allowed)} (got {type(val).__name__}: {val!r}).")
+    norm = val.strip().lower()
+    if norm not in allowed:
+        raise ValueError(f"Unsupported {name}={val!r}. Allowed: {sorted(allowed)}.")
+    return norm
+
+
+def _p4_strict_sha64(val: Any, name: str) -> str:
+    if not isinstance(val, str) or not _PHASE4_SHA64_RE.fullmatch(val):
+        raise ValueError(f"{name} must be an exact 64-character lowercase hex SHA-256 string (got {val!r}).")
+    return val
+
+
+def resolve_and_validate_phase4_options(
+    config: dict[str, Any] | None,
+    params: dict[str, Any] | None = None,
+    *,
+    explicit_top_keys: set[str] | frozenset[str] | None = None,
+    is_sweep: bool = False,
+    is_wfa: bool = False,
+) -> dict[str, Any]:
+    """Single canonical resolver & strict validator for Phase 4 ML/quant & replay options.
+
+    Enforces:
+      - Strict types (no bool-as-int, no string/float coercion for ints, no non-bool flags).
+      - Exact 64-char lowercase hex SHA-256 for snapshot/manifest pin fields.
+      - Conflict rejection whenever top-level AND nested ``params`` (or aliases such as
+        ``prediction_horizon_bars`` / ``target_horizon``) are both explicitly provided and differ.
+      - Legitimate nested UI values are retained whenever the top-level field is omitted.
+      - Pin vs ``force_refresh=True`` and ``cache_only=True`` vs ``force_refresh=True`` rejection.
+      - ``split_policy='legacy_v1'`` is prohibited on new TradingView runs and permitted ONLY on
+        explicit legacy datasets (``LEGACY:SPY_5Y`` / ``LEGACY_CSV:*``) or explicit pinned offline
+        snapshot replays (never with ``force_refresh=True``).
+      - WFA ``purge_gap >= effective prediction_horizon_bars`` for ML strategies.
+    """
+    cfg = dict(config or {})
+    if cfg.get("params") is not None and not isinstance(cfg.get("params"), dict):
+        raise ValueError(f"config.params must be a dictionary (got {type(cfg.get('params')).__name__}).")
+    if params is not None and not isinstance(params, dict):
+        raise ValueError(f"params must be a dictionary (got {type(params).__name__}).")
+    prm = dict(params if params is not None else (cfg.get("params") or {}))
+
+    def _top_explicit(key: str) -> bool:
+        if key not in cfg or cfg[key] is None:
+            return False
+        if explicit_top_keys is not None:
+            return key in explicit_top_keys
+        return True
+
+    def _prm_explicit(key: str) -> bool:
+        return key in prm and prm[key] is not None
+
+    def _resolve_field(
+        key: str,
+        default: Any,
+        validator,
+        *,
+        aliases: tuple[str, ...] = (),
+    ) -> tuple[Any, bool]:
+        found: list[tuple[str, Any]] = []
+        for slot_name, is_top, k in (
+            [(f"config.{key}", True, key), (f"params.{key}", False, key)]
+            + [(f"config.{a}", True, a) for a in aliases]
+            + [(f"params.{a}", False, a) for a in aliases]
+        ):
+            if (is_top and _top_explicit(k)) or (not is_top and _prm_explicit(k)):
+                raw = cfg[k] if is_top else prm[k]
+                norm = validator(raw, slot_name)
+                found.append((slot_name, norm))
+        if not found:
+            return default, False
+        first_slot, first_val = found[0]
+        for other_slot, other_val in found[1:]:
+            if other_val != first_val:
+                raise ValueError(
+                    f"Conflicting explicit values for '{key}': "
+                    f"{first_slot}={first_val!r} vs {other_slot}={other_val!r}."
+                )
+        return first_val, True
+
+    feature_set, _ = _resolve_field(
+        "feature_set", None, lambda v, n: _p4_strict_enum(v, n, PHASE4_FEATURE_SETS)
+    )
+    split_policy, _ = _resolve_field(
+        "split_policy", "purged_v2", lambda v, n: _p4_strict_enum(v, n, PHASE4_SPLIT_POLICIES)
+    )
+    lookback_mode, _ = _resolve_field(
+        "lookback_mode", "bar_native", lambda v, n: _p4_strict_enum(v, n, PHASE4_LOOKBACK_MODES)
+    )
+    prediction_horizon_bars, _ = _resolve_field(
+        "prediction_horizon_bars",
+        5,
+        lambda v, n: _p4_strict_int(v, n, min_v=1, max_v=60),
+        aliases=("target_horizon",),
+    )
+    input_manifest_id, _ = _resolve_field(
+        "input_manifest_id", None, _p4_strict_sha64
+    )
+    lag_default = None if input_manifest_id is not None else 45
+    fundamental_lag_days, _ = _resolve_field(
+        "fundamental_lag_days",
+        lag_default,
+        lambda v, n: _p4_strict_int(v, n, min_v=0, max_v=180),
+    )
+    include_missing_flags, _ = _resolve_field(
+        "include_missing_flags", False, _p4_strict_bool
+    )
+    non_equity_fallback, _ = _resolve_field(
+        "non_equity_fallback", "macro", lambda v, n: _p4_strict_enum(v, n, PHASE4_NON_EQUITY_FALLBACKS)
+    )
+    sweep_eval_split, _ = _resolve_field(
+        "sweep_eval_split", "val_tune", lambda v, n: _p4_strict_enum(v, n, PHASE4_SWEEP_EVAL_SPLITS)
+    )
+    snapshot_sha256, _ = _resolve_field(
+        "snapshot_sha256", None, _p4_strict_sha64
+    )
+    replay_manifest_id, _ = _resolve_field(
+        "replay_manifest_id", None, _p4_strict_sha64
+    )
+    expected_dataset_version, _ = _resolve_field(
+        "expected_dataset_version", None, lambda v, n: _p4_strict_int(v, n, min_v=1)
+    )
+    cache_only, _ = _resolve_field("cache_only", False, _p4_strict_bool)
+    force_refresh, _ = _resolve_field("force_refresh", False, _p4_strict_bool)
+
+    if cache_only and force_refresh:
+        raise ValueError("Cannot combine cache_only=True with force_refresh=True.")
+    if (snapshot_sha256 or replay_manifest_id or input_manifest_id) and force_refresh:
+        raise ValueError("Cannot combine explicit snapshot/manifest replay pin with force_refresh=True.")
+
+    ds_raw_val = cfg.get("dataset_id")
+    dataset_id_raw = str(ds_raw_val if ds_raw_val is not None else "").strip().upper()
+    is_legacy_dataset = (dataset_id_raw == LEGACY_SPY_ID) or dataset_id_raw.startswith(LEGACY_CSV_PREFIX)
+    is_explicit_pinned_replay = bool(input_manifest_id) or (
+        bool(cache_only) and bool(snapshot_sha256) and bool(replay_manifest_id)
+    )
+
+    if split_policy == "legacy_v1":
+        if force_refresh:
+            raise ValueError("split_policy='legacy_v1' cannot be combined with force_refresh=True.")
+        if not is_legacy_dataset and not is_explicit_pinned_replay:
+            raise ValueError(
+                "split_policy='legacy_v1' is prohibited on new TradingView runs; it is only allowed on "
+                "explicit legacy datasets (LEGACY:SPY_5Y / LEGACY_CSV:*) or explicit pinned offline "
+                "snapshot replays (input_manifest_id, or cache_only=True with snapshot_sha256 and replay_manifest_id)."
+            )
+
+    strategy_id = str(cfg.get("strategy", "MACrossover"))
+    if is_wfa and strategy_id in _PHASE4_ML_STRATEGIES and "purge_gap" in cfg and cfg["purge_gap"] is not None:
+        pg = _p4_strict_int(cfg["purge_gap"], "purge_gap", min_v=0, max_v=60)
+        if pg < prediction_horizon_bars:
+            raise ValueError(
+                f"ML Walk-Forward purge_gap ({pg} bars) must be >= prediction_horizon_bars ({prediction_horizon_bars} bars)."
+            )
+
+    return {
+        "feature_set": feature_set,
+        "split_policy": split_policy,
+        "lookback_mode": lookback_mode,
+        "prediction_horizon_bars": prediction_horizon_bars,
+        "fundamental_lag_days": fundamental_lag_days,
+        "include_missing_flags": include_missing_flags,
+        "non_equity_fallback": non_equity_fallback,
+        "sweep_eval_split": sweep_eval_split,
+        "snapshot_sha256": snapshot_sha256,
+        "replay_manifest_id": replay_manifest_id,
+        "input_manifest_id": input_manifest_id,
+        "expected_dataset_version": expected_dataset_version,
+        "cache_only": cache_only,
+        "force_refresh": force_refresh,
+    }
+
+
+def sync_phase4_options_into_config(
+    config: dict[str, Any],
+    resolved: dict[str, Any],
+    *,
+    is_sweep: bool = False,
+) -> dict[str, Any]:
+    """Returns a copy of ``config`` with canonical unified Phase 4 options synchronized top-level & params."""
+    out = dict(config)
+    params = dict(out.get("params") or {})
+    strategy_id = str(out.get("strategy", "MACrossover"))
+    is_ml = strategy_id in _PHASE4_ML_STRATEGIES
+
+    for key in (
+        "split_policy",
+        "lookback_mode",
+        "prediction_horizon_bars",
+        "fundamental_lag_days",
+        "include_missing_flags",
+        "non_equity_fallback",
+        "snapshot_sha256",
+        "replay_manifest_id",
+        "input_manifest_id",
+        "expected_dataset_version",
+        "cache_only",
+        "force_refresh",
+    ):
+        out[key] = resolved[key]
+    out["target_horizon"] = None
+    if resolved["feature_set"] is not None:
+        out["feature_set"] = resolved["feature_set"]
+        params["feature_set"] = resolved["feature_set"]
+    if is_sweep:
+        out["sweep_eval_split"] = resolved["sweep_eval_split"]
+    if "target_horizon" in params:
+        params.pop("target_horizon", None)
+    if is_ml:
+        for key in (
+            "split_policy",
+            "lookback_mode",
+            "prediction_horizon_bars",
+            "fundamental_lag_days",
+            "include_missing_flags",
+            "non_equity_fallback",
+        ):
+            if key == "fundamental_lag_days" and resolved[key] is None:
+                params.pop(key, None)
+            else:
+                params[key] = resolved[key]
+    else:
+        for key in (
+            "split_policy",
+            "lookback_mode",
+            "prediction_horizon_bars",
+            "fundamental_lag_days",
+            "include_missing_flags",
+            "non_equity_fallback",
+        ):
+            if key in params:
+                if key == "fundamental_lag_days" and resolved[key] is None:
+                    params.pop(key, None)
+                else:
+                    params[key] = resolved[key]
+    for pin_key in ("snapshot_sha256", "replay_manifest_id", "input_manifest_id", "expected_dataset_version", "cache_only", "force_refresh"):
+        if pin_key in params:
+            params[pin_key] = resolved[pin_key]
+    if "sweep_eval_split" in params:
+        params["sweep_eval_split"] = resolved["sweep_eval_split"]
+    out["params"] = params
+    return out

@@ -310,6 +310,109 @@ def main() -> int:
                 det_rep = page.request.get(f"{url}/api/jobs/{j_rep['job_id']}").json()["result"]
                 assert det_rep["metrics"]["total_return"] == det_aapl["metrics"]["total_return"]
                 scenarios["history_multi_input_replay"] = {"passed": True}
+
+                # 6. Stuck input_manifest_id clear verification:
+                #    (a) Replay -> Re-run on Latest sends input_manifest_id=None and force_refresh=True!
+                #    (b) Replay -> change dataset on Backtest sends input_manifest_id=None!
+                captured_runs: list[dict[str, Any]] = []
+                def _cap_runs(route, request):
+                    if request.method == "POST":
+                        try:
+                            captured_runs.append(json.loads(request.post_data or "{}"))
+                        except Exception:
+                            pass
+                    route.continue_()
+                page.route("**/api/runs", _cap_runs)
+                page.get_by_role("button", name="History").first.click()
+                page.wait_for_timeout(300)
+                rerun_btns = page.get_by_role("button", name="Re-run on Latest Refreshed Data")
+                assert rerun_btns.count() > 0
+                seen_rr = {j["job_id"] for j in page.request.get(f"{url}/api/jobs").json()["jobs"]}
+                rerun_btns.first.click()
+                j_rr = _wait_new_terminal_job(page, url, seen_rr)
+                assert j_rr["status"] == "completed", j_rr
+                assert captured_runs, "Expected captured POST /api/runs for Re-run on Latest"
+                assert captured_runs[-1].get("input_manifest_id") is None, captured_runs[-1]
+                assert captured_runs[-1].get("force_refresh") is True, captured_runs[-1]
+
+                # (b) Replay again, then switch dataset on Backtest -> input_manifest_id cleared to None
+                page.get_by_role("button", name="History").first.click()
+                page.wait_for_timeout(300)
+                replay_btns2 = page.get_by_role("button", name="Replay Original Snapshot")
+                assert replay_btns2.count() > 0
+                seen_rp2 = {j["job_id"] for j in page.request.get(f"{url}/api/jobs").json()["jobs"]}
+                replay_btns2.first.click()
+                j_rp2 = _wait_new_terminal_job(page, url, seen_rp2)
+                assert j_rp2["status"] == "completed", j_rp2
+                assert captured_runs[-1].get("input_manifest_id") == md_aapl["input_manifest_id"], captured_runs[-1]
+
+                page.get_by_role("button", name="Backtest").first.click()
+                page.wait_for_timeout(200)
+                if page.locator("#dataset-select").count() > 0:
+                    page.locator("#dataset-select").select_option("AMEX:SPY")
+                    page.wait_for_timeout(150)
+                else:
+                    page.locator('input[type="date"]').first.fill(s_date)
+                    page.wait_for_timeout(150)
+                seen_ed = {j["job_id"] for j in page.request.get(f"{url}/api/jobs").json()["jobs"]}
+                page.get_by_role("button", name="Run backtest").click()
+                j_ed = _wait_new_terminal_job(page, url, seen_ed)
+                assert j_ed["status"] == "completed", j_ed
+                assert captured_runs[-1].get("input_manifest_id") is None, captured_runs[-1]
+                page.unroute("**/api/runs", _cap_runs)
+                scenarios["replay_then_rerun_clears_manifest_id"] = {"passed": True}
+
+                # 7. Sweep UI forwards lookback_mode="trading_day_scaled"
+                captured_sw: list[dict[str, Any]] = []
+                def _cap_sw(route, request):
+                    if request.method == "POST":
+                        try:
+                            captured_sw.append(json.loads(request.post_data or "{}"))
+                        except Exception:
+                            pass
+                    route.continue_()
+                page.route("**/api/sweeps", _cap_sw)
+                page.get_by_role("button", name="Sweep").first.click()
+                page.wait_for_timeout(200)
+                page.locator("#sweep-strategy").select_option("MLHybridStrategy")
+                page.wait_for_timeout(150)
+                page.locator("#sweep-lookback-mode").select_option("trading_day_scaled")
+                page.locator("#sweep-eval-split").select_option("val_tune")
+                seen_sw = {j["job_id"] for j in page.request.get(f"{url}/api/jobs").json()["jobs"]}
+                page.get_by_role("button", name="Run sweep").click()
+                j_sw = _wait_new_terminal_job(page, url, seen_sw)
+                assert j_sw["status"] == "completed", j_sw
+                assert captured_sw and captured_sw[-1].get("lookback_mode") == "trading_day_scaled", captured_sw
+                page.unroute("**/api/sweeps", _cap_sw)
+                scenarios["sweep_phase4_lookback_forwarded"] = {"passed": True}
+
+                # 8. WFA UI forwards lookback_mode="calendar_time_scaled" & raises purge >= prediction_horizon_bars (8)
+                captured_wfa: list[dict[str, Any]] = []
+                def _cap_wfa(route, request):
+                    if request.method == "POST":
+                        try:
+                            captured_wfa.append(json.loads(request.post_data or "{}"))
+                        except Exception:
+                            pass
+                    route.continue_()
+                page.route("**/api/wfa", _cap_wfa)
+                page.get_by_role("button", name="Walk-Forward").first.click()
+                page.wait_for_timeout(200)
+                page.locator("#wfa-strategy").select_option("MLHybridStrategy")
+                page.wait_for_timeout(150)
+                page.locator("#wfa-ml-model").select_option("logistic_regression")
+                page.locator("#wfa-lookback-mode").select_option("calendar_time_scaled")
+                page.locator("#wfa-prediction-horizon").fill("8")
+                page.wait_for_timeout(150)
+                assert int(page.locator("#wfa-purge").input_value()) >= 8
+                seen_wf = {j["job_id"] for j in page.request.get(f"{url}/api/jobs").json()["jobs"]}
+                page.get_by_role("button", name="Run walk-forward").click()
+                j_wf = _wait_new_terminal_job(page, url, seen_wf)
+                assert j_wf["status"] == "completed", j_wf
+                assert captured_wfa and captured_wfa[-1].get("lookback_mode") == "calendar_time_scaled", captured_wfa
+                assert captured_wfa[-1].get("prediction_horizon_bars") == 8, captured_wfa
+                page.unroute("**/api/wfa", _cap_wfa)
+                scenarios["wfa_phase4_lookback_and_purge_forwarded"] = {"passed": True}
             finally:
                 browser.close()
     finally:

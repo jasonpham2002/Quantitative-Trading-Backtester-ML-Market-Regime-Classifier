@@ -3589,6 +3589,11 @@ class MarketDataCache:
         if write_once and safe_target.exists():
             if _sha256_file(safe_target) != hashlib.sha256(data).hexdigest():
                 raise CacheCorruptionError(f"Write-once artifact collision/corruption at {safe_target}")
+            try:
+                now_ts = self._now_utc().timestamp()
+                os.utime(safe_target, (now_ts, now_ts))
+            except OSError:
+                pass
             return
         tmp = safe_target.with_name(f".{safe_target.name}.{os.getpid()}.{time.time_ns()}.tmp")
         with tmp.open("wb") as fh:
@@ -3597,6 +3602,36 @@ class MarketDataCache:
             os.fsync(fh.fileno())
         os.replace(tmp, safe_target)
         _fsync_dir(safe_target.parent)
+
+    def _aux_lock_path(self, family: str, key_id: str) -> Path:
+        self._ensure_safe_dir(self.locks_dir, create=True)
+        slug = _SAFE_SLUG_RE.sub("_", f"aux_{family}_{key_id}").strip("_")
+        return self._ensure_safe_file(self.locks_dir / f"{slug}.lock")
+
+    def _resolve_aux_symbol(self, symbol: str, *, cache_only: bool) -> str:
+        raw = str(symbol or "").strip()
+        if ":" in raw:
+            return validate_symbol_input(raw)
+        resolver = getattr(self.provider, "resolver", None) if self.provider is not None else None
+        if resolver is None:
+            resolver = SymbolResolver(cache_root=self.cache_root)
+        ident = resolver.resolve_offline(raw) if cache_only else resolver.resolve(raw)
+        return validate_symbol_input(ident.canonical_symbol)
+
+    @staticmethod
+    def _merge_previous_snapshots(existing_meta: dict[str, Any] | None, new_sha: str) -> list[str]:
+        prevs: list[str] = []
+        if isinstance(existing_meta, dict):
+            raw_prevs = existing_meta.get("previous_snapshots")
+            if isinstance(raw_prevs, list):
+                for item in raw_prevs:
+                    sha_v = item.get("snapshot_sha256") if isinstance(item, dict) else item
+                    if _is_sha64(sha_v) and sha_v != new_sha and sha_v not in prevs:
+                        prevs.append(str(sha_v))
+            old_sha = existing_meta.get("snapshot_sha256")
+            if _is_sha64(old_sha) and old_sha != new_sha and old_sha not in prevs:
+                prevs.append(str(old_sha))
+        return prevs[-32:]
 
     def _df_to_parquet_bytes(self, df: pd.DataFrame) -> bytes:
         sink = pa.BufferOutputStream()
@@ -3662,7 +3697,13 @@ class MarketDataCache:
         if not fid or fid != fid.lower():
             raise ValueError(f"fund_id must be lowercase snake_case, got {fund_id!r}")
         norm_period = normalize_fundamental_period(period)
-        canon = validate_symbol_input(symbol)
+        if pinned_snapshot_sha256 is not None:
+            try:
+                canon = self._resolve_aux_symbol(symbol, cache_only=True)
+            except Exception:
+                canon = validate_symbol_input(symbol)
+        else:
+            canon = self._resolve_aux_symbol(symbol, cache_only=cache_only)
         lkey = self._fundamental_logical_key(canon, fid, norm_period, lag)
 
         self._ensure_safe_dir(self.fundamentals_snapshots_dir, create=True)
@@ -3706,81 +3747,97 @@ class MarketDataCache:
 
         meta_fp = self._fundamental_meta_path(lkey)
         now = self._now_utc()
+        l1_path = self._aux_lock_path("fundamentals", _sha256_json(lkey)[:16])
 
-        # Check pointer cache hit
-        if not refresh and meta_fp.is_file():
-            gc_fh = self._open_gc_lock(fcntl.LOCK_SH)
+        with l1_path.open("a+b") as l1_fh:
+            fcntl.flock(l1_fh.fileno(), fcntl.LOCK_EX)
             try:
-                meta = json.loads(meta_fp.read_text(encoding="utf-8"))
-                if meta.get("logical_key") == lkey and _is_sha64(meta.get("snapshot_sha256")):
-                    fetched_dt = _parse_iso_utc_strict(meta["fetched_at_utc"], "fundamental fetched_at_utc")
-                    age = (now - fetched_dt).total_seconds()
-                    if cache_only or age <= float(ttl_sec):
-                        snap_fp = self.fundamentals_snapshots_dir / f"{meta['snapshot_sha256']}.parquet"
-                        df = self._read_aux_parquet(snap_fp, meta["snapshot_sha256"])
-                        out_meta = dict(meta)
-                        out_meta["cache_status"] = "hit"
-                        out_meta["served_from"] = "cache"
-                        return df, out_meta
-            except (SnapshotNotFoundError, CacheCorruptionError):
+                existing_meta: dict[str, Any] | None = None
+                # Check pointer cache hit
+                if meta_fp.is_file():
+                    gc_fh = self._open_gc_lock(fcntl.LOCK_SH)
+                    try:
+                        meta = json.loads(meta_fp.read_text(encoding="utf-8"))
+                        if isinstance(meta, dict):
+                            existing_meta = meta
+                        if (
+                            not refresh
+                            and isinstance(meta, dict)
+                            and meta.get("logical_key") == lkey
+                            and _is_sha64(meta.get("snapshot_sha256"))
+                        ):
+                            fetched_dt = _parse_iso_utc_strict(meta["fetched_at_utc"], "fundamental fetched_at_utc")
+                            age = (now - fetched_dt).total_seconds()
+                            if cache_only or age <= float(ttl_sec):
+                                snap_fp = self.fundamentals_snapshots_dir / f"{meta['snapshot_sha256']}.parquet"
+                                df = self._read_aux_parquet(snap_fp, meta["snapshot_sha256"])
+                                out_meta = dict(meta)
+                                out_meta["cache_status"] = "hit"
+                                out_meta["served_from"] = "cache"
+                                return df, out_meta
+                    except (SnapshotNotFoundError, CacheCorruptionError):
+                        if cache_only:
+                            raise
+                    finally:
+                        fcntl.flock(gc_fh.fileno(), fcntl.LOCK_UN)
+                        gc_fh.close()
+
                 if cache_only:
-                    raise
+                    raise CacheMissError(
+                        f"Offline cache miss for fundamental {canon} {fid}:{norm_period} (lag={lag}d)"
+                    )
+                if self.provider is None:
+                    raise CacheMissError(f"No provider configured to fetch fundamental {canon} {fid}:{norm_period}")
+
+                res: FundamentalFetchResult = self.provider.get_fundamental(
+                    canon, fid, period=norm_period, n_bars=n_bars, cancel_event=cancel_event
+                )
+                df = res.df.copy()
+                if not df.empty:
+                    df["point_ts_utc"] = pd.to_datetime(df["point_ts_utc"], utc=True).dt.as_unit("ns")
+                    df["assumed_available_ts_utc"] = (
+                        df["point_ts_utc"] + pd.Timedelta(days=lag)
+                    ).dt.as_unit("ns")
+                    df["fundamental_lag_days"] = np.full(len(df), lag, dtype="int64")
+                else:
+                    df["assumed_available_ts_utc"] = pd.Series(dtype="datetime64[ns, UTC]")
+                    df["fundamental_lag_days"] = pd.Series(dtype="int64")
+
+                pq_bytes = self._df_to_parquet_bytes(df)
+                sha = hashlib.sha256(pq_bytes).hexdigest()
+                snap_fp = self.fundamentals_snapshots_dir / f"{sha}.parquet"
+
+                gc_fh = self._open_gc_lock(fcntl.LOCK_SH)
+                try:
+                    self._atomic_write_bytes(snap_fp, pq_bytes, write_once=True)
+                    prev_list = self._merge_previous_snapshots(existing_meta, sha)
+                    meta_doc: dict[str, Any] = {
+                        "kind": "fundamentals",
+                        "role": f"fundamentals:{fid}:{norm_period}",
+                        "logical_key": lkey,
+                        "canonical_symbol": canon,
+                        "fund_id": fid,
+                        "period": norm_period,
+                        "fundamental_lag_days": lag,
+                        "snapshot_sha256": sha,
+                        "previous_snapshots": prev_list,
+                        "point_count": len(df),
+                        "spacing_median_days": res.spacing_median_days,
+                        "series_structure": res.series_structure,
+                        "statement_currency": res.statement_currency,
+                        "data_server": res.data_server,
+                        "fetched_at_utc": res.fetched_at_utc,
+                        "warnings": list(res.warnings),
+                        "cache_status": "miss",
+                        "served_from": "provider",
+                    }
+                    self._atomic_write_bytes(meta_fp, _canonical_json_bytes(meta_doc))
+                    return df, meta_doc
+                finally:
+                    fcntl.flock(gc_fh.fileno(), fcntl.LOCK_UN)
+                    gc_fh.close()
             finally:
-                fcntl.flock(gc_fh.fileno(), fcntl.LOCK_UN)
-                gc_fh.close()
-
-        if cache_only:
-            raise CacheMissError(
-                f"Offline cache miss for fundamental {canon} {fid}:{norm_period} (lag={lag}d)"
-            )
-        if self.provider is None:
-            raise CacheMissError(f"No provider configured to fetch fundamental {canon} {fid}:{norm_period}")
-
-        res: FundamentalFetchResult = self.provider.get_fundamental(
-            canon, fid, period=norm_period, n_bars=n_bars, cancel_event=cancel_event
-        )
-        df = res.df.copy()
-        if not df.empty:
-            df["point_ts_utc"] = pd.to_datetime(df["point_ts_utc"], utc=True).dt.as_unit("ns")
-            df["assumed_available_ts_utc"] = (
-                df["point_ts_utc"] + pd.Timedelta(days=lag)
-            ).dt.as_unit("ns")
-            df["fundamental_lag_days"] = np.full(len(df), lag, dtype="int64")
-        else:
-            df["assumed_available_ts_utc"] = pd.Series(dtype="datetime64[ns, UTC]")
-            df["fundamental_lag_days"] = pd.Series(dtype="int64")
-
-        pq_bytes = self._df_to_parquet_bytes(df)
-        sha = hashlib.sha256(pq_bytes).hexdigest()
-        snap_fp = self.fundamentals_snapshots_dir / f"{sha}.parquet"
-
-        gc_fh = self._open_gc_lock(fcntl.LOCK_SH)
-        try:
-            self._atomic_write_bytes(snap_fp, pq_bytes, write_once=True)
-            meta_doc: dict[str, Any] = {
-                "kind": "fundamentals",
-                "role": f"fundamentals:{fid}:{norm_period}",
-                "logical_key": lkey,
-                "canonical_symbol": canon,
-                "fund_id": fid,
-                "period": norm_period,
-                "fundamental_lag_days": lag,
-                "snapshot_sha256": sha,
-                "point_count": len(df),
-                "spacing_median_days": res.spacing_median_days,
-                "series_structure": res.series_structure,
-                "statement_currency": res.statement_currency,
-                "data_server": res.data_server,
-                "fetched_at_utc": res.fetched_at_utc,
-                "warnings": list(res.warnings),
-                "cache_status": "miss",
-                "served_from": "provider",
-            }
-            self._atomic_write_bytes(meta_fp, _canonical_json_bytes(meta_doc))
-            return df, meta_doc
-        finally:
-            fcntl.flock(gc_fh.fileno(), fcntl.LOCK_UN)
-            gc_fh.close()
+                fcntl.flock(l1_fh.fileno(), fcntl.LOCK_UN)
 
     def get_or_fetch_fundamental_bundle(
         self,
@@ -3820,10 +3877,14 @@ class MarketDataCache:
             except (CacheMissError, ProviderError, SnapshotNotFoundError, SnapshotIdentityMismatchError, CacheCorruptionError) as exc:
                 if pinned_snapshots is not None and pin_sha is not None:
                     raise
+                try:
+                    err_canon = self._resolve_aux_symbol(symbol, cache_only=True)
+                except Exception:
+                    err_canon = validate_symbol_input(symbol)
                 meta_map[key] = {
                     "kind": "fundamentals",
                     "role": f"fundamentals:{key}",
-                    "canonical_symbol": validate_symbol_input(symbol),
+                    "canonical_symbol": err_canon,
                     "fund_id": fid,
                     "period": normalize_fundamental_period(period),
                     "fundamental_lag_days": int(fundamental_lag_days),
@@ -3910,87 +3971,101 @@ class MarketDataCache:
 
             meta_fp = self._calendar_meta_path(c_list, yr, imp_norm)
             is_past_year = yr < now.year
-            loaded = False
-            if not refresh and meta_fp.is_file():
-                gc_fh = self._open_gc_lock(fcntl.LOCK_SH)
+            l1_cal_path = self._aux_lock_path("calendar", f"{'-'.join(c_list)}_{yr}_{imp_norm}")
+
+            with l1_cal_path.open("a+b") as l1_fh:
+                fcntl.flock(l1_fh.fileno(), fcntl.LOCK_EX)
                 try:
-                    meta = json.loads(meta_fp.read_text(encoding="utf-8"))
-                    if (
-                        tuple(meta.get("countries", ())) == c_list
-                        and meta.get("year") == yr
-                        and meta.get("min_importance") == imp_norm
-                        and _is_sha64(meta.get("snapshot_sha256"))
-                    ):
-                        fetched_dt = _parse_iso_utc_strict(meta["fetched_at_utc"], "calendar fetched_at_utc")
-                        fresh = cache_only or is_past_year or ((now - fetched_dt).total_seconds() <= float(current_year_ttl_sec))
-                        if fresh:
-                            df_y = self._read_aux_parquet(
-                                self.calendar_snapshots_dir / f"{meta['snapshot_sha256']}.parquet",
-                                meta["snapshot_sha256"],
-                            )
-                            part_dfs.append(df_y)
-                            m_copy = dict(meta)
-                            m_copy["cache_status"] = "hit"
-                            partitions_meta.append(m_copy)
-                            loaded = True
-                except (SnapshotNotFoundError, CacheCorruptionError):
+                    existing_meta: dict[str, Any] | None = None
+                    loaded = False
+                    if meta_fp.is_file():
+                        gc_fh = self._open_gc_lock(fcntl.LOCK_SH)
+                        try:
+                            meta = json.loads(meta_fp.read_text(encoding="utf-8"))
+                            if isinstance(meta, dict):
+                                existing_meta = meta
+                            if (
+                                not refresh
+                                and isinstance(meta, dict)
+                                and tuple(meta.get("countries", ())) == c_list
+                                and meta.get("year") == yr
+                                and meta.get("min_importance") == imp_norm
+                                and _is_sha64(meta.get("snapshot_sha256"))
+                            ):
+                                fetched_dt = _parse_iso_utc_strict(meta["fetched_at_utc"], "calendar fetched_at_utc")
+                                fresh = cache_only or is_past_year or ((now - fetched_dt).total_seconds() <= float(current_year_ttl_sec))
+                                if fresh:
+                                    df_y = self._read_aux_parquet(
+                                        self.calendar_snapshots_dir / f"{meta['snapshot_sha256']}.parquet",
+                                        meta["snapshot_sha256"],
+                                    )
+                                    part_dfs.append(df_y)
+                                    m_copy = dict(meta)
+                                    m_copy["cache_status"] = "hit"
+                                    partitions_meta.append(m_copy)
+                                    loaded = True
+                        except (SnapshotNotFoundError, CacheCorruptionError):
+                            if cache_only:
+                                raise
+                        finally:
+                            fcntl.flock(gc_fh.fileno(), fcntl.LOCK_UN)
+                            gc_fh.close()
+                    if loaded:
+                        continue
+
                     if cache_only:
-                        raise
+                        raise CacheMissError(
+                            f"Offline cache miss for economic calendar {'-'.join(c_list)} {yr} ({imp_norm})"
+                        )
+                    if self.provider is None:
+                        raise CacheMissError(
+                            f"No provider configured for economic calendar {'-'.join(c_list)} {yr}"
+                        )
+
+                    res: EconomicCalendarFetchResult = self.provider.get_economic_calendar(
+                        countries=c_list,
+                        from_utc=y_start,
+                        to_utc=y_end,
+                        min_importance=imp_norm,
+                        cancel_event=cancel_event,
+                    )
+                    df_y = res.df.copy()
+                    if not df_y.empty:
+                        df_y["event_ts_utc"] = pd.to_datetime(df_y["event_ts_utc"], utc=True).dt.as_unit("ns")
+                    pq_bytes = self._df_to_parquet_bytes(df_y)
+                    sha = hashlib.sha256(pq_bytes).hexdigest()
+                    snap_fp = self.calendar_snapshots_dir / f"{sha}.parquet"
+
+                    gc_fh = self._open_gc_lock(fcntl.LOCK_SH)
+                    try:
+                        self._atomic_write_bytes(snap_fp, pq_bytes, write_once=True)
+                        prev_list = self._merge_previous_snapshots(existing_meta, sha)
+                        meta_doc = {
+                            "kind": "calendar",
+                            "role": f"calendar:{'-'.join(c_list)}:{yr}",
+                            "countries": list(c_list),
+                            "year": yr,
+                            "min_importance": imp_norm,
+                            "snapshot_sha256": sha,
+                            "previous_snapshots": prev_list,
+                            "event_count": len(df_y),
+                            "chunk_count": res.chunk_count,
+                            "subdivisions": res.subdivisions,
+                            "overlap_conflict_count": len(res.overlap_conflicts),
+                            "overlap_conflicts": res.overlap_conflicts[:50],
+                            "fetched_at_utc": res.fetched_at_utc,
+                            "warnings": list(res.warnings),
+                            "cache_status": "miss",
+                        }
+                        self._atomic_write_bytes(meta_fp, _canonical_json_bytes(meta_doc))
+                    finally:
+                        fcntl.flock(gc_fh.fileno(), fcntl.LOCK_UN)
+                        gc_fh.close()
+                    part_dfs.append(df_y)
+                    partitions_meta.append(meta_doc)
+                    all_warnings.extend(res.warnings)
                 finally:
-                    fcntl.flock(gc_fh.fileno(), fcntl.LOCK_UN)
-                    gc_fh.close()
-            if loaded:
-                continue
-
-            if cache_only:
-                raise CacheMissError(
-                    f"Offline cache miss for economic calendar {'-'.join(c_list)} {yr} ({imp_norm})"
-                )
-            if self.provider is None:
-                raise CacheMissError(
-                    f"No provider configured for economic calendar {'-'.join(c_list)} {yr}"
-                )
-
-            res: EconomicCalendarFetchResult = self.provider.get_economic_calendar(
-                countries=c_list,
-                from_utc=y_start,
-                to_utc=y_end,
-                min_importance=imp_norm,
-                cancel_event=cancel_event,
-            )
-            df_y = res.df.copy()
-            if not df_y.empty:
-                df_y["event_ts_utc"] = pd.to_datetime(df_y["event_ts_utc"], utc=True).dt.as_unit("ns")
-            pq_bytes = self._df_to_parquet_bytes(df_y)
-            sha = hashlib.sha256(pq_bytes).hexdigest()
-            snap_fp = self.calendar_snapshots_dir / f"{sha}.parquet"
-
-            gc_fh = self._open_gc_lock(fcntl.LOCK_SH)
-            try:
-                self._atomic_write_bytes(snap_fp, pq_bytes, write_once=True)
-                meta_doc = {
-                    "kind": "calendar",
-                    "role": f"calendar:{'-'.join(c_list)}:{yr}",
-                    "countries": list(c_list),
-                    "year": yr,
-                    "min_importance": imp_norm,
-                    "snapshot_sha256": sha,
-                    "event_count": len(df_y),
-                    "chunk_count": res.chunk_count,
-                    "subdivisions": res.subdivisions,
-                    "overlap_conflict_count": len(res.overlap_conflicts),
-                    "overlap_conflicts": res.overlap_conflicts[:50],
-                    "fetched_at_utc": res.fetched_at_utc,
-                    "warnings": list(res.warnings),
-                    "cache_status": "miss",
-                }
-                self._atomic_write_bytes(meta_fp, _canonical_json_bytes(meta_doc))
-            finally:
-                fcntl.flock(gc_fh.fileno(), fcntl.LOCK_UN)
-                gc_fh.close()
-            part_dfs.append(df_y)
-            partitions_meta.append(meta_doc)
-            all_warnings.extend(res.warnings)
+                    fcntl.flock(l1_fh.fileno(), fcntl.LOCK_UN)
 
         if part_dfs:
             non_empty = [d for d in part_dfs if not d.empty]
@@ -4064,9 +4139,81 @@ class MarketDataCache:
             fcntl.flock(gc_fh.fileno(), fcntl.LOCK_UN)
             gc_fh.close()
 
-    def replay_input_manifest(self, input_manifest_id: str) -> dict[str, Any]:
+    def replay_input_manifest(
+        self,
+        input_manifest_id: str,
+        *,
+        expected_symbol: str | None = None,
+        expected_interval: str | None = None,
+        expected_adjustment: str | None = None,
+        expected_session_type: str | None = None,
+        expected_snapshot_sha256: str | None = None,
+        expected_replay_manifest_id: str | None = None,
+        expected_dataset_version: int | None = None,
+        expected_fundamental_lag_days: int | None = None,
+    ) -> dict[str, Any]:
         """Strictly offline deterministic replay of ALL roles in an immutable input_manifest."""
         body = self.read_input_manifest(input_manifest_id)
+        p_info = body.get("primary_ohlcv") or {}
+
+        if expected_symbol is not None and str(expected_symbol).strip():
+            req_sym_raw = str(expected_symbol).strip().upper()
+            try:
+                req_canon = self._resolve_aux_symbol(req_sym_raw, cache_only=True)
+            except Exception:
+                req_canon = req_sym_raw
+            m_sym = str(p_info.get("canonical_symbol") or "").strip().upper()
+            if m_sym and req_canon != m_sym:
+                raise SnapshotIdentityMismatchError(
+                    f"Input manifest {input_manifest_id} binds symbol {m_sym!r}, not {req_canon!r}."
+                )
+        if expected_interval is not None and str(expected_interval).strip():
+            req_iv = normalize_interval(expected_interval)
+            m_iv = normalize_interval(p_info.get("interval", "1D")) if p_info.get("interval") else None
+            if m_iv and req_iv != m_iv:
+                raise SnapshotIdentityMismatchError(
+                    f"Input manifest {input_manifest_id} binds interval {m_iv!r}, not {req_iv!r}."
+                )
+        if expected_adjustment is not None and str(expected_adjustment).strip():
+            req_adj = normalize_adjustment(expected_adjustment)
+            allowed_adjs = {
+                normalize_adjustment(x)
+                for x in (p_info.get("adjustment"), p_info.get("requested_adjustment"))
+                if x
+            }
+            if allowed_adjs and req_adj not in allowed_adjs:
+                raise SnapshotIdentityMismatchError(
+                    f"Input manifest {input_manifest_id} binds adjustment {sorted(allowed_adjs)!r}, not {req_adj!r}."
+                )
+        if expected_session_type is not None and str(expected_session_type).strip():
+            req_sess = normalize_session(expected_session_type)
+            m_sess = normalize_session(p_info.get("session_type", "regular")) if p_info.get("session_type") else None
+            if m_sess and req_sess != m_sess:
+                raise SnapshotIdentityMismatchError(
+                    f"Input manifest {input_manifest_id} binds session_type {m_sess!r}, not {req_sess!r}."
+                )
+        if expected_snapshot_sha256 is not None and p_info.get("snapshot_sha256") and expected_snapshot_sha256 != p_info["snapshot_sha256"]:
+            raise SnapshotIdentityMismatchError(
+                f"Input manifest {input_manifest_id} binds snapshot_sha256 {p_info['snapshot_sha256']!r}, not {expected_snapshot_sha256!r}."
+            )
+        if expected_replay_manifest_id is not None and p_info.get("replay_manifest_id") and expected_replay_manifest_id != p_info["replay_manifest_id"]:
+            raise SnapshotIdentityMismatchError(
+                f"Input manifest {input_manifest_id} binds replay_manifest_id {p_info['replay_manifest_id']!r}, not {expected_replay_manifest_id!r}."
+            )
+        if expected_dataset_version is not None and p_info.get("dataset_version") is not None and int(expected_dataset_version) != int(p_info["dataset_version"]):
+            raise SnapshotIdentityMismatchError(
+                f"Input manifest {input_manifest_id} binds dataset_version {p_info['dataset_version']}, not {expected_dataset_version}."
+            )
+        if (
+            expected_fundamental_lag_days is not None
+            and body.get("fundamental_lag_days") is not None
+            and int(expected_fundamental_lag_days) != int(body["fundamental_lag_days"])
+        ):
+            raise SnapshotIdentityMismatchError(
+                f"Input manifest {input_manifest_id} binds fundamental_lag_days={body['fundamental_lag_days']}, "
+                f"not {expected_fundamental_lag_days}."
+            )
+
         out: dict[str, Any] = {
             "input_manifest_id": input_manifest_id,
             "manifest": body,
@@ -4075,7 +4222,6 @@ class MarketDataCache:
             "fundamental_series": {},
             "calendar_df": None,
         }
-        p_info = body.get("primary_ohlcv") or {}
         if p_info.get("snapshot_sha256") and p_info.get("replay_manifest_id"):
             out["primary_result"] = self.get_ohlcv(
                 p_info["canonical_symbol"],
@@ -4138,8 +4284,25 @@ class MarketDataCache:
             if c_dfs:
                 comb = pd.concat(c_dfs, ignore_index=True)
                 comb["event_ts_utc"] = pd.to_datetime(comb["event_ts_utc"], utc=True).dt.as_unit("ns")
-                comb = comb.sort_values(["timestamp", "event_id"], kind="mergesort").drop_duplicates(subset=["event_id"], keep="last").reset_index(drop=True)
-                out["calendar_df"] = comb
+                comb = comb.sort_values(["timestamp", "event_id"], kind="mergesort").drop_duplicates(subset=["event_id"], keep="last")
+                # Slice strictly to the recorded calendar window so replay matches initial run event_count bit-for-bit!
+                cw_s = body.get("calendar_window_start_utc")
+                cw_e = body.get("calendar_window_end_utc")
+                if not cw_s and p_info.get("start_date"):
+                    ts_s = pd.Timestamp(p_info["start_date"])
+                    cw_s = ((ts_s.tz_localize("UTC") if ts_s.tzinfo is None else ts_s.tz_convert("UTC")) - pd.Timedelta(days=60)).isoformat()
+                if not cw_e and p_info.get("end_date"):
+                    ts_e = pd.Timestamp(p_info["end_date"])
+                    cw_e = ((ts_e.tz_localize("UTC") if ts_e.tzinfo is None else ts_e.tz_convert("UTC")) + pd.Timedelta(days=45)).isoformat()
+                if cw_s and cw_e:
+                    dt_s = pd.Timestamp(cw_s)
+                    dt_s = dt_s.tz_localize("UTC") if dt_s.tzinfo is None else dt_s.tz_convert("UTC")
+                    dt_e = pd.Timestamp(cw_e)
+                    dt_e = dt_e.tz_localize("UTC") if dt_e.tzinfo is None else dt_e.tz_convert("UTC")
+                    s_ts = int(dt_s.to_pydatetime().timestamp())
+                    e_ts = int(dt_e.to_pydatetime().timestamp())
+                    comb = comb[(comb["timestamp"] >= s_ts) & (comb["timestamp"] <= e_ts)]
+                out["calendar_df"] = comb.reset_index(drop=True)
             else:
                 from tv_provider import _empty_economic_calendar_df
                 out["calendar_df"] = _empty_economic_calendar_df()
@@ -4157,6 +4320,8 @@ class MarketDataCache:
         register_with_meta_fn: Callable[[str, str, dict[str, Any]], Any] | None = None,
         logical_key: dict[str, str] | None = None,
         expected_dataset_version: int | None = None,
+        extra_refs: Sequence[dict[str, Any]] | None = None,
+        input_manifest_id: str | None = None,
     ) -> dict[str, Any]:
         """Atomically validates and registers a durable snapshot+manifest reference against GC races.
 
@@ -4208,10 +4373,78 @@ class MarketDataCache:
                 quarantine_on_corrupt=False,
             )
             now_ts = self._now_utc().timestamp()
-            for fp in (
+            touch_paths: list[Path] = [
                 self.snapshots_dir / f"{snapshot_sha256}.parquet",
                 self.manifests_dir / f"{replay_manifest_id}.json",
-            ):
+            ]
+            # Phase 4 (P1-1): validate ALL secondary snapshots & input_manifest under LOCK_SH before SQLite commit!
+            if input_manifest_id is not None:
+                if not _is_sha64(input_manifest_id):
+                    raise CacheCorruptionError(f"Invalid input_manifest_id: {input_manifest_id!r}")
+                self._ensure_safe_dir(self.input_manifests_dir)
+                im_fp = self._ensure_safe_file(self.input_manifests_dir / f"{input_manifest_id}.json")
+                if not im_fp.is_file():
+                    raise SnapshotNotFoundError(f"Input manifest missing on disk: {input_manifest_id}")
+                env = json.loads(im_fp.read_text(encoding="utf-8"))
+                if not isinstance(env, dict) or env.get("input_manifest_id") != input_manifest_id:
+                    raise CacheCorruptionError(f"Input manifest envelope mismatch for {input_manifest_id}")
+                im_body = env.get("body")
+                if not isinstance(im_body, dict) or _sha256_json(im_body) != input_manifest_id:
+                    raise CacheCorruptionError(f"Input manifest digest mismatch for {input_manifest_id}")
+                touch_paths.append(im_fp)
+
+            for er in (extra_refs or ()):
+                if not isinstance(er, dict):
+                    continue
+                ekind = str(er.get("kind") or "").strip()
+                esha = er.get("snapshot_sha256")
+                if ekind not in {"ohlcv_splits", "fundamentals", "calendar"}:
+                    continue
+                if not _is_sha64(esha):
+                    raise CacheCorruptionError(f"Invalid {ekind} snapshot_sha256: {esha!r}")
+                if ekind == "ohlcv_splits":
+                    emid = er.get("replay_manifest_id")
+                    if emid is not None:
+                        if not _is_sha64(emid):
+                            raise CacheCorruptionError(f"Invalid ohlcv_splits replay_manifest_id: {emid!r}")
+                        sp_body = self._read_and_validate_manifest(emid)
+                        if sp_body["content_sha256"] != esha:
+                            raise SnapshotIdentityMismatchError(
+                                f"Split manifest {emid} binds content {sp_body['content_sha256']}, not {esha}"
+                            )
+                        self._read_and_validate_snapshot(
+                            esha,
+                            expected_row_count=sp_body["row_count"],
+                            expected_first_utc=sp_body["first_bar_utc"],
+                            expected_last_utc=sp_body["last_finalized_bar_utc"],
+                            quarantine_on_corrupt=False,
+                        )
+                        touch_paths.append(self.manifests_dir / f"{emid}.json")
+                    else:
+                        sp_fp = self._ensure_safe_file(self.snapshots_dir / f"{esha}.parquet")
+                        if not sp_fp.is_file():
+                            raise SnapshotNotFoundError(f"Split OHLCV snapshot missing: {sp_fp}")
+                        if _sha256_file(sp_fp) != esha:
+                            raise CacheCorruptionError(f"Split OHLCV snapshot SHA mismatch: {sp_fp}")
+                    touch_paths.append(self.snapshots_dir / f"{esha}.parquet")
+                elif ekind == "fundamentals":
+                    self._ensure_safe_dir(self.fundamentals_snapshots_dir)
+                    f_fp = self._ensure_safe_file(self.fundamentals_snapshots_dir / f"{esha}.parquet")
+                    if not f_fp.is_file():
+                        raise SnapshotNotFoundError(f"Fundamental snapshot missing: {f_fp}")
+                    if _sha256_file(f_fp) != esha:
+                        raise CacheCorruptionError(f"Fundamental snapshot SHA mismatch: {f_fp}")
+                    touch_paths.append(f_fp)
+                else:  # calendar
+                    self._ensure_safe_dir(self.calendar_snapshots_dir)
+                    c_fp = self._ensure_safe_file(self.calendar_snapshots_dir / f"{esha}.parquet")
+                    if not c_fp.is_file():
+                        raise SnapshotNotFoundError(f"Calendar snapshot missing: {c_fp}")
+                    if _sha256_file(c_fp) != esha:
+                        raise CacheCorruptionError(f"Calendar snapshot SHA mismatch: {c_fp}")
+                    touch_paths.append(c_fp)
+
+            for fp in touch_paths:
                 try:
                     os.utime(fp, (now_ts, now_ts))
                 except OSError:
@@ -4271,6 +4504,11 @@ class MarketDataCache:
             self._ensure_safe_dir(self.cache_root / "snapshots")
             self._ensure_safe_dir(self.snapshots_dir)
             self._ensure_safe_dir(self.manifests_dir)
+            self._ensure_safe_dir(self.fundamentals_meta_dir)
+            self._ensure_safe_dir(self.fundamentals_snapshots_dir)
+            self._ensure_safe_dir(self.calendar_meta_dir)
+            self._ensure_safe_dir(self.calendar_snapshots_dir)
+            self._ensure_safe_dir(self.input_manifests_dir)
             self._ensure_safe_dir(self.corrupt_dir)
             if _on_before_gc_lock is not None:
                 _on_before_gc_lock()
@@ -4309,6 +4547,8 @@ class MarketDataCache:
                 pinned_fund_raw = _validate_reference_registry_response(raw_fund_refs)
                 raw_cal_refs = ref_provider.get_referenced_snapshot_shas("calendar")
                 pinned_cal_raw = _validate_reference_registry_response(raw_cal_refs)
+                raw_im_refs = ref_provider.get_referenced_snapshot_shas("input_manifest")
+                pinned_im_raw = _validate_reference_registry_response(raw_im_refs)
             except _InvalidReferenceRegistryError as exc:
                 return {
                     "status": "aborted_reference_registry_invalid",
@@ -4328,7 +4568,43 @@ class MarketDataCache:
             protected_manifests: set[str] = set(pinned_raw) | set(pinned_splits_raw)
             protected_fund_snaps: set[str] = set(pinned_fund_raw)
             protected_cal_snaps: set[str] = set(pinned_cal_raw)
+            protected_input_manifests: set[str] = set(pinned_im_raw)
             manifest_bodies: dict[str, dict[str, Any]] = {}
+
+            # Defensively close protected input_manifests -> all referenced primary/secondary SHAs
+            for mid in list(protected_input_manifests):
+                im_fp = self.input_manifests_dir / f"{mid}.json"
+                if im_fp.is_symlink() or not im_fp.is_file():
+                    continue
+                try:
+                    env = json.loads(im_fp.read_text(encoding="utf-8"))
+                    im_body = env.get("body") if isinstance(env, dict) else None
+                    if not isinstance(im_body, dict) or _sha256_json(im_body) != mid:
+                        return {
+                            "status": "aborted_unreadable_manifest",
+                            "deleted": [],
+                            "deleted_manifests": [],
+                            "manifest_file": im_fp.name,
+                        }
+                    for key_name in ("primary_ohlcv", "split_adjusted_ohlcv"):
+                        sec = im_body.get(key_name) or {}
+                        if _is_sha64(sec.get("snapshot_sha256")):
+                            protected_snaps.add(sec["snapshot_sha256"])
+                        if _is_sha64(sec.get("replay_manifest_id")):
+                            protected_manifests.add(sec["replay_manifest_id"])
+                    for fmeta in (im_body.get("fundamentals") or {}).values():
+                        if isinstance(fmeta, dict) and _is_sha64(fmeta.get("snapshot_sha256")):
+                            protected_fund_snaps.add(fmeta["snapshot_sha256"])
+                    for cmeta in (im_body.get("calendar") or []):
+                        if isinstance(cmeta, dict) and _is_sha64(cmeta.get("snapshot_sha256")):
+                            protected_cal_snaps.add(cmeta["snapshot_sha256"])
+                except Exception:
+                    return {
+                        "status": "aborted_unreadable_manifest",
+                        "deleted": [],
+                        "deleted_manifests": [],
+                        "manifest_file": im_fp.name,
+                    }
 
             if self.snapshots_dir.exists():
                 for sf in self.snapshots_dir.glob("*.parquet"):
@@ -4529,27 +4805,33 @@ class MarketDataCache:
                 if deleted_snaps and not dry_run:
                     _fsync_dir(self.snapshots_dir)
 
-            # Phase 4: Protect active pointer & DB-referenced fundamentals & calendar snapshots!
-            if self.fundamentals_meta_dir.exists():
-                for mf in self.fundamentals_meta_dir.glob("*.meta.json"):
+            # Phase 4: Protect active pointer + keep_latest_per_key history & DB-referenced fundamentals/calendar/input_manifests!
+            def _protect_aux_meta_dir(meta_dir_p: Path, target_set: set[str]) -> str | None:
+                if not meta_dir_p.exists():
+                    return None
+                for mf in meta_dir_p.glob("*.meta.json"):
                     if mf.is_symlink() or mf.is_dir():
                         continue
                     try:
                         mobj = json.loads(mf.read_text(encoding="utf-8"))
                         if _is_sha64(mobj.get("snapshot_sha256")):
-                            protected_fund_snaps.add(mobj["snapshot_sha256"])
+                            target_set.add(mobj["snapshot_sha256"])
+                        prevs = mobj.get("previous_snapshots") or []
+                        kept = prevs[-keep_n:] if keep_n > 0 else []
+                        for p in kept:
+                            psha = p.get("snapshot_sha256") if isinstance(p, dict) else p
+                            if _is_sha64(psha):
+                                target_set.add(str(psha))
                     except Exception:
-                        return {"status": "aborted_unreadable_meta", "deleted": [], "deleted_manifests": [], "meta_file": mf.name}
-            if self.calendar_meta_dir.exists():
-                for mf in self.calendar_meta_dir.glob("*.meta.json"):
-                    if mf.is_symlink() or mf.is_dir():
-                        continue
-                    try:
-                        mobj = json.loads(mf.read_text(encoding="utf-8"))
-                        if _is_sha64(mobj.get("snapshot_sha256")):
-                            protected_cal_snaps.add(mobj["snapshot_sha256"])
-                    except Exception:
-                        return {"status": "aborted_unreadable_meta", "deleted": [], "deleted_manifests": [], "meta_file": mf.name}
+                        return mf.name
+                return None
+
+            bad_fm = _protect_aux_meta_dir(self.fundamentals_meta_dir, protected_fund_snaps)
+            if bad_fm is not None:
+                return {"status": "aborted_unreadable_meta", "deleted": [], "deleted_manifests": [], "meta_file": bad_fm}
+            bad_cm = _protect_aux_meta_dir(self.calendar_meta_dir, protected_cal_snaps)
+            if bad_cm is not None:
+                return {"status": "aborted_unreadable_meta", "deleted": [], "deleted_manifests": [], "meta_file": bad_cm}
 
             deleted_fundamentals: list[str] = []
             if self.fundamentals_snapshots_dir.exists():
@@ -4579,6 +4861,20 @@ class MarketDataCache:
                 if deleted_calendar and not dry_run:
                     _fsync_dir(self.calendar_snapshots_dir)
 
+            deleted_input_manifests: list[str] = []
+            if self.input_manifests_dir.exists():
+                for fp in sorted(self.input_manifests_dir.glob("*.json")):
+                    if fp.is_symlink() or fp.is_dir() or not _is_sha64(fp.stem):
+                        continue
+                    if fp.stem in protected_input_manifests or (now_ts - fp.stat().st_mtime) < min_age_sec:
+                        preserved_count += 1
+                        continue
+                    if not dry_run:
+                        fp.unlink(missing_ok=True)
+                    deleted_input_manifests.append(fp.stem)
+                if deleted_input_manifests and not dry_run:
+                    _fsync_dir(self.input_manifests_dir)
+
             return {
                 "status": "ok",
                 "dry_run": dry_run,
@@ -4586,11 +4882,13 @@ class MarketDataCache:
                 "deleted_manifests": deleted_manifests,
                 "deleted_fundamentals": deleted_fundamentals,
                 "deleted_calendar": deleted_calendar,
+                "deleted_input_manifests": deleted_input_manifests,
                 "preserved_count": preserved_count,
                 "protected_refs_count": len(protected_snaps),
                 "protected_manifests_count": len(protected_manifests),
                 "protected_fundamentals_count": len(protected_fund_snaps),
                 "protected_calendar_count": len(protected_cal_snaps),
+                "protected_input_manifests_count": len(protected_input_manifests),
             }
         finally:
             fcntl.flock(gc_fh.fileno(), fcntl.LOCK_UN)
