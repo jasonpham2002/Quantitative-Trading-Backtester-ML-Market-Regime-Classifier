@@ -52,7 +52,6 @@ from market_calendar import (
     is_datetime_bound,
     is_intraday_interval,
 )
-from tv_cache import SnapshotIdentityMismatchError
 from tv_provider import ALLOWED_INTERVALS
 if TYPE_CHECKING:
     from tv_cache import MarketDataCache
@@ -1623,6 +1622,8 @@ def _resolve_input_manifest_pins(
     m_body: dict[str, Any] | None = None
 
     if input_manifest_id:
+        from tv_cache import SnapshotIdentityMismatchError
+
         _im_cache = cache
         if _im_cache is None:
             try:
@@ -1795,6 +1796,8 @@ def _prepare_phase4_ml_inputs(
 
     # 1. Exact deterministic offline replay of a pinned composite input_manifest
     if pin_mid and tv_cache is not None:
+        from tv_cache import SnapshotIdentityMismatchError
+
         replayed = tv_cache.replay_input_manifest(
             str(pin_mid),
             expected_symbol=data_provenance.get("canonical_symbol") or dataset_id,
