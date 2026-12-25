@@ -1,20 +1,242 @@
+"""Feature engineering, target generation, lookback modes, leak-free purging & inference pipeline (Phase 4).
+
+Supports:
+  - Exact ordered feature schemas:
+      * ``basic``      (4F):  ['ret_5d', 'vol_20d', 'rsi_14', 'sma50_ratio']
+      * ``extended``   (14F): legacy stationary OHLCV/momentum/volatility schema (exact order)
+      * ``macro``      (18F): extended + 4 PIT macroeconomic event features
+      * ``full_quant`` (24F): macro + 6 PIT fundamental features (train-fold eligibility fallback)
+  - Split policies:
+      * ``purged_v2`` (DEFAULT): purges EVERY adjacent boundary strictly by ``target_ref_ts < first_eval_bar_ts``
+        (and ``>= horizon`` bars under ``bar_native``), fits ALL transforms strictly on Train,
+        preserves true contiguous prior feature context for sequences, and leaves Test sealed.
+      * ``legacy_v1`` (explicit opt-in): reproduces pre-migration unpurged 80/20, 65/15/20, +5 HPO,
+        and +5 WFA splits bit-for-bit.
+  - Lookback modes across all 7 intervals (1m, 5m, 15m, 1h, 4h, 1D, 1W):
+      * ``bar_native`` (DEFAULT)
+      * ``trading_day_scaled``
+      * ``calendar_time_scaled``
+  - Target-free inference: ``prepare_inference_features()`` produces features through bar ``T``
+    without calling ``generate_target()`` and without dropping the trailing ``H`` rows.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+from typing import Any, Sequence
+
 import numpy as np
 import pandas as pd
 
+try:
+    from .fundamental_features import (
+        FUNDAMENTAL_FEATURE_COLS,
+        FUNDAMENTAL_MISSING_FLAG_COLS,
+        apply_fundamental_transforms,
+        evaluate_fundamental_eligibility,
+        fit_fundamental_transforms,
+        prepare_raw_fundamental_features,
+    )
+    from .macro_features import (
+        MACRO_FEATURE_COLS,
+        MACRO_MISSING_FLAG_COLS,
+        compute_decision_cutoffs,
+        fit_macro_surprise_scales,
+        prepare_macro_raw_features,
+        transform_macro_surprise_ewm,
+    )
+except ImportError:
+    from fundamental_features import (
+        FUNDAMENTAL_FEATURE_COLS,
+        FUNDAMENTAL_MISSING_FLAG_COLS,
+        apply_fundamental_transforms,
+        evaluate_fundamental_eligibility,
+        fit_fundamental_transforms,
+        prepare_raw_fundamental_features,
+    )
+    from macro_features import (
+        MACRO_FEATURE_COLS,
+        MACRO_MISSING_FLAG_COLS,
+        compute_decision_cutoffs,
+        fit_macro_surprise_scales,
+        prepare_macro_raw_features,
+        transform_macro_surprise_ewm,
+    )
+
+FEATURE_SCHEMA_VERSION = "phase4_quant_v1"
+TRANSFORM_VERSION = "train_only_zscore_winsor_v1"
+
+BASIC_FEATURES: list[str] = ["ret_5d", "vol_20d", "rsi_14", "sma50_ratio"]
+EXTENDED_FEATURES: list[str] = [
+    "candle_body",
+    "intraday_range",
+    "volume_ratio",
+    "ret_1d",
+    "ret_5d",
+    "ret_10d",
+    "vol_10d",
+    "vol_20d",
+    "sma20_ratio",
+    "sma50_ratio",
+    "rsi_14",
+    "macd_norm",
+    "macd_hist_norm",
+    "vol_regime",
+]
+MACRO_FEATURES: list[str] = EXTENDED_FEATURES + list(MACRO_FEATURE_COLS)
+FULL_QUANT_FEATURES: list[str] = MACRO_FEATURES + list(FUNDAMENTAL_FEATURE_COLS)
+
+SUPPORTED_FEATURE_SETS: frozenset[str] = frozenset({"basic", "extended", "macro", "full_quant"})
+SUPPORTED_SPLIT_POLICIES: frozenset[str] = frozenset({"purged_v2", "legacy_v1"})
+SUPPORTED_LOOKBACK_MODES: frozenset[str] = frozenset(
+    {"bar_native", "trading_day_scaled", "calendar_time_scaled"}
+)
+SUPPORTED_FALLBACK_MODES: frozenset[str] = frozenset({"macro", "fixed_width_imputed", "error"})
+SUPPORTED_INTERVALS: frozenset[str] = frozenset({"1m", "5m", "15m", "1h", "4h", "1D", "1W"})
+
+_INTERVAL_NORM: dict[str, str] = {
+    "1m": "1m", "1min": "1m", "1": "1m",
+    "5m": "5m", "5min": "5m", "5": "5m",
+    "15m": "15m", "15min": "15m", "15": "15m",
+    "1h": "1h", "60m": "1h", "60": "1h",
+    "4h": "4h", "240m": "4h", "240": "4h",
+    "1d": "1D", "d": "1D",
+    "1w": "1W", "w": "1W", "1wk": "1W",
+}
+
+
+def normalize_pipeline_interval(raw: str | None) -> str:
+    s = str(raw or "1D").strip()
+    if s in SUPPORTED_INTERVALS:
+        return s
+    norm = _INTERVAL_NORM.get(s.lower())
+    if norm is None:
+        raise ValueError(f"Unsupported interval {raw!r}. Allowed: {sorted(SUPPORTED_INTERVALS)}")
+    return norm
+
+
+def feature_names_for_set(feature_set: str, *, include_missing_flags: bool = False) -> list[str]:
+    fs = str(feature_set or "basic").strip().lower()
+    if fs == "basic":
+        return list(BASIC_FEATURES)
+    if fs == "extended":
+        return list(EXTENDED_FEATURES)
+    if fs == "macro":
+        cols = list(MACRO_FEATURES)
+        if include_missing_flags:
+            cols.extend(MACRO_MISSING_FLAG_COLS)
+        return cols
+    if fs == "full_quant":
+        cols = list(FULL_QUANT_FEATURES)
+        if include_missing_flags:
+            cols.extend(MACRO_MISSING_FLAG_COLS)
+            cols.extend(FUNDAMENTAL_MISSING_FLAG_COLS)
+        return cols
+    raise ValueError(f"Unsupported feature_set {feature_set!r}. Allowed: {sorted(SUPPORTED_FEATURE_SETS)}")
+
+
+def _to_utc_index(index: pd.Index) -> pd.DatetimeIndex:
+    idx = pd.DatetimeIndex(index)
+    if idx.tz is None:
+        return idx.tz_localize("UTC").as_unit("ns")
+    return idx.tz_convert("UTC").as_unit("ns")
+
+
+def _to_utc_ts(val: Any) -> pd.Timestamp:
+    ts = pd.Timestamp(val)
+    if ts.tzinfo is None:
+        return ts.tz_localize("UTC").as_unit("ns")
+    return ts.tz_convert("UTC").as_unit("ns")
+
+
+def _compute_rsi_series(close: pd.Series, window: int = 14) -> pd.Series:
+    delta = close.diff()
+    gain = np.where(delta > 0, delta, 0.0)
+    loss = np.where(delta < 0, -delta, 0.0)
+    roll_gain = pd.Series(gain, index=close.index).rolling(window=window).mean()
+    roll_loss = pd.Series(loss, index=close.index).rolling(window=window).mean()
+    rs = roll_gain / (roll_loss + 1e-10)
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
 class Pipeline:
-    """
-    Feature engineering and preprocessing pipeline for Market Regime Prediction.
-    Prepares financial time series data for machine learning by engineering features,
-    generating forward-looking target labels, and performing lookahead-free standardization.
-    """
-    def __init__(self, dataset, ticker=None, feature_set='basic'):
+    """Feature engineering, purging, train-only scaling, and target-free inference pipeline."""
+
+    def __init__(
+        self,
+        dataset,
+        ticker=None,
+        feature_set="basic",
+        *,
+        split_policy: str = "purged_v2",
+        lookback_mode: str = "bar_native",
+        interval: str = "1D",
+        calendar_id: str | None = None,
+        session_type: str = "regular",
+        prediction_horizon_bars: int = 5,
+        fundamental_lag_days: int = 45,
+        include_missing_flags: bool = False,
+        non_equity_fallback: str = "macro",
+        asset_class: str | None = None,
+        trading_currency: str | None = None,
+        statement_currency: str | None = None,
+        strict_currency_match: bool = False,
+        calendar_df: pd.DataFrame | None = None,
+        fundamental_series: dict[str, pd.DataFrame] | None = None,
+        split_adjusted_close: pd.Series | np.ndarray | None = None,
+    ):
+        fs_norm = str(feature_set or "basic").strip().lower()
+        if fs_norm not in SUPPORTED_FEATURE_SETS:
+            raise ValueError(
+                f"Unsupported feature_set={feature_set!r}. Allowed: {sorted(SUPPORTED_FEATURE_SETS)}"
+            )
+        sp_norm = str(split_policy or "purged_v2").strip().lower()
+        if sp_norm not in SUPPORTED_SPLIT_POLICIES:
+            raise ValueError(
+                f"Unsupported split_policy={split_policy!r}. Allowed: {sorted(SUPPORTED_SPLIT_POLICIES)}"
+            )
+        lb_norm = str(lookback_mode or "bar_native").strip().lower()
+        if lb_norm not in SUPPORTED_LOOKBACK_MODES:
+            raise ValueError(
+                f"Unsupported lookback_mode={lookback_mode!r}. Allowed: {sorted(SUPPORTED_LOOKBACK_MODES)}"
+            )
+        fb_norm = str(non_equity_fallback or "macro").strip().lower()
+        if fb_norm not in SUPPORTED_FALLBACK_MODES:
+            raise ValueError(
+                f"Unsupported non_equity_fallback={non_equity_fallback!r}. Allowed: {sorted(SUPPORTED_FALLBACK_MODES)}"
+            )
+        if not isinstance(prediction_horizon_bars, int) or isinstance(prediction_horizon_bars, bool) or prediction_horizon_bars < 1:
+            raise ValueError(f"prediction_horizon_bars must be int >= 1, got {prediction_horizon_bars!r}")
+        if not isinstance(fundamental_lag_days, int) or isinstance(fundamental_lag_days, bool) or fundamental_lag_days < 0:
+            raise ValueError(f"fundamental_lag_days must be int >= 0, got {fundamental_lag_days!r}")
+
         self.raw_data = dataset.copy()
-        self.feature_set = feature_set
-        
+        self.ticker = ticker
+        self.feature_set = fs_norm
+        self.requested_feature_set = fs_norm
+        self.effective_feature_set = fs_norm
+        self.feature_fallback_reason: str | None = None
+        self.split_policy = sp_norm
+        self.lookback_mode = lb_norm
+        self.interval = normalize_pipeline_interval(interval)
+        self.calendar_id = calendar_id
+        self.session_type = str(session_type or "regular")
+        self.prediction_horizon_bars = int(prediction_horizon_bars)
+        self.fundamental_lag_days = int(fundamental_lag_days)
+        self.include_missing_flags = bool(include_missing_flags)
+        self.non_equity_fallback = fb_norm
+        self.asset_class = asset_class
+        self.trading_currency = trading_currency
+        self.statement_currency = statement_currency
+        self.strict_currency_match = bool(strict_currency_match)
+        self.calendar_df = calendar_df
+        self.fundamental_series = fundamental_series
+        self.split_adjusted_close = split_adjusted_close
+        self._last_horizon = int(prediction_horizon_bars)
+
         # Handle MultiIndex columns using df.xs() if multi-level columns exist
         if isinstance(self.raw_data.columns, pd.MultiIndex):
-            price_cols = {'Open', 'High', 'Low', 'Close', 'Adj Close', 'Volume'}
-            # Determine which level holds ticker symbols vs OHLCV price fields
+            price_cols = {"Open", "High", "Low", "Close", "Adj Close", "Volume"}
             level_0_vals = set(self.raw_data.columns.get_level_values(0))
             ticker_level = 1 if price_cols.intersection(level_0_vals) else 0
             if ticker is not None:
@@ -29,224 +251,652 @@ class Pipeline:
         if not self.df.index.is_monotonic_increasing:
             self.df = self.df.sort_index()
 
-        if self.feature_set == 'extended':
-            self.feature_names = [
-                'candle_body', 'intraday_range', 'volume_ratio',
-                'ret_1d', 'ret_5d', 'ret_10d',
-                'vol_10d', 'vol_20d',
-                'sma20_ratio', 'sma50_ratio',
-                'rsi_14',
-                'macd_norm', 'macd_hist_norm',
-                'vol_regime'
-            ]
-        else:
-            self.feature_names = ['ret_5d', 'vol_20d', 'rsi_14', 'sma50_ratio']
+        # Align split_adjusted_close if Series
+        if isinstance(self.split_adjusted_close, pd.Series) and not self.split_adjusted_close.index.is_monotonic_increasing:
+            self.split_adjusted_close = self.split_adjusted_close.sort_index()
 
-        self.clean_df = None
-        self.train_df = None
-        self.val_df = None
-        self.tune_df = None
-        self.test_df = None
-        self.mean_ = None
-        self.std_ = None
+        self.feature_names: list[str] = feature_names_for_set(
+            self.feature_set, include_missing_flags=self.include_missing_flags
+        )
+        self._core_required_cols: list[str] = (
+            list(BASIC_FEATURES) if self.feature_set == "basic" else list(EXTENDED_FEATURES)
+        )
+
+        self.clean_df: pd.DataFrame | None = None
+        self._raw_target_ref_ts: pd.Series | None = None
+        self.target_ref_ts: pd.Series | None = None
+        self.train_df: pd.DataFrame | None = None
+        self.val_df: pd.DataFrame | None = None
+        self.tune_df: pd.DataFrame | None = None
+        self.test_df: pd.DataFrame | None = None
+        self.mean_: np.ndarray | None = None
+        self.std_: np.ndarray | None = None
+
+        self._macro_state: dict[str, Any] | None = None
+        self._fund_meta: dict[str, Any] | None = None
+        self._clean_row_orig_positions: np.ndarray | None = None
+        self._clean_macro_aligned_events: list[list[tuple[str, str, float]]] | None = None
+        self._clean_exchange_dates: list[str] | None = None
+        self._partition_positions: dict[str, tuple[int, int]] = {}
+        self.fitted_transform_state: dict[str, Any] | None = None
+        self.split_diagnostics: dict[str, Any] = {}
+        self.pit_disclosures: list[str] = []
+        self.missingness_diagnostics: dict[str, Any] = {}
+
+    def _compute_ohlcv_features_on(self, work: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
+        """Computes core basic (4F) or extended (14F) features on ``work`` under ``self.lookback_mode``."""
+        df = work.copy()
+        close = df["Close"].astype("float64")
+        open_p = df["Open"].astype("float64") if "Open" in df.columns else close
+        high = df["High"].astype("float64") if "High" in df.columns else close
+        low = df["Low"].astype("float64") if "Low" in df.columns else close
+        volume = df["Volume"].astype("float64") if "Volume" in df.columns else pd.Series(1.0, index=df.index)
+        is_ext = self.feature_set in {"extended", "macro", "full_quant"}
+
+        if self.lookback_mode == "bar_native":
+            daily_returns = close.pct_change()
+            df["ret_5d"] = close.pct_change(5)
+            df["vol_20d"] = daily_returns.rolling(window=20).std()
+            df["rsi_14"] = _compute_rsi_series(close, window=14)
+            sma_50 = close.rolling(window=50).mean()
+            df["sma50_ratio"] = close / sma_50
+
+            if is_ext:
+                df["candle_body"] = (close - open_p) / open_p
+                df["intraday_range"] = (high - low) / close
+                vol_sma20 = volume.rolling(window=20).mean()
+                df["volume_ratio"] = volume / (vol_sma20 + 1e-10)
+                df["ret_1d"] = daily_returns
+                df["ret_10d"] = close.pct_change(10)
+                df["vol_10d"] = daily_returns.rolling(window=10).std()
+                sma_20 = close.rolling(window=20).mean()
+                df["sma20_ratio"] = close / sma_20
+                ema_12 = close.ewm(span=12, adjust=False).mean()
+                ema_26 = close.ewm(span=26, adjust=False).mean()
+                macd = ema_12 - ema_26
+                df["macd_norm"] = macd / close
+                macd_sig = macd.ewm(span=9, adjust=False).mean()
+                macd_hist = macd - macd_sig
+                df["macd_hist_norm"] = macd_hist / close
+                df["vol_regime"] = df["vol_10d"] / (df["vol_20d"] + 1e-10)
+
+            _, ex_dates = compute_decision_cutoffs(
+                pd.DatetimeIndex(df.index) if isinstance(df.index, pd.DatetimeIndex) else pd.date_range("2020-01-01", periods=len(df)),
+                interval=self.interval,
+                calendar_id=self.calendar_id,
+                session_type=self.session_type,
+            ) if len(df) > 0 and isinstance(df.index, pd.DatetimeIndex) else (None, [str(i) for i in range(len(df))])
+            return df, ex_dates
+
+        if len(df) == 0:
+            return df, []
+
+        utc_idx = _to_utc_index(df.index)
+        _, ex_dates = compute_decision_cutoffs(
+            utc_idx,
+            interval=self.interval,
+            calendar_id=self.calendar_id,
+            session_type=self.session_type,
+        )
+
+        if self.lookback_mode == "trading_day_scaled":
+            if self.interval == "1D":
+                # 1 bar == 1 trading session: exact session lookbacks
+                daily_returns = close.pct_change()
+                df["ret_5d"] = close.pct_change(5)
+                df["vol_20d"] = daily_returns.rolling(window=20).std()
+                df["rsi_14"] = _compute_rsi_series(close, window=14)
+                df["sma50_ratio"] = close / close.rolling(window=50).mean()
+                if is_ext:
+                    df["candle_body"] = (close - open_p) / open_p
+                    df["intraday_range"] = (high - low) / close
+                    vol_sma20 = volume.rolling(window=20).mean()
+                    df["volume_ratio"] = volume / (vol_sma20 + 1e-10)
+                    df["ret_1d"] = daily_returns
+                    df["ret_10d"] = close.pct_change(10)
+                    df["vol_10d"] = daily_returns.rolling(window=10).std()
+                    df["sma20_ratio"] = close / close.rolling(window=20).mean()
+                    ema_12 = close.ewm(span=12, adjust=False).mean()
+                    ema_26 = close.ewm(span=26, adjust=False).mean()
+                    macd = ema_12 - ema_26
+                    df["macd_norm"] = macd / close
+                    df["macd_hist_norm"] = (macd - macd.ewm(span=9, adjust=False).mean()) / close
+                    df["vol_regime"] = df["vol_10d"] / (df["vol_20d"] + 1e-10)
+                return df, ex_dates
+
+            if self.interval == "1W":
+                # Scale trading-day windows cleanly to weekly session equivalents (5 trading days/week)
+                w1, w5, w10, w14, w20, w50 = 1, 1, 2, 3, 4, 10
+                w_returns = close.pct_change(w1)
+                df["ret_5d"] = close.pct_change(w5)
+                df["vol_20d"] = w_returns.rolling(window=w20).std()
+                df["rsi_14"] = _compute_rsi_series(close, window=w14)
+                df["sma50_ratio"] = close / close.rolling(window=w50).mean()
+                if is_ext:
+                    df["candle_body"] = (close - open_p) / open_p
+                    df["intraday_range"] = (high - low) / close
+                    vol_sma = volume.rolling(window=w20).mean()
+                    df["volume_ratio"] = volume / (vol_sma + 1e-10)
+                    df["ret_1d"] = w_returns
+                    df["ret_10d"] = close.pct_change(w10)
+                    df["vol_10d"] = w_returns.rolling(window=w10).std()
+                    df["sma20_ratio"] = close / close.rolling(window=w20).mean()
+                    ema_12 = close.ewm(span=3, adjust=False).mean()
+                    ema_26 = close.ewm(span=6, adjust=False).mean()
+                    macd = ema_12 - ema_26
+                    df["macd_norm"] = macd / close
+                    df["macd_hist_norm"] = (macd - macd.ewm(span=2, adjust=False).mean()) / close
+                    df["vol_regime"] = df["vol_10d"] / (df["vol_20d"] + 1e-10)
+                return df, ex_dates
+
+            # Intraday (1m, 5m, 15m, 1h, 4h): build causal COMPLETED-session summary series!
+            # For any bar on session d_t, prior-session indicators strictly shift(1) so zero intra-session
+            # future close leaks into bar t.
+            sess_series = pd.Series(ex_dates, index=df.index)
+            sess_df = pd.DataFrame(
+                {"_d": sess_series.values, "Close": close.values, "Volume": volume.values}
+            ).groupby("_d", sort=True).agg(sess_close=("Close", "last"), sess_vol=("Volume", "mean"))
+            sc = sess_df["sess_close"]
+            sv = sess_df["sess_vol"]
+            s_ret = sc.pct_change()
+            # Map COMPLETED prior-session rolling stats onto current session (shift(1) = strictly causal!)
+            prior_c1 = sc.shift(1)
+            prior_c5 = sc.shift(5)
+            prior_c10 = sc.shift(10)
+            prior_vol10 = s_ret.rolling(window=10).std().shift(1)
+            prior_vol20 = s_ret.rolling(window=20).std().shift(1)
+            prior_sma20 = sc.rolling(window=20).mean().shift(1)
+            prior_sma50 = sc.rolling(window=50).mean().shift(1)
+            prior_rsi14 = _compute_rsi_series(sc, window=14).shift(1)
+            prior_vol_sma20 = sv.rolling(window=20).mean().shift(1)
+            prior_ema12 = sc.ewm(span=12, adjust=False).mean().shift(1)
+            prior_ema26 = sc.ewm(span=26, adjust=False).mean().shift(1)
+            prior_macd = (prior_ema12 - prior_ema26)
+            prior_macd_sig = prior_macd.ewm(span=9, adjust=False).mean()
+
+            df["ret_5d"] = (close / sess_series.map(prior_c5).to_numpy()) - 1.0
+            df["vol_20d"] = sess_series.map(prior_vol20).to_numpy()
+            df["rsi_14"] = sess_series.map(prior_rsi14).to_numpy()
+            df["sma50_ratio"] = close / sess_series.map(prior_sma50).to_numpy()
+
+            if is_ext:
+                df["candle_body"] = (close - open_p) / open_p
+                df["intraday_range"] = (high - low) / close
+                df["volume_ratio"] = volume / (sess_series.map(prior_vol_sma20).to_numpy() + 1e-10)
+                df["ret_1d"] = (close / sess_series.map(prior_c1).to_numpy()) - 1.0
+                df["ret_10d"] = (close / sess_series.map(prior_c10).to_numpy()) - 1.0
+                df["vol_10d"] = sess_series.map(prior_vol10).to_numpy()
+                df["sma20_ratio"] = close / sess_series.map(prior_sma20).to_numpy()
+                p_macd_arr = sess_series.map(prior_macd).to_numpy()
+                p_hist_arr = sess_series.map(prior_macd - prior_macd_sig).to_numpy()
+                df["macd_norm"] = p_macd_arr / close
+                df["macd_hist_norm"] = p_hist_arr / close
+                df["vol_regime"] = df["vol_10d"] / (df["vol_20d"] + 1e-10)
+            return df, ex_dates
+
+        # calendar_time_scaled: exact UTC Timedelta rolling windows strictly causal (ts <= t)
+        ts_ns = utc_idx.asi8
+        close_t = pd.Series(close.to_numpy(dtype="float64"), index=utc_idx)
+        vol_t = pd.Series(volume.to_numpy(dtype="float64"), index=utc_idx)
+        ret_bar = close_t.pct_change()
+
+        def _lag_value(days: int, *, min_shift_one: bool = False) -> np.ndarray:
+            target_ns = ts_ns - int(days * 86400 * 1e9)
+            pos = np.searchsorted(ts_ns, target_ns, side="right") - 1
+            out = np.full(len(ts_ns), np.nan, dtype="float64")
+            c_arr = close_t.to_numpy()
+            for i in range(len(ts_ns)):
+                p = int(pos[i])
+                if min_shift_one and p < 0 and i >= 1:
+                    p = i - 1
+                if p >= 0:
+                    out[i] = c_arr[p]
+            return out
+
+        def _require_history(days: int) -> np.ndarray:
+            span = (ts_ns - ts_ns[0]) >= int(days * 86400 * 1e9)
+            return span
+
+        c_arr = close_t.to_numpy()
+        c_1d = _lag_value(1, min_shift_one=(self.interval == "1W"))
+        c_5d = _lag_value(5, min_shift_one=(self.interval == "1W"))
+        c_10d = _lag_value(10)
+
+        delta_t = close_t.diff()
+        gain_t = pd.Series(np.where(delta_t > 0, delta_t, 0.0), index=utc_idx)
+        loss_t = pd.Series(np.where(delta_t < 0, -delta_t, 0.0), index=utc_idx)
+        rg14 = gain_t.rolling("14D", min_periods=1).mean()
+        rl14 = loss_t.rolling("14D", min_periods=1).mean()
+        rsi_arr = (100.0 - (100.0 / (1.0 + (rg14 / (rl14 + 1e-10))))).to_numpy(dtype="float64", copy=True)
+        rsi_arr[~_require_history(14)] = np.nan
+
+        sma50_t = close_t.rolling("50D", min_periods=1).mean().to_numpy(dtype="float64", copy=True)
+        sma50_t[~_require_history(50)] = np.nan
+        vol20_t = ret_bar.rolling("20D", min_periods=2).std().to_numpy(dtype="float64", copy=True)
+        vol20_t[~_require_history(20)] = np.nan
+
+        df["ret_5d"] = (c_arr / c_5d) - 1.0
+        df["vol_20d"] = vol20_t
+        df["rsi_14"] = rsi_arr
+        df["sma50_ratio"] = c_arr / sma50_t
+
+        if is_ext:
+            df["candle_body"] = (close - open_p) / open_p
+            df["intraday_range"] = (high - low) / close
+            vol_sma20_t = vol_t.rolling("20D", min_periods=1).mean().to_numpy(dtype="float64", copy=True)
+            vol_sma20_t[~_require_history(20)] = np.nan
+            df["volume_ratio"] = volume.to_numpy() / (vol_sma20_t + 1e-10)
+            df["ret_1d"] = (c_arr / c_1d) - 1.0
+            df["ret_10d"] = (c_arr / c_10d) - 1.0
+            vol10_t = ret_bar.rolling("10D", min_periods=2).std().to_numpy(dtype="float64", copy=True)
+            vol10_t[~_require_history(10)] = np.nan
+            df["vol_10d"] = vol10_t
+            sma20_t = close_t.rolling("20D", min_periods=1).mean().to_numpy(dtype="float64", copy=True)
+            sma20_t[~_require_history(20)] = np.nan
+            df["sma20_ratio"] = c_arr / sma20_t
+            # Exact time-based EWM using halflife in calendar days (12/26/9 bar analogs)
+            ema_12 = close_t.ewm(halflife=pd.Timedelta(days=4), times=utc_idx, adjust=False).mean()
+            ema_26 = close_t.ewm(halflife=pd.Timedelta(days=9), times=utc_idx, adjust=False).mean()
+            macd = ema_12 - ema_26
+            macd_sig = macd.ewm(halflife=pd.Timedelta(days=3), times=utc_idx, adjust=False).mean()
+            df["macd_norm"] = macd.to_numpy() / c_arr
+            df["macd_hist_norm"] = (macd - macd_sig).to_numpy() / c_arr
+            df["vol_regime"] = df["vol_10d"] / (df["vol_20d"] + 1e-10)
+
+        return df, ex_dates
 
     def generate_features(self):
-        """
-        Calculates technical features for market regime classification.
-        Supports feature_set='basic' (4 features) and feature_set='extended' (14 stationary features).
-        """
-        close = self.df['Close']
-        open_p = self.df['Open'] if 'Open' in self.df.columns else close
-        high = self.df['High'] if 'High' in self.df.columns else close
-        low = self.df['Low'] if 'Low' in self.df.columns else close
-        volume = self.df['Volume'] if 'Volume' in self.df.columns else pd.Series(1.0, index=self.df.index)
+        """Calculates technical (+ raw macro & raw fundamental when requested) features."""
+        self.df, ex_dates = self._compute_ohlcv_features_on(self.df)
+        self._exchange_dates_all = ex_dates
+        self.pit_disclosures = []
 
-        # Core shared calculations
-        daily_returns = close.pct_change()
-        self.df['ret_5d'] = close.pct_change(5)
-        self.df['vol_20d'] = daily_returns.rolling(window=20).std()
+        if self.feature_set in {"macro", "full_quant"}:
+            m_idx = pd.DatetimeIndex(self.df.index)
+            macro_df, m_state = prepare_macro_raw_features(
+                m_idx,
+                self.calendar_df,
+                interval=self.interval,
+                calendar_id=self.calendar_id,
+                session_type=self.session_type,
+            )
+            for col in macro_df.columns:
+                self.df[col] = macro_df[col].to_numpy()
+            self._macro_state = m_state
+            self.missingness_diagnostics.update(m_state["diagnostics"])
+            self.pit_disclosures.extend(m_state["pit_disclosures"])
+        else:
+            self._macro_state = None
 
-        # 14-period RSI using NumPy delta separation
-        delta = close.diff()
-        gain = np.where(delta > 0, delta, 0.0)
-        loss = np.where(delta < 0, -delta, 0.0)
-
-        # Compute rolling average gain and loss
-        roll_gain = pd.Series(gain, index=self.df.index).rolling(window=14).mean()
-        roll_loss = pd.Series(loss, index=self.df.index).rolling(window=14).mean()
-
-        rs = roll_gain / (roll_loss + 1e-10)
-        self.df['rsi_14'] = 100.0 - (100.0 / (1.0 + rs))
-
-        # 50-day SMA ratio
-        sma_50 = close.rolling(window=50).mean()
-        self.df['sma50_ratio'] = close / sma_50
-
-        if self.feature_set == 'extended':
-            # 1. OHLCV Stationary ratios
-            self.df['candle_body'] = (close - open_p) / open_p
-            self.df['intraday_range'] = (high - low) / close
-            vol_sma20 = volume.rolling(window=20).mean()
-            self.df['volume_ratio'] = volume / (vol_sma20 + 1e-10)
-
-            # 2. Multi-horizon returns
-            self.df['ret_1d'] = daily_returns
-            self.df['ret_10d'] = close.pct_change(10)
-
-            # 3. Rolling volatility
-            self.df['vol_10d'] = daily_returns.rolling(window=10).std()
-
-            # 4. Moving average ratios
-            sma_20 = close.rolling(window=20).mean()
-            self.df['sma20_ratio'] = close / sma_20
-
-            # 5. MACD normalized
-            ema_12 = close.ewm(span=12, adjust=False).mean()
-            ema_26 = close.ewm(span=26, adjust=False).mean()
-            macd = ema_12 - ema_26
-            self.df['macd_norm'] = macd / close
-
-            macd_sig = macd.ewm(span=9, adjust=False).mean()
-            macd_hist = macd - macd_sig
-            self.df['macd_hist_norm'] = macd_hist / close
-
-            # 6. Volatility regime ratio
-            self.df['vol_regime'] = self.df['vol_10d'] / (self.df['vol_20d'] + 1e-10)
+        if self.feature_set == "full_quant":
+            f_idx = pd.DatetimeIndex(self.df.index)
+            fund_df, f_meta = prepare_raw_fundamental_features(
+                f_idx,
+                self.fundamental_series,
+                split_adjusted_close=self.split_adjusted_close,
+                fundamental_lag_days=self.fundamental_lag_days,
+                ticker=self.ticker,
+                asset_class=self.asset_class,
+                trading_currency=self.trading_currency,
+                statement_currency=self.statement_currency,
+                strict_currency_match=self.strict_currency_match,
+            )
+            for col in fund_df.columns:
+                self.df[col] = fund_df[col].to_numpy()
+            self._fund_meta = f_meta
+            self.missingness_diagnostics["fundamental_missingness"] = f_meta["missingness"]
+            self.missingness_diagnostics["fundamental_period_branch"] = f_meta["period_branch"]
+            self.missingness_diagnostics["fundamental_period_verified"] = f_meta["period_verified"]
+            self.missingness_diagnostics["currency_mismatch_masked"] = f_meta["currency_mismatch_masked"]
+            self.pit_disclosures.extend(f_meta["pit_disclosures"])
+        else:
+            self._fund_meta = None
 
         return self.df
 
-    def generate_target(self, horizon=5):
-        """
-        Creates forward-looking market regime target label over `horizon` trading days:
-        Target = 1 (Bullish Regime) if Close[t + horizon] > SMA_50[t], else 0 (Bearish Regime).
-        Using the 50-day trend regime prevents short-term 5-day return mean-reversion from
-        inverting the learned weights on trend and momentum features.
-        """
-        future_close = self.df['Close'].shift(-horizon)
-        sma_50 = self.df['Close'].rolling(window=50).mean()
-        forward_return = (future_close - self.df['Close']) / self.df['Close']
+    def generate_target(self, horizon: int | None = None):
+        """Creates forward-looking binary regime label and exact UTC ``target_ref_ts`` per row."""
+        h = int(self.prediction_horizon_bars if horizon is None else horizon)
+        if h < 1:
+            raise ValueError(f"horizon must be >= 1, got {horizon!r}")
+        self._last_horizon = h
 
-        # Binary regime label: 1 if forward price remains in a bullish trend above SMA_50, 0 otherwise
-        # Note: final `horizon` rows will be NaN because future_close is NaN
-        self.df['forward_return'] = forward_return
-        self.df['target'] = np.where(future_close > sma_50, 1, 0)
-        # Explicitly restore NaN for the unobservable future tail or initial warmup
-        self.df.loc[future_close.isna() | sma_50.isna(), 'target'] = np.nan
+        close = self.df["Close"].astype("float64")
+        n = len(self.df)
+        if n == 0:
+            self.df["forward_return"] = pd.Series(dtype="float64")
+            self.df["target"] = pd.Series(dtype="float64")
+            self._raw_target_ref_ts = pd.Series(
+                dtype="datetime64[ns, UTC]", index=self.df.index, name="target_ref_ts"
+            )
+            return self.df
 
+        c_arr = close.to_numpy(dtype="float64")
+        future_close = np.full(n, np.nan, dtype="float64")
+        ref_ts_list: list[pd.Timestamp | None] = [None] * n
+
+        if self.lookback_mode == "bar_native":
+            sma_50 = close.rolling(window=50).mean().to_numpy(dtype="float64")
+            if h < n:
+                future_close[: n - h] = c_arr[h:]
+                idx_vals = self.df.index
+                for i in range(n - h):
+                    ref_ts_list[i] = _to_utc_ts(idx_vals[i + h])
+        elif self.lookback_mode == "trading_day_scaled":
+            if self.interval == "1D":
+                sma_50 = close.rolling(window=50).mean().to_numpy(dtype="float64")
+                if h < n:
+                    future_close[: n - h] = c_arr[h:]
+                    idx_vals = self.df.index
+                    for i in range(n - h):
+                        ref_ts_list[i] = _to_utc_ts(idx_vals[i + h])
+            elif self.interval == "1W":
+                step_w = max(1, int(round(h / 5.0)))
+                sma_50 = close.rolling(window=10).mean().to_numpy(dtype="float64")
+                if step_w < n:
+                    future_close[: n - step_w] = c_arr[step_w:]
+                    idx_vals = self.df.index
+                    for i in range(n - step_w):
+                        ref_ts_list[i] = _to_utc_ts(idx_vals[i + step_w])
+            else:
+                # Intraday: target is final bar of session (s_t + h)
+                utc_idx = _to_utc_index(self.df.index)
+                ex_dates = getattr(self, "_exchange_dates_all", None)
+                if ex_dates is None or len(ex_dates) != n:
+                    _, ex_dates = compute_decision_cutoffs(
+                        utc_idx, interval=self.interval, calendar_id=self.calendar_id, session_type=self.session_type
+                    )
+                unique_sessions = sorted(set(ex_dates))
+                sess_to_last_pos: dict[str, int] = {}
+                for i, d in enumerate(ex_dates):
+                    sess_to_last_pos[d] = i
+                sess_to_idx = {d: k for k, d in enumerate(unique_sessions)}
+                # Prior-session 50-day SMA matches trading_day_scaled features
+                sess_close = pd.Series({d: c_arr[sess_to_last_pos[d]] for d in unique_sessions}).sort_index()
+                prior_sma50_map = sess_close.rolling(window=50).mean().shift(1)
+                sma_50 = np.array([prior_sma50_map.get(d, np.nan) for d in ex_dates], dtype="float64")
+                for i, d in enumerate(ex_dates):
+                    s_idx = sess_to_idx[d]
+                    tgt_s_idx = s_idx + h
+                    if tgt_s_idx < len(unique_sessions):
+                        tgt_pos = sess_to_last_pos[unique_sessions[tgt_s_idx]]
+                        future_close[i] = c_arr[tgt_pos]
+                        ref_ts_list[i] = utc_idx[tgt_pos]
+        else:
+            # calendar_time_scaled: first bar with ts >= ts_t + Timedelta(days=h)
+            utc_idx = _to_utc_index(self.df.index)
+            ts_ns = utc_idx.asi8
+            close_t = pd.Series(c_arr, index=utc_idx)
+            sma50_t = close_t.rolling("50D", min_periods=1).mean().to_numpy(dtype="float64", copy=True)
+            sma50_t[(ts_ns - ts_ns[0]) < int(50 * 86400 * 1e9)] = np.nan
+            sma_50 = sma50_t
+            target_ns = ts_ns + int(h * 86400 * 1e9)
+            pos = np.searchsorted(ts_ns, target_ns, side="left")
+            for i in range(n):
+                p = int(pos[i])
+                if p < n:
+                    future_close[i] = c_arr[p]
+                    ref_ts_list[i] = utc_idx[p]
+
+        forward_return = (future_close - c_arr) / c_arr
+        target = np.where(future_close > sma_50, 1.0, 0.0)
+        invalid = np.isnan(future_close) | np.isnan(sma_50)
+        target[invalid] = np.nan
+        for i in np.flatnonzero(invalid):
+            ref_ts_list[i] = None
+
+        self.df["forward_return"] = forward_return
+        self.df["target"] = target
+        self._raw_target_ref_ts = pd.Series(
+            pd.DatetimeIndex([pd.NaT if t is None else t for t in ref_ts_list], tz="UTC").as_unit("ns"),
+            index=self.df.index,
+            name="target_ref_ts",
+        )
         return self.df
+
+    def get_target_ref_ts(
+        self, index_or_df: pd.DataFrame | pd.Index | None = None
+    ) -> pd.Series | None:
+        """Returns UTC ``target_ref_ts`` Series kept outside ``clean_df`` so ``clean_df`` stays strictly numeric."""
+        if self.target_ref_ts is None:
+            return None
+        if index_or_df is None:
+            return self.target_ref_ts
+        idx = index_or_df.index if isinstance(index_or_df, pd.DataFrame) else index_or_df
+        return self.target_ref_ts.reindex(idx)
 
     def clean_and_prepare(self):
-        """
-        Removes boundary NaN values generated by lookback indicators (first 50 rows)
-        and lookahead target generation (last 5 rows).
-        """
+        """Drops warmup/non-finite core OHLCV rows and target-less tail rows without dropping valid optional fundamentals."""
         self.df = self.df.replace([np.inf, -np.inf], np.nan)
-        if not all(col in self.df.columns for col in self.feature_names):
+        needed_check = list(self._core_required_cols)
+        if self.feature_set in {"macro", "full_quant"}:
+            needed_check.extend(["macro_high_impact_today", "macro_days_to_next_high", "macro_days_since_high"])
+        if not all(col in self.df.columns for col in needed_check):
             self.generate_features()
-        if 'target' not in self.df.columns:
-            self.generate_target()
-        all_cols = self.feature_names + ['target', 'Close', 'forward_return']
+        if "target" not in self.df.columns or self._raw_target_ref_ts is None:
+            self.generate_target(horizon=self.prediction_horizon_bars)
         self.df = self.df.replace([np.inf, -np.inf], np.nan)
-        self.clean_df = self.df.dropna(subset=all_cols).copy()
-        self.clean_df['target'] = self.clean_df['target'].astype(int)
+        required_cols = list(needed_check) + ["target", "Close", "forward_return"]
+        mask = (
+            self.df[required_cols].notna().all(axis=1).to_numpy()
+            & self._raw_target_ref_ts.notna().to_numpy()
+        )
+        orig_pos = np.flatnonzero(mask)
+        self.clean_df = self.df.iloc[orig_pos].copy()
+        self.clean_df["target"] = self.clean_df["target"].astype(int)
+        self.target_ref_ts = self._raw_target_ref_ts.iloc[orig_pos].copy()
+        self._clean_row_orig_positions = orig_pos
+
+        if self._macro_state is not None:
+            raw_ev = self._macro_state["aligned_events"]
+            raw_ed = self._macro_state["exchange_dates"]
+            self._clean_macro_aligned_events = [raw_ev[int(p)] for p in orig_pos]
+            self._clean_exchange_dates = [raw_ed[int(p)] for p in orig_pos]
+        else:
+            self._clean_macro_aligned_events = None
+            self._clean_exchange_dates = None
         return self.clean_df
 
-    def train_test_split_scale(self, train_ratio=0.8):
-        """
-        Performs strict chronological train/test split and zero-leakage Z-score standardization.
-        Standardization statistics (mean, std) are computed ONLY from training data.
-        
-        Returns:
-            X_train_scaled, X_test_scaled, y_train, y_test
-        """
-        if self.clean_df is None:
-            self.clean_and_prepare()
+    def _fit_transform_state(
+        self,
+        df_frame: pd.DataFrame,
+        train_positions: Sequence[int] | np.ndarray,
+        *,
+        macro_events: Sequence[Sequence[tuple[str, str, float]]] | None = None,
+        exchange_dates: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Fits ALL preprocessing transforms strictly on ``train_positions`` ONLY."""
+        pos = np.asarray([int(i) for i in train_positions], dtype="int64")
+        eff_fs = self.requested_feature_set
+        fb_reason: str | None = None
+        fund_state: dict[str, Any] | None = None
+        macro_scale_state: dict[str, Any] | None = None
 
-        split_idx = int(len(self.clean_df) * train_ratio)
-        self.train_df = self.clean_df.iloc[:split_idx].copy()
-        self.test_df = self.clean_df.iloc[split_idx:].copy()
-
-        # Extract numpy arrays
-        X_train_raw = self.train_df[self.feature_names].values
-        X_test_raw = self.test_df[self.feature_names].values
-
-        y_train = self.train_df['target'].values.reshape(-1, 1)
-        y_test = self.test_df['target'].values.reshape(-1, 1)
-
-        # Zero-leakage standardization: compute mu and sigma on training data only
-        self.mean_ = np.mean(X_train_raw, axis=0)
-        self.std_ = np.std(X_train_raw, axis=0)
-        # Avoid division by zero
-        self.std_[self.std_ == 0] = 1e-10
-
-        X_train_scaled = (X_train_raw - self.mean_) / self.std_
-        X_test_scaled = (X_test_raw - self.mean_) / self.std_
-
-        return X_train_scaled, X_test_scaled, y_train, y_test
-
-    def train_val_test_split_scale(self, train_ratio=0.65, val_ratio=0.15):
-        """
-        Performs chronological 65% Train / 15% Val / 20% Test split.
-        Fits Z-score standardization parameters strictly on the Training split (first 65%),
-        and applies them to Train, Val, and Test sets to prevent forward lookahead leakage.
-        
-        Returns:
-            X_train_scaled, X_val_scaled, X_test_scaled, y_train, y_val, y_test
-        """
-        if not (train_ratio > 0 and val_ratio > 0 and (train_ratio + val_ratio) < 1.0):
-            raise ValueError(
-                f"Invalid split ratios: train_ratio={train_ratio}, val_ratio={val_ratio}. "
-                "train_ratio and val_ratio must be positive, and their sum must be strictly less than 1.0."
+        if self.requested_feature_set == "full_quant":
+            eligible, reason = evaluate_fundamental_eligibility(
+                df_frame,
+                pos,
+                self._fund_meta or {},
+                non_equity_fallback=self.non_equity_fallback,
             )
+            if not eligible:
+                fb_reason = reason
+                if self.non_equity_fallback == "error":
+                    raise ValueError(f"full_quant ineligible on training fold: {reason}")
+                if self.non_equity_fallback == "macro":
+                    eff_fs = "macro"
+                else:
+                    # fixed_width_imputed: keep 24F, fill all-NaN fundamental columns with 0.0
+                    eff_fs = "full_quant"
+                    fund_state = fit_fundamental_transforms(
+                        df_frame, pos, fallback_fill_zero=True
+                    )
+            else:
+                fund_state = fit_fundamental_transforms(df_frame, pos, fallback_fill_zero=False)
 
-        if self.clean_df is None:
-            self.clean_and_prepare()
+        if eff_fs in {"macro", "full_quant"} and macro_events is not None:
+            macro_scale_state = fit_macro_surprise_scales(macro_events, pos)
 
-        n = len(self.clean_df)
-        train_end = int(n * train_ratio)
-        val_end = train_end + int(n * val_ratio)
+        eff_cols = feature_names_for_set(eff_fs, include_missing_flags=self.include_missing_flags)
+        base_state: dict[str, Any] = {
+            "schema_version": FEATURE_SCHEMA_VERSION,
+            "transform_version": TRANSFORM_VERSION,
+            "requested_feature_set": self.requested_feature_set,
+            "effective_feature_set": eff_fs,
+            "feature_fallback_reason": fb_reason,
+            "include_missing_flags": self.include_missing_flags,
+            "non_equity_fallback": self.non_equity_fallback,
+            "feature_names": list(eff_cols),
+            "macro_scale_state": macro_scale_state,
+            "fund_transform_state": fund_state,
+            "mean_": None,
+            "std_": None,
+        }
 
-        self.train_df = self.clean_df.iloc[:train_end].copy()
-        self.val_df = self.clean_df.iloc[train_end:val_end].copy()
-        self.test_df = self.clean_df.iloc[val_end:].copy()
+        train_mat = self._extract_transformed_matrix(
+            df_frame,
+            pos,
+            base_state,
+            macro_events=macro_events,
+            exchange_dates=exchange_dates,
+            full_df_for_ewm=df_frame,
+        )
+        mean_ = np.mean(train_mat, axis=0)
+        std_ = np.std(train_mat, axis=0)
+        std_[std_ == 0] = 1e-10
+        base_state["mean_"] = mean_
+        base_state["std_"] = std_
+        return base_state
 
-        X_train_raw = self.train_df[self.feature_names].values
-        X_val_raw = self.val_df[self.feature_names].values
-        X_test_raw = self.test_df[self.feature_names].values
+    def _extract_transformed_matrix(
+        self,
+        df_frame: pd.DataFrame,
+        indices: Sequence[int] | np.ndarray,
+        state: dict[str, Any],
+        *,
+        macro_events: Sequence[Sequence[tuple[str, str, float]]] | None = None,
+        exchange_dates: Sequence[str] | None = None,
+        full_df_for_ewm: pd.DataFrame | None = None,
+    ) -> np.ndarray:
+        """Constructs the un-Z-scored numeric matrix using frozen Train-only macro/fund transforms."""
+        idx_list = [int(i) for i in indices]
+        work = df_frame.iloc[idx_list].copy()
+        eff_fs = state["effective_feature_set"]
 
-        y_train = self.train_df['target'].values.reshape(-1, 1)
-        y_val = self.val_df['target'].values.reshape(-1, 1)
-        y_test = self.test_df['target'].values.reshape(-1, 1)
+        if eff_fs in {"macro", "full_quant"} and macro_events is not None and state.get("macro_scale_state") is not None:
+            # Causal EWM from start of series through requested indices using frozen Train-only sigma_train!
+            max_i = max(idx_list) if idx_list else -1
+            if max_i >= 0:
+                ewm_all = transform_macro_surprise_ewm(
+                    macro_events,
+                    state["macro_scale_state"],
+                    indices=range(max_i + 1),
+                    exchange_dates=exchange_dates,
+                )
+                work["macro_surprise_ewm"] = ewm_all[idx_list]
+            else:
+                work["macro_surprise_ewm"] = np.empty(0, dtype="float64")
 
-        # Zero-leakage standardization: compute mu and sigma on training data only
-        self.mean_ = np.mean(X_train_raw, axis=0)
-        self.std_ = np.std(X_train_raw, axis=0)
-        self.std_[self.std_ == 0] = 1e-10
+        if eff_fs == "full_quant" and state.get("fund_transform_state") is not None:
+            f_clean = apply_fundamental_transforms(
+                df_frame, state["fund_transform_state"], indices=idx_list
+            )
+            for col in FUNDAMENTAL_FEATURE_COLS:
+                work[col] = f_clean[col].to_numpy(dtype="float64")
 
-        X_train_scaled = (X_train_raw - self.mean_) / self.std_
-        X_val_scaled = (X_val_raw - self.mean_) / self.std_
-        X_test_scaled = (X_test_raw - self.mean_) / self.std_
+        cols = state["feature_names"]
+        for c in cols:
+            if c not in work.columns:
+                work[c] = 0.0
+        arr = work[cols].to_numpy(dtype="float64", copy=True)
+        arr[~np.isfinite(arr)] = 0.0
+        return arr
 
-        return X_train_scaled, X_val_scaled, X_test_scaled, y_train, y_val, y_test
+    def _apply_transform_state(
+        self,
+        df_frame: pd.DataFrame,
+        indices: Sequence[int] | np.ndarray,
+        state: dict[str, Any],
+        *,
+        macro_events: Sequence[Sequence[tuple[str, str, float]]] | None = None,
+        exchange_dates: Sequence[str] | None = None,
+    ) -> tuple[np.ndarray, pd.DataFrame]:
+        idx_list = [int(i) for i in indices]
+        raw_mat = self._extract_transformed_matrix(
+            df_frame,
+            idx_list,
+            state,
+            macro_events=macro_events,
+            exchange_dates=exchange_dates,
+        )
+        mean_ = np.asarray(state["mean_"], dtype="float64")
+        std_ = np.asarray(state["std_"], dtype="float64")
+        scaled = (raw_mat - mean_) / std_
+
+        out_df = df_frame.iloc[idx_list].copy()
+        for j, col in enumerate(state["feature_names"]):
+            out_df[col] = raw_mat[:, j]
+        return scaled, out_df
+
+    def _sync_state_attrs(self, state: dict[str, Any]) -> None:
+        self.fitted_transform_state = state
+        self.effective_feature_set = state["effective_feature_set"]
+        self.feature_fallback_reason = state["feature_fallback_reason"]
+        self.feature_names = list(state["feature_names"])
+        self.mean_ = state["mean_"].copy()
+        self.std_ = state["std_"].copy()
+
+    def _purge_prefix_before(
+        self,
+        df_frame: pd.DataFrame,
+        candidate_start: int,
+        candidate_end: int,
+        next_eval_start: int,
+        *,
+        min_bar_purge: int = 0,
+    ) -> tuple[list[int], int]:
+        """Returns indices in [candidate_start, candidate_end) strictly purged before ``df_frame.index[next_eval_start]``."""
+        if next_eval_start >= len(df_frame):
+            return list(range(candidate_start, candidate_end)), 0
+        first_eval_ts = _to_utc_ts(df_frame.index[next_eval_start])
+        if self.target_ref_ts is not None and df_frame is self.clean_df and len(self.target_ref_ts) == len(df_frame):
+            ref_col = self.target_ref_ts
+        elif self.target_ref_ts is not None:
+            ref_col = self.target_ref_ts.reindex(df_frame.index)
+        elif "target_ref_ts" in df_frame.columns:
+            ref_col = df_frame["target_ref_ts"]
+        else:
+            ref_col = None
+        bar_limit = next_eval_start - max(0, int(min_bar_purge))
+
+        kept: list[int] = []
+        for i in range(candidate_start, candidate_end):
+            if self.lookback_mode == "bar_native" and i >= bar_limit:
+                continue
+            if min_bar_purge > 0 and i >= bar_limit:
+                continue
+            if ref_col is not None:
+                rt = ref_col.iloc[i]
+                if pd.isna(rt):
+                    continue
+                if _to_utc_ts(rt) >= first_eval_ts:
+                    continue
+            kept.append(i)
+        purged = (candidate_end - candidate_start) - len(kept)
+        return kept, int(purged)
+
+    @staticmethod
+    def _fit_transform_arrays(train_raw, *other_raws):
+        """Fits Z-score parameters strictly on train_raw and transforms all splits."""
+        mean_ = np.mean(train_raw, axis=0)
+        std_ = np.std(train_raw, axis=0)
+        std_[std_ == 0] = 1e-10
+        scaled = [(arr - mean_) / std_ for arr in (train_raw, *other_raws)]
+        return mean_, std_, scaled
 
     @staticmethod
     def create_sequences(features_2d, targets_1d=None, seq_len=20, prev_features_2d=None):
-        """
-        Converts 2D tabular features (N, F) into 3D sequence tensors (num_windows, seq_len, F).
-        
-        Parameters:
-            features_2d (np.ndarray or pd.DataFrame): 2D array of shape (N, F).
-            targets_1d (np.ndarray or pd.Series, optional): 1D array of labels (N,) or (N, 1).
-            seq_len (int): Length of lookback window (default 20).
-            prev_features_2d (np.ndarray or pd.DataFrame, optional): Historical context rows
-                from the immediately prior chronological split (at least seq_len - 1 rows).
-                When provided, prepends context so output window count is exactly N.
-                
-        Returns:
-            X_seq (np.ndarray): 3D array of shape (num_windows, seq_len, F).
-            y_seq (np.ndarray, optional): Array of targets matching each sequence window.
-                Returned if targets_1d is not None.
-        """
+        """Converts 2D tabular features (N, F) into 3D sequence tensors (num_windows, seq_len, F)."""
         if not isinstance(seq_len, int) or isinstance(seq_len, bool) or seq_len < 1:
             raise ValueError(f"seq_len must be a positive integer >= 1, got {seq_len}")
 
@@ -262,7 +912,6 @@ class Pipeline:
             raise ValueError(f"features_2d must be a 2D array, got ndim={features_2d.ndim}")
 
         N, F = features_2d.shape
-
         if targets_1d is not None:
             targets_1d = np.asarray(targets_1d)
             if len(targets_1d) != N:
@@ -274,7 +923,6 @@ class Pipeline:
                 raise ValueError(f"prev_features_2d shape mismatch: expected (_, {F}), got {prev_features_2d.shape}")
             if len(prev_features_2d) < seq_len - 1:
                 raise ValueError(f"prev_features_2d must have at least {seq_len - 1} rows, got {len(prev_features_2d)}")
-
             context = prev_features_2d[-(seq_len - 1):] if seq_len > 1 else np.empty((0, F))
             full_features = np.vstack([context, features_2d])
             trim_target = False
@@ -287,7 +935,6 @@ class Pipeline:
         if num_seqs <= 0:
             raise ValueError(f"Not enough rows ({N_full}) to create sequences of length {seq_len}")
 
-        # Vectorized sliding window creation via NumPy strided memory view
         shape = (num_seqs, seq_len, F)
         strides = (full_features.strides[0], full_features.strides[0], full_features.strides[1])
         X_seq = np.lib.stride_tricks.as_strided(full_features, shape=shape, strides=strides).copy()
@@ -297,76 +944,349 @@ class Pipeline:
             return X_seq, y_seq
         return X_seq
 
-    @staticmethod
-    def _fit_transform_arrays(train_raw, *other_raws):
-        """Fits Z-score parameters strictly on train_raw and transforms all splits."""
-        mean_ = np.mean(train_raw, axis=0)
-        std_ = np.std(train_raw, axis=0)
-        std_[std_ == 0] = 1e-10
-        scaled = [(arr - mean_) / std_ for arr in (train_raw, *other_raws)]
-        return mean_, std_, scaled
+    def get_prior_scaled_context(
+        self,
+        partition_start_pos: int,
+        seq_len: int,
+        transform_state: dict[str, Any] | None = None,
+    ) -> np.ndarray:
+        """Returns the TRUE immediately preceding ``seq_len - 1`` scaled feature rows (including purged rows, zero targets)."""
+        if self.clean_df is None:
+            raise RuntimeError("Pipeline.clean_df is not initialized.")
+        state = transform_state or self.fitted_transform_state
+        if state is None:
+            raise RuntimeError("Transform state not fitted yet.")
+        need = max(0, int(seq_len) - 1)
+        if need == 0:
+            return np.empty((0, len(state["feature_names"])), dtype="float64")
+        start = max(0, int(partition_start_pos) - need)
+        idx_list = list(range(start, int(partition_start_pos)))
+        if not idx_list:
+            return np.empty((0, len(state["feature_names"])), dtype="float64")
+        ctx_scaled, _ = self._apply_transform_state(
+            self.clean_df,
+            idx_list,
+            state,
+            macro_events=self._clean_macro_aligned_events,
+            exchange_dates=self._clean_exchange_dates,
+        )
+        return ctx_scaled
 
-    def train_val_tune_test_split_scale(self, train_ratio=0.55, val_ratio=0.12, tune_ratio=0.13, purge_gap=5):
-        """
-        Chronological 4-way split (Train / Early-Stop Val / Separated Tune / Sealed Test)
-        with an embargo `purge_gap` immediately before Test to prevent target lookahead overlap.
-        """
-        if not (train_ratio > 0 and val_ratio > 0 and tune_ratio > 0 and (train_ratio + val_ratio + tune_ratio) < 1.0):
-            raise ValueError("train_ratio, val_ratio, and tune_ratio must be positive and sum to < 1.0.")
-        if purge_gap < 0:
-            raise ValueError("purge_gap must be >= 0.")
+    def get_partition_prior_context(self, split_name: str, seq_len: int) -> np.ndarray | None:
+        """Returns true contiguous prior context up to the start of ``val``, ``tune``, or ``test``."""
+        if split_name not in self._partition_positions:
+            return None
+        start_pos, _ = self._partition_positions[split_name]
+        if start_pos < max(0, int(seq_len) - 1):
+            return None
+        return self.get_prior_scaled_context(start_pos, seq_len)
+
+    def _effective_policy(self, override: str | None) -> str:
+        p = self.split_policy if override is None else str(override).strip().lower()
+        if p not in SUPPORTED_SPLIT_POLICIES:
+            raise ValueError(f"Unsupported split_policy={override!r}")
+        return p
+
+    def train_test_split_scale(self, train_ratio=0.8, *, split_policy: str | None = None, purge_gap: int | None = None):
+        """Chronological train/test split (purged_v2 default purges overlapping boundary rows)."""
+        if self.clean_df is None:
+            self.clean_and_prepare()
+
+        policy = self._effective_policy(split_policy)
+        n = len(self.clean_df)
+        split_idx = int(n * train_ratio)
+
+        if policy == "legacy_v1":
+            tr_idx = list(range(0, split_idx))
+            te_idx = list(range(split_idx, n))
+            purged_cnt = 0
+        else:
+            gap = self._last_horizon if purge_gap is None else int(purge_gap)
+            tr_idx, purged_cnt = self._purge_prefix_before(
+                self.clean_df, 0, split_idx, split_idx, min_bar_purge=gap if self.lookback_mode == "bar_native" else 0
+            )
+            te_idx = list(range(split_idx, n))
+            if len(tr_idx) < 5 or len(te_idx) < 1:
+                raise ValueError(
+                    f"Insufficient rows ({n}) after purged_v2 train->test purge (train={len(tr_idx)}, test={len(te_idx)})."
+                )
+
+        state = self._fit_transform_state(
+            self.clean_df,
+            tr_idx,
+            macro_events=self._clean_macro_aligned_events,
+            exchange_dates=self._clean_exchange_dates,
+        )
+        self._sync_state_attrs(state)
+
+        X_train_scaled, self.train_df = self._apply_transform_state(
+            self.clean_df, tr_idx, state,
+            macro_events=self._clean_macro_aligned_events,
+            exchange_dates=self._clean_exchange_dates,
+        )
+        X_test_scaled, self.test_df = self._apply_transform_state(
+            self.clean_df, te_idx, state,
+            macro_events=self._clean_macro_aligned_events,
+            exchange_dates=self._clean_exchange_dates,
+        )
+        self.val_df = None
+        self.tune_df = None
+        self._partition_positions = {"train": (0, tr_idx[-1] + 1), "test": (split_idx, n)}
+        self.split_diagnostics = {
+            "split_policy": policy,
+            "lookback_mode": self.lookback_mode,
+            "prediction_horizon_bars": self._last_horizon,
+            "train_rows": len(tr_idx),
+            "test_rows": len(te_idx),
+            "purged_train_to_test": purged_cnt,
+            "total_purged_rows": purged_cnt,
+            "test_start_ts": str(self.clean_df.index[split_idx]) if split_idx < n else None,
+        }
+
+        y_train = self.train_df["target"].values.reshape(-1, 1)
+        y_test = self.test_df["target"].values.reshape(-1, 1)
+        return X_train_scaled, X_test_scaled, y_train, y_test
+
+    def train_val_test_split_scale(
+        self,
+        train_ratio=0.65,
+        val_ratio=0.15,
+        *,
+        split_policy: str | None = None,
+        purge_gap: int | None = None,
+    ):
+        """Chronological 3-way Train/Val/Test split (purged_v2 default purges both boundaries)."""
+        if not (train_ratio > 0 and val_ratio > 0 and (train_ratio + val_ratio) < 1.0):
+            raise ValueError(
+                f"Invalid split ratios: train_ratio={train_ratio}, val_ratio={val_ratio}. "
+                "train_ratio and val_ratio must be positive, and their sum must be strictly less than 1.0."
+            )
 
         if self.clean_df is None:
             self.clean_and_prepare()
 
+        policy = self._effective_policy(split_policy)
+        n = len(self.clean_df)
+        train_end = int(n * train_ratio)
+        val_end = train_end + int(n * val_ratio)
+
+        if policy == "legacy_v1":
+            tr_idx = list(range(0, train_end))
+            va_idx = list(range(train_end, val_end))
+            te_idx = list(range(val_end, n))
+            p_tv = 0
+            p_vt = 0
+        else:
+            gap = self._last_horizon if purge_gap is None else int(purge_gap)
+            bar_gap = gap if self.lookback_mode == "bar_native" else 0
+            tr_idx, p_tv = self._purge_prefix_before(self.clean_df, 0, train_end, train_end, min_bar_purge=bar_gap)
+            va_idx, p_vt = self._purge_prefix_before(self.clean_df, train_end, val_end, val_end, min_bar_purge=bar_gap)
+            te_idx = list(range(val_end, n))
+            if min(len(tr_idx), len(va_idx), len(te_idx)) < 1:
+                raise ValueError(
+                    f"Insufficient rows ({n}) after purged_v2 3-way purge (train={len(tr_idx)}, val={len(va_idx)}, test={len(te_idx)})."
+                )
+
+        state = self._fit_transform_state(
+            self.clean_df,
+            tr_idx,
+            macro_events=self._clean_macro_aligned_events,
+            exchange_dates=self._clean_exchange_dates,
+        )
+        self._sync_state_attrs(state)
+
+        X_train_scaled, self.train_df = self._apply_transform_state(
+            self.clean_df, tr_idx, state,
+            macro_events=self._clean_macro_aligned_events,
+            exchange_dates=self._clean_exchange_dates,
+        )
+        X_val_scaled, self.val_df = self._apply_transform_state(
+            self.clean_df, va_idx, state,
+            macro_events=self._clean_macro_aligned_events,
+            exchange_dates=self._clean_exchange_dates,
+        )
+        X_test_scaled, self.test_df = self._apply_transform_state(
+            self.clean_df, te_idx, state,
+            macro_events=self._clean_macro_aligned_events,
+            exchange_dates=self._clean_exchange_dates,
+        )
+        self.tune_df = None
+        self._partition_positions = {
+            "train": (0, tr_idx[-1] + 1),
+            "val": (train_end, val_end),
+            "test": (val_end, n),
+        }
+        self.split_diagnostics = {
+            "split_policy": policy,
+            "lookback_mode": self.lookback_mode,
+            "prediction_horizon_bars": self._last_horizon,
+            "train_rows": len(tr_idx),
+            "val_rows": len(va_idx),
+            "test_rows": len(te_idx),
+            "purged_train_to_val": p_tv,
+            "purged_val_to_test": p_vt,
+            "total_purged_rows": p_tv + p_vt,
+            "val_start_ts": str(self.clean_df.index[train_end]),
+            "test_start_ts": str(self.clean_df.index[val_end]),
+        }
+
+        return (
+            X_train_scaled,
+            X_val_scaled,
+            X_test_scaled,
+            self.train_df["target"].values.reshape(-1, 1),
+            self.val_df["target"].values.reshape(-1, 1),
+            self.test_df["target"].values.reshape(-1, 1),
+        )
+
+    def train_val_tune_test_split_scale(
+        self,
+        train_ratio=0.55,
+        val_ratio=0.12,
+        tune_ratio=0.13,
+        purge_gap: int | None = None,
+        *,
+        split_policy: str | None = None,
+    ):
+        """Chronological 4-way split (Train / Early-Stop Val / Tune / Sealed Test).
+
+        - ``purged_v2`` (default): purges ALL 3 boundaries (Train->Val, Val->Tune, Tune->Test)
+          by ``target_ref_ts < first_eval_bar_ts`` (and ``>= horizon`` bars on ``bar_native``),
+          yielding 15 excluded bars across 3 boundaries at ``H=5``.
+        - ``legacy_v1`` (opt-in): reproduces pre-migration single embargo before Test (5 excluded bars).
+        """
+        if not (train_ratio > 0 and val_ratio > 0 and tune_ratio > 0 and (train_ratio + val_ratio + tune_ratio) < 1.0):
+            raise ValueError("train_ratio, val_ratio, and tune_ratio must be positive and sum to < 1.0.")
+
+        if self.clean_df is None:
+            self.clean_and_prepare()
+
+        policy = self._effective_policy(split_policy)
         n = len(self.clean_df)
         train_end = int(n * train_ratio)
         val_end = train_end + int(n * val_ratio)
         tune_end = val_end + int(n * tune_ratio)
-        test_start = tune_end + purge_gap
 
-        if min(train_end, val_end - train_end, tune_end - val_end, n - test_start) < 10:
-            raise ValueError(
-                f"Insufficient rows ({n}) for 4-way HPO split with purge_gap={purge_gap}. Widen the date range."
-            )
+        if policy == "legacy_v1":
+            eff_gap = 5 if purge_gap is None else int(purge_gap)
+            if eff_gap < 0:
+                raise ValueError("purge_gap must be >= 0.")
+            test_start = tune_end + eff_gap
+            if min(train_end, val_end - train_end, tune_end - val_end, n - test_start) < 10:
+                raise ValueError(
+                    f"Insufficient rows ({n}) for 4-way HPO split with purge_gap={eff_gap}. Widen the date range."
+                )
+            tr_idx = list(range(0, train_end))
+            va_idx = list(range(train_end, val_end))
+            tu_idx = list(range(val_end, tune_end))
+            te_idx = list(range(test_start, n))
+            p_tv, p_vt, p_tt = 0, 0, eff_gap
+            val_start_pos, tune_start_pos, test_start_pos = train_end, val_end, test_start
+        else:
+            eff_gap = self._last_horizon if purge_gap is None else int(purge_gap)
+            if eff_gap < 0:
+                raise ValueError("purge_gap must be >= 0.")
+            bar_gap = eff_gap if self.lookback_mode == "bar_native" else 0
+            val_start_pos, tune_start_pos, test_start_pos = train_end, val_end, tune_end
+            tr_idx, p_tv = self._purge_prefix_before(self.clean_df, 0, train_end, val_start_pos, min_bar_purge=bar_gap)
+            va_idx, p_vt = self._purge_prefix_before(self.clean_df, train_end, val_end, tune_start_pos, min_bar_purge=bar_gap)
+            tu_idx, p_tt = self._purge_prefix_before(self.clean_df, val_end, tune_end, test_start_pos, min_bar_purge=bar_gap)
+            te_idx = list(range(test_start_pos, n))
+            if min(len(tr_idx), len(va_idx), len(tu_idx), len(te_idx)) < 10:
+                raise ValueError(
+                    f"Insufficient rows ({n}) for purged_v2 4-way HPO split "
+                    f"(train={len(tr_idx)}, val={len(va_idx)}, tune={len(tu_idx)}, test={len(te_idx)})."
+                )
 
-        self.train_df = self.clean_df.iloc[:train_end].copy()
-        self.val_df = self.clean_df.iloc[train_end:val_end].copy()
-        self.tune_df = self.clean_df.iloc[val_end:tune_end].copy()
-        self.test_df = self.clean_df.iloc[test_start:].copy()
-
-        self.mean_, self.std_, (X_tr_s, X_val_s, X_tune_s, X_te_s) = self._fit_transform_arrays(
-            self.train_df[self.feature_names].values,
-            self.val_df[self.feature_names].values,
-            self.tune_df[self.feature_names].values,
-            self.test_df[self.feature_names].values,
+        state = self._fit_transform_state(
+            self.clean_df,
+            tr_idx,
+            macro_events=self._clean_macro_aligned_events,
+            exchange_dates=self._clean_exchange_dates,
         )
+        self._sync_state_attrs(state)
+
+        X_tr_s, self.train_df = self._apply_transform_state(
+            self.clean_df, tr_idx, state,
+            macro_events=self._clean_macro_aligned_events,
+            exchange_dates=self._clean_exchange_dates,
+        )
+        X_val_s, self.val_df = self._apply_transform_state(
+            self.clean_df, va_idx, state,
+            macro_events=self._clean_macro_aligned_events,
+            exchange_dates=self._clean_exchange_dates,
+        )
+        X_tune_s, self.tune_df = self._apply_transform_state(
+            self.clean_df, tu_idx, state,
+            macro_events=self._clean_macro_aligned_events,
+            exchange_dates=self._clean_exchange_dates,
+        )
+        X_te_s, self.test_df = self._apply_transform_state(
+            self.clean_df, te_idx, state,
+            macro_events=self._clean_macro_aligned_events,
+            exchange_dates=self._clean_exchange_dates,
+        )
+
+        self._partition_positions = {
+            "train": (0, tr_idx[-1] + 1),
+            "val": (val_start_pos, tune_start_pos),
+            "tune": (tune_start_pos, test_start_pos),
+            "test": (test_start_pos, n),
+        }
+        self.split_diagnostics = {
+            "split_policy": policy,
+            "lookback_mode": self.lookback_mode,
+            "prediction_horizon_bars": self._last_horizon,
+            "train_rows": len(tr_idx),
+            "val_rows": len(va_idx),
+            "tune_rows": len(tu_idx),
+            "test_rows": len(te_idx),
+            "purged_train_to_val": p_tv,
+            "purged_val_to_tune": p_vt,
+            "purged_tune_to_test": p_tt,
+            "total_purged_rows": p_tv + p_vt + p_tt,
+            "val_start_ts": str(self.clean_df.index[val_start_pos]),
+            "tune_start_ts": str(self.clean_df.index[tune_start_pos]),
+            "test_start_ts": str(self.clean_df.index[test_start_pos]),
+        }
+
         return (
             X_tr_s,
             X_val_s,
             X_tune_s,
             X_te_s,
-            self.train_df['target'].values.reshape(-1, 1),
-            self.val_df['target'].values.reshape(-1, 1),
-            self.tune_df['target'].values.reshape(-1, 1),
-            self.test_df['target'].values.reshape(-1, 1),
+            self.train_df["target"].values.reshape(-1, 1),
+            self.val_df["target"].values.reshape(-1, 1),
+            self.tune_df["target"].values.reshape(-1, 1),
+            self.test_df["target"].values.reshape(-1, 1),
         )
 
-    def generate_walk_forward_splits(self, n_folds=4, mode='expanding', min_train_ratio=0.45, purge_gap=5, val_ratio=0.0):
-        """
-        Generates leak-free chronological walk-forward CV folds ('expanding' or 'rolling')
-        with an embargo `purge_gap` between each fold's training end and test start.
-        """
+    def generate_walk_forward_splits(
+        self,
+        n_folds=4,
+        mode="expanding",
+        min_train_ratio=0.45,
+        purge_gap: int | None = None,
+        val_ratio=0.0,
+        *,
+        split_policy: str | None = None,
+    ):
+        """Generates leak-free chronological walk-forward CV folds ('expanding' or 'rolling')."""
         if not (2 <= n_folds <= 10):
             raise ValueError("n_folds must be between 2 and 10.")
         mode_norm = str(mode).lower()
-        if mode_norm not in {'expanding', 'rolling'}:
+        if mode_norm not in {"expanding", "rolling"}:
             raise ValueError(f"Unsupported CV mode '{mode}'. Use 'expanding' or 'rolling'.")
-        if purge_gap < 0 or not (0.0 <= val_ratio < 0.5):
-            raise ValueError("purge_gap must be >= 0 and val_ratio in [0.0, 0.5).")
+        if not (0.0 <= val_ratio < 0.5):
+            raise ValueError("val_ratio must be in [0.0, 0.5).")
 
         if self.clean_df is None:
             self.clean_and_prepare()
+
+        policy = self._effective_policy(split_policy)
+        eff_gap = (5 if policy == "legacy_v1" else self._last_horizon) if purge_gap is None else int(purge_gap)
+        if eff_gap < 0:
+            raise ValueError("purge_gap must be >= 0.")
 
         n = len(self.clean_df)
         min_train_end = int(n * min_train_ratio)
@@ -376,62 +1296,217 @@ class Pipeline:
                 f"Insufficient rows ({n}) for {n_folds} walk-forward folds. Reduce folds or widen date range."
             )
 
-        rolling_width = max(15, min_train_end - purge_gap)
+        rolling_width = max(15, min_train_end - eff_gap)
+        bar_gap = eff_gap if self.lookback_mode == "bar_native" else 0
         folds = []
 
         for k in range(n_folds):
             test_start = min_train_end + k * fold_size
             test_end = n if k == n_folds - 1 else test_start + fold_size
-            raw_train_end = test_start - purge_gap
-            raw_train_start = 0 if mode_norm == 'expanding' else max(0, raw_train_end - rolling_width)
+            raw_train_start = 0 if mode_norm == "expanding" else max(0, (test_start - eff_gap) - rolling_width)
 
-            train_span = raw_train_end - raw_train_start
-            if train_span < 15 or (test_end - test_start) < 10:
-                raise ValueError(
-                    f"Fold {k + 1} has insufficient rows (train={train_span}, test={test_end - test_start})."
-                )
-
-            if val_ratio > 0 and train_span >= 25:
-                val_len = max(10, int(train_span * val_ratio))
-                train_end = raw_train_end - val_len
-                if train_end - raw_train_start < 15:
-                    raise ValueError(f"Fold {k + 1} training window too small after carving validation split.")
-                train_df = self.clean_df.iloc[raw_train_start:train_end].copy()
-                val_df = self.clean_df.iloc[train_end:raw_train_end].copy()
+            if policy == "legacy_v1":
+                raw_train_end = test_start - eff_gap
+                train_span = raw_train_end - raw_train_start
+                if train_span < 15 or (test_end - test_start) < 10:
+                    raise ValueError(
+                        f"Fold {k + 1} has insufficient rows (train={train_span}, test={test_end - test_start})."
+                    )
+                if val_ratio > 0 and train_span >= 25:
+                    val_len = max(10, int(train_span * val_ratio))
+                    train_end = raw_train_end - val_len
+                    if train_end - raw_train_start < 15:
+                        raise ValueError(f"Fold {k + 1} training window too small after carving validation split.")
+                    tr_idx = list(range(raw_train_start, train_end))
+                    va_idx = list(range(train_end, raw_train_end))
+                    val_start_pos = train_end
+                else:
+                    tr_idx = list(range(raw_train_start, raw_train_end))
+                    va_idx = None
+                    val_start_pos = None
+                p_tv, p_vt = 0, eff_gap
             else:
-                train_df = self.clean_df.iloc[raw_train_start:raw_train_end].copy()
-                val_df = None
+                # purged_v2: purge strictly by target_ref_ts < first_eval_bar_ts across every boundary!
+                span_before_test = test_start - raw_train_start
+                if val_ratio > 0 and span_before_test >= 30:
+                    val_len = max(10, int(span_before_test * val_ratio))
+                    val_start_pos = test_start - val_len
+                    tr_idx, p_tv = self._purge_prefix_before(
+                        self.clean_df, raw_train_start, val_start_pos, val_start_pos, min_bar_purge=bar_gap
+                    )
+                    va_idx, p_vt = self._purge_prefix_before(
+                        self.clean_df, val_start_pos, test_start, test_start, min_bar_purge=bar_gap
+                    )
+                    if len(tr_idx) < 15 or len(va_idx) < 5 or (test_end - test_start) < 10:
+                        raise ValueError(
+                            f"Fold {k + 1} has insufficient rows after purged_v2 purge "
+                            f"(train={len(tr_idx)}, val={len(va_idx)}, test={test_end - test_start})."
+                        )
+                else:
+                    tr_idx, p_vt = self._purge_prefix_before(
+                        self.clean_df, raw_train_start, test_start, test_start, min_bar_purge=bar_gap
+                    )
+                    va_idx = None
+                    val_start_pos = None
+                    p_tv = 0
+                    if len(tr_idx) < 15 or (test_end - test_start) < 10:
+                        raise ValueError(
+                            f"Fold {k + 1} has insufficient rows after purged_v2 purge "
+                            f"(train={len(tr_idx)}, test={test_end - test_start})."
+                        )
 
-            test_df = self.clean_df.iloc[test_start:test_end].copy()
-            if val_df is not None:
-                _, _, (X_tr_s, X_val_s, X_te_s) = self._fit_transform_arrays(
-                    train_df[self.feature_names].values,
-                    val_df[self.feature_names].values,
-                    test_df[self.feature_names].values,
+            te_idx = list(range(test_start, test_end))
+            fold_state = self._fit_transform_state(
+                self.clean_df,
+                tr_idx,
+                macro_events=self._clean_macro_aligned_events,
+                exchange_dates=self._clean_exchange_dates,
+            )
+            X_tr_s, train_df = self._apply_transform_state(
+                self.clean_df, tr_idx, fold_state,
+                macro_events=self._clean_macro_aligned_events,
+                exchange_dates=self._clean_exchange_dates,
+            )
+            X_te_s, test_df = self._apply_transform_state(
+                self.clean_df, te_idx, fold_state,
+                macro_events=self._clean_macro_aligned_events,
+                exchange_dates=self._clean_exchange_dates,
+            )
+            if va_idx is not None:
+                X_val_s, val_df = self._apply_transform_state(
+                    self.clean_df, va_idx, fold_state,
+                    macro_events=self._clean_macro_aligned_events,
+                    exchange_dates=self._clean_exchange_dates,
                 )
-                y_val = val_df['target'].values.reshape(-1, 1)
+                y_val = val_df["target"].values.reshape(-1, 1)
+                prior_val_ctx = self.get_prior_scaled_context(val_start_pos, min(val_start_pos + 1, 61), fold_state) if val_start_pos is not None else None
             else:
-                _, _, (X_tr_s, X_te_s) = self._fit_transform_arrays(
-                    train_df[self.feature_names].values,
-                    test_df[self.feature_names].values,
-                )
-                X_val_s, y_val = None, None
+                X_val_s, val_df, y_val, prior_val_ctx = None, None, None, None
+
+            prior_test_ctx = self.get_prior_scaled_context(test_start, min(test_start + 1, 61), fold_state)
 
             folds.append({
                 "fold": k + 1,
                 "X_train": X_tr_s,
-                "y_train": train_df['target'].values.reshape(-1, 1),
+                "y_train": train_df["target"].values.reshape(-1, 1),
                 "X_val": X_val_s,
                 "y_val": y_val,
                 "X_test": X_te_s,
-                "y_test": test_df['target'].values.reshape(-1, 1),
+                "y_test": test_df["target"].values.reshape(-1, 1),
                 "train_df": train_df,
                 "val_df": val_df,
                 "test_df": test_df,
-                "purge_gap": int(purge_gap),
+                "train_target_ref_ts": self.target_ref_ts.iloc[tr_idx].copy() if self.target_ref_ts is not None else None,
+                "val_target_ref_ts": (
+                    self.target_ref_ts.iloc[va_idx].copy()
+                    if (va_idx is not None and self.target_ref_ts is not None)
+                    else None
+                ),
+                "purge_gap": int(eff_gap),
+                "purged_train_to_val": int(p_tv),
+                "purged_val_to_test": int(p_vt),
+                "split_policy": policy,
+                "prior_val_context": prior_val_ctx,
+                "prior_test_context": prior_test_ctx,
+                "transform_state": fold_state,
+                "effective_feature_set": fold_state["effective_feature_set"],
+                "feature_fallback_reason": fold_state["feature_fallback_reason"],
+                "feature_names": list(fold_state["feature_names"]),
+                "train_start_pos": int(raw_train_start),
+                "val_start_pos": int(val_start_pos) if val_start_pos is not None else None,
+                "test_start_pos": int(test_start),
             })
 
         return folds
+
+    def prepare_inference_features(
+        self,
+        *,
+        fitted_state: dict[str, Any] | None = None,
+        df_override: pd.DataFrame | None = None,
+    ) -> tuple[np.ndarray, pd.DataFrame, dict[str, Any]]:
+        """Target-free inference feature builder through final bar ``T`` (NO ``generate_target()``, NO tail drop).
+
+        Applies the frozen Train-only ``fitted_state`` (never re-fits on inference data) and matches
+        training-mode scaled features bit-for-bit on all overlapping timestamps ``<= T - H``.
+        """
+        state = fitted_state or self.fitted_transform_state
+        if state is None:
+            raise ValueError(
+                "prepare_inference_features requires a fitted_state from a prior training split."
+            )
+
+        work_src = self.raw_data.copy() if df_override is None else df_override.copy()
+        if isinstance(work_src.columns, pd.MultiIndex):
+            price_cols = {"Open", "High", "Low", "Close", "Adj Close", "Volume"}
+            level_0_vals = set(work_src.columns.get_level_values(0))
+            ticker_level = 1 if price_cols.intersection(level_0_vals) else 0
+            key = self.ticker if self.ticker is not None else work_src.columns.get_level_values(ticker_level)[0]
+            work_src = work_src.xs(key, axis=1, level=ticker_level).copy()
+        if not work_src.index.is_monotonic_increasing:
+            work_src = work_src.sort_index()
+
+        # Compute core OHLCV features ONLY (zero target generation, zero tail drop!)
+        feat_df, ex_dates = self._compute_ohlcv_features_on(work_src)
+
+        macro_events = None
+        if self.feature_set in {"macro", "full_quant"}:
+            m_df, m_state = prepare_macro_raw_features(
+                pd.DatetimeIndex(feat_df.index),
+                self.calendar_df,
+                interval=self.interval,
+                calendar_id=self.calendar_id,
+                session_type=self.session_type,
+            )
+            for col in m_df.columns:
+                feat_df[col] = m_df[col].to_numpy()
+            macro_events = m_state["aligned_events"]
+            ex_dates = m_state["exchange_dates"]
+
+        if self.feature_set == "full_quant":
+            f_df, _ = prepare_raw_fundamental_features(
+                pd.DatetimeIndex(feat_df.index),
+                self.fundamental_series,
+                split_adjusted_close=self.split_adjusted_close,
+                fundamental_lag_days=self.fundamental_lag_days,
+                ticker=self.ticker,
+                asset_class=self.asset_class,
+                trading_currency=self.trading_currency,
+                statement_currency=self.statement_currency,
+                strict_currency_match=self.strict_currency_match,
+            )
+            for col in f_df.columns:
+                feat_df[col] = f_df[col].to_numpy()
+
+        feat_df = feat_df.replace([np.inf, -np.inf], np.nan)
+        needed_check = list(self._core_required_cols)
+        if self.feature_set in {"macro", "full_quant"}:
+            needed_check.extend(["macro_high_impact_today", "macro_days_to_next_high", "macro_days_since_high"])
+        # Drop ONLY warmup rows (NO target, NO tail drop!)
+        valid_pos = np.flatnonzero(feat_df[needed_check + ["Close"]].notna().all(axis=1).to_numpy())
+        valid_df = feat_df.iloc[valid_pos].copy()
+        valid_events = [macro_events[int(p)] for p in valid_pos] if macro_events is not None else None
+        valid_dates = [ex_dates[int(p)] for p in valid_pos]
+
+        # Wait: macro EWM must match training-mode indices (same warmup-cleaned sequence starting at first valid row!)
+        X_scaled, infer_df = self._apply_transform_state(
+            valid_df,
+            range(len(valid_df)),
+            state,
+            macro_events=valid_events,
+            exchange_dates=valid_dates,
+        )
+        info = {
+            "effective_feature_set": state["effective_feature_set"],
+            "feature_fallback_reason": state["feature_fallback_reason"],
+            "feature_names": list(state["feature_names"]),
+            "row_count": len(infer_df),
+            "first_ts": str(infer_df.index[0]) if len(infer_df) > 0 else None,
+            "last_ts": str(infer_df.index[-1]) if len(infer_df) > 0 else None,
+            "target_generated": False,
+            "tail_dropped": False,
+        }
+        return X_scaled, infer_df, info
 
     def get_test_dataframe(self):
         """Returns the unscaled test DataFrame with intact dates and prices."""

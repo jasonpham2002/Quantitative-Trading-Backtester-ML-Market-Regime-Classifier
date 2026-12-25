@@ -83,6 +83,8 @@ def tune_pytorch_model(
     seed: int = 42,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
     cancel_event: threading.Event | None = None,
+    val_prev_ctx: np.ndarray | None = None,
+    tune_prev_ctx: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """
     Runs budgeted hyperparameter tuning for DeepRegimeClassifier strictly using:
@@ -111,11 +113,17 @@ def tune_pytorch_model(
 
         if is_seq:
             X_tr_in, y_tr_in = Pipeline.create_sequences(X_train, y_train, seq_len=seq_len)
-            val_ctx = X_train if len(X_train) >= seq_len - 1 else None
+            if val_prev_ctx is not None and len(val_prev_ctx) >= seq_len - 1:
+                val_ctx = val_prev_ctx
+            else:
+                val_ctx = X_train if len(X_train) >= seq_len - 1 else None
             X_val_in, y_val_in = Pipeline.create_sequences(
                 X_val, y_val, seq_len=seq_len, prev_features_2d=val_ctx
             )
-            tune_ctx = np.vstack([X_train, X_val])
+            if tune_prev_ctx is not None and len(tune_prev_ctx) >= seq_len - 1:
+                tune_ctx = tune_prev_ctx
+            else:
+                tune_ctx = np.vstack([X_train, X_val])
             X_tune_in, y_tune_in = Pipeline.create_sequences(
                 X_tune, y_tune, seq_len=seq_len, prev_features_2d=tune_ctx
             )
@@ -305,6 +313,8 @@ def tune_tree_model(
     seed: int = 42,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
     cancel_event: threading.Event | None = None,
+    val_prev_ctx: np.ndarray | None = None,
+    tune_prev_ctx: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """
     Runs separated-set HPO for XGBoost, LightGBM, or Random Forest using:

@@ -447,6 +447,7 @@ class SoftVotingRegimeEnsemble:
         params: dict[str, Any],
         progress_callback: Callable[[int, int, str], None] | None = None,
         cancel_event: threading.Event | None = None,
+        val_prev_ctx: np.ndarray | None = None,
     ) -> "SoftVotingRegimeEnsemble":
         X_tr = np.asarray(X_train, dtype=float)
         y_tr = np.asarray(y_train).ravel().astype(int)
@@ -473,7 +474,8 @@ class SoftVotingRegimeEnsemble:
                     )
                 X_tr_in, y_tr_in = Pipeline.create_sequences(X_tr, y_tr, seq_len=seq_len)
                 if has_val:
-                    X_val_in, y_val_in = _create_member_sequences(X_v, y_v, seq_len=seq_len, prev_ctx=X_tr)
+                    v_ctx = val_prev_ctx if (val_prev_ctx is not None and len(val_prev_ctx) >= seq_len - 1) else X_tr
+                    X_val_in, y_val_in = _create_member_sequences(X_v, y_v, seq_len=seq_len, prev_ctx=v_ctx)
                 else:
                     X_val_in, y_val_in = None, None
                 clf.fit(X_tr_in, y_tr_in, X_val=X_val_in, y_val=y_val_in)

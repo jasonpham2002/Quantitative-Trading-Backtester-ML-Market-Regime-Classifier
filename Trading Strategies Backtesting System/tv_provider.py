@@ -66,6 +66,37 @@ PHASE1_SUPPORTED_INTERVALS: frozenset[str] = frozenset({"1D"})
 SUPPORTED_INTERVALS: frozenset[str] = frozenset(ALLOWED_INTERVALS)
 BLACKLISTED_INTERVALS: frozenset[str] = frozenset({"3h", "3H", "180", "180m"})
 
+# Phase 4: String-keyed maps for unhashable PyO3 enums (FinancialPeriod, EconomicImportance)
+FUNDAMENTAL_PERIOD_MAP: dict[str, str] = {
+    "FY": "FiscalYear",
+    "FQ": "FiscalQuarter",
+    "FH": "FiscalHalfYear",
+    "TTM": "TrailingTwelveMonths",
+    "NOAGG": "NoAggregation",
+}
+ECONOMIC_IMPORTANCE_MAP: dict[str, str] = {
+    "low": "Low",
+    "medium": "Medium",
+    "high": "High",
+}
+_ECONOMIC_IMPORTANCE_INT: dict[str, int] = {
+    "low": -1,
+    "medium": 0,
+    "high": 1,
+}
+VERIFIED_FUNDAMENTAL_SPECS: dict[str, str] = {
+    "total_revenue": "FQ",
+    "earnings_per_share_diluted": "TTM",
+    "net_margin": "FQ",
+    "return_on_equity": "FQ",
+    "free_cash_flow": "FQ",
+    "total_debt": "FQ",
+    "total_equity": "FQ",
+}
+UNSUPPORTED_TTM_FUND_IDS: frozenset[str] = frozenset(
+    {"return_on_equity", "total_debt", "total_equity"}
+)
+
 VALID_PAGINATION_STOPS: frozenset[str] = frozenset(
     {
         "reached_from",
@@ -302,6 +333,74 @@ def _server_to_enum(server: str, mod: Any) -> Any:
         "mobile-data": mod.DataServer.MobileData,
     }
     return mapping[server]
+
+
+def normalize_fundamental_period(raw: str | None) -> str:
+    key = str(raw or "FQ").strip().upper()
+    if key not in FUNDAMENTAL_PERIOD_MAP:
+        raise ValueError(
+            f"Unsupported fundamental period {raw!r}. Allowed: {sorted(FUNDAMENTAL_PERIOD_MAP)}"
+        )
+    return key
+
+
+def normalize_economic_importance(raw: str | int | None) -> str:
+    if raw is None:
+        return "medium"
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        rev = {-1: "low", 0: "medium", 1: "high"}
+        if raw in rev:
+            return rev[raw]
+    key = str(raw).strip().lower()
+    if key not in ECONOMIC_IMPORTANCE_MAP:
+        raise ValueError(
+            f"Unsupported economic importance {raw!r}. Allowed: {sorted(ECONOMIC_IMPORTANCE_MAP)}"
+        )
+    return key
+
+
+def _fundamental_period_to_enum(period: str, mod: Any) -> Any:
+    attr = FUNDAMENTAL_PERIOD_MAP[normalize_fundamental_period(period)]
+    return getattr(mod.FinancialPeriod, attr)
+
+
+def _economic_importance_to_enum(importance: str, mod: Any) -> Any:
+    attr = ECONOMIC_IMPORTANCE_MAP[normalize_economic_importance(importance)]
+    return getattr(mod.EconomicImportance, attr)
+
+
+def _importance_to_int(val: Any) -> int:
+    if isinstance(val, int) and not isinstance(val, bool) and val in (-1, 0, 1):
+        return val
+    v_attr = getattr(val, "value", None)
+    if isinstance(v_attr, int) and v_attr in (-1, 0, 1):
+        return v_attr
+    name = str(getattr(val, "name", val)).strip().lower()
+    if name in _ECONOMIC_IMPORTANCE_INT:
+        return _ECONOMIC_IMPORTANCE_INT[name]
+    try:
+        iv = int(val)
+        if iv in (-1, 0, 1):
+            return iv
+    except Exception:
+        pass
+    return 0
+
+
+def _coerce_utc_datetime(val: dt.datetime | str | int | float, name: str) -> dt.datetime:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return dt.datetime.fromtimestamp(float(val), tz=UTC)
+    if isinstance(val, str):
+        s = val.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        ts = pd.Timestamp(s)
+        if ts.tzinfo is None:
+            return ts.tz_localize("UTC").to_pydatetime()
+        return ts.tz_convert("UTC").to_pydatetime()
+    if isinstance(val, dt.datetime):
+        return _ensure_aware_utc(val, name)  # type: ignore[return-value]
+    raise ValueError(f"{name} must be datetime, ISO string, or Unix seconds, got {type(val).__name__}")
 
 
 @dataclass(frozen=True)
@@ -882,6 +981,225 @@ class HistoricalFetchResult:
     sent_session_type: str = "regular"
     session_verification_status: str = "unverified_upstream_request_only"
     fallback_used: bool = False
+
+
+@dataclass
+class FundamentalFetchResult:
+    """Normalized fundamental series preserving spacing & period metadata (Phase 4)."""
+
+    df: pd.DataFrame
+    identity: InstrumentIdentity
+    fund_id: str
+    period: str
+    data_server: str
+    fallback_used: bool
+    fetched_at_utc: str
+    retry_attempts: int
+    spacing_median_days: float | None
+    series_structure: str  # "sparse_periodic" | "dense_step" | "single_point" | "empty"
+    point_count: int
+    statement_currency: str | None = None
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class EconomicCalendarFetchResult:
+    """Normalized, adaptively chunked and deduplicated macroeconomic calendar result (Phase 4)."""
+
+    df: pd.DataFrame
+    countries: tuple[str, ...]
+    min_importance: str
+    from_utc: str
+    to_utc: str
+    fetched_at_utc: str
+    chunk_count: int
+    subdivisions: int
+    raw_event_count: int
+    deduplicated_count: int
+    overlap_conflicts: list[dict[str, Any]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def _empty_fundamental_df() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "timestamp": pd.Series(dtype="int64"),
+            "point_ts_utc": pd.Series(dtype="datetime64[ns, UTC]"),
+            "value": pd.Series(dtype="float64"),
+            "raw_index": pd.Series(dtype="int64"),
+            "fund_id": pd.Series(dtype="object"),
+            "period": pd.Series(dtype="object"),
+        }
+    )
+
+
+def _empty_economic_calendar_df() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "event_id": pd.Series(dtype="object"),
+            "event_ts_utc": pd.Series(dtype="datetime64[ns, UTC]"),
+            "timestamp": pd.Series(dtype="int64"),
+            "country": pd.Series(dtype="object"),
+            "indicator": pd.Series(dtype="object"),
+            "ticker": pd.Series(dtype="object"),
+            "title": pd.Series(dtype="object"),
+            "importance": pd.Series(dtype="int64"),
+            "actual": pd.Series(dtype="float64"),
+            "forecast": pd.Series(dtype="float64"),
+            "previous": pd.Series(dtype="float64"),
+        }
+    )
+
+
+def normalize_fundamental_series(
+    series: Any,
+    identity: InstrumentIdentity,
+    fund_id: str,
+    period: str,
+) -> tuple[pd.DataFrame, float | None, str, list[str]]:
+    """Normalizes a FundamentalSeries into ascending UTC rows without collapsing equal values."""
+    rows: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    pts = getattr(series, "points", None)
+    if pts is not None:
+        for p in pts:
+            ts_raw = getattr(p, "timestamp", None)
+            val_raw = getattr(p, "value", None)
+            idx_raw = getattr(p, "index", 0)
+            if ts_raw is None:
+                continue
+            try:
+                ts_i = int(ts_raw)
+                val_f = float(val_raw) if val_raw is not None else float("nan")
+                idx_i = int(idx_raw) if idx_raw is not None else 0
+            except Exception:
+                continue
+            rows.append(
+                {
+                    "timestamp": ts_i,
+                    "value": val_f,
+                    "raw_index": idx_i,
+                    "fund_id": fund_id,
+                    "period": period,
+                }
+            )
+    elif hasattr(series, "to_pandas"):
+        pdf = series.to_pandas()
+        if isinstance(pdf, pd.DataFrame) and not pdf.empty:
+            for r_idx, rec in pdf.iterrows():
+                ts_raw = rec.get("timestamp")
+                val_raw = rec.get("value")
+                idx_raw = rec.get("index", r_idx)
+                if ts_raw is None or pd.isna(ts_raw):
+                    continue
+                rows.append(
+                    {
+                        "timestamp": int(ts_raw),
+                        "value": float(val_raw) if val_raw is not None and not pd.isna(val_raw) else float("nan"),
+                        "raw_index": int(idx_raw) if idx_raw is not None and not pd.isna(idx_raw) else 0,
+                        "fund_id": fund_id,
+                        "period": period,
+                    }
+                )
+    if not rows:
+        return _empty_fundamental_df(), None, "empty", warnings
+
+    work = pd.DataFrame(rows)
+    work = work.sort_values(["timestamp", "raw_index"], kind="mergesort")
+    if work["timestamp"].duplicated().any():
+        # Deduplicate exact same timestamp only (NEVER deduplicate equal values across distinct timestamps!)
+        dup_count = int(work["timestamp"].duplicated().sum())
+        finite_flag = np.isfinite(work["value"].to_numpy(dtype="float64"))
+        work = work.assign(_fin=finite_flag).sort_values(
+            ["timestamp", "_fin", "raw_index"], kind="mergesort"
+        ).drop_duplicates(subset=["timestamp"], keep="last").drop(columns=["_fin"])
+        warnings.append(f"Deduplicated {dup_count} exact duplicate fundamental timestamp(s) for {fund_id}:{period}.")
+
+    work = work.reset_index(drop=True)
+    work["timestamp"] = work["timestamp"].astype("int64")
+    work["value"] = work["value"].astype("float64")
+    work["raw_index"] = work["raw_index"].astype("int64")
+    work["point_ts_utc"] = pd.to_datetime(work["timestamp"].to_numpy(), unit="s", utc=True).as_unit("ns")
+    work = work[["timestamp", "point_ts_utc", "value", "raw_index", "fund_id", "period"]]
+
+    if len(work) == 1:
+        return work, None, "single_point", warnings
+
+    diffs_days = np.diff(work["timestamp"].to_numpy(dtype="float64")) / 86400.0
+    pos_diffs = diffs_days[diffs_days > 0]
+    med_days = float(np.median(pos_diffs)) if len(pos_diffs) > 0 else None
+    if med_days is None:
+        structure = "single_point"
+    elif med_days >= 45.0:
+        structure = "sparse_periodic"
+    else:
+        structure = "dense_step"
+    return work, med_days, structure, warnings
+
+
+def _event_to_record(ev: Any) -> dict[str, Any]:
+    if isinstance(ev, dict):
+        ev_id = str(ev.get("id", "")).strip()
+        ts_val = ev.get("date")
+        imp = _importance_to_int(ev.get("importance"))
+        country = str(ev.get("country", "") or "").strip().upper()
+        indicator = str(ev.get("indicator", "") or "").strip()
+        ticker = str(ev.get("ticker", "") or "").strip()
+        title = str(ev.get("title", "") or "").strip()
+        actual = ev.get("actual")
+        forecast = ev.get("forecast")
+        previous = ev.get("previous")
+    else:
+        ev_id = str(getattr(ev, "id", "") or "").strip()
+        ts_val = getattr(ev, "date", None)
+        imp = _importance_to_int(getattr(ev, "importance", 0))
+        country = str(getattr(ev, "country", "") or "").strip().upper()
+        indicator = str(getattr(ev, "indicator", "") or "").strip()
+        ticker = str(getattr(ev, "ticker", "") or "").strip()
+        title = str(getattr(ev, "title", "") or "").strip()
+        actual = getattr(ev, "actual", None)
+        forecast = getattr(ev, "forecast", None)
+        previous = getattr(ev, "previous", None)
+
+    def _to_opt_float(v: Any) -> float:
+        if v is None:
+            return float("nan")
+        try:
+            f = float(v)
+            return f if np.isfinite(f) else float("nan")
+        except Exception:
+            return float("nan")
+
+    ts_int = int(ts_val) if ts_val is not None else 0
+    if not ev_id:
+        ev_id = f"{country}|{indicator}|{ticker}|{ts_int}|{title}"
+    return {
+        "event_id": ev_id,
+        "timestamp": ts_int,
+        "country": country,
+        "indicator": indicator,
+        "ticker": ticker,
+        "title": title,
+        "importance": int(imp),
+        "actual": _to_opt_float(actual),
+        "forecast": _to_opt_float(forecast),
+        "previous": _to_opt_float(previous),
+    }
+
+
+def _events_field_diff(prev_rec: dict[str, Any], new_rec: dict[str, Any]) -> list[str]:
+    diffs: list[str] = []
+    for k in ("timestamp", "country", "indicator", "ticker", "title", "importance"):
+        if prev_rec.get(k) != new_rec.get(k):
+            diffs.append(k)
+    for k in ("actual", "forecast", "previous"):
+        a = float(prev_rec.get(k, float("nan")))
+        b = float(new_rec.get(k, float("nan")))
+        if np.isnan(a) and np.isnan(b):
+            continue
+        if np.isnan(a) != np.isnan(b) or not np.isclose(a, b, rtol=1e-9, atol=1e-9):
+            diffs.append(k)
+    return diffs
 
 
 def normalize_historical_series(
@@ -1725,3 +2043,344 @@ class TradingViewProvider:
         self, symbols: Sequence[str], **kwargs: Any
     ) -> tuple[dict[str, HistoricalFetchResult], dict[str, str]]:
         return _run_sync(self.async_get_historical_batch(symbols, **kwargs))
+
+    # ── Phase 4: Fundamentals & Adaptive Chunked Economic Calendar ──
+
+    async def async_get_fundamental(
+        self,
+        symbol: str,
+        fund_id: str,
+        period: str = "FQ",
+        *,
+        n_bars: int = 40,
+        cancel_event: threading.Event | None = None,
+    ) -> FundamentalFetchResult:
+        """Fetches a verified lowercase fundamental series from TradingView (Phase 4)."""
+        fid = str(fund_id or "").strip()
+        if not fid or fid != fid.lower() or not re.fullmatch(r"[a-z][a-z0-9_]*", fid):
+            raise ValueError(
+                f"fund_id must be case-sensitive lowercase snake_case (e.g. 'total_revenue'), got {fund_id!r}"
+            )
+        norm_period = normalize_fundamental_period(period)
+        if fid in UNSUPPORTED_TTM_FUND_IDS and norm_period == "TTM":
+            raise ValueError(
+                f"Fundamental '{fid}' does not support period='TTM' in TradingView registry "
+                "(Phase 0 Probe 4); use period='FQ'."
+            )
+        if not isinstance(n_bars, int) or isinstance(n_bars, bool) or n_bars < 1:
+            raise ValueError(f"n_bars must be a positive integer, got {n_bars!r}")
+        if cancel_event is not None and cancel_event.is_set():
+            raise ProviderCancelledError("Cancelled before fundamental resolution")
+
+        identity = await self.resolver.async_resolve(symbol)
+        prov_sym, prov_exch = split_canonical_symbol(identity.canonical_symbol)
+        mod = _tv_module(self._tv_mod)
+        fp_enum = _fundamental_period_to_enum(norm_period, mod)
+
+        servers = self._server_candidates()
+        outer_retries_used = 0
+        total_attempts = 0
+        refreshed_once = False
+        fallback_used = False
+        srv_idx = 0
+        last_err: ProviderError | None = None
+
+        while srv_idx < len(servers):
+            srv_name = servers[srv_idx]
+            if cancel_event is not None and cancel_event.is_set():
+                raise ProviderCancelledError("Cancelled before fundamental dispatch")
+            if self.config.cookies_json and not self._active_token and not refreshed_once:
+                refreshed_once = True
+                await self._refresh_token_from_cookies(srv_name, cancel_event=cancel_event)
+
+            tok_ver_used = self._token_version
+            total_attempts += 1
+            try:
+                await self.token_bucket.async_acquire(
+                    1.0, timeout=self.config.request_timeout_sec, cancel_event=cancel_event
+                )
+                lease = await self.budget.async_acquire_slots(
+                    1, category="historical", timeout=self.config.request_timeout_sec, cancel_event=cancel_event
+                )
+                self.request_count += 1
+
+                def _start_fund() -> Coroutine[Any, Any, Any]:
+                    client = self._make_client(srv_name)
+                    srv_enum = _server_to_enum(srv_name, mod)
+                    return client.get_fundamental(
+                        prov_sym,
+                        prov_exch,
+                        fid,
+                        period=fp_enum,
+                        n_bars=int(n_bars),
+                        as_dataframe=False,
+                        server=srv_enum,
+                    )
+
+                series = await _dispatch_leased(lease, _start_fund, self.config.request_timeout_sec)
+            except ProviderCancelledError:
+                raise
+            except Exception as exc:
+                mapped = _map_binding_error(exc, mod, self._secrets())
+                last_err = mapped
+                if isinstance(mapped, ExpiredCredentialsError) and self.config.cookies_json and not refreshed_once:
+                    refreshed_once = True
+                    await self._refresh_token_from_cookies(
+                        srv_name, failed_token_version=tok_ver_used, cancel_event=cancel_event
+                    )
+                    continue
+                if isinstance(mapped, (ProviderAuthError, ProviderSymbolNotFoundError)):
+                    raise mapped from None
+                if outer_retries_used < self.config.max_outer_retries:
+                    if srv_idx + 1 < len(servers) and _is_fallback_eligible(mapped):
+                        outer_retries_used += 1
+                        fallback_used = True
+                        srv_idx += 1
+                        continue
+                    if _is_retryable_transient(mapped):
+                        outer_retries_used += 1
+                        backoff = min(self.config.retry_max_backoff_sec, self.config.retry_base_backoff_sec)
+                        await self._sleep_async(backoff + random.uniform(0.0, 0.05))
+                        continue
+                raise mapped from None
+            else:
+                df, med_days, structure, warnings = normalize_fundamental_series(
+                    series, identity, fid, norm_period
+                )
+                stmt_ccy = getattr(series, "currency_code", None) or getattr(series, "statement_currency", None)
+                if not stmt_ccy:
+                    warnings.append(
+                        f"Statement currency absent from TradingView FundamentalSeries for {identity.canonical_symbol} {fid}:{norm_period}."
+                    )
+                return FundamentalFetchResult(
+                    df=df,
+                    identity=identity,
+                    fund_id=fid,
+                    period=norm_period,
+                    data_server=srv_name,
+                    fallback_used=fallback_used,
+                    fetched_at_utc=dt.datetime.now(UTC).isoformat(),
+                    retry_attempts=total_attempts,
+                    spacing_median_days=med_days,
+                    series_structure=structure,
+                    point_count=len(df),
+                    statement_currency=str(stmt_ccy).upper() if stmt_ccy else None,
+                    warnings=warnings,
+                )
+
+        assert last_err is not None
+        raise last_err from None
+
+    async def async_get_economic_calendar(
+        self,
+        countries: Sequence[str] = ("US",),
+        from_utc: dt.datetime | str | int | float = ...,  # type: ignore[assignment]
+        to_utc: dt.datetime | str | int | float = ...,    # type: ignore[assignment]
+        min_importance: str = "medium",
+        *,
+        max_chunk_days: int = 45,
+        overlap_days: int = 1,
+        subdivide_threshold: int = 500,
+        min_chunk_days: int = 3,
+        cancel_event: threading.Event | None = None,
+    ) -> EconomicCalendarFetchResult:
+        """Fetches global economic calendar using adaptive overlapping UTC chunking (prevents ~681-702 truncation)."""
+        c_list = tuple(sorted({str(c).strip().upper() for c in (countries or ("US",)) if str(c).strip()}))
+        if not c_list:
+            raise ValueError("countries must contain at least one ISO country code (e.g. 'US').")
+        if from_utc is ... or to_utc is ...:
+            raise ValueError("from_utc and to_utc are required.")
+        dt_from = _coerce_utc_datetime(from_utc, "from_utc")
+        dt_to = _coerce_utc_datetime(to_utc, "to_utc")
+        from_ts = int(dt_from.timestamp())
+        to_ts = int(dt_to.timestamp())
+        if to_ts < from_ts:
+            raise ValueError(f"to_utc ({dt_to.isoformat()}) must be >= from_utc ({dt_from.isoformat()}).")
+
+        norm_imp = normalize_economic_importance(min_importance)
+        chunk_days = max(1, min(60, int(max_chunk_days)))
+        ov_sec = max(0, int(overlap_days)) * 86400
+        min_chunk_sec = max(1, int(min_chunk_days)) * 86400
+        thresh = max(10, int(subdivide_threshold))
+
+        mod = _tv_module(self._tv_mod)
+        imp_enum = _economic_importance_to_enum(norm_imp, mod)
+
+        # Build initial overlapping UTC chunks (each strictly <= 60 days)
+        step_sec = chunk_days * 86400
+        queue: list[tuple[int, int]] = []
+        cursor = from_ts
+        while cursor <= to_ts:
+            c_end = min(to_ts, cursor + step_sec - 1)
+            queue.append((cursor, c_end))
+            if c_end >= to_ts:
+                break
+            next_start = c_end + 1 - ov_sec
+            cursor = max(cursor + 1, next_start)
+
+        chunk_count = 0
+        subdivisions = 0
+        raw_count = 0
+        dedup_map: dict[str, dict[str, Any]] = {}
+        overlap_conflicts: list[dict[str, Any]] = []
+        warnings: list[str] = []
+
+        idx = 0
+        while idx < len(queue):
+            c_start, c_end = queue[idx]
+            idx += 1
+            if cancel_event is not None and cancel_event.is_set():
+                raise ProviderCancelledError("Cancelled during economic calendar chunk fetch")
+
+            events = await self._fetch_calendar_chunk(
+                c_list, c_start, c_end, imp_enum, mod, cancel_event=cancel_event
+            )
+            chunk_count += 1
+            n_ev = len(events)
+            if n_ev >= thresh and (c_end - c_start) > min_chunk_sec:
+                mid = (c_start + c_end) // 2
+                left_end = min(c_end, mid + ov_sec)
+                right_start = max(c_start, mid + 1 - ov_sec)
+                if (left_end - c_start) < (c_end - c_start) and (c_end - right_start) < (c_end - c_start):
+                    subdivisions += 1
+                    # Replace processing of this saturated chunk with 2 overlapping halves
+                    queue.insert(idx, (right_start, c_end))
+                    queue.insert(idx, (c_start, left_end))
+                    continue
+
+            if n_ev >= 650:
+                warnings.append(
+                    f"Economic calendar chunk [{c_start}, {c_end}] returned {n_ev} events at minimum chunk span; "
+                    "server truncation limit (~681-702) may apply."
+                )
+
+            raw_count += n_ev
+            for ev in events:
+                rec = _event_to_record(ev)
+                eid = rec["event_id"]
+                if eid in dedup_map:
+                    diff_fields = _events_field_diff(dedup_map[eid], rec)
+                    if diff_fields:
+                        overlap_conflicts.append(
+                            {
+                                "event_id": eid,
+                                "fields": diff_fields,
+                                "previous": {k: dedup_map[eid][k] for k in diff_fields},
+                                "updated": {k: rec[k] for k in diff_fields},
+                            }
+                        )
+                # Keep latest chunk's record deterministically on overlap
+                dedup_map[eid] = rec
+
+        if overlap_conflicts:
+            warnings.append(
+                f"Detected {len(overlap_conflicts)} field conflict(s) across overlapping calendar chunks."
+            )
+
+        filtered = [r for r in dedup_map.values() if from_ts <= r["timestamp"] <= to_ts]
+        if not filtered:
+            df = _empty_economic_calendar_df()
+        else:
+            df = pd.DataFrame(filtered)
+            df = df.sort_values(["timestamp", "event_id"], kind="mergesort").reset_index(drop=True)
+            df["timestamp"] = df["timestamp"].astype("int64")
+            df["importance"] = df["importance"].astype("int64")
+            for fcol in ("actual", "forecast", "previous"):
+                df[fcol] = df[fcol].astype("float64")
+            df["event_ts_utc"] = pd.to_datetime(df["timestamp"].to_numpy(), unit="s", utc=True).as_unit("ns")
+            df = df[
+                [
+                    "event_id",
+                    "event_ts_utc",
+                    "timestamp",
+                    "country",
+                    "indicator",
+                    "ticker",
+                    "title",
+                    "importance",
+                    "actual",
+                    "forecast",
+                    "previous",
+                ]
+            ]
+
+        return EconomicCalendarFetchResult(
+            df=df,
+            countries=c_list,
+            min_importance=norm_imp,
+            from_utc=dt_from.isoformat(),
+            to_utc=dt_to.isoformat(),
+            fetched_at_utc=dt.datetime.now(UTC).isoformat(),
+            chunk_count=chunk_count,
+            subdivisions=subdivisions,
+            raw_event_count=raw_count,
+            deduplicated_count=len(df),
+            overlap_conflicts=overlap_conflicts,
+            warnings=warnings,
+        )
+
+    async def _fetch_calendar_chunk(
+        self,
+        countries: tuple[str, ...],
+        from_ts: int,
+        to_ts: int,
+        imp_enum: Any,
+        mod: Any,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> list[Any]:
+        srv_name = self._server_candidates()[0]
+        retries = 0
+        while True:
+            try:
+                await self.token_bucket.async_acquire(
+                    1.0, timeout=self.config.request_timeout_sec, cancel_event=cancel_event
+                )
+                lease = await self.budget.async_acquire_slots(
+                    1, category="historical", timeout=self.config.request_timeout_sec, cancel_event=cancel_event
+                )
+                self.request_count += 1
+
+                def _start_cal() -> Coroutine[Any, Any, Any]:
+                    client = self._make_client(srv_name)
+                    return client.get_economic_calendar(
+                        countries=list(countries),
+                        from_timestamp=int(from_ts),
+                        to_timestamp=int(to_ts),
+                        min_importance=imp_enum,
+                        as_dataframe=False,
+                    )
+
+                res = await _dispatch_leased(lease, _start_cal, self.config.request_timeout_sec)
+                return list(res or [])
+            except ProviderCancelledError:
+                raise
+            except Exception as exc:
+                mapped = _map_binding_error(exc, mod, self._secrets())
+                if retries < self.config.max_outer_retries and _is_retryable_transient(mapped):
+                    retries += 1
+                    backoff = min(self.config.retry_max_backoff_sec, self.config.retry_base_backoff_sec)
+                    await self._sleep_async(backoff + random.uniform(0.0, 0.05))
+                    continue
+                raise mapped from None
+
+    def get_fundamental(self, symbol: str, fund_id: str, period: str = "FQ", **kwargs: Any) -> FundamentalFetchResult:
+        return _run_sync(self.async_get_fundamental(symbol, fund_id, period=period, **kwargs))
+
+    def get_economic_calendar(
+        self,
+        countries: Sequence[str] = ("US",),
+        from_utc: dt.datetime | str | int | float = ...,  # type: ignore[assignment]
+        to_utc: dt.datetime | str | int | float = ...,    # type: ignore[assignment]
+        min_importance: str = "medium",
+        **kwargs: Any,
+    ) -> EconomicCalendarFetchResult:
+        return _run_sync(
+            self.async_get_economic_calendar(
+                countries=countries,
+                from_utc=from_utc,
+                to_utc=to_utc,
+                min_importance=min_importance,
+                **kwargs,
+            )
+        )
