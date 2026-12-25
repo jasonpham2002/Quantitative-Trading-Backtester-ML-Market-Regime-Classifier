@@ -293,7 +293,8 @@ def main() -> int:
                 assert "in-test selection bias warning" in page.content().lower()
                 scenarios["sweep_val_tune_and_warning_ui"] = {"passed": True}
 
-                # 5. History view: displays saved multi-input run + Replay Original Snapshot works cleanly
+                # 5. History view: reload to hydrate persisted SQLite history + Replay Original Snapshot
+                page.reload(wait_until="networkidle")
                 page.get_by_role("button", name="History").first.click()
                 page.wait_for_timeout(400)
                 h_txt = page.content().lower()
