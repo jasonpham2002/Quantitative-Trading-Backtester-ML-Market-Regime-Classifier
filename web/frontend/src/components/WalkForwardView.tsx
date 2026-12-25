@@ -154,6 +154,8 @@ export function WalkForwardView({
 
   const [mlBase, setMlBase] = useState<"MACrossover" | "RSIMeanReversion">("MACrossover");
   const [mlModel, setMlModel] = useState<string>("xgboost");
+  const [mlFeatureSet, setMlFeatureSet] = useState<string>("extended");
+  const [splitPolicy, setSplitPolicy] = useState<"purged_v2" | "legacy_v1">("purged_v2");
   const [mlThreshold, setMlThreshold] = useState<number>(0.22);
   const [mlEntryThreshold, setMlEntryThreshold] = useState<number>(0.45);
   const [mlExitThreshold, setMlExitThreshold] = useState<number>(0.35);
@@ -183,7 +185,8 @@ export function WalkForwardView({
               ? { base_strategy: mlBase, threshold: mlThreshold }
               : { entry_threshold: mlEntryThreshold, exit_threshold: mlExitThreshold }),
             model_type: mlModel,
-            feature_set: mlModel === "logistic_regression" ? "basic" : "extended",
+            feature_set: mlFeatureSet,
+            split_policy: splitPolicy,
             smooth_window: 3,
             enable_hpo: mlHpo,
             ...(mlModel === "voting_ensemble" ? { ensemble_members: mlMembers } : {}),
@@ -211,6 +214,7 @@ export function WalkForwardView({
           drop_incomplete_last_bar: baseConfig.drop_incomplete_last_bar ?? true,
           allow_partial_history: baseConfig.allow_partial_history ?? false,
           cache_only: cacheOnly,
+          split_policy: splitPolicy,
           params,
         },
         (p) => setProgress(p)
@@ -552,6 +556,24 @@ export function WalkForwardView({
                   <option value="transformer">Transformer (PyTorch)</option>
                 </select>
               </div>
+              <div className="field-row">
+                <div className="field">
+                  <label className="field__label" htmlFor="wfa-feature-set">Feature set</label>
+                  <select id="wfa-feature-set" className="select" value={mlFeatureSet} onChange={(e) => setMlFeatureSet(e.target.value)}>
+                    <option value="basic">Basic (4F)</option>
+                    <option value="extended">Extended (14F)</option>
+                    <option value="macro">Macro (18F)</option>
+                    <option value="full_quant">Full Quant (24F)</option>
+                  </select>
+                </div>
+                <div className="field">
+                  <label className="field__label" htmlFor="wfa-split-policy">Split policy</label>
+                  <select id="wfa-split-policy" className="select" value={splitPolicy} onChange={(e) => setSplitPolicy(e.target.value as "purged_v2" | "legacy_v1")}>
+                    <option value="purged_v2">purged_v2</option>
+                    <option value="legacy_v1">legacy_v1</option>
+                  </select>
+                </div>
+              </div>
               {mlModel === "voting_ensemble" && (
                 <div className="field">
                   <span className="field__label">Ensemble members (min 2)</span>
@@ -693,6 +715,8 @@ export function WalkForwardView({
                 </div>
                 <div className="kpi-card__sub mono">
                   {wfaResult.metadata.mode} · {wfaResult.metadata.purge_gap_bars ?? wfaResult.metadata.purge_gap}b purge
+                  {wfaResult.metadata.split_policy ? ` · ${wfaResult.metadata.split_policy}` : ""}
+                  {wfaResult.metadata.effective_feature_set ? ` · ${wfaResult.metadata.effective_feature_set}` : ""}
                 </div>
               </div>
             </section>

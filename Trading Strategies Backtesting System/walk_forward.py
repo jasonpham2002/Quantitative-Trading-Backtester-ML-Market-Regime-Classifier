@@ -17,7 +17,9 @@ from engine import (
     _build_ml_strategy,
     _check_cancel,
     _emit,
+    _extract_phase4_ml_settings,
     _fit_predict_fold_ml,
+    _prepare_phase4_ml_inputs,
     _safe_calendar,
     _sanitize_value,
     _slice_window_df,
@@ -116,7 +118,9 @@ def run_walk_forward_analysis(
     optimize_metric = str(config.get("optimize_metric", "sharpe_ratio")).lower()
     params = dict(config.get("params") or {})
     is_ml = strategy_id in {"MLHybridStrategy", "PureMLStrategy"}
-    target_horizon = int(params.get("target_horizon", 5)) if is_ml else 0
+    phase4_cfg = _extract_phase4_ml_settings(config, params) if is_ml else {}
+    target_horizon = int(phase4_cfg.get("prediction_horizon_bars", 5)) if is_ml else 0
+    phase4_meta: dict[str, Any] = {}
 
     if strategy_id not in {"MACrossover", "RSIMeanReversion", "MLHybridStrategy", "PureMLStrategy"}:
         raise ValueError(f"Unsupported Walk-Forward strategy '{strategy_id}'.")
@@ -300,7 +304,43 @@ def run_walk_forward_analysis(
         enable_hpo = bool(params.get("enable_hpo", False)) and (model_type in HPO_CAPABLE_MODELS)
         uses_val = (model_type in VAL_SPLIT_MODELS) or enable_hpo
 
-        ml_pipe = Pipeline(window_df.copy(), ticker=ticker, feature_set=feature_set)
+        cal_df, fund_series, split_close, input_meta = _prepare_phase4_ml_inputs(
+            dataset_id=dataset_id,
+            ticker=ticker,
+            window_df=window_df,
+            full_df=full_df,
+            data_provenance=data_provenance,
+            feature_set=feature_set,
+            interval=canon_interval,
+            adjustment=str(config.get("adjustment", "dividends")),
+            session_type=canon_sess,
+            phase4_cfg=phase4_cfg,
+            cache=cache,
+            cache_only=bool(config.get("cache_only", False)),
+            force_refresh=bool(config.get("force_refresh", False)),
+            drop_incomplete_last_bar=bool(config.get("drop_incomplete_last_bar", True)),
+        )
+
+        ml_pipe = Pipeline(
+            window_df.copy(),
+            ticker=ticker,
+            feature_set=feature_set,
+            split_policy=phase4_cfg["split_policy"],
+            lookback_mode=phase4_cfg["lookback_mode"],
+            interval=canon_interval,
+            calendar_id=calendar_id,
+            session_type=canon_sess,
+            prediction_horizon_bars=target_horizon,
+            fundamental_lag_days=phase4_cfg["fundamental_lag_days"],
+            include_missing_flags=phase4_cfg["include_missing_flags"],
+            non_equity_fallback=phase4_cfg["non_equity_fallback"],
+            asset_class=input_meta.get("asset_class"),
+            trading_currency=input_meta.get("trading_currency"),
+            statement_currency=input_meta.get("statement_currency"),
+            calendar_df=cal_df,
+            fundamental_series=fund_series,
+            split_adjusted_close=split_close,
+        )
         ml_pipe.generate_features()
         ml_pipe.generate_target(horizon=target_horizon)
         clean_df = ml_pipe.clean_and_prepare()
@@ -315,6 +355,8 @@ def run_walk_forward_analysis(
             val_ratio=0.15 if uses_val else 0.0,
         )
 
+        eff_sets: list[str] = []
+        fb_reasons: list[str] = []
         for idx, fold in enumerate(folds, start=1):
             _check_cancel(cancel_event)
             _emit(progress_cb, {
@@ -322,6 +364,10 @@ def run_walk_forward_analysis(
                 "percent": 14 + int(78 * (idx / len(folds))),
                 "message": f"WFA Fold {idx}/{len(folds)} ({mode}): training {model_type}...",
             })
+            if fold.get("effective_feature_set"):
+                eff_sets.append(str(fold["effective_feature_set"]))
+            if fold.get("feature_fallback_reason"):
+                fb_reasons.append(str(fold["feature_fallback_reason"]))
 
             f_train_df = fold["train_df"]
             f_test_df = fold["test_df"]
@@ -341,6 +387,11 @@ def run_walk_forward_analysis(
                 f_test_df=f_test_df,
                 enable_hpo=enable_hpo,
                 cancel_event=cancel_event,
+                prior_val_context=fold.get("prior_val_context"),
+                prior_test_context=fold.get("prior_test_context"),
+                transform_state=fold.get("transform_state"),
+                split_policy=str(fold.get("split_policy", phase4_cfg["split_policy"])),
+                horizon=target_horizon,
             )
 
             best_fold_params = dict(fold_res["best_fold_params"])
@@ -426,7 +477,25 @@ def run_walk_forward_analysis(
                 "oos_max_drawdown": float(m_oos["Max drawdown"]),
                 "oos_trades": int(len(trades_oos_df)),
                 "oos_accuracy": float(eval_oos["Accuracy"]),
+                "purged_train_to_val": int(fold.get("purged_train_to_val", 0)),
+                "purged_val_to_test": int(fold.get("purged_val_to_test", purge_gap)),
+                "effective_feature_set": fold.get("effective_feature_set", feature_set),
+                "feature_fallback_reason": fold.get("feature_fallback_reason"),
             })
+
+        phase4_meta = {
+            "split_policy": phase4_cfg["split_policy"],
+            "lookback_mode": phase4_cfg["lookback_mode"],
+            "prediction_horizon_bars": target_horizon,
+            "fundamental_lag_days": phase4_cfg["fundamental_lag_days"],
+            "requested_feature_set": feature_set,
+            "effective_feature_set": eff_sets[0] if eff_sets and len(set(eff_sets)) == 1 else (eff_sets or feature_set),
+            "feature_fallback_reason": fb_reasons[0] if fb_reasons else None,
+            "pit_disclosures": list(getattr(ml_pipe, "pit_disclosures", [])),
+            "input_manifest_id": input_meta.get("input_manifest_id"),
+            "fundamentals_snapshot_sha256": input_meta.get("fundamentals_snapshot_sha256"),
+            "calendar_snapshot_sha256": input_meta.get("calendar_snapshot_sha256"),
+        }
 
     # Stitch all chronological OOS slices into a single continuous equity curve
     stitched_rets = pd.concat(oos_return_chunks)
@@ -524,6 +593,7 @@ def run_walk_forward_analysis(
             "slippage_bps": slippage_bps,
             "runtime_ms": runtime_ms,
             "data_provenance": data_provenance,
+            **phase4_meta,
         },
         "stitched_metrics": {
             "total_return": stitched_return,

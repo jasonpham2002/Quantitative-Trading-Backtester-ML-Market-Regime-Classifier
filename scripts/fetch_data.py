@@ -29,9 +29,16 @@ class HistoricalBatch:
 
     succeeded: dict[str, dict[str, Any]] = field(default_factory=dict)
     failed: dict[str, str] = field(default_factory=dict)
+    fundamentals: dict[str, Any] = field(default_factory=dict)
+    calendar: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {"succeeded": self.succeeded, "failed": self.failed}
+        out: dict[str, Any] = {"succeeded": self.succeeded, "failed": self.failed}
+        if self.fundamentals:
+            out["fundamentals"] = self.fundamentals
+        if self.calendar is not None:
+            out["calendar"] = self.calendar
+        return out
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BACKTEST_DIR = REPO_ROOT / "Trading Strategies Backtesting System"
@@ -104,6 +111,11 @@ def fetch_batch(
     force_refresh: bool = False,
     allow_partial_history: bool = False,
     drop_incomplete_last_bar: bool = True,
+    with_fundamentals: bool = False,
+    with_calendar: bool = False,
+    fundamental_lag_days: int = 45,
+    calendar_countries: tuple[str, ...] = ("US",),
+    calendar_min_importance: str = "medium",
     cache: MarketDataCache | None = None,
     cache_root: Path | None = None,
 ) -> HistoricalBatch:
@@ -117,6 +129,8 @@ def fetch_batch(
     tasks = [(t, iv) for t in tickers for iv in canon_intervals]
     succeeded: dict[str, dict[str, Any]] = {}
     failed: dict[str, str] = {}
+    fundamentals_out: dict[str, Any] = {}
+    calendar_out: dict[str, Any] | None = None
 
     def _run_one(sym: str, iv: str) -> tuple[str, dict[str, Any]]:
         res = tv_cache.get_ohlcv(
@@ -136,6 +150,23 @@ def fetch_batch(
             export_path = str(
                 save_clean_dataset(frame_df, res.provenance.canonical_symbol, iv, out_dir, fmt)
             )
+        split_snap_sha = None
+        if with_fundamentals and canon_adj != "splits":
+            try:
+                sp_res = tv_cache.get_ohlcv(
+                    sym,
+                    interval=iv,
+                    start_date=start,
+                    end_date=end,
+                    adjustment="splits",
+                    session_type=canon_sess,
+                    drop_incomplete_last_bar=drop_incomplete_last_bar,
+                    allow_partial_history=True,
+                    force_refresh=force_refresh,
+                )
+                split_snap_sha = sp_res.provenance.snapshot_sha256
+            except Exception:
+                split_snap_sha = None
         key = f"{sym}@{iv}"
         return key, {
             "requested_symbol": sym,
@@ -143,6 +174,7 @@ def fetch_batch(
             "interval": iv,
             "rows": int(len(frame_df)),
             "snapshot_sha256": res.provenance.snapshot_sha256,
+            "split_snapshot_sha256": split_snap_sha,
             "replay_manifest_id": res.provenance.replay_manifest_id,
             "served_from": res.provenance.served_from,
             "cache_status": res.provenance.cache_status,
@@ -159,7 +191,72 @@ def fetch_batch(
             except Exception as exc:
                 failed[task_key] = f"{type(exc).__name__}: {exc}"
 
-    return HistoricalBatch(succeeded=succeeded, failed=failed)
+    # Phase 4: --with-fundamentals (per unique canonical symbol)
+    if with_fundamentals:
+        ML_DIR = REPO_ROOT / "Market_Regime_Prediction"
+        if str(ML_DIR) not in sys.path:
+            sys.path.insert(0, str(ML_DIR))
+        from fundamental_features import is_non_equity_asset
+        seen_syms: set[str] = set()
+        for info in succeeded.values():
+            canon_sym = info["canonical_symbol"]
+            if canon_sym in seen_syms:
+                continue
+            seen_syms.add(canon_sym)
+            non_eq, reason = is_non_equity_asset(ticker=canon_sym)
+            if non_eq:
+                fundamentals_out[canon_sym] = {"status": "skipped_non_equity", "reason": reason, "metrics": {}}
+                continue
+            f_series, f_meta = tv_cache.get_or_fetch_fundamental_bundle(
+                canon_sym,
+                fundamental_lag_days=int(fundamental_lag_days),
+                refresh=force_refresh,
+            )
+            exported_funds: dict[str, str] = {}
+            if out_dir is not None:
+                f_dir = assert_safe_export_path(out_dir.resolve() / "fundamentals", allowed_root=out_dir.resolve())
+                f_dir.mkdir(parents=True, exist_ok=True)
+                for fid, fdf in f_series.items():
+                    if fdf is not None and not fdf.empty:
+                        stem = _safe_export_stem(f"{canon_sym}_{fid}", f"lag{int(fundamental_lag_days)}")
+                        ext = "parquet" if fmt == "parquet" else "csv"
+                        fp = f_dir / f"{stem}.{ext}"
+                        if fmt == "parquet":
+                            fdf.to_parquet(fp, index=False)
+                        else:
+                            fdf.to_csv(fp, index=False)
+                        exported_funds[fid] = str(fp)
+            fundamentals_out[canon_sym] = {
+                "status": "ok",
+                "fundamental_lag_days": int(fundamental_lag_days),
+                "metrics": f_meta,
+                "exports": exported_funds,
+            }
+
+    # Phase 4: --with-calendar (adaptive chunked UTC economic calendar)
+    if with_calendar:
+        c_df, c_meta = tv_cache.get_or_fetch_economic_calendar(
+            countries=calendar_countries,
+            start_utc=f"{start[:10]}T00:00:00Z",
+            end_utc=f"{end[:10]}T23:59:59Z",
+            min_importance=calendar_min_importance,
+            refresh=force_refresh,
+        )
+        cal_export = None
+        if out_dir is not None:
+            c_dir = assert_safe_export_path(out_dir.resolve() / "calendar", allowed_root=out_dir.resolve())
+            c_dir.mkdir(parents=True, exist_ok=True)
+            c_slug = "-".join(sorted(calendar_countries))
+            ext = "parquet" if fmt == "parquet" else "csv"
+            cp = c_dir / f"econ_{c_slug}_{start[:10]}_{end[:10]}.{ext}"
+            if fmt == "parquet":
+                c_df.to_parquet(cp, index=False)
+            else:
+                c_df.to_csv(cp, index=False)
+            cal_export = str(cp)
+        calendar_out = {**c_meta, "export_path": cal_export}
+
+    return HistoricalBatch(succeeded=succeeded, failed=failed, fundamentals=fundamentals_out, calendar=calendar_out)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -190,8 +287,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--force-refresh", action="store_true", help="Force refresh from TradingView instead of serving cache.")
     parser.add_argument("--allow-partial-history", action="store_true", help="Proceed with WARN on recoverable partial-history shortfalls.")
     parser.add_argument("--include-incomplete-last-bar", action="store_true", help="Do not drop an incomplete trailing bar.")
-    parser.add_argument("--with-fundamentals", action="store_true", help="Reserved for Phase 4 (not implemented in Phase 2).")
-    parser.add_argument("--with-calendar", action="store_true", help="Reserved for Phase 4 (not implemented in Phase 2).")
+    parser.add_argument("--with-fundamentals", action="store_true", help="Fetch and cache verified fundamental series for equity symbols (Phase 4).")
+    parser.add_argument("--with-calendar", action="store_true", help="Fetch and cache adaptive chunked economic calendar partitions (Phase 4).")
+    parser.add_argument("--fundamental-lag-days", type=int, default=45, help="Assumed fundamental availability lag in days (default: 45).")
+    parser.add_argument("--calendar-countries", nargs="+", default=["US"], help="Economic calendar ISO country codes (default: US).")
+    parser.add_argument("--calendar-min-importance", choices=["low", "medium", "high"], default="medium", help="Minimum economic event importance (default: medium).")
     parser.add_argument("--json", action="store_true", help="Print structured JSON summary.")
     return parser
 
@@ -199,14 +299,6 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None, *, cache: MarketDataCache | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-
-    if args.with_fundamentals or args.with_calendar:
-        flag = "--with-fundamentals" if args.with_fundamentals else "--with-calendar"
-        print(
-            f"ERROR: {flag} is reserved for Phase 4.",
-            file=sys.stderr,
-        )
-        return 2
 
     if args.intervals is not None and args.interval is not None:
         try:
@@ -253,6 +345,11 @@ def main(argv: list[str] | None = None, *, cache: MarketDataCache | None = None)
         force_refresh=args.force_refresh,
         allow_partial_history=args.allow_partial_history,
         drop_incomplete_last_bar=not args.include_incomplete_last_bar,
+        with_fundamentals=args.with_fundamentals,
+        with_calendar=args.with_calendar,
+        fundamental_lag_days=args.fundamental_lag_days,
+        calendar_countries=tuple(str(c).upper() for c in args.calendar_countries),
+        calendar_min_importance=args.calendar_min_importance,
         cache=cache,
         cache_root=args.cache_root,
     )

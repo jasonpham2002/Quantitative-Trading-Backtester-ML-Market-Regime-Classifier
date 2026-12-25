@@ -94,7 +94,15 @@ class _DailyDataOptionsMixin(BaseModel):
     cache_only: bool = False
     snapshot_sha256: str | None = None
     replay_manifest_id: str | None = None
+    input_manifest_id: str | None = None
     expected_dataset_version: int | None = Field(default=None, ge=1)
+    # Phase 4 ML leakage/quant controls
+    split_policy: Literal["purged_v2", "legacy_v1"] = "purged_v2"
+    lookback_mode: Literal["bar_native", "trading_day_scaled", "calendar_time_scaled"] = "bar_native"
+    prediction_horizon_bars: int = Field(default=5, ge=1, le=60)
+    fundamental_lag_days: int = Field(default=45, ge=0, le=180)
+    include_missing_flags: bool = False
+    non_equity_fallback: Literal["macro", "fixed_width_imputed", "error"] = "macro"
 
     @field_validator("interval")
     @classmethod
@@ -121,11 +129,16 @@ class _DailyDataOptionsMixin(BaseModel):
     def validate_replay_manifest_id(cls, value: str | None) -> str | None:
         return _check_optional_sha64(value, "replay_manifest_id")
 
+    @field_validator("input_manifest_id")
+    @classmethod
+    def validate_input_manifest_id(cls, value: str | None) -> str | None:
+        return _check_optional_sha64(value, "input_manifest_id")
+
     @model_validator(mode="after")
     def validate_replay_conflicts(self) -> "_DailyDataOptionsMixin":
         if self.cache_only and self.force_refresh:
             raise ValueError("Cannot combine cache_only=True with force_refresh=True.")
-        if (self.snapshot_sha256 or self.replay_manifest_id) and self.force_refresh:
+        if (self.snapshot_sha256 or self.replay_manifest_id or self.input_manifest_id) and self.force_refresh:
             raise ValueError("Cannot combine explicit snapshot replay with force_refresh=True.")
         return self
 
@@ -182,6 +195,7 @@ class ParameterSweepRequest(_DailyDataOptionsMixin):
     params: dict[str, Any] = Field(default_factory=dict)
     x_axis: SweepAxisSpec
     y_axis: SweepAxisSpec
+    sweep_eval_split: Literal["val_tune", "test"] = "val_tune"
 
     @field_validator("dataset_id")
     @classmethod
@@ -233,7 +247,7 @@ class WalkForwardRequest(_DailyDataOptionsMixin):
     @model_validator(mode="after")
     def validate_ml_purge_gap(self) -> "WalkForwardRequest":
         if self.strategy in {"MLHybridStrategy", "PureMLStrategy"}:
-            horizon = int(self.params.get("target_horizon", 5))
+            horizon = int(self.params.get("prediction_horizon_bars", self.params.get("target_horizon", self.prediction_horizon_bars)))
             if self.purge_gap < horizon:
                 raise ValueError(
                     f"ML Walk-Forward purge_gap ({self.purge_gap} bars) must be >= target_horizon ({horizon} bars)."

@@ -1249,6 +1249,45 @@ class RunHistoryStore:
                     )
                     if on_after_ref_insert is not None:
                         on_after_ref_insert()
+                # Phase 4: Atomically persist ALL additional multi-input snapshot refs
+                # (ohlcv_splits, fundamentals, calendar) in the same BEGIN IMMEDIATE transaction!
+                extra_refs = (prov.get("snapshot_refs") if isinstance(prov, dict) else None) or []
+                seen_refs: set[tuple[str, str]] = {("ohlcv", ref_snap_sha)} if _is_sha64(ref_snap_sha) else set()
+                for er in extra_refs:
+                    if not isinstance(er, dict):
+                        continue
+                    ekind = str(er.get("kind") or "").strip()
+                    esha = er.get("snapshot_sha256")
+                    if ekind not in {"ohlcv", "ohlcv_splits", "fundamentals", "calendar"} or not _is_sha64(esha):
+                        continue
+                    if (ekind, esha) in seen_refs:
+                        continue
+                    seen_refs.add((ekind, esha))
+                    emid = er.get("replay_manifest_id")
+                    self._conn.execute(
+                        """
+                        INSERT INTO snapshot_refs (
+                            run_id, kind, snapshot_sha256, replay_manifest_id,
+                            logical_key_json, dataset_version, created_at_utc
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            run_id,
+                            ekind,
+                            esha,
+                            emid if _is_sha64(emid) else None,
+                            json.dumps(
+                                {
+                                    "role": er.get("role"),
+                                    "canonical_symbol": er.get("canonical_symbol"),
+                                    "interval": er.get("interval"),
+                                },
+                                sort_keys=True,
+                            ),
+                            int(ds_ver) if (ekind == "ohlcv" and ds_ver is not None) else None,
+                            _utc_now_iso(),
+                        ),
+                    )
                 if commit_lock is not None:
                     with commit_lock:
                         if cancel_event is not None and cancel_event.is_set():
@@ -1571,6 +1610,11 @@ class RunHistoryStore:
             "dataset_version": r["dataset_version"] if "dataset_version" in keys else None,
             "fetched_at_utc": r["fetched_at_utc"] if "fetched_at_utc" in keys else None,
             "data_provenance": prov,
+            "input_manifest_id": prov.get("input_manifest_id") if isinstance(prov, dict) else None,
+            "fundamentals_snapshot_sha256": prov.get("fundamentals_snapshot_sha256") if isinstance(prov, dict) else None,
+            "calendar_snapshot_sha256": prov.get("calendar_snapshot_sha256") if isinstance(prov, dict) else None,
+            "feature_schema_version": prov.get("feature_schema_version") if isinstance(prov, dict) else None,
+            "split_policy": (prov.get("split_policy") if isinstance(prov, dict) else None) or (meta.get("params") or {}).get("split_policy"),
         }
         if include_equity:
             item["equity_series"] = json.loads(r["equity_series_json"])

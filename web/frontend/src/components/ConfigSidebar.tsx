@@ -626,9 +626,9 @@ export function ConfigSidebar({
             {activeStrategy && <span className="field__hint">{activeStrategy.description}</span>}
           </div>
 
-          {config.strategy === "MLHybridStrategy" && (
+          {(config.strategy === "MLHybridStrategy" || config.strategy === "PureMLStrategy") && (
             <div className="split-notice">
-              Chronological split:{" "}
+              Chronological split ({String(config.params.split_policy ?? "purged_v2")}):{" "}
               <span className="mono">
                 {hpoEnabled
                   ? `${trainPct}% / ${valPct}% / ${tunePct}% / ${testPct}%`
@@ -637,6 +637,17 @@ export function ConfigSidebar({
                   : `${trainPct}% / ${testPct}%`}
               </span>
               . {hpoEnabled ? "HPO ranks trials on Tune; Test stays sealed." : `Backtest runs on final ${testPct}%.`}
+              {String(config.params.split_policy ?? "purged_v2") === "legacy_v1" && (
+                <div style={{ marginTop: 4, color: "var(--warn, #f59e0b)" }}>
+                  Legacy v1 unpurged parity mode active (for historical reproduction only).
+                </div>
+              )}
+              {String(config.params.feature_set ?? "") === "full_quant" && (
+                <div style={{ marginTop: 4, opacity: 0.85 }}>
+                  Full Quant uses train-fold-only eligibility; non-equities apply{" "}
+                  <span className="mono">{String(config.params.non_equity_fallback ?? "macro")}</span> fallback.
+                </div>
+              )}
             </div>
           )}
 

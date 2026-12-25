@@ -48,6 +48,11 @@ export interface DataProvenance {
   served_from?: string | null;
   snapshot_sha256?: string | null;
   replay_manifest_id?: string | null;
+  input_manifest_id?: string | null;
+  fundamentals_snapshot_sha256?: string | null;
+  calendar_snapshot_sha256?: string | null;
+  feature_schema_version?: string | null;
+  split_policy?: SplitPolicy | string | null;
   dataset_version?: number | null;
   finalized_only?: boolean | null;
   fetched_at_utc?: string | null;
@@ -59,6 +64,9 @@ export interface DataProvenance {
     missing_interior_sessions?: string[];
     issues?: Array<{ code: string; severity: string; message: string }>;
   } | null;
+  original_first_utc?: string | null;
+  original_last_utc?: string | null;
+  original_row_count?: number | null;
   warnings?: string[];
 }
 
@@ -77,6 +85,10 @@ export type SessionMode = "regular" | "extended" | "premarket" | "postmarket";
 export type IntervalMode = "1m" | "5m" | "15m" | "1h" | "4h" | "1D" | "1W";
 export type ExecutionMode = "same_bar_close_legacy" | "next_bar_open";
 export type CalendarReconciliationMode = "daily_resample" | "exact_timestamp_intersection";
+export type SplitPolicy = "purged_v2" | "legacy_v1";
+export type LookbackMode = "bar_native" | "trading_day_scaled" | "calendar_time_scaled";
+export type NonEquityFallback = "macro" | "fixed_width_imputed" | "error";
+export type SweepEvalSplit = "val_tune" | "test";
 
 export interface DatasetInfo {
   id: string;
@@ -93,6 +105,11 @@ export interface DatasetInfo {
   end_date: string | null;
   snapshot_sha256?: string | null;
   replay_manifest_id?: string | null;
+  input_manifest_id?: string | null;
+  fundamentals_snapshot_sha256?: string | null;
+  calendar_snapshot_sha256?: string | null;
+  feature_schema_version?: string | null;
+  split_policy?: SplitPolicy | string | null;
   dataset_version?: number | null;
   supported_intervals?: string[];
   cached_intervals?: string[];
@@ -152,7 +169,14 @@ export interface BacktestConfig {
   cache_only?: boolean;
   snapshot_sha256?: string | null;
   replay_manifest_id?: string | null;
+  input_manifest_id?: string | null;
   expected_dataset_version?: number | null;
+  split_policy?: SplitPolicy;
+  lookback_mode?: LookbackMode;
+  prediction_horizon_bars?: number;
+  fundamental_lag_days?: number;
+  include_missing_flags?: boolean;
+  non_equity_fallback?: NonEquityFallback;
 }
 
 export interface BacktestMetrics {
@@ -430,7 +454,32 @@ export interface MlDiagnostics {
   model_type: string;
   model_label: string;
   feature_set: string;
+  requested_feature_set?: string;
+  effective_feature_set?: string;
+  feature_fallback_reason?: string | null;
+  feature_schema_version?: string;
+  transform_version?: string;
+  split_policy?: SplitPolicy | string;
+  lookback_mode?: LookbackMode | string;
+  prediction_horizon_bars?: number;
+  fundamental_lag_days?: number;
+  include_missing_flags?: boolean;
+  non_equity_fallback?: NonEquityFallback | string;
   feature_count: number;
+  feature_names?: string[];
+  purge_summary?: {
+    total_purged_rows?: number;
+    purged_train_to_test?: number;
+    purged_train_to_val?: number;
+    purged_val_to_tune?: number;
+    purged_tune_to_test?: number;
+    purged_val_to_test?: number;
+  };
+  missingness_diagnostics?: Record<string, unknown>;
+  pit_disclosures?: string[];
+  input_manifest_id?: string | null;
+  fundamentals_snapshot_sha256?: string | null;
+  calendar_snapshot_sha256?: string | null;
   device: string;
   epochs_completed?: number;
   split: {
@@ -444,6 +493,7 @@ export interface MlDiagnostics {
     tune_start?: string | null;
     tune_end?: string | null;
     purge_gap?: number;
+    split_policy?: SplitPolicy | string;
     test_days: number;
     test_start: string;
     test_end: string;
@@ -538,6 +588,14 @@ export interface SweepRequest {
   allow_partial_history?: boolean;
   force_refresh?: boolean;
   cache_only?: boolean;
+  split_policy?: SplitPolicy;
+  lookback_mode?: LookbackMode;
+  prediction_horizon_bars?: number;
+  fundamental_lag_days?: number;
+  include_missing_flags?: boolean;
+  non_equity_fallback?: NonEquityFallback;
+  input_manifest_id?: string | null;
+  sweep_eval_split?: SweepEvalSplit;
   x_axis: {
     name: string;
     label: string;
@@ -593,7 +651,22 @@ export interface SweepResultPayload {
     runtime_ms: number;
     base_params: Record<string, ParamValue>;
     data_provenance?: DataProvenance | null;
+    sweep_eval_split?: SweepEvalSplit | string;
+    test_partition_sealed?: boolean;
+    selection_bias_warning?: string | null;
+    warnings?: string[];
+    split_policy?: SplitPolicy | string;
+    lookback_mode?: LookbackMode | string;
+    requested_feature_set?: string;
+    effective_feature_set?: string;
+    feature_fallback_reason?: string | null;
+    pit_disclosures?: string[];
+    input_manifest_id?: string | null;
+    fundamentals_snapshot_sha256?: string | null;
+    calendar_snapshot_sha256?: string | null;
   };
+  warnings?: string[];
+  selection_bias_warning?: string | null;
   x_axis: { name: string; label: string; values: number[] };
   y_axis: { name: string; label: string; values: number[] };
   cells: SweepCell[];
@@ -623,6 +696,11 @@ export interface SavedRunSummary {
   session_type?: string | null;
   snapshot_sha256?: string | null;
   replay_manifest_id?: string | null;
+  input_manifest_id?: string | null;
+  fundamentals_snapshot_sha256?: string | null;
+  calendar_snapshot_sha256?: string | null;
+  feature_schema_version?: string | null;
+  split_policy?: SplitPolicy | string | null;
   dataset_version?: number | null;
   fetched_at_utc?: string | null;
   data_provenance?: DataProvenance | null;
@@ -683,6 +761,13 @@ export interface WalkForwardRequest {
   allow_partial_history?: boolean;
   force_refresh?: boolean;
   cache_only?: boolean;
+  split_policy?: SplitPolicy;
+  lookback_mode?: LookbackMode;
+  prediction_horizon_bars?: number;
+  fundamental_lag_days?: number;
+  include_missing_flags?: boolean;
+  non_equity_fallback?: NonEquityFallback;
+  input_manifest_id?: string | null;
 }
 
 export interface WalkForwardFold {
@@ -737,6 +822,16 @@ export interface WalkForwardResultPayload {
     slippage_bps: number;
     runtime_ms: number;
     data_provenance?: DataProvenance | null;
+    split_policy?: SplitPolicy | string;
+    lookback_mode?: LookbackMode | string;
+    prediction_horizon_bars?: number;
+    requested_feature_set?: string;
+    effective_feature_set?: string | string[];
+    feature_fallback_reason?: string | null;
+    pit_disclosures?: string[];
+    input_manifest_id?: string | null;
+    fundamentals_snapshot_sha256?: string | null;
+    calendar_snapshot_sha256?: string | null;
   };
   stitched_metrics: {
     total_return: number;

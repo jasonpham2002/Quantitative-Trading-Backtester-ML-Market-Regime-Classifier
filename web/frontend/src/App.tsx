@@ -384,6 +384,7 @@ export function App() {
     const prov = run.data_provenance ?? run.metadata?.data_provenance ?? null;
     const sha = run.snapshot_sha256 ?? prov?.snapshot_sha256 ?? null;
     const manifestId = run.replay_manifest_id ?? prov?.replay_manifest_id ?? null;
+    const inputManifestId = run.input_manifest_id ?? prov?.input_manifest_id ?? null;
     const dsVer = run.dataset_version ?? prov?.dataset_version ?? null;
     const replayCfg: BacktestConfig = {
       ...run.config,
@@ -394,6 +395,7 @@ export function App() {
       force_refresh: false,
       snapshot_sha256: sha,
       replay_manifest_id: manifestId,
+      input_manifest_id: inputManifestId,
       expected_dataset_version: dsVer,
     };
     setConfig(replayCfg);

@@ -340,6 +340,9 @@ export function HistoryCompareView({
                               <span style={{ opacity: 0.72 }} title={`Snapshot SHA-256: ${snapSha}`}>
                                 snap {snapSha.slice(0, 8)}
                                 {run.dataset_version ? ` v${run.dataset_version}` : ""}
+                                {run.split_policy ? ` · ${run.split_policy}` : ""}
+                                {run.fundamentals_snapshot_sha256 ? ` · fund ${run.fundamentals_snapshot_sha256.slice(0, 6)}` : ""}
+                                {run.calendar_snapshot_sha256 ? ` · cal ${run.calendar_snapshot_sha256.slice(0, 6)}` : ""}
                               </span>
                             )}
                           </div>

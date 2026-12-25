@@ -143,6 +143,9 @@ export function ParameterSweepView({
     }
   }, [isLegacyDataset, interval]);
   const [mlModelType, setMlModelType] = useState("xgboost");
+  const [mlFeatureSet, setMlFeatureSet] = useState<string>("extended");
+  const [sweepEvalSplit, setSweepEvalSplit] = useState<"val_tune" | "test">("val_tune");
+  const [splitPolicy, setSplitPolicy] = useState<"purged_v2" | "legacy_v1">("purged_v2");
   const [ensembleMembers, setEnsembleMembers] = useState<string[]>([
     "xgboost",
     "lightgbm",
@@ -237,7 +240,8 @@ export function ParameterSweepView({
             ? { base_strategy: "MACrossover", short_window: 20, long_window: 50, threshold: 0.22 }
             : { entry_threshold: 0.45, exit_threshold: 0.35 }),
           model_type: mlModelType,
-          feature_set: mlModelType === "logistic_regression" ? "basic" : "extended",
+          feature_set: mlFeatureSet,
+          split_policy: splitPolicy,
           smooth_window: 3,
           ...(mlModelType === "voting_ensemble" ? { ensemble_members: ensembleMembers } : {}),
         }
@@ -262,6 +266,8 @@ export function ParameterSweepView({
           drop_incomplete_last_bar: baseConfig.drop_incomplete_last_bar ?? true,
           allow_partial_history: baseConfig.allow_partial_history ?? false,
           cache_only: cacheOnly,
+          split_policy: splitPolicy,
+          sweep_eval_split: sweepEvalSplit,
           params: fixedParams,
           x_axis: {
             name: xSpec.name,
@@ -429,6 +435,58 @@ export function ParameterSweepView({
                     <option value="lstm">LSTM (PyTorch)</option>
                     <option value="gru">GRU (PyTorch)</option>
                   </select>
+                </div>
+                <div className="field-row-2">
+                  <div className="field">
+                    <label className="field__label" htmlFor="sweep-feature-set">
+                      Feature set
+                    </label>
+                    <select
+                      id="sweep-feature-set"
+                      className="select"
+                      value={mlFeatureSet}
+                      onChange={(e) => setMlFeatureSet(e.target.value)}
+                    >
+                      <option value="basic">Basic (4F)</option>
+                      <option value="extended">Extended (14F)</option>
+                      <option value="macro">Macro (18F)</option>
+                      <option value="full_quant">Full Quant (24F)</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label className="field__label" htmlFor="sweep-split-policy">
+                      Split policy
+                    </label>
+                    <select
+                      id="sweep-split-policy"
+                      className="select"
+                      value={splitPolicy}
+                      onChange={(e) => setSplitPolicy(e.target.value as "purged_v2" | "legacy_v1")}
+                    >
+                      <option value="purged_v2">purged_v2</option>
+                      <option value="legacy_v1">legacy_v1</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="field">
+                  <label className="field__label" htmlFor="sweep-eval-split">
+                    Evaluation split
+                  </label>
+                  <select
+                    id="sweep-eval-split"
+                    className="select"
+                    value={sweepEvalSplit}
+                    onChange={(e) => setSweepEvalSplit(e.target.value as "val_tune" | "test")}
+                  >
+                    <option value="val_tune">Val/Tune (Test Sealed)</option>
+                    <option value="test">Test (In-Test Selection Bias)</option>
+                  </select>
+                  {sweepEvalSplit === "test" && (
+                    <div className="validation-banner" role="alert" style={{ marginTop: 6, fontSize: 11.5 }}>
+                      <strong>In-Test Selection Bias Warning:</strong> ranking combinations directly on
+                      the held-out Test partition overfits selection. Prefer Val/Tune.
+                    </div>
+                  )}
                 </div>
                 {mlModelType === "voting_ensemble" && (
                   <div className="field">
@@ -733,6 +791,8 @@ export function ParameterSweepView({
                   {result.metadata.ticker} · {result.metadata.interval ?? "1D"} ·{" "}
                   {result.metadata.valid_cells}/{result.metadata.total_cells} valid ·{" "}
                   {result.metadata.runtime_ms.toFixed(0)} ms
+                  {result.metadata.sweep_eval_split ? ` · eval=${result.metadata.sweep_eval_split}` : ""}
+                  {result.metadata.test_partition_sealed ? " (test sealed)" : ""}
                 </span>
               )}
             </div>
@@ -750,6 +810,12 @@ export function ParameterSweepView({
               ))}
             </div>
           </div>
+
+          {result?.selection_bias_warning && (
+            <div className="validation-banner" role="alert" style={{ marginBottom: 10 }}>
+              {result.selection_bias_warning}
+            </div>
+          )}
 
           {!result ? (
             <div className="empty-state">

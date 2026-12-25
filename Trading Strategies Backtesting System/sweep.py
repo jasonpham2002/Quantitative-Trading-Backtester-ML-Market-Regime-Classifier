@@ -17,7 +17,9 @@ from engine import (
     _build_ml_strategy,
     _check_cancel,
     _emit,
+    _extract_phase4_ml_settings,
     _fit_regime_model_split,
+    _prepare_phase4_ml_inputs,
     _safe_calendar,
     _sanitize_value,
     _slice_window_df,
@@ -195,6 +197,13 @@ def run_parameter_sweep(
 
     ml_probs: np.ndarray | None = None
     sim_df = window_df.copy()
+    sweep_eval_split = str(config.get("sweep_eval_split") or base_params.get("sweep_eval_split") or "val_tune").strip().lower()
+    if sweep_eval_split not in {"val_tune", "test"}:
+        raise ValueError(f"Unsupported sweep_eval_split={sweep_eval_split!r}. Allowed: 'val_tune', 'test'.")
+    selection_bias_warning: str | None = None
+    sweep_warnings: list[str] = []
+    phase4_meta: dict[str, Any] = {}
+    test_partition_sealed = False
 
     if strategy_id in {"MLHybridStrategy", "PureMLStrategy"}:
         model_type = str(base_params.get("model_type", "xgboost" if strategy_id == "PureMLStrategy" else "logistic_regression")).lower()
@@ -217,34 +226,161 @@ def run_parameter_sweep(
         if uses_val and (train_ratio + val_ratio >= 0.95):
             train_ratio = 0.65
 
+        phase4_cfg = _extract_phase4_ml_settings(config, base_params)
+        cal_df, fund_series, split_close, input_meta = _prepare_phase4_ml_inputs(
+            dataset_id=dataset_id,
+            ticker=ticker,
+            window_df=window_df,
+            full_df=full_df,
+            data_provenance=data_provenance,
+            feature_set=feature_set,
+            interval=canon_interval,
+            adjustment=str(config.get("adjustment", "dividends")),
+            session_type=canon_sess,
+            phase4_cfg=phase4_cfg,
+            cache=cache,
+            cache_only=bool(config.get("cache_only", False)),
+            force_refresh=bool(config.get("force_refresh", False)),
+            drop_incomplete_last_bar=bool(config.get("drop_incomplete_last_bar", True)),
+        )
+        horizon_bars = int(phase4_cfg["prediction_horizon_bars"])
+
         _emit(progress_cb, {"stage": "training", "percent": 15, "message": f"Training {model_type} once before 2D sweep..."})
-        ml_pipe = Pipeline(window_df.copy(), ticker=ticker, feature_set=feature_set)
+        ml_pipe = Pipeline(
+            window_df.copy(),
+            ticker=ticker,
+            feature_set=feature_set,
+            split_policy=phase4_cfg["split_policy"],
+            lookback_mode=phase4_cfg["lookback_mode"],
+            interval=canon_interval,
+            calendar_id=calendar_id,
+            session_type=canon_sess,
+            prediction_horizon_bars=horizon_bars,
+            fundamental_lag_days=phase4_cfg["fundamental_lag_days"],
+            include_missing_flags=phase4_cfg["include_missing_flags"],
+            non_equity_fallback=phase4_cfg["non_equity_fallback"],
+            asset_class=input_meta.get("asset_class"),
+            trading_currency=input_meta.get("trading_currency"),
+            statement_currency=input_meta.get("statement_currency"),
+            calendar_df=cal_df,
+            fundamental_series=fund_series,
+            split_adjusted_close=split_close,
+        )
         ml_pipe.generate_features()
-        ml_pipe.generate_target(horizon=5)
+        ml_pipe.generate_target(horizon=horizon_bars)
         clean_df = ml_pipe.clean_and_prepare()
         if len(clean_df) < (80 if uses_val else 50):
             raise ValueError(f"Insufficient rows in date window for {strategy_id} sweep.")
 
         eval_thr = float(check_params.get("entry_threshold", 0.45)) if strategy_id == "PureMLStrategy" else float(check_params.get("threshold", 0.22))
-        split_res = _fit_regime_model_split(
-            ml_pipe=ml_pipe,
-            strategy_id=strategy_id,
-            model_type=model_type,
-            feature_set=feature_set,
-            params=check_params,
-            eval_threshold=eval_thr,
-            smooth_window=int(base_params.get("smooth_window", 3)),
-            train_ratio=train_ratio,
-            val_ratio=val_ratio,
-            enable_hpo=False,
-            hpo_budget="quick",
-            hpo_metric="roc_auc",
-            progress_cb=progress_cb,
-            cancel_event=cancel_event,
-            compute_diagnostics=False,
-        )
-        ml_probs = split_res["probs"]
-        sim_df = split_res["test_df"].copy()
+        if sweep_eval_split == "val_tune":
+            # Default leak-free path: rank sweep combinations strictly on separated Val/Tune; Test stays SEALED!
+            test_partition_sealed = True
+            X_tr_s, X_val_s, X_tune_s, _X_te_s, y_tr_s, y_val_s, y_tune_s, _y_te_s = ml_pipe.train_val_tune_test_split_scale(
+                train_ratio=0.55,
+                val_ratio=0.12,
+                tune_ratio=0.13,
+                purge_gap=5 if phase4_cfg["split_policy"] == "legacy_v1" else None,
+            )
+            from ensemble_models import ENSEMBLE_MODELS, SoftVotingRegimeEnsemble, TREE_MODELS
+            from engine import _tree_instance
+            from LogisticRegression import LogisticRegression
+            from torch_models import DeepRegimeClassifier
+            from hpo import SEQUENTIAL_MODELS
+
+            tune_df = ml_pipe.get_tune_dataframe().copy()
+            val_ctx = ml_pipe.get_partition_prior_context("val", int(check_params.get("seq_len", 20)))
+            tune_ctx = ml_pipe.get_partition_prior_context("tune", int(check_params.get("seq_len", 20)))
+
+            if model_type == "logistic_regression":
+                clf = LogisticRegression(
+                    learning_rate=float(check_params.get("learning_rate", 0.05)),
+                    n_epochs=int(check_params.get("n_epochs", 2000)),
+                    class_weight="balanced",
+                )
+                clf.fit(X_tr_s, y_tr_s)
+                ml_probs = clf.predict_proba(X_tune_s).ravel()
+            elif model_type in TREE_MODELS:
+                clf = _tree_instance(model_type, check_params)
+                clf.fit(X_tr_s, y_tr_s, X_val=X_val_s, y_val=y_val_s)
+                ml_probs = clf.predict_proba(X_tune_s).ravel()
+            elif model_type in ENSEMBLE_MODELS:
+                members = list(check_params.get("ensemble_members") or ["xgboost", "lightgbm", "logistic_regression"])
+                weighting = str(check_params.get("ensemble_weighting", "val_auc")).lower()
+                clf = SoftVotingRegimeEnsemble(member_models=members, weighting=weighting)
+                clf.fit_members(X_tr_s, y_tr_s, X_val_s, y_val_s, params=check_params, cancel_event=cancel_event, val_prev_ctx=val_ctx)
+                ml_probs = clf.predict_proba(X_tune_s, prev_ctx_2d=tune_ctx).ravel()
+            else:
+                seq_len = int(check_params.get("seq_len", 20))
+                if model_type in SEQUENTIAL_MODELS:
+                    X_tr_in, y_tr_in = Pipeline.create_sequences(X_tr_s, y_tr_s, seq_len=seq_len)
+                    v_ctx = val_ctx if (val_ctx is not None and len(val_ctx) >= seq_len - 1) else X_tr_s
+                    X_val_in, y_val_in = Pipeline.create_sequences(X_val_s, y_val_s, seq_len=seq_len, prev_features_2d=v_ctx)
+                    t_ctx = tune_ctx if (tune_ctx is not None and len(tune_ctx) >= seq_len - 1) else np.vstack([X_tr_s, X_val_s])
+                    X_tu_in, _ = Pipeline.create_sequences(X_tune_s, y_tune_s, seq_len=seq_len, prev_features_2d=t_ctx)
+                else:
+                    X_tr_in, y_tr_in = X_tr_s, y_tr_s
+                    X_val_in, y_val_in = X_val_s, y_val_s
+                    X_tu_in = X_tune_s
+                clf = DeepRegimeClassifier(
+                    model_name=model_type,
+                    input_dim=X_tr_s.shape[1],
+                    seq_len=seq_len,
+                    hidden_dim=int(check_params.get("hidden_dim", 32)),
+                    num_layers=int(check_params.get("num_layers", 1 if model_type in {"lstm", "gru", "transformer"} else 2)),
+                    dropout=float(check_params.get("dropout", 0.2)),
+                    learning_rate=float(check_params.get("torch_lr", 0.001)),
+                    n_epochs=int(check_params.get("torch_epochs", 80)),
+                    patience=int(check_params.get("patience", 15)),
+                    filters=int(check_params.get("filters", 32)),
+                    nhead=4,
+                    class_weight="balanced",
+                )
+                clf.fit(X_tr_in, y_tr_in, X_val=X_val_in, y_val=y_val_in)
+                ml_probs = clf.predict_proba(X_tu_in).ravel()
+            sim_df = tune_df
+        else:
+            selection_bias_warning = (
+                "In-Test Selection Bias Warning: sweep_eval_split='test' evaluates parameter combinations "
+                "directly on the held-out Test partition. Use sweep_eval_split='val_tune' for unbiased selection."
+            )
+            sweep_warnings.append(selection_bias_warning)
+            split_res = _fit_regime_model_split(
+                ml_pipe=ml_pipe,
+                strategy_id=strategy_id,
+                model_type=model_type,
+                feature_set=feature_set,
+                params=check_params,
+                eval_threshold=eval_thr,
+                smooth_window=int(base_params.get("smooth_window", 3)),
+                train_ratio=train_ratio,
+                val_ratio=val_ratio,
+                enable_hpo=False,
+                hpo_budget="quick",
+                hpo_metric="roc_auc",
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+                compute_diagnostics=False,
+            )
+            ml_probs = split_res["probs"]
+            sim_df = split_res["test_df"].copy()
+
+        phase4_meta = {
+            "split_policy": ml_pipe.split_policy,
+            "lookback_mode": ml_pipe.lookback_mode,
+            "prediction_horizon_bars": horizon_bars,
+            "requested_feature_set": ml_pipe.requested_feature_set,
+            "effective_feature_set": ml_pipe.effective_feature_set,
+            "feature_fallback_reason": ml_pipe.feature_fallback_reason,
+            "sweep_eval_split": sweep_eval_split,
+            "test_partition_sealed": test_partition_sealed,
+            "selection_bias_warning": selection_bias_warning,
+            "purge_summary": dict(ml_pipe.split_diagnostics),
+            "pit_disclosures": list(ml_pipe.pit_disclosures),
+            "input_manifest_id": input_meta.get("input_manifest_id"),
+            "fundamentals_snapshot_sha256": input_meta.get("fundamentals_snapshot_sha256"),
+            "calendar_snapshot_sha256": input_meta.get("calendar_snapshot_sha256"),
+        }
 
     cells: list[dict[str, Any]] = []
     valid_cells: list[dict[str, Any]] = []
@@ -368,7 +504,14 @@ def run_parameter_sweep(
             "runtime_ms": runtime_ms,
             "base_params": base_params,
             "data_provenance": data_provenance,
+            "warnings": sweep_warnings,
+            "selection_bias_warning": selection_bias_warning,
+            "sweep_eval_split": sweep_eval_split if strategy_id in {"MLHybridStrategy", "PureMLStrategy"} else "full_window",
+            "test_partition_sealed": test_partition_sealed,
+            **phase4_meta,
         },
+        "warnings": sweep_warnings,
+        "selection_bias_warning": selection_bias_warning,
         "x_axis": {"name": x_axis["name"], "label": x_axis.get("label", x_axis["name"]), "values": x_vals},
         "y_axis": {"name": y_axis["name"], "label": y_axis.get("label", y_axis["name"]), "values": y_vals},
         "cells": cells,

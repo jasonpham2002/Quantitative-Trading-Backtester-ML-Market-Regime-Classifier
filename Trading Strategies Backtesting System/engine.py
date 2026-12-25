@@ -62,7 +62,12 @@ from ml_metrics import (
     compute_permutation_importance,
     compute_quant_ml_metrics,
 )
-from preprocessing_pipeline import Pipeline
+from preprocessing_pipeline import (
+    FEATURE_SCHEMA_VERSION,
+    Pipeline,
+    TRANSFORM_VERSION,
+)
+from fundamental_features import is_non_equity_asset
 from LogisticRegression import LogisticRegression
 from ensemble_models import (
     ALL_INDIVIDUAL_MODELS,
@@ -1101,8 +1106,75 @@ def _shared_ml_param_schemas(is_pure: bool) -> list[dict[str, Any]]:
             "options": [
                 {"value": "basic", "label": "Basic (4 features)"},
                 {"value": "extended", "label": "Extended (14 stationary features)"},
+                {"value": "macro", "label": "Macro (18 features: +4 PIT macro)"},
+                {"value": "full_quant", "label": "Full Quant (24 features: +6 PIT fundamentals)"},
             ],
             "group": "ML classifier",
+        },
+        {
+            "name": "split_policy",
+            "label": "Split policy",
+            "type": "select",
+            "default": "purged_v2",
+            "options": [
+                {"value": "purged_v2", "label": "Purged v2 (Leak-free default)"},
+                {"value": "legacy_v1", "label": "Legacy v1 (Unpurged parity)"},
+            ],
+            "group": "ML classifier",
+        },
+        {
+            "name": "lookback_mode",
+            "label": "Lookback mode",
+            "type": "select",
+            "default": "bar_native",
+            "options": [
+                {"value": "bar_native", "label": "Bar-native (default)"},
+                {"value": "trading_day_scaled", "label": "Trading-day scaled"},
+                {"value": "calendar_time_scaled", "label": "Calendar-time scaled"},
+            ],
+            "group": "ML classifier",
+        },
+        {
+            "name": "prediction_horizon_bars",
+            "label": "Prediction horizon (bars)",
+            "type": "integer",
+            "default": 5,
+            "min": 1,
+            "max": 60,
+            "step": 1,
+            "group": "ML classifier",
+        },
+        {
+            "name": "fundamental_lag_days",
+            "label": "Fundamental lag (days)",
+            "type": "integer",
+            "default": 45,
+            "min": 0,
+            "max": 180,
+            "step": 5,
+            "group": "ML classifier",
+            "visible_when": {"feature_set": ["full_quant"]},
+        },
+        {
+            "name": "non_equity_fallback",
+            "label": "Non-equity / ineligible fallback",
+            "type": "select",
+            "default": "macro",
+            "options": [
+                {"value": "macro", "label": "Fallback to Macro (18F)"},
+                {"value": "fixed_width_imputed", "label": "Keep 24F (zero-imputed)"},
+                {"value": "error", "label": "Raise error"},
+            ],
+            "group": "ML classifier",
+            "visible_when": {"feature_set": ["full_quant"]},
+        },
+        {
+            "name": "include_missing_flags",
+            "label": "Append missingness indicator flags",
+            "type": "boolean",
+            "default": False,
+            "group": "ML classifier",
+            "visible_when": {"feature_set": ["macro", "full_quant"]},
         },
     ])
 
@@ -1479,10 +1551,29 @@ def _prior_scaled_context(
     train_df: pd.DataFrame,
     target_first_ts: Any,
     seq_len: int,
+    *,
+    ml_pipe: Pipeline | None = None,
+    split_name: str | None = None,
+    transform_state: dict[str, Any] | None = None,
 ) -> np.ndarray | None:
-    """Returns `seq_len - 1` past feature rows strictly before target_first_ts, scaled by train_df."""
+    """Returns `seq_len - 1` true immediately preceding feature rows (including purged rows, zero targets)."""
     if seq_len <= 1:
         return None
+    if ml_pipe is not None and hasattr(ml_pipe, "get_prior_scaled_context"):
+        try:
+            if split_name is not None and transform_state is None:
+                ctx = ml_pipe.get_partition_prior_context(split_name, seq_len)
+                if ctx is not None and len(ctx) >= seq_len - 1:
+                    return ctx
+            if clean_df is not None and len(clean_df) > 0:
+                pos_arr = np.flatnonzero(clean_df.index < target_first_ts)
+                if len(pos_arr) >= seq_len - 1:
+                    start_pos = int(pos_arr[-1]) + 1
+                    ctx = ml_pipe.get_prior_scaled_context(start_pos, seq_len, transform_state=transform_state)
+                    if ctx is not None and len(ctx) >= seq_len - 1:
+                        return ctx
+        except Exception:
+            pass
     prior_raw = clean_df.loc[clean_df.index < target_first_ts, feature_names].tail(seq_len - 1).values
     if len(prior_raw) < seq_len - 1:
         return None
@@ -1491,6 +1582,304 @@ def _prior_scaled_context(
     sd = np.std(tr_raw, axis=0)
     sd[sd == 0] = 1e-10
     return (prior_raw - mu) / sd
+
+
+def _extract_phase4_ml_settings(config: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+    """Reads Phase 4 ML settings from top-level config or params dict with canonical defaults."""
+    def _pick(key: str, default: Any) -> Any:
+        if key in params and params[key] is not None:
+            return params[key]
+        if key in config and config[key] is not None:
+            return config[key]
+        return default
+
+    return {
+        "split_policy": str(_pick("split_policy", "purged_v2")).strip().lower(),
+        "lookback_mode": str(_pick("lookback_mode", "bar_native")).strip().lower(),
+        "prediction_horizon_bars": int(_pick("prediction_horizon_bars", _pick("target_horizon", 5))),
+        "fundamental_lag_days": int(_pick("fundamental_lag_days", 45)),
+        "include_missing_flags": bool(_pick("include_missing_flags", False)),
+        "non_equity_fallback": str(_pick("non_equity_fallback", "macro")).strip().lower(),
+        "input_manifest_id": config.get("input_manifest_id") or params.get("input_manifest_id"),
+    }
+
+
+def _prepare_phase4_ml_inputs(
+    *,
+    dataset_id: str,
+    ticker: str,
+    window_df: pd.DataFrame,
+    full_df: pd.DataFrame,
+    data_provenance: dict[str, Any],
+    feature_set: str,
+    interval: str,
+    adjustment: str,
+    session_type: str,
+    phase4_cfg: dict[str, Any],
+    cache: MarketDataCache | None = None,
+    cache_only: bool = False,
+    force_refresh: bool = False,
+    drop_incomplete_last_bar: bool = True,
+) -> tuple[pd.DataFrame | None, dict[str, pd.DataFrame] | None, pd.Series | None, dict[str, Any]]:
+    """Loads/replays macro calendar, fundamentals & split-only Close and records composite input_manifest."""
+    fs = str(feature_set or "basic").lower()
+    inst = data_provenance.get("instrument") or {}
+    asset_class = inst.get("market_type") or inst.get("asset_class")
+    trading_ccy = inst.get("currency_code") or inst.get("currency")
+    input_meta: dict[str, Any] = {
+        "asset_class": asset_class,
+        "trading_currency": trading_ccy,
+        "statement_currency": None,
+        "input_manifest_id": None,
+        "fundamentals_snapshot_sha256": None,
+        "calendar_snapshot_sha256": None,
+        "snapshot_refs": [],
+        "warnings": [],
+    }
+    if fs not in {"macro", "full_quant"}:
+        return None, None, None, input_meta
+
+    pin_mid = phase4_cfg.get("input_manifest_id")
+    is_legacy_ds = str(data_provenance.get("provider", "")).startswith("legacy")
+    tv_cache: MarketDataCache | None = cache
+    if tv_cache is None and (pin_mid or not is_legacy_ds):
+        try:
+            tv_cache = get_shared_cache()
+        except Exception:
+            tv_cache = None
+
+    cal_df: pd.DataFrame | None = None
+    fund_series: dict[str, pd.DataFrame] | None = None
+    split_close: pd.Series | None = None
+    cal_meta: dict[str, Any] | None = None
+    fund_meta_map: dict[str, dict[str, Any]] = {}
+    splits_meta: dict[str, Any] | None = None
+    stmt_ccy: str | None = None
+
+    # 1. Exact deterministic offline replay of a pinned composite input_manifest
+    if pin_mid and tv_cache is not None:
+        replayed = tv_cache.replay_input_manifest(str(pin_mid))
+        m_body = replayed["manifest"]
+        cal_df = replayed.get("calendar_df")
+        fund_series = replayed.get("fundamental_series") or None
+        split_close_raw = replayed.get("split_adjusted_close")
+        if split_close_raw is not None:
+            _sp_df = pd.DataFrame({"Close": split_close_raw})
+            _sp_df = to_interval_frame(_sp_df, interval=interval, calendar_id=data_provenance.get("calendar_id"))
+            split_close = _sp_df["Close"].copy()
+        else:
+            split_close = None
+        input_meta["input_manifest_id"] = str(pin_mid)
+        cal_parts = m_body.get("calendar") or []
+        if cal_parts:
+            input_meta["calendar_snapshot_sha256"] = m_body.get("calendar_snapshot_sha256") or cal_parts[0].get("snapshot_sha256")
+        f_map = m_body.get("fundamentals") or {}
+        if f_map:
+            input_meta["fundamentals_snapshot_sha256"] = m_body.get("fundamentals_snapshot_sha256")
+            for _fk, fv in f_map.items():
+                if fv and fv.get("statement_currency"):
+                    stmt_ccy = fv["statement_currency"]
+                    break
+        input_meta["statement_currency"] = stmt_ccy
+        input_meta["snapshot_refs"] = list(m_body.get("snapshot_refs") or [])
+        data_provenance["input_manifest_id"] = str(pin_mid)
+        data_provenance["input_manifest"] = m_body
+        data_provenance["calendar_snapshot_sha256"] = input_meta["calendar_snapshot_sha256"]
+        data_provenance["fundamentals_snapshot_sha256"] = input_meta["fundamentals_snapshot_sha256"]
+        data_provenance["snapshot_refs"] = list(input_meta["snapshot_refs"])
+        return cal_df, fund_series, split_close, input_meta
+
+    # 2. Live/cache fetch path for macro / full_quant inputs
+    if tv_cache is not None and not window_df.empty:
+        win_start = pd.Timestamp(window_df.index.min())
+        win_end = pd.Timestamp(window_df.index.max())
+        s_utc = (win_start.tz_localize("UTC") if win_start.tzinfo is None else win_start.tz_convert("UTC")) - pd.Timedelta(days=60)
+        e_utc = (win_end.tz_localize("UTC") if win_end.tzinfo is None else win_end.tz_convert("UTC")) + pd.Timedelta(days=45)
+        try:
+            cal_df, cal_meta = tv_cache.get_or_fetch_economic_calendar(
+                countries=("US",),
+                start_utc=s_utc.to_pydatetime(),
+                end_utc=e_utc.to_pydatetime(),
+                min_importance="medium",
+                refresh=force_refresh,
+                cache_only=cache_only,
+            )
+            input_meta["calendar_snapshot_sha256"] = cal_meta.get("calendar_snapshot_sha256")
+            input_meta["warnings"].extend(cal_meta.get("warnings") or [])
+        except Exception as exc:
+            input_meta["warnings"].append(f"Macro calendar unavailable ({type(exc).__name__}: {exc}); using empty calendar.")
+            cal_df = None
+
+        non_eq, _ = is_non_equity_asset(ticker=ticker, asset_class=asset_class)
+        if fs == "full_quant" and not non_eq:
+            lag_days = int(phase4_cfg["fundamental_lag_days"])
+            try:
+                fund_series, fund_meta_map = tv_cache.get_or_fetch_fundamental_bundle(
+                    ticker,
+                    fundamental_lag_days=lag_days,
+                    refresh=force_refresh,
+                    cache_only=cache_only,
+                )
+                for _fk, fv in fund_meta_map.items():
+                    if fv.get("statement_currency"):
+                        stmt_ccy = fv["statement_currency"]
+                        break
+                input_meta["statement_currency"] = stmt_ccy
+            except Exception as exc:
+                input_meta["warnings"].append(f"Fundamentals unavailable ({type(exc).__name__}: {exc}).")
+                fund_series = None
+
+            # Ensure split-only Close denominator for fund_earnings_yield!
+            eff_adj = str(data_provenance.get("effective_adjustment") or adjustment).lower()
+            if eff_adj == "splits":
+                split_close = full_df["Close"].copy()
+            elif not is_legacy_ds:
+                try:
+                    sp_res = tv_cache.get_ohlcv(
+                        ticker,
+                        interval=interval,
+                        start_date=win_start.strftime("%Y-%m-%d"),
+                        end_date=win_end.strftime("%Y-%m-%d"),
+                        adjustment="splits",
+                        session_type=session_type,
+                        drop_incomplete_last_bar=drop_incomplete_last_bar,
+                        allow_partial_history=True,
+                        force_refresh=force_refresh,
+                        cache_only=cache_only,
+                    )
+                    _sp_frame = to_interval_frame(sp_res.df, interval=interval, calendar_id=data_provenance.get("calendar_id"))
+                    split_close = _sp_frame["Close"].copy()
+                    splits_meta = {
+                        "role": "ohlcv_splits",
+                        "kind": "ohlcv_splits",
+                        "canonical_symbol": sp_res.provenance.canonical_symbol,
+                        "interval": interval,
+                        "adjustment": "splits",
+                        "session_type": session_type,
+                        "snapshot_sha256": sp_res.provenance.snapshot_sha256,
+                        "replay_manifest_id": sp_res.provenance.replay_manifest_id,
+                        "start_date": win_start.strftime("%Y-%m-%d"),
+                        "end_date": win_end.strftime("%Y-%m-%d"),
+                    }
+                except Exception as exc:
+                    input_meta["warnings"].append(
+                        f"Split-only OHLCV unavailable for fund_earnings_yield ({type(exc).__name__}: {exc}); masked to NaN."
+                    )
+                    split_close = None
+
+        # Build composite snapshot_refs and immutable input_manifest
+        refs: list[dict[str, Any]] = []
+        if data_provenance.get("snapshot_sha256"):
+            refs.append({
+                "kind": "ohlcv",
+                "role": "ohlcv",
+                "snapshot_sha256": data_provenance["snapshot_sha256"],
+                "replay_manifest_id": data_provenance.get("replay_manifest_id"),
+                "canonical_symbol": data_provenance.get("canonical_symbol") or ticker,
+                "interval": interval,
+            })
+        if splits_meta and splits_meta.get("snapshot_sha256"):
+            refs.append({
+                "kind": "ohlcv_splits",
+                "role": "ohlcv_splits",
+                "snapshot_sha256": splits_meta["snapshot_sha256"],
+                "replay_manifest_id": splits_meta.get("replay_manifest_id"),
+                "canonical_symbol": splits_meta["canonical_symbol"],
+                "interval": interval,
+            })
+        fund_shas: list[tuple[str, str]] = []
+        for fkey, fmeta in sorted(fund_meta_map.items()):
+            fsha = fmeta.get("snapshot_sha256")
+            if fsha:
+                fund_shas.append((fkey, fsha))
+                refs.append({
+                    "kind": "fundamentals",
+                    "role": f"fundamentals:{fkey}",
+                    "snapshot_sha256": fsha,
+                    "replay_manifest_id": None,
+                    "canonical_symbol": fmeta.get("canonical_symbol") or ticker,
+                    "interval": fmeta.get("period", "FQ"),
+                })
+        cal_parts_list: list[dict[str, Any]] = []
+        if cal_meta and cal_meta.get("partitions"):
+            for part in cal_meta["partitions"]:
+                psha = part.get("snapshot_sha256")
+                if psha:
+                    cal_parts_list.append({
+                        "role": part.get("role"),
+                        "kind": "calendar",
+                        "countries": part.get("countries"),
+                        "year": part.get("year"),
+                        "min_importance": part.get("min_importance"),
+                        "snapshot_sha256": psha,
+                        "event_count": part.get("event_count"),
+                    })
+                    refs.append({
+                        "kind": "calendar",
+                        "role": part.get("role") or f"calendar:{part.get('year')}",
+                        "snapshot_sha256": psha,
+                        "replay_manifest_id": None,
+                        "canonical_symbol": "-".join(part.get("countries") or ("US",)),
+                        "interval": str(part.get("year")),
+                    })
+
+        import hashlib, json as _json
+        fund_composite_sha = (
+            hashlib.sha256(_json.dumps(fund_shas, sort_keys=True).encode("utf-8")).hexdigest()
+            if fund_shas
+            else None
+        )
+        input_meta["fundamentals_snapshot_sha256"] = fund_composite_sha
+        input_meta["snapshot_refs"] = refs
+
+        if refs and data_provenance.get("snapshot_sha256"):
+            m_body = {
+                "schema_version": "input_manifest_v1",
+                "feature_schema_version": FEATURE_SCHEMA_VERSION,
+                "transform_version": TRANSFORM_VERSION,
+                "primary_ohlcv": {
+                    "role": "ohlcv",
+                    "kind": "ohlcv",
+                    "canonical_symbol": data_provenance.get("canonical_symbol") or ticker,
+                    "interval": interval,
+                    "adjustment": data_provenance.get("effective_adjustment") or adjustment,
+                    "session_type": session_type,
+                    "snapshot_sha256": data_provenance.get("snapshot_sha256"),
+                    "replay_manifest_id": data_provenance.get("replay_manifest_id"),
+                    "dataset_version": data_provenance.get("dataset_version"),
+                    "start_date": win_start.strftime("%Y-%m-%d"),
+                    "end_date": win_end.strftime("%Y-%m-%d"),
+                    "incomplete_bar_policy": "drop_incomplete_last_bar" if drop_incomplete_last_bar else "include_incomplete_last_bar_explicit",
+                },
+                "split_adjusted_ohlcv": splits_meta,
+                "fundamentals": fund_meta_map,
+                "fundamentals_snapshot_sha256": fund_composite_sha,
+                "calendar": cal_parts_list,
+                "calendar_snapshot_sha256": input_meta["calendar_snapshot_sha256"],
+                "split_policy": phase4_cfg["split_policy"],
+                "lookback_mode": phase4_cfg["lookback_mode"],
+                "prediction_horizon_bars": phase4_cfg["prediction_horizon_bars"],
+                "fundamental_lag_days": phase4_cfg["fundamental_lag_days"],
+                "requested_feature_set": fs,
+                "include_missing_flags": phase4_cfg["include_missing_flags"],
+                "non_equity_fallback": phase4_cfg["non_equity_fallback"],
+                "snapshot_refs": refs,
+            }
+            try:
+                mid, stored_body = tv_cache.write_input_manifest(m_body)
+                input_meta["input_manifest_id"] = mid
+                data_provenance["input_manifest_id"] = mid
+                data_provenance["input_manifest"] = stored_body
+            except Exception as exc:
+                input_meta["warnings"].append(f"Failed to persist input_manifest: {exc}")
+
+        data_provenance["fundamentals_snapshot_sha256"] = input_meta["fundamentals_snapshot_sha256"]
+        data_provenance["calendar_snapshot_sha256"] = input_meta["calendar_snapshot_sha256"]
+        data_provenance["feature_schema_version"] = FEATURE_SCHEMA_VERSION
+        data_provenance["split_policy"] = phase4_cfg["split_policy"]
+        data_provenance["snapshot_refs"] = refs
+
+    return cal_df, fund_series, split_close, input_meta
 
 
 ALL_ML_MODEL_TYPES = {"logistic_regression", *TREE_MODELS, *ENSEMBLE_MODELS, *TORCH_MODELS}
@@ -1596,6 +1985,66 @@ def _format_tree_loss_history(clf: TreeRegimeClassifier) -> list[dict[str, Any]]
     ]
 
 
+def _inner_hpo_purged_split(
+    X_tr: np.ndarray,
+    y_tr: np.ndarray,
+    X_val: np.ndarray,
+    y_val: np.ndarray,
+    f_train_df: pd.DataFrame | None,
+    *,
+    f_train_target_ref_ts: pd.Series | None = None,
+    split_policy: str = "purged_v2",
+    horizon: int = 5,
+    is_seq: bool = False,
+    max_seq: int = 30,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Splits fold's X_tr into inner_train + inner_val with strict purging under purged_v2."""
+    n_tr = len(X_tr)
+    split_t = max(15, int(n_tr * 0.8))
+    if split_policy == "legacy_v1" or f_train_df is None or len(f_train_df) != n_tr:
+        return X_tr[:split_t], y_tr[:split_t], X_tr[split_t:], y_tr[split_t:], X_val, y_val, None, None
+
+    # Purge inner_train -> inner_val strictly by target_ref_ts < f_train_df.index[split_t]
+    first_iv_ts = pd.Timestamp(f_train_df.index[split_t])
+    first_iv_utc = first_iv_ts.tz_localize("UTC") if first_iv_ts.tzinfo is None else first_iv_ts.tz_convert("UTC")
+    if f_train_target_ref_ts is not None and len(f_train_target_ref_ts) == n_tr:
+        ref_col = f_train_target_ref_ts
+    elif f_train_target_ref_ts is not None:
+        ref_col = f_train_target_ref_ts.reindex(f_train_df.index)
+    elif "target_ref_ts" in f_train_df.columns:
+        ref_col = f_train_df["target_ref_ts"]
+    else:
+        ref_col = None
+    kept_it: list[int] = []
+    for i in range(split_t):
+        if i >= split_t - int(horizon):
+            continue
+        if ref_col is not None and pd.notna(ref_col.iloc[i]):
+            rt = pd.Timestamp(ref_col.iloc[i])
+            rt_utc = rt.tz_localize("UTC") if rt.tzinfo is None else rt.tz_convert("UTC")
+            if rt_utc >= first_iv_utc:
+                continue
+        kept_it.append(i)
+    if len(kept_it) < 10 or (n_tr - split_t) < 5:
+        return X_tr[:split_t], y_tr[:split_t], X_tr[split_t:], y_tr[split_t:], X_val, y_val, None, None
+
+    X_it_raw = X_tr[kept_it]
+    y_it = y_tr[kept_it]
+    X_iv_raw = X_tr[split_t:]
+    y_iv = y_tr[split_t:]
+    # Re-center/scale strictly on inner_train so inner_val / tune never leak into inner scaler!
+    mu = np.mean(X_it_raw, axis=0)
+    sd = np.std(X_it_raw, axis=0)
+    sd[sd == 0] = 1e-10
+    X_it = (X_it_raw - mu) / sd
+    X_iv = (X_iv_raw - mu) / sd
+    X_tu = (X_val - mu) / sd
+    # True contiguous prior context up to split_t includes purged rows' features ONLY (zero targets!)
+    iv_ctx = (X_tr[:split_t] - mu) / sd if is_seq else None
+    tu_ctx = (X_tr - mu) / sd if is_seq else None
+    return X_it, y_it, X_iv, y_iv, X_tu, y_val, iv_ctx, tu_ctx
+
+
 def _fit_predict_fold_ml(
     *,
     ml_pipe: Pipeline,
@@ -1613,10 +2062,27 @@ def _fit_predict_fold_ml(
     f_test_df: pd.DataFrame,
     enable_hpo: bool = False,
     cancel_event: threading.Event | None = None,
+    prior_val_context: np.ndarray | None = None,
+    prior_test_context: np.ndarray | None = None,
+    transform_state: dict[str, Any] | None = None,
+    split_policy: str = "purged_v2",
+    horizon: int = 5,
 ) -> dict[str, Any]:
     """Fits any supported ML classifier on a CV/WFA fold and computes IS & OOS probabilities/preds."""
     m = str(model_type).lower()
     is_seq = m in SEQUENTIAL_MODELS
+    f_names = list((transform_state or {}).get("feature_names") or ml_pipe.feature_names)
+
+    def _resolve_te_ctx(sl: int) -> np.ndarray | None:
+        if prior_test_context is not None and len(prior_test_context) >= sl - 1:
+            return prior_test_context
+        ctx = _prior_scaled_context(
+            ml_pipe.clean_df, f_names, f_train_df, f_test_df.index[0], sl,
+            ml_pipe=ml_pipe, transform_state=transform_state,
+        )
+        if ctx is not None:
+            return ctx
+        return np.vstack([X_tr, X_val]) if X_val is not None else X_tr
 
     if m == "logistic_regression":
         clf = LogisticRegression(
@@ -1635,12 +2101,16 @@ def _fit_predict_fold_ml(
 
     elif m in TREE_MODELS:
         if enable_hpo and X_val is not None and len(X_tr) >= 35 and len(X_val) >= 12:
-            split_t = max(15, int(len(X_tr) * 0.8))
+            X_it, y_it, X_iv, y_iv, X_tu, y_tu, _, _ = _inner_hpo_purged_split(
+                X_tr, y_tr, X_val, y_val, f_train_df,
+                f_train_target_ref_ts=ml_pipe.get_target_ref_ts(f_train_df.index),
+                split_policy=split_policy, horizon=horizon, is_seq=False,
+            )
             tune_res = tune_tree_model(
                 m,
-                X_tr[:split_t], y_tr[:split_t],
-                X_tr[split_t:], y_tr[split_t:],
-                X_val, y_val,
+                X_it, y_it,
+                X_iv, y_iv,
+                X_tu, y_tu,
                 threshold=threshold,
                 smooth_window=smooth_window,
                 n_trials=4,
@@ -1676,14 +2146,12 @@ def _fit_predict_fold_ml(
         ens_params = dict(params)
         ens_params.setdefault("n_epochs", 1500)
         ens_params.setdefault("torch_epochs", min(50, int(params.get("torch_epochs", 50))))
-        clf = SoftVotingRegimeEnsemble(member_models=members, weighting=weighting)
-        clf.fit_members(X_tr, y_tr, X_val, y_val, params=ens_params, cancel_event=cancel_event)
-
         seq_len = int(ens_params.get("seq_len", 20))
-        te_ctx = _prior_scaled_context(ml_pipe.clean_df, ml_pipe.feature_names, f_train_df, f_test_df.index[0], seq_len)
-        if te_ctx is None:
-            te_ctx = np.vstack([X_tr, X_val]) if X_val is not None else X_tr
+        val_ctx = prior_val_context if (prior_val_context is not None and len(prior_val_context) >= seq_len - 1) else None
+        clf = SoftVotingRegimeEnsemble(member_models=members, weighting=weighting)
+        clf.fit_members(X_tr, y_tr, X_val, y_val, params=ens_params, cancel_event=cancel_event, val_prev_ctx=val_ctx)
 
+        te_ctx = _resolve_te_ctx(seq_len)
         is_probs = clf.predict_proba(X_tr).ravel()
         is_preds = clf.predict(X_tr, threshold=threshold, smooth_window=smooth_window).ravel()
         oos_probs = clf.predict_proba(X_te, prev_ctx_2d=te_ctx).ravel()
@@ -1698,14 +2166,15 @@ def _fit_predict_fold_ml(
             if len(X_tr) < seq_len + 1:
                 raise ValueError(f"Fold training split ({len(X_tr)} rows) < seq_len={seq_len}.")
             X_tr_in, y_tr_in = Pipeline.create_sequences(X_tr, y_tr, seq_len=seq_len)
-            val_ctx = X_tr if (X_val is not None and len(X_tr) >= seq_len - 1) else None
+            if prior_val_context is not None and len(prior_val_context) >= seq_len - 1:
+                val_ctx = prior_val_context
+            else:
+                val_ctx = X_tr if (X_val is not None and len(X_tr) >= seq_len - 1) else None
             X_val_in, y_val_in = (
                 Pipeline.create_sequences(X_val, y_val, seq_len=seq_len, prev_features_2d=val_ctx)
                 if X_val is not None else (None, None)
             )
-            te_ctx = _prior_scaled_context(ml_pipe.clean_df, ml_pipe.feature_names, f_train_df, f_test_df.index[0], seq_len)
-            if te_ctx is None:
-                te_ctx = np.vstack([X_tr, X_val]) if X_val is not None else X_tr
+            te_ctx = _resolve_te_ctx(seq_len)
             X_te_in, y_te_in = Pipeline.create_sequences(X_te, y_te, seq_len=seq_len, prev_features_2d=te_ctx)
         else:
             X_tr_in, y_tr_in = X_tr, y_tr
@@ -1713,27 +2182,31 @@ def _fit_predict_fold_ml(
             X_te_in, y_te_in = X_te, y_te
 
         if enable_hpo and X_val is not None and len(X_tr) >= 35 and len(X_val) >= 12:
-            split_t = max(15, int(len(X_tr) * 0.8))
+            X_it, y_it, X_iv, y_iv, X_tu, y_tu, iv_ctx, tu_ctx = _inner_hpo_purged_split(
+                X_tr, y_tr, X_val, y_val, f_train_df,
+                f_train_target_ref_ts=ml_pipe.get_target_ref_ts(f_train_df.index),
+                split_policy=split_policy, horizon=horizon, is_seq=is_seq,
+            )
             tune_res = tune_pytorch_model(
                 m,
-                X_tr[:split_t], y_tr[:split_t],
-                X_tr[split_t:], y_tr[split_t:],
-                X_val, y_val,
+                X_it, y_it,
+                X_iv, y_iv,
+                X_tu, y_tu,
                 threshold=threshold,
                 smooth_window=smooth_window,
                 n_trials=4,
                 n_epochs=min(40, int(params.get("torch_epochs", 50))),
                 patience=8,
                 cancel_event=cancel_event,
+                val_prev_ctx=iv_ctx,
+                tune_prev_ctx=tu_ctx,
             )
             clf = tune_res["best_model"]
             bp = tune_res["best_params"]
             sl_win = int(bp.get("seq_len") or 20)
             if is_seq:
                 X_tr_in, _ = Pipeline.create_sequences(X_tr, y_tr, seq_len=sl_win)
-                te_ctx = _prior_scaled_context(ml_pipe.clean_df, ml_pipe.feature_names, f_train_df, f_test_df.index[0], sl_win)
-                if te_ctx is None:
-                    te_ctx = np.vstack([X_tr, X_val])
+                te_ctx = _resolve_te_ctx(sl_win)
                 X_te_in, y_te_in = Pipeline.create_sequences(X_te, y_te, seq_len=sl_win, prev_features_2d=te_ctx)
             best_p = {
                 "model_type": m,
@@ -1819,8 +2292,9 @@ def _fit_regime_model_split(
 
     if run_hpo:
         n_trials = 12 if hpo_budget == "thorough" else 6
+        hpo_purge_arg = 5 if getattr(ml_pipe, "split_policy", "purged_v2") == "legacy_v1" else None
         X_tr, X_val, X_tune, X_te, y_tr, y_val, y_tune, y_te = ml_pipe.train_val_tune_test_split_scale(
-            train_ratio=0.55, val_ratio=0.12, tune_ratio=0.13, purge_gap=5
+            train_ratio=0.55, val_ratio=0.12, tune_ratio=0.13, purge_gap=hpo_purge_arg
         )
         train_df = ml_pipe.train_df
         val_df = ml_pipe.val_df
@@ -1874,11 +2348,15 @@ def _fit_regime_model_split(
         else:
             hpo_epochs = int(params.get("torch_epochs", 60))
             hpo_patience = int(params.get("patience", 12))
+            max_hpo_seq = 30
+            hpo_val_ctx = ml_pipe.get_partition_prior_context("val", max_hpo_seq) if hasattr(ml_pipe, "get_partition_prior_context") else None
+            hpo_tune_ctx = ml_pipe.get_partition_prior_context("tune", max_hpo_seq) if hasattr(ml_pipe, "get_partition_prior_context") else None
             tune_res = tune_pytorch_model(
                 m, X_tr, y_tr, X_val, y_val, X_tune, y_tune,
                 threshold=eval_threshold, smooth_window=smooth_window,
                 n_trials=n_trials, metric=hpo_metric, n_epochs=hpo_epochs,
                 patience=hpo_patience, progress_cb=progress_cb, cancel_event=cancel_event,
+                val_prev_ctx=hpo_val_ctx, tune_prev_ctx=hpo_tune_ctx,
             )
             clf = tune_res["best_model"]
             bp = tune_res["best_params"]
@@ -1892,7 +2370,10 @@ def _fit_regime_model_split(
                 "seq_len": seq_len,
             })
             if is_seq:
-                te_ctx = _prior_scaled_context(ml_pipe.clean_df, ml_pipe.feature_names, train_df, test_df.index[0], seq_len)
+                te_ctx = _prior_scaled_context(
+                    ml_pipe.clean_df, ml_pipe.feature_names, train_df, test_df.index[0], seq_len,
+                    ml_pipe=ml_pipe, split_name="test",
+                )
                 if te_ctx is None:
                     te_ctx = np.vstack([X_tr, X_val, X_tune])
                 X_te_in, y_te_in = Pipeline.create_sequences(X_te, y_te, seq_len=seq_len, prev_features_2d=te_ctx)
@@ -1977,9 +2458,18 @@ def _fit_regime_model_split(
                     "message": f"Training Ensemble Member {idx}/{total} · {label}...",
                 })
 
-            clf.fit_members(X_tr, y_tr, X_val, y_val, params=params, progress_callback=_ens_cb, cancel_event=cancel_event)
             seq_len = int(params.get("seq_len", 20))
-            te_ctx = np.vstack([X_tr, X_val])
+            val_ctx = ml_pipe.get_partition_prior_context("val", seq_len) if hasattr(ml_pipe, "get_partition_prior_context") else None
+            clf.fit_members(
+                X_tr, y_tr, X_val, y_val, params=params, progress_callback=_ens_cb,
+                cancel_event=cancel_event, val_prev_ctx=val_ctx,
+            )
+            te_ctx = _prior_scaled_context(
+                ml_pipe.clean_df, ml_pipe.feature_names, train_df, test_df.index[0], seq_len,
+                ml_pipe=ml_pipe, split_name="test",
+            )
+            if te_ctx is None:
+                te_ctx = np.vstack([X_tr, X_val])
             X_te_in, y_te_in = X_te, y_te
             probs = clf.predict_proba(X_te_in, prev_ctx_2d=te_ctx).ravel()
             preds = clf.predict(X_te_in, threshold=eval_threshold, smooth_window=smooth_window, prev_ctx_2d=te_ctx).ravel()
@@ -1999,9 +2489,20 @@ def _fit_regime_model_split(
                 if len(X_tr) < seq_len + 1:
                     raise ValueError(f"Training split ({len(X_tr)} rows) is too small for sequence length {seq_len}.")
                 X_tr_in, y_tr_in = Pipeline.create_sequences(X_tr, y_tr, seq_len=seq_len)
-                val_ctx = X_tr if len(X_tr) >= seq_len - 1 else None
+                val_ctx = (
+                    ml_pipe.get_partition_prior_context("val", seq_len)
+                    if hasattr(ml_pipe, "get_partition_prior_context")
+                    else None
+                )
+                if val_ctx is None:
+                    val_ctx = X_tr if len(X_tr) >= seq_len - 1 else None
                 X_val_in, y_val_in = Pipeline.create_sequences(X_val, y_val, seq_len=seq_len, prev_features_2d=val_ctx)
-                test_ctx = np.vstack([X_tr, X_val])
+                test_ctx = _prior_scaled_context(
+                    ml_pipe.clean_df, ml_pipe.feature_names, train_df, test_df.index[0], seq_len,
+                    ml_pipe=ml_pipe, split_name="test",
+                )
+                if test_ctx is None:
+                    test_ctx = np.vstack([X_tr, X_val])
                 X_te_in, y_te_in = Pipeline.create_sequences(X_te, y_te, seq_len=seq_len, prev_features_2d=test_ctx)
             else:
                 X_tr_in, y_tr_in = X_tr, y_tr
@@ -2128,18 +2629,38 @@ def _fit_regime_model_split(
     if compute_diagnostics:
         cm = eval_dict["Confusion Matrix"]
         feature_corr = compute_feature_correlation(train_df, ml_pipe.feature_names)
+        split_diag = dict(getattr(ml_pipe, "split_diagnostics", {}) or {})
+        eff_fs = getattr(ml_pipe, "effective_feature_set", feature_set)
+        fb_reason = getattr(ml_pipe, "feature_fallback_reason", None)
         quant_m = compute_quant_ml_metrics(
             y_te_in,
             preds,
             probs,
             test_df["forward_return"].values if "forward_return" in test_df.columns else None,
+            horizon=int(getattr(ml_pipe, "_last_horizon", 5)),
+            lookback_mode=str(getattr(ml_pipe, "lookback_mode", "bar_native")),
         )
         perm_imp = compute_permutation_importance(clf, X_te_in, y_te_in, ml_pipe.feature_names, n_repeats=5, seed=42)
         ml_diagnostics = {
             "model_type": m,
             "model_label": MODEL_LABELS.get(m, m.upper()),
-            "feature_set": feature_set,
+            "feature_set": eff_fs,
+            "requested_feature_set": getattr(ml_pipe, "requested_feature_set", feature_set),
+            "effective_feature_set": eff_fs,
+            "feature_fallback_reason": fb_reason,
+            "feature_schema_version": FEATURE_SCHEMA_VERSION,
+            "transform_version": TRANSFORM_VERSION,
+            "split_policy": getattr(ml_pipe, "split_policy", "purged_v2"),
+            "lookback_mode": getattr(ml_pipe, "lookback_mode", "bar_native"),
+            "prediction_horizon_bars": int(getattr(ml_pipe, "_last_horizon", 5)),
+            "fundamental_lag_days": int(getattr(ml_pipe, "fundamental_lag_days", 45)),
+            "include_missing_flags": bool(getattr(ml_pipe, "include_missing_flags", False)),
+            "non_equity_fallback": str(getattr(ml_pipe, "non_equity_fallback", "macro")),
             "feature_count": len(ml_pipe.feature_names),
+            "feature_names": list(ml_pipe.feature_names),
+            "purge_summary": split_diag,
+            "missingness_diagnostics": getattr(ml_pipe, "missingness_diagnostics", {}),
+            "pit_disclosures": list(getattr(ml_pipe, "pit_disclosures", [])),
             "device": str(getattr(clf, "device", "cpu (numpy)")),
             **({"epochs_completed": epochs_completed} if epochs_completed is not None else {}),
             "split": {
@@ -2152,7 +2673,8 @@ def _fit_regime_model_split(
                 "tune_days": int(len(tune_df)) if tune_df is not None else 0,
                 "tune_start": _fmt_split_ts(tune_df.index.min()) if tune_df is not None else None,
                 "tune_end": _fmt_split_ts(tune_df.index.max()) if tune_df is not None else None,
-                "purge_gap": 5 if tune_df is not None else 0,
+                "purge_gap": int(split_diag.get("total_purged_rows", 5 if tune_df is not None else 0)),
+                "split_policy": getattr(ml_pipe, "split_policy", "purged_v2"),
                 "test_days": int(len(test_df)),
                 "test_start": _fmt_split_ts(test_df.index.min()),
                 "test_end": _fmt_split_ts(test_df.index.max()),
@@ -2186,7 +2708,14 @@ def _fit_regime_model_split(
 
     resolved_ml_params = {
         "model_type": m,
-        "feature_set": feature_set,
+        "feature_set": getattr(ml_pipe, "requested_feature_set", feature_set),
+        "effective_feature_set": getattr(ml_pipe, "effective_feature_set", feature_set),
+        "split_policy": getattr(ml_pipe, "split_policy", "purged_v2"),
+        "lookback_mode": getattr(ml_pipe, "lookback_mode", "bar_native"),
+        "prediction_horizon_bars": int(getattr(ml_pipe, "_last_horizon", 5)),
+        "fundamental_lag_days": int(getattr(ml_pipe, "fundamental_lag_days", 45)),
+        "include_missing_flags": bool(getattr(ml_pipe, "include_missing_flags", False)),
+        "non_equity_fallback": str(getattr(ml_pipe, "non_equity_fallback", "macro")),
         "smooth_window": smooth_window,
         "train_ratio": 0.55 if run_hpo else train_ratio,
         **({"val_ratio": 0.12 if run_hpo else val_ratio} if (uses_val or run_hpo) else {}),
@@ -2269,6 +2798,11 @@ def _run_walk_forward_cv(
             f_test_df=f_test_df,
             enable_hpo=False,
             cancel_event=cancel_event,
+            prior_val_context=fold.get("prior_val_context"),
+            prior_test_context=fold.get("prior_test_context"),
+            transform_state=fold.get("transform_state"),
+            split_policy=str(fold.get("split_policy", getattr(ml_pipe, "split_policy", "purged_v2"))),
+            horizon=int(getattr(ml_pipe, "_last_horizon", 5)),
         )
 
         strat, _ = _build_ml_strategy(
@@ -2399,7 +2933,28 @@ def run_backtest(
     cache_only = bool(config.get("cache_only", False))
     snapshot_sha256 = config.get("snapshot_sha256")
     replay_manifest_id = config.get("replay_manifest_id")
+    input_manifest_id = config.get("input_manifest_id") or params.get("input_manifest_id")
     expected_dataset_version = config.get("expected_dataset_version")
+
+    # Deterministic input_manifest_id-only offline replay: resolve primary OHLCV pins BEFORE loading!
+    if input_manifest_id and not (snapshot_sha256 and replay_manifest_id):
+        _im_cache = cache
+        if _im_cache is None:
+            try:
+                _im_cache = get_shared_cache()
+            except Exception:
+                _im_cache = None
+        if _im_cache is not None:
+            _m_body = _im_cache.read_input_manifest(str(input_manifest_id))
+            _p_info = _m_body.get("primary_ohlcv") or {}
+            if not snapshot_sha256 and _p_info.get("snapshot_sha256"):
+                snapshot_sha256 = _p_info["snapshot_sha256"]
+            if not replay_manifest_id and _p_info.get("replay_manifest_id"):
+                replay_manifest_id = _p_info["replay_manifest_id"]
+            if expected_dataset_version is None and _p_info.get("dataset_version") is not None:
+                expected_dataset_version = int(_p_info["dataset_version"])
+            cache_only = True
+            force_refresh = False
 
     if starting_capital <= 0:
         raise ValueError("Starting capital must be greater than $0.")
@@ -2492,10 +3047,48 @@ def run_backtest(
                     f"Train ({train_ratio:.2f}) + Validation ({val_ratio:.2f}) split must be < 0.95 to leave test rows."
                 )
 
+        phase4_cfg = _extract_phase4_ml_settings(config, params)
+        cal_df, fund_series, split_close, input_meta = _prepare_phase4_ml_inputs(
+            dataset_id=dataset_id,
+            ticker=ticker,
+            window_df=window_df,
+            full_df=full_df,
+            data_provenance=data_provenance,
+            feature_set=feature_set,
+            interval=canon_interval,
+            adjustment=adjustment,
+            session_type=canon_sess,
+            phase4_cfg=phase4_cfg,
+            cache=cache,
+            cache_only=cache_only,
+            force_refresh=force_refresh,
+            drop_incomplete_last_bar=drop_incomplete_last_bar,
+        )
+
         _emit(progress_cb, {"stage": "features", "percent": 18, "message": f"Engineering {feature_set} regime features..."})
-        ml_pipe = Pipeline(window_df.copy(), ticker=ticker, feature_set=feature_set)
+        horizon_bars = int(phase4_cfg["prediction_horizon_bars"])
+        ml_pipe = Pipeline(
+            window_df.copy(),
+            ticker=ticker,
+            feature_set=feature_set,
+            split_policy=phase4_cfg["split_policy"],
+            lookback_mode=phase4_cfg["lookback_mode"],
+            interval=canon_interval,
+            calendar_id=calendar_id,
+            session_type=canon_sess,
+            prediction_horizon_bars=horizon_bars,
+            fundamental_lag_days=phase4_cfg["fundamental_lag_days"],
+            include_missing_flags=phase4_cfg["include_missing_flags"],
+            non_equity_fallback=phase4_cfg["non_equity_fallback"],
+            asset_class=input_meta.get("asset_class"),
+            trading_currency=input_meta.get("trading_currency"),
+            statement_currency=input_meta.get("statement_currency"),
+            calendar_df=cal_df,
+            fundamental_series=fund_series,
+            split_adjusted_close=split_close,
+        )
         ml_pipe.generate_features()
-        ml_pipe.generate_target(horizon=5)
+        ml_pipe.generate_target(horizon=horizon_bars)
         clean_df = ml_pipe.clean_and_prepare()
 
         min_rows = 120 if enable_hpo else (80 if uses_val else 50)
@@ -2527,6 +3120,48 @@ def run_backtest(
         preds = split_res["preds"]
         test_df = split_res["test_df"]
         ml_diagnostics = split_res["ml_diagnostics"]
+        # Enrich freshly persisted input_manifest with resolved effective_feature_set,
+        # feature_fallback_reason & compact fitted_transforms_summary for full provenance!
+        if (
+            not input_manifest_id
+            and isinstance(data_provenance.get("input_manifest"), dict)
+            and ml_diagnostics is not None
+        ):
+            _f_state = getattr(ml_pipe, "fitted_transform_state", None) or {}
+            _m_sigma = ((_f_state.get("macro_scale_state") or {}).get("per_indicator_sigma") or {})
+            _fund_tr = _f_state.get("fund_transform_state") or {}
+            _enriched_body = dict(data_provenance["input_manifest"])
+            _enriched_body["effective_feature_set"] = ml_diagnostics.get("effective_feature_set")
+            _enriched_body["feature_fallback_reason"] = ml_diagnostics.get("feature_fallback_reason")
+            _enriched_body["fitted_transforms_summary"] = _sanitize_value({
+                "feature_names": list(ml_pipe.feature_names),
+                "mean": [float(v) for v in ml_pipe.mean_.tolist()] if ml_pipe.mean_ is not None else [],
+                "std": [float(v) for v in ml_pipe.std_.tolist()] if ml_pipe.std_ is not None else [],
+                "macro_indicator_sigma_count": len(_m_sigma),
+                "fund_winsor_bounds": _fund_tr.get("winsor_bounds") or {},
+                "fund_medians": _fund_tr.get("medians") or {},
+            })
+            _enrich_cache = cache
+            if _enrich_cache is None and not str(data_provenance.get("provider", "")).startswith("legacy"):
+                try:
+                    _enrich_cache = get_shared_cache()
+                except Exception:
+                    _enrich_cache = None
+            if _enrich_cache is not None:
+                try:
+                    _new_mid, _stored_enriched = _enrich_cache.write_input_manifest(_enriched_body)
+                    input_meta["input_manifest_id"] = _new_mid
+                    data_provenance["input_manifest_id"] = _new_mid
+                    data_provenance["input_manifest"] = _stored_enriched
+                except Exception as _exc:
+                    input_meta["warnings"].append(f"Failed to persist enriched input_manifest: {_exc}")
+
+        if ml_diagnostics is not None:
+            ml_diagnostics["input_manifest_id"] = input_meta.get("input_manifest_id")
+            ml_diagnostics["fundamentals_snapshot_sha256"] = input_meta.get("fundamentals_snapshot_sha256")
+            ml_diagnostics["calendar_snapshot_sha256"] = input_meta.get("calendar_snapshot_sha256")
+            if input_meta.get("warnings"):
+                ml_diagnostics.setdefault("input_warnings", []).extend(input_meta["warnings"])
         resolved_params = dict(split_res["resolved_ml_params"])
         resolved_params["enable_cv"] = enable_cv
 

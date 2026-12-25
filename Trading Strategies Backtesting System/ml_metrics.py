@@ -96,6 +96,9 @@ def compute_quant_ml_metrics(
     y_pred: np.ndarray,
     y_prob: np.ndarray,
     forward_returns: np.ndarray | None = None,
+    *,
+    horizon: int = 5,
+    lookback_mode: str = "bar_native",
 ) -> dict[str, Any]:
     """Computes quant researcher diagnostics: Spearman IC, Quintiles, Calibration, MCC, Brier, PR-AUC, Flip Rate."""
     yt = np.asarray(y_true).ravel().astype(int)

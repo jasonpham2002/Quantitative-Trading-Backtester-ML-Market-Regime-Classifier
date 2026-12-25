@@ -280,6 +280,53 @@ export function MlDiagnosticsPanel({ diagnostics, theme }: MlDiagnosticsPanelPro
           </span>
         </div>
 
+        {/* Phase 4 Split Policy, Lookback, Fallback & Multi-Input Provenance Badges */}
+        <div className="legend-row mono" style={{ fontSize: 11, gap: 6, flexWrap: "wrap", marginBottom: 6 }}>
+          <span className="badge badge--neutral">
+            split: {diagnostics.split_policy ?? split.split_policy ?? "purged_v2"}
+          </span>
+          <span className="badge badge--neutral">
+            lookback: {diagnostics.lookback_mode ?? "bar_native"}
+          </span>
+          <span className="badge badge--neutral">
+            H={diagnostics.prediction_horizon_bars ?? 5}
+          </span>
+          {diagnostics.requested_feature_set && (
+            <span
+              className={`badge ${
+                diagnostics.feature_fallback_reason ? "badge--warn" : "badge--pos"
+              }`}
+              title={diagnostics.feature_fallback_reason ?? undefined}
+            >
+              {diagnostics.requested_feature_set === (diagnostics.effective_feature_set ?? diagnostics.feature_set)
+                ? `features: ${diagnostics.effective_feature_set ?? diagnostics.feature_set}`
+                : `fallback: ${diagnostics.requested_feature_set} -> ${diagnostics.effective_feature_set}`}
+            </span>
+          )}
+          {diagnostics.fundamentals_snapshot_sha256 && (
+            <span className="badge badge--neutral" title={diagnostics.fundamentals_snapshot_sha256}>
+              fund {diagnostics.fundamentals_snapshot_sha256.slice(0, 8)}
+            </span>
+          )}
+          {diagnostics.calendar_snapshot_sha256 && (
+            <span className="badge badge--neutral" title={diagnostics.calendar_snapshot_sha256}>
+              cal {diagnostics.calendar_snapshot_sha256.slice(0, 8)}
+            </span>
+          )}
+        </div>
+
+        {diagnostics.feature_fallback_reason && (
+          <div
+            className="validation-banner"
+            style={{ marginBottom: 8, fontSize: 11.5 }}
+            role="status"
+          >
+            <strong>Feature fallback applied:</strong>{" "}
+            <span className="mono">{diagnostics.requested_feature_set}</span> &rarr;{" "}
+            <span className="mono">{diagnostics.effective_feature_set}</span> ({diagnostics.feature_fallback_reason})
+          </div>
+        )}
+
         <div className="ml-split-track" aria-label="Chronological data split">
           <div className="ml-split-seg--train" style={{ width: `${trainWidth}%` }} />
           {split.val_days > 0 && (
@@ -313,6 +360,32 @@ export function MlDiagnosticsPanel({ diagnostics, theme }: MlDiagnosticsPanelPro
             {split.test_start} → {split.test_end})
           </span>
         </div>
+
+        {diagnostics.purge_summary && (diagnostics.purge_summary.total_purged_rows ?? 0) > 0 && (
+          <div className="field__hint mono" style={{ marginTop: 4, fontSize: 11 }}>
+            Purged total: {diagnostics.purge_summary.total_purged_rows} row(s)
+            {diagnostics.purge_summary.purged_train_to_val ? ` · tr→val ${diagnostics.purge_summary.purged_train_to_val}` : ""}
+            {diagnostics.purge_summary.purged_val_to_tune ? ` · val→tune ${diagnostics.purge_summary.purged_val_to_tune}` : ""}
+            {diagnostics.purge_summary.purged_tune_to_test ? ` · tune→test ${diagnostics.purge_summary.purged_tune_to_test}` : ""}
+            {diagnostics.purge_summary.purged_val_to_test ? ` · val→test ${diagnostics.purge_summary.purged_val_to_test}` : ""}
+            {diagnostics.purge_summary.purged_train_to_test ? ` · tr→test ${diagnostics.purge_summary.purged_train_to_test}` : ""}
+          </div>
+        )}
+
+        {diagnostics.pit_disclosures && diagnostics.pit_disclosures.length > 0 && (
+          <details style={{ marginTop: 8, fontSize: 11.5 }}>
+            <summary style={{ cursor: "pointer", fontWeight: 600, color: "var(--muted)" }}>
+              Point-in-time &amp; data disclosures ({diagnostics.pit_disclosures.length})
+            </summary>
+            <ul style={{ margin: "6px 0 0 18px", padding: 0, display: "flex", flexDirection: "column", gap: 4 }}>
+              {diagnostics.pit_disclosures.map((note, idx) => (
+                <li key={idx} style={{ color: "var(--muted)", lineHeight: 1.4 }}>
+                  {note}
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
       </div>
 
       {/* Classification Metrics Strip */}
