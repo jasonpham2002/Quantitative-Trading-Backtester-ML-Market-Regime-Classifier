@@ -1,11 +1,11 @@
 {
   "phase": 4,
-  "pass": "audit_remediation_on_4945d50",
+  "pass": "codex_blocker_remediation_on_0fb6f0b",
   "branch": "codex/tradingview-rs-migration",
   "starting_commit": "d210f4cf3e3a6196582a1c27598925f35949a1bb",
   "phase3_approved_code_commit": "07be8d3ef32ae0ccd4a349724afb0000c26293f8",
-  "audited_prior_head": "4945d506bb71c54d39ba1dc3daafa36f3782974a",
-  "candidate_code_commit": "28622784000b7a9c34d632ba814d64fcedfd2829",
+  "audited_prior_head": "0fb6f0bffd85b83825d9eb0debe00e4f6f827240",
+  "candidate_code_commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
   "frozen_v3_commit": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
   "upstream_tradingview_rs": {
     "path": "/Users/jasonpham/tradingview-rs/tradingview-rs",
@@ -14,6 +14,8 @@
     "clean": true
   },
   "commits": [
+    "d144e98375289fcc5ce6f8da465ec91890af493e phase4: resolve nested input_manifest_id before defaults and tighten session perturbation tests",
+    "0fb6f0bffd85b83825d9eb0debe00e4f6f827240 phase4: update verification report and evidence for audit remediation",
     "28622784000b7a9c34d632ba814d64fcedfd2829 phase4: guard basic/extended legacy venv ex_dates and fix sweep smoke button label",
     "d7beb3ad9897c1ed86a1d8043a8e6c48220e1e1a phase4: lazy-import SnapshotIdentityMismatchError in engine.py for legacy venv parity",
     "09fffc1b3540a083f05a335ffd9460853d314ca4 phase4: remediate Codex and Carbon audit findings (validation, purging, macro cutoffs, replay, GC, UI)",
@@ -22,6 +24,39 @@
     "ba7ee010ffc9e9c2335b285ab3e12efd0141d44b Phase 4: add leakage/quant tests, frozen Baseline B, browser smoke, and legacy_v1 opt-ins",
     "9aef685511bde36ab2eec771131a60aa1aeb7af4 Phase 4: wire purged_v2, 4/14/18/24 schemas, val_tune sweeps, manifests, CLI, API, and UI",
     "b26ee7adef3308651486f2a0d9dbf72dc68ca9d3 Phase 4: add PIT macro/fundamental features, purged_v2 splits, and multi-input cache manifests"
+  ],
+  "codex_blockers_remediated_on_0fb6f0b": [
+    {
+      "id": "Codex-B1",
+      "summary": "Reordered _DailyDataOptionsMixin._apply_unified_phase4 to resolve effective input_manifest_id (top-level or nested params) before defaulting dataset_id/interval/adjustment/session_type; guarded dataset_id=None in jobs._build_job_label; verified model_dump()/revalidation idempotence, omitted lag inheritance (lag=30), offline non-SPY replay on direct/sync/async/sweep/WFA, and 409/404 negative checks with zero side effects.",
+      "files": [
+        "web/backend/schemas.py",
+        "web/backend/jobs.py",
+        "tests/test_ml_leakage_and_quant_features.py"
+      ],
+      "tests": [
+        "TestPhase4AuditOptionValidation.test_nested_and_top_level_input_manifest_pin_equivalence_and_replay"
+      ]
+    },
+    {
+      "id": "Codex-B2",
+      "summary": "Stopped reindexing after perturbation in Path 5 (WFA) and Path 7 (Sweep); added _assert_perturbed_interval enforcing exact first/last changed timestamps, zero spillover outside [start_ts, end_ts), zero Tune spill into Sealed Test, and non-vacuous downstream changes across all perturbation tests; added causal warmup_df slice in sweep.py.",
+      "files": [
+        "tests/test_ml_leakage_and_quant_features.py",
+        "Trading Strategies Backtesting System/sweep.py"
+      ],
+      "tests": [
+        "TestSplitPolicyAndPurging.test_perturbation_invariance_val_tune_test_never_leak_into_train",
+        "TestReplaySweepHistoryApiAndCli.test_sweep_val_tune_default_sealed_test_and_warning_on_test",
+        "TestSection94IndependentPerturbationMatrix.test_path1_train_test_sealed_test_perturbation_logreg_and_rf",
+        "TestSection94IndependentPerturbationMatrix.test_path2_train_val_test_independent_val_and_sealed_test_lstm_xgb_ensemble",
+        "TestSection94IndependentPerturbationMatrix.test_path3_four_way_hpo_independent_val_tune_and_sealed_test",
+        "TestSection94IndependentPerturbationMatrix.test_path4_and_path6_wfcv_and_inner_hpo_independent_perturbations",
+        "TestSection94IndependentPerturbationMatrix.test_path5_wfa_and_path7_sweep_independent_perturbations",
+        "TestSection94IndependentPerturbationMatrix.test_variable_length_target_cutoffs_1h_early_close_invariance",
+        "TestCarbonAuditRegressions.test_p0_2_cv_hpo_no_future_fold_leakage"
+      ]
+    }
   ],
   "audit_findings_remediated": [
     {
@@ -39,12 +74,13 @@
       "tests": [
         "TestPhase4AuditOptionValidation.test_codex_repro_top_level_feature_set_preserved_and_legacy_blocked",
         "TestPhase4AuditOptionValidation.test_malformed_conflicts_strict_types_and_legitimate_nested_retention",
-        "TestPhase4AuditOptionValidation.test_rejected_requests_zero_side_effects_and_top_level_feature_set_e2e"
+        "TestPhase4AuditOptionValidation.test_rejected_requests_zero_side_effects_and_top_level_feature_set_e2e",
+        "TestPhase4AuditOptionValidation.test_nested_and_top_level_input_manifest_pin_equivalence_and_replay"
       ]
     },
     {
       "id": "Codex-2",
-      "summary": "Independent section 9.4 Val, Tune, and Sealed Test perturbations across all 7 ML paths plus variable-length 1h early-close target cutoffs.",
+      "summary": "Independent section 9.4 Val, Tune, and Sealed Test perturbations across all 7 ML paths plus variable-length 1h early-close target cutoffs (un-reindexed session frames + _assert_perturbed_interval).",
       "files": [
         "tests/test_ml_leakage_and_quant_features.py"
       ],
@@ -152,7 +188,7 @@
   ],
   "verification_suites": {
     "phase0_strict": {
-      "commit": "09fffc1b3540a083f05a335ffd9460853d314ca4",
+      "commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
       "passed": 68,
       "executed": 68,
       "failed": 0,
@@ -161,7 +197,7 @@
       "verdict": "PASS"
     },
     "phase1_offline": {
-      "commit": "09fffc1b3540a083f05a335ffd9460853d314ca4",
+      "commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
       "passed": 47,
       "executed": 47,
       "failed": 0,
@@ -169,7 +205,7 @@
       "skipped": 0
     },
     "phase2_offline": {
-      "commit": "09fffc1b3540a083f05a335ffd9460853d314ca4",
+      "commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
       "passed": 53,
       "executed": 53,
       "failed": 0,
@@ -177,7 +213,7 @@
       "skipped": 0
     },
     "phase3_intraday_and_calendar": {
-      "commit": "09fffc1b3540a083f05a335ffd9460853d314ca4",
+      "commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
       "passed": 10,
       "executed": 10,
       "failed": 0,
@@ -185,26 +221,22 @@
       "skipped": 0
     },
     "phase4_offline": {
-      "commit": "28622784000b7a9c34d632ba814d64fcedfd2829",
-      "also_passed_on": [
-        "09fffc1b3540a083f05a335ffd9460853d314ca4",
-        "d7beb3ad9897c1ed86a1d8043a8e6c48220e1e1a"
-      ],
-      "passed": 36,
-      "executed": 36,
+      "commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
+      "passed": 37,
+      "executed": 37,
       "failed": 0,
       "errors": 0,
       "skipped": 0
     },
     "frontend_build": {
-      "commit": "09fffc1b3540a083f05a335ffd9460853d314ca4",
+      "commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
       "tsc_no_emit_exit": 0,
       "vite_build_exit": 0,
-      "duration": "1.39s"
+      "duration": "795ms"
     }
   },
   "baseline_a_dual_venv": {
-    "commit": "28622784000b7a9c34d632ba814d64fcedfd2829",
+    "commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
     "venv_tv_migration": {
       "status": "PASS",
       "checks": 313,
@@ -220,8 +252,8 @@
     "fixture_path": "tests/fixtures/tv_phase4_baseline_b.json",
     "fixture_file_sha256": "fbb3eec97905321edb9012d215644e44be4f90ff3ceb957b2e9f4b4107b958ca",
     "capture_script_no_write_exit_code": 2,
-    "capture_script_checked_at_commit": "09fffc1b3540a083f05a335ffd9460853d314ca4",
-    "parity_verified_at_commit": "28622784000b7a9c34d632ba814d64fcedfd2829",
+    "capture_script_checked_at_commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
+    "parity_verified_at_commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
     "keys": [
       "baseline_name",
       "captured_at_utc",
@@ -239,13 +271,13 @@
     ]
   },
   "regression_comparison": {
-    "candidate_commit": "09fffc1b3540a083f05a335ffd9460853d314ca4",
+    "candidate_commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
     "has_new_regression": false,
     "new_regressions": [],
     "changed_signatures": [],
     "reduced_discovery": [],
     "candidate_ws_a": {
-      "existing_unit_and_api": "183/183",
+      "existing_unit_and_api": "184/184",
       "e2e_4tier": "89/89",
       "challenge_m1": 0,
       "challenge_m2": 1,
@@ -254,7 +286,7 @@
       "stress_test_challenger2": 0
     },
     "candidate_ws_b": {
-      "existing_unit_and_api": "183/183",
+      "existing_unit_and_api": "184/184",
       "e2e_4tier": "89/89",
       "challenge_m1": 0,
       "challenge_m2": 1,
@@ -262,6 +294,7 @@
       "challenge_m4": 0,
       "stress_test_challenger2": 0
     },
+    "historical_prior_candidate_09fffc1_unit_and_api": "183/183",
     "historical_prior_candidate_ba7ee01_unit_and_api": "169/169",
     "historical_frozen_v3_ws_a": {
       "existing_unit_and_api": "135/136",
@@ -291,7 +324,7 @@
   "historical_live_integration_ba7ee01": {
     "status": "passed",
     "captured_on_commit": "ba7ee010ffc9e9c2335b285ab3e12efd0141d44b",
-    "note": "Historical bounded live probe from prior Phase 4 submission; not re-run during offline audit remediation pass.",
+    "note": "Historical bounded live probe from prior Phase 4 submission; not re-run during offline remediation pass.",
     "input_manifest_id": "907f9c3e811a633309c0a475f4b45f0b577460a599b5c424eb7b4a39448dc823",
     "primary_rows": 208,
     "primary_snapshot_sha256": "cc8e50ef31f9c51e139def24c2e1b1255415ff07b8c4dd052bfed4f4f693cf0e",
@@ -371,7 +404,7 @@
   },
   "browser_smoke": {
     "phase4": {
-      "candidate_commit": "28622784000b7a9c34d632ba814d64fcedfd2829",
+      "candidate_commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
       "passed": true,
       "scenarios_count": 8,
       "scenarios": {
@@ -409,7 +442,7 @@
       "console_errors": []
     },
     "phase3_regression": {
-      "candidate_commit": "d7beb3ad9897c1ed86a1d8043a8e6c48220e1e1a",
+      "candidate_commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
       "passed": true,
       "scenarios_count": 9,
       "scenarios_passed": [
@@ -527,7 +560,7 @@
         "group": "untouched_protected_files_8",
         "path": "data/AMZN.csv",
         "ok": true,
-        "sha256": "dd0587e17eea41a3f8cc08400348cca1c1a65e7e9c0a1c9a26bc9803d776891e"
+        "sha256": "dd0587e17eea41a3f8cc08400348cca1c1a65e7e9c0a1c9a26bc9803d77689e"
       },
       {
         "group": "untouched_protected_files_8",
