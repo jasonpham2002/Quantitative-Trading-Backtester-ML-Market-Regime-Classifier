@@ -417,6 +417,7 @@ def run_parameter_sweep(
     cells: list[dict[str, Any]] = []
     valid_cells: list[dict[str, Any]] = []
     done = 0
+    warmup_df = full_df.loc[full_df.index <= sim_df.index.max()].copy()
 
     for yi, y_val_cur in enumerate(y_vals):
         for xi, x_val_cur in enumerate(x_vals):
@@ -448,9 +449,9 @@ def run_parameter_sweep(
                     threshold=float(cell_params.get("threshold", 0.22)),
                     smooth_window=int(cell_params.get("smooth_window", 3)),
                 )
-                strat, _ = _build_ml_strategy(strategy_id, sim_df, full_df, ticker, cell_params, ml_probs, preds)
+                strat, _ = _build_ml_strategy(strategy_id, sim_df, warmup_df, ticker, cell_params, ml_probs, preds)
             else:
-                strat, _ = _build_base_strategy(strategy_id, sim_df, full_df, ticker, cell_params)
+                strat, _ = _build_base_strategy(strategy_id, sim_df, warmup_df, ticker, cell_params)
 
             bt = Backtest(
                 sim_df.copy(),

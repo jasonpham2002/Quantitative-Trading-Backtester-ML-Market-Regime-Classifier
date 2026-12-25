@@ -27,7 +27,7 @@ from history import PersistenceCancelledError, PersistenceInvariantError, RunHis
 def _build_job_label(kind: str, config: dict[str, Any]) -> str:
     if config.get("label"):
         return str(config["label"])
-    ticker = str(config.get("dataset_id", "SPY")).upper()
+    ticker = str(config.get("dataset_id") or ("MANIFEST" if config.get("input_manifest_id") else "SPY")).upper()
     strat = str(config.get("strategy", ""))
     params = config.get("params") or {}
     model_tag = f" ({params['model_type']})" if strat in {"MLHybridStrategy", "PureMLStrategy"} and params.get("model_type") else ""

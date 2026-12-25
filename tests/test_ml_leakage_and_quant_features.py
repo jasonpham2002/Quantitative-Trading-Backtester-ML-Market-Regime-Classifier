@@ -372,25 +372,19 @@ class TestSplitPolicyAndPurging(unittest.TestCase):
             split_adjusted_close=df_base["Close"].copy(),
         )
         p_a.clean_and_prepare()
-        X_tr_a, X_va_a, X_tu_a, X_te_a, y_tr_a, *_ = p_a.train_val_tune_test_split_scale(0.55, 0.12, 0.13)
+        X_tr_a, X_va_a, X_tu_a, X_te_a, y_tr_a, y_va_a, *_ = p_a.train_val_tune_test_split_scale(0.55, 0.12, 0.13)
 
-        # Mutate prices, volumes, macro surprises, and fundamentals STRICTLY inside Val/Tune/Test!
+        # Mutate prices, volumes, macro surprises, and fundamentals STRICTLY starting at val_df.index[0]!
         val_start_ts = p_a.val_df.index[0]
-        df_mut = df_base.copy()
-        mut_mask = df_mut.index >= val_start_ts + pd.Timedelta(days=10)
-        df_mut.loc[mut_mask, "Close"] = df_mut.loc[mut_mask, "Close"] * 1.5
-        df_mut.loc[mut_mask, "Open"] = df_mut.loc[mut_mask, "Open"] * 1.5
-        df_mut.loc[mut_mask, "High"] = df_mut.loc[mut_mask, "High"] * 1.6
-        df_mut.loc[mut_mask, "Low"] = df_mut.loc[mut_mask, "Low"] * 1.4
-        df_mut.loc[mut_mask, "Volume"] = df_mut.loc[mut_mask, "Volume"] * 9.0
-
-        cal_mut = cal_base.copy()
-        cal_mut.loc[cal_mut["event_ts_utc"] >= val_start_ts + pd.Timedelta(days=10), "actual"] = 9999.0
-
-        funds_mut = {k: v.copy() for k, v in funds_base.items()}
-        for k, v in funds_mut.items():
-            late = (v["point_ts_utc"] + pd.Timedelta(days=45)) >= val_start_ts + pd.Timedelta(days=10)
-            v.loc[late, "value"] = v.loc[late, "value"] * 50.0
+        df_mut, cal_mut, funds_mut = _perturb_window(df_base, cal_base, funds_base, val_start_ts)
+        _assert_perturbed_interval(
+            df_base, df_mut, cal_base, cal_mut, funds_base, funds_mut,
+            val_start_ts,
+            expected_first_ts=df_base.index[df_base.index >= val_start_ts][0],
+            expected_last_ts=df_base.index[-1],
+            require_cal_changed=True,
+            require_funds_changed=True,
+        )
 
         p_b = Pipeline(
             df_mut, ticker="NASDAQ:AAPL", feature_set="full_quant",
@@ -398,8 +392,10 @@ class TestSplitPolicyAndPurging(unittest.TestCase):
             split_adjusted_close=df_mut["Close"].copy(),
         )
         p_b.clean_and_prepare()
-        X_tr_b, *_ = p_b.train_val_tune_test_split_scale(0.55, 0.12, 0.13)
+        X_tr_b, _, _, _, y_tr_b, y_va_b, *_ = p_b.train_val_tune_test_split_scale(0.55, 0.12, 0.13)
 
+        self.assertFalse(np.array_equal(y_va_a, y_va_b))
+        np.testing.assert_array_equal(y_tr_a, y_tr_b)
         np.testing.assert_array_equal(X_tr_a, X_tr_b)
         np.testing.assert_array_equal(p_a.mean_, p_b.mean_)
         np.testing.assert_array_equal(p_a.std_, p_b.std_)
@@ -738,6 +734,10 @@ class TestReplaySweepHistoryApiAndCli(unittest.TestCase):
             df_tail.iloc[-60:, df_tail.columns.get_loc("Open")] *= 2.5
             df_tail.iloc[-60:, df_tail.columns.get_loc("High")] *= 2.6
             df_tail.iloc[-60:, df_tail.columns.get_loc("Low")] *= 2.4
+            changed_tail = df.index[(df[["Open", "High", "Low", "Close", "Volume"]] != df_tail[["Open", "High", "Low", "Close", "Volume"]]).any(axis=1)]
+            self.assertEqual(changed_tail[0], df.index[-60])
+            self.assertEqual(changed_tail[-1], df.index[-1])
+            pd.testing.assert_frame_equal(df.iloc[:-60], df_tail.iloc[:-60])
             cache2 = make_stub_cache(Path(td) / "tv_cache2", {"AMEX:SPY": df_tail})
             res_vt2 = sweep.run_parameter_sweep(
                 {
@@ -752,8 +752,9 @@ class TestReplaySweepHistoryApiAndCli(unittest.TestCase):
                 cache=cache2,
             )
             self.assertEqual(res_vt["top_combos"][0]["total_return"], res_vt2["top_combos"][0]["total_return"])
+            self.assertEqual(res_vt["cells"], res_vt2["cells"])
 
-            # Explicit test split triggers mandatory warning!
+            # Explicit test split triggers mandatory warning AND reflects tail mutation (non-vacuous)!
             res_te = sweep.run_parameter_sweep(
                 {
                     "dataset_id": "AMEX:SPY",
@@ -767,7 +768,21 @@ class TestReplaySweepHistoryApiAndCli(unittest.TestCase):
                 },
                 cache=cache,
             )
+            res_te2 = sweep.run_parameter_sweep(
+                {
+                    "dataset_id": "AMEX:SPY",
+                    "strategy": "MLHybridStrategy",
+                    "start_date": s_d,
+                    "end_date": e_d,
+                    "sweep_eval_split": "test",
+                    "params": {"model_type": "logistic_regression", "feature_set": "basic", "n_epochs": 200},
+                    "x_axis": {"name": "threshold", "type": "number", "min": 0.2, "max": 0.6, "steps": 2},
+                    "y_axis": {"name": "smooth_window", "type": "integer", "min": 1, "max": 3, "steps": 2},
+                },
+                cache=cache2,
+            )
             self.assertIn("In-Test Selection Bias Warning", res_te["selection_bias_warning"] or "")
+            self.assertNotEqual(res_te["cells"], res_te2["cells"])
 
     def test_multi_input_manifest_offline_replay_gc_and_sqlite_refs(self):
         from history import RunHistoryStore
@@ -1291,6 +1306,74 @@ def _perturb_window(
     return df_m, cal_m, funds_m
 
 
+def _assert_perturbed_interval(
+    df_base: pd.DataFrame,
+    df_mut: pd.DataFrame,
+    cal_base: pd.DataFrame,
+    cal_mut: pd.DataFrame,
+    funds_base: dict[str, pd.DataFrame],
+    funds_mut: dict[str, pd.DataFrame],
+    start_ts: pd.Timestamp,
+    end_ts: pd.Timestamp | None = None,
+    *,
+    expected_first_ts: pd.Timestamp,
+    expected_last_ts: pd.Timestamp,
+    lag_days: int = 45,
+    require_cal_changed: bool = False,
+    require_funds_changed: bool = False,
+) -> None:
+    """Asserts exact first/last changed timestamps, full coverage inside [start_ts, end_ts), and zero spillover outside."""
+    cols = ["Open", "High", "Low", "Close", "Volume"]
+    st_utc = pd.Timestamp(start_ts)
+    st_utc = st_utc.tz_localize("UTC") if st_utc.tzinfo is None else st_utc.tz_convert("UTC")
+    en_utc = None
+    if end_ts is not None:
+        en_utc = pd.Timestamp(end_ts)
+        en_utc = en_utc.tz_localize("UTC") if en_utc.tzinfo is None else en_utc.tz_convert("UTC")
+
+    pd.testing.assert_index_equal(df_base.index, df_mut.index)
+    changed_mask = (df_base[cols] != df_mut[cols]).any(axis=1).to_numpy()
+    assert changed_mask.any(), "Perturbation was vacuous: zero OHLCV rows changed."
+    changed_idx = df_base.index[changed_mask]
+    assert changed_idx[0] == expected_first_ts, f"Expected first changed ts {expected_first_ts}, got {changed_idx[0]}"
+    assert changed_idx[-1] == expected_last_ts, f"Expected last changed ts {expected_last_ts}, got {changed_idx[-1]}"
+
+    in_mask = df_base.index >= st_utc
+    if en_utc is not None:
+        in_mask = in_mask & (df_base.index < en_utc)
+    out_mask = ~in_mask
+    assert np.array_equal(changed_mask, in_mask), (
+        f"Changed mask did not match intended [{st_utc}, {en_utc}): "
+        f"spilled_out={int((changed_mask & out_mask).sum())}, unchanged_in={int((~changed_mask & in_mask).sum())}"
+    )
+    pd.testing.assert_frame_equal(df_base.loc[out_mask], df_mut.loc[out_mask])
+
+    if not cal_base.empty or not cal_mut.empty:
+        cal_ts = pd.to_datetime(cal_base["event_ts_utc"], utc=True)
+        cal_in = cal_ts >= st_utc
+        if en_utc is not None:
+            cal_in = cal_in & (cal_ts < en_utc)
+        cal_out = ~cal_in
+        pd.testing.assert_frame_equal(cal_base.loc[cal_out], cal_mut.loc[cal_out])
+        if require_cal_changed:
+            cal_diff = cal_base.loc[cal_in, "actual"].ne(cal_mut.loc[cal_in, "actual"]).fillna(False)
+            assert int(cal_diff.sum()) >= 1, f"Expected >=1 calendar event changed inside [{st_utc}, {en_utc})."
+
+    total_fund_changed = 0
+    for fid in funds_base:
+        fb = funds_base[fid]
+        fm = funds_mut[fid]
+        avail = pd.to_datetime(fb["point_ts_utc"], utc=True) + pd.Timedelta(days=lag_days)
+        f_in = avail >= st_utc
+        if en_utc is not None:
+            f_in = f_in & (avail < en_utc)
+        f_out = ~f_in
+        pd.testing.assert_frame_equal(fb.loc[f_out], fm.loc[f_out])
+        total_fund_changed += int(fb.loc[f_in, "value"].ne(fm.loc[f_in, "value"]).sum())
+    if require_funds_changed:
+        assert total_fund_changed >= 1, f"Expected >=1 fundamental point changed inside [{st_utc}, {en_utc})."
+
+
 def _torch_state_equal(model_a, model_b) -> None:
     import torch
     sd_a = model_a.model.state_dict()
@@ -1626,6 +1709,232 @@ class TestPhase4AuditOptionValidation(unittest.TestCase):
                 if iso_app.state.history_store is not None:
                     iso_app.state.history_store.close()
 
+    def test_nested_and_top_level_input_manifest_pin_equivalence_and_replay(self):
+        import time
+        from fastapi.testclient import TestClient
+        from pydantic import ValidationError
+        from schemas import BacktestConfigRequest, ParameterSweepRequest, WalkForwardRequest
+        import app as fastapi_app_mod
+
+        fake_mid = "a" * 64
+        fake_mid_b = "b" * 64
+        sw_axes = {
+            "x_axis": {"name": "entry_threshold", "type": "number", "min": 0.45, "max": 0.65, "steps": 2},
+            "y_axis": {"name": "exit_threshold", "type": "number", "min": 0.20, "max": 0.40, "steps": 2},
+        }
+
+        # 1. Schema & model_dump()/revalidation equivalence across BacktestConfigRequest, ParameterSweepRequest, WalkForwardRequest
+        for cls, extra in (
+            (BacktestConfigRequest, {}),
+            (ParameterSweepRequest, sw_axes),
+            (WalkForwardRequest, {}),
+        ):
+            with self.subTest(schema=cls.__name__):
+                r_top = cls(strategy="PureMLStrategy", input_manifest_id=fake_mid, params={}, **extra)
+                r_nest = cls(strategy="PureMLStrategy", params={"input_manifest_id": fake_mid}, **extra)
+                d_top = r_top.model_dump()
+                d_nest = r_nest.model_dump()
+                for field in ("dataset_id", "interval", "adjustment", "session_type", "fundamental_lag_days"):
+                    self.assertIsNone(d_top[field])
+                    self.assertIsNone(d_nest[field])
+                self.assertEqual(d_top["input_manifest_id"], fake_mid)
+                self.assertEqual(d_nest["input_manifest_id"], fake_mid)
+                self.assertNotIn("fundamental_lag_days", d_top["params"])
+                self.assertNotIn("fundamental_lag_days", d_nest["params"])
+                # Revalidation of model_dump() stays idempotent and preserves None identity/lag
+                rv_top = cls.model_validate(d_top).model_dump()
+                rv_nest = cls.model_validate(d_nest).model_dump()
+                for field in ("dataset_id", "interval", "adjustment", "session_type", "fundamental_lag_days", "input_manifest_id"):
+                    self.assertEqual(rv_top[field], d_top[field])
+                    self.assertEqual(rv_nest[field], d_nest[field])
+                self.assertNotIn("fundamental_lag_days", rv_top["params"])
+                self.assertNotIn("fundamental_lag_days", rv_nest["params"])
+
+                # Explicit non-default fundamental_lag_days=30 preserved & revalidates identically
+                rl_top = cls(strategy="PureMLStrategy", input_manifest_id=fake_mid, fundamental_lag_days=30, params={}, **extra)
+                rl_nest = cls(strategy="PureMLStrategy", params={"input_manifest_id": fake_mid, "fundamental_lag_days": 30}, **extra)
+                self.assertEqual(rl_top.model_dump()["fundamental_lag_days"], 30)
+                self.assertEqual(rl_nest.model_dump()["fundamental_lag_days"], 30)
+                self.assertEqual(rl_top.model_dump()["params"]["fundamental_lag_days"], 30)
+                self.assertEqual(rl_nest.model_dump()["params"]["fundamental_lag_days"], 30)
+                self.assertEqual(cls.model_validate(rl_top.model_dump()).fundamental_lag_days, 30)
+                self.assertEqual(cls.model_validate(rl_nest.model_dump()).fundamental_lag_days, 30)
+
+                # Negative schema checks
+                for bad in (
+                    {"dataset_id": None, "params": {}},
+                    {"dataset_id": None, "params": {"input_manifest_id": None}},
+                    {"params": {"input_manifest_id": "bad"}},
+                    {"input_manifest_id": fake_mid, "params": {"input_manifest_id": fake_mid_b}},
+                    {"params": {"input_manifest_id": fake_mid}, "force_refresh": True},
+                    {"params": {"input_manifest_id": fake_mid, "force_refresh": True}},
+                    {"params": {"split_policy": "legacy_v1"}},
+                ):
+                    with self.assertRaises(ValidationError, msg=f"{cls.__name__} accepted {bad}"):
+                        cls(strategy="PureMLStrategy", **bad, **extra)
+
+        # 2. Offline non-SPY (NASDAQ:AAPL) replay after pointer refresh v1 -> v2 with non-default fundamental_lag_days=30
+        df_v1 = to_session_frame(_make_daily_ohlcv(560, seed=67), start="2020-01-02")
+        df_v2 = df_v1.copy()
+        df_v2[["Open", "High", "Low", "Close"]] *= 2.5
+        sp_v1 = df_v1.copy()
+        sp_v1[["Open", "High", "Low", "Close"]] *= 1.12
+        funds = {"NASDAQ:AAPL": _make_equity_fundamentals(start_date="2020-03-31", n_quarters=16)}
+        cal = _make_calendar_df(start_date="2020-01-10", n_events=55)
+
+        with tempfile.TemporaryDirectory(prefix="qb_p4_b1_") as td:
+            root = Path(td)
+            cache_root = root / "tv_cache"
+            cache_v1 = make_stub_cache(
+                cache_root,
+                {"NASDAQ:AAPL": df_v1, "AMEX:SPY": df_v1},
+                split_frames={"NASDAQ:AAPL": sp_v1},
+                fundamentals=funds,
+                calendar_df=cal,
+            )
+            s_d = df_v1.index.min().strftime("%Y-%m-%d")
+            e_d = df_v1.index.max().strftime("%Y-%m-%d")
+            init_cfg = {
+                "dataset_id": "NASDAQ:AAPL",
+                "strategy": "PureMLStrategy",
+                "start_date": s_d,
+                "end_date": e_d,
+                "params": {
+                    "model_type": "logistic_regression",
+                    "feature_set": "full_quant",
+                    "split_policy": "purged_v2",
+                    "fundamental_lag_days": 30,
+                    "n_epochs": 120,
+                },
+            }
+            r_init = engine.run_backtest(init_cfg, cache=cache_v1)
+            mid_v1 = r_init.metadata["data_provenance"]["input_manifest_id"]
+            self.assertIsNotNone(mid_v1)
+            self.assertEqual(r_init.ml_diagnostics["fundamental_lag_days"], 30)
+            self.assertEqual(r_init.ml_diagnostics["effective_feature_set"], "full_quant")
+
+            sw_v1 = sweep.run_parameter_sweep({**init_cfg, **sw_axes}, cache=cache_v1)
+            wfa_v1 = walk_forward.run_walk_forward_analysis({**init_cfg, "n_folds": 3, "train_ratio": 0.50, "purge_gap": 5}, cache=cache_v1)
+
+            # Advance active cache pointer to v2 (2.5x prices)
+            cache_v2 = make_stub_cache(
+                cache_root,
+                {"NASDAQ:AAPL": df_v2, "AMEX:SPY": df_v1},
+                split_frames={"NASDAQ:AAPL": sp_v1},
+                fundamentals=funds,
+                calendar_df=cal,
+            )
+            cache_v2.get_ohlcv("NASDAQ:AAPL", interval="1D", start_date=s_d, end_date=e_d, force_refresh=True)
+
+            off_cache = tv_cache.MarketDataCache(cache_root=cache_root, provider=None)
+            iso_app = fastapi_app_mod.create_app(db_path=root / "runs.db", cache_root=cache_root, cache=off_cache)
+            client = TestClient(iso_app)
+
+            def _wait_job(jid: str) -> dict:
+                for _ in range(160):
+                    st = client.get(f"/api/runs/{jid}").json()
+                    if st["status"] in ("completed", "failed"):
+                        self.assertEqual(st["status"], "completed", st)
+                        return st
+                    time.sleep(0.05)
+                self.fail(f"Job {jid} timed out")
+
+            try:
+                base_replay_params = {"model_type": "logistic_regression", "feature_set": "full_quant", "n_epochs": 120}
+
+                # (a) Direct engine replay with omitted identity & lag
+                r_dir_top = engine.run_backtest(
+                    {"strategy": "PureMLStrategy", "input_manifest_id": mid_v1, "params": dict(base_replay_params)},
+                    cache=off_cache,
+                )
+                r_dir_nest = engine.run_backtest(
+                    {"strategy": "PureMLStrategy", "params": {**base_replay_params, "input_manifest_id": mid_v1}},
+                    cache=off_cache,
+                )
+                self.assertEqual(r_dir_top.metrics["total_return"], r_init.metrics["total_return"])
+                self.assertEqual(r_dir_nest.metrics["total_return"], r_init.metrics["total_return"])
+                self.assertEqual(r_dir_nest.ml_diagnostics["fundamental_lag_days"], 30)
+
+                # (b) Sync /api/backtest: top-level vs nested pin (no dataset_id, interval, adjustment, session_type, dates, lag)
+                bt_top = client.post("/api/backtest", json={"strategy": "PureMLStrategy", "input_manifest_id": mid_v1, "params": dict(base_replay_params)})
+                bt_nest = client.post("/api/backtest", json={"strategy": "PureMLStrategy", "params": {**base_replay_params, "input_manifest_id": mid_v1}})
+                self.assertEqual(bt_top.status_code, 200, bt_top.text)
+                self.assertEqual(bt_nest.status_code, 200, bt_nest.text)
+                for resp in (bt_top.json(), bt_nest.json()):
+                    self.assertEqual(resp["metrics"]["total_return"], r_init.metrics["total_return"])
+                    self.assertEqual(resp["metadata"]["data_provenance"]["snapshot_sha256"], r_init.metadata["data_provenance"]["snapshot_sha256"])
+                    self.assertEqual(resp["ml_diagnostics"]["fundamental_lag_days"], 30)
+                    self.assertEqual(resp["ml_diagnostics"]["effective_feature_set"], "full_quant")
+
+                # (c) Async /api/runs + /api/history: top-level vs nested pin
+                job_top_id = client.post("/api/runs", json={"strategy": "PureMLStrategy", "save_to_history": True, "input_manifest_id": mid_v1, "params": dict(base_replay_params)}).json()["run_id"]
+                job_nest_id = client.post("/api/runs", json={"strategy": "PureMLStrategy", "save_to_history": True, "params": {**base_replay_params, "input_manifest_id": mid_v1}}).json()["run_id"]
+                j_top, j_nest = _wait_job(job_top_id), _wait_job(job_nest_id)
+                hist_map = {h["run_id"]: h for h in client.get("/api/history").json()["runs"]}
+                for jid, jdata in ((job_top_id, j_top), (job_nest_id, j_nest)):
+                    self.assertEqual(jdata["result"]["metrics"]["total_return"], r_init.metrics["total_return"])
+                    self.assertEqual(jdata["result"]["ml_diagnostics"]["fundamental_lag_days"], 30)
+                    self.assertEqual(hist_map[jid]["metrics"]["total_return"], r_init.metrics["total_return"])
+                    self.assertEqual(hist_map[jid]["dataset_id"], "NASDAQ:AAPL")
+                    self.assertEqual(hist_map[jid]["config"]["fundamental_lag_days"], 30)
+
+                # (d) Sweep /api/sweeps: top-level vs nested pin
+                sw_top_id = client.post("/api/sweeps", json={"strategy": "PureMLStrategy", "input_manifest_id": mid_v1, "params": dict(base_replay_params), **sw_axes}).json()["run_id"]
+                sw_nest_id = client.post("/api/sweeps", json={"strategy": "PureMLStrategy", "params": {**base_replay_params, "input_manifest_id": mid_v1}, **sw_axes}).json()["run_id"]
+                sw_top_res = _wait_job(sw_top_id)["result"]
+                sw_nest_res = _wait_job(sw_nest_id)["result"]
+                for sr in (sw_top_res, sw_nest_res):
+                    self.assertEqual(sr["cells"], sw_v1["cells"])
+                    self.assertEqual(sr["metadata"]["data_provenance"]["snapshot_sha256"], sw_v1["metadata"]["data_provenance"]["snapshot_sha256"])
+                    self.assertEqual(sr["metadata"]["base_params"]["fundamental_lag_days"], 30)
+
+                # (e) Walk-Forward /api/wfa: top-level vs nested pin
+                wfa_extra = {"n_folds": 3, "train_ratio": 0.50, "purge_gap": 5}
+                wfa_top_id = client.post("/api/wfa", json={"strategy": "PureMLStrategy", "input_manifest_id": mid_v1, "params": dict(base_replay_params), **wfa_extra}).json()["run_id"]
+                wfa_nest_id = client.post("/api/wfa", json={"strategy": "PureMLStrategy", "params": {**base_replay_params, "input_manifest_id": mid_v1}, **wfa_extra}).json()["run_id"]
+                wfa_top_res = _wait_job(wfa_top_id)["result"]
+                wfa_nest_res = _wait_job(wfa_nest_id)["result"]
+                for wr in (wfa_top_res, wfa_nest_res):
+                    self.assertEqual(wr["stitched_metrics"]["total_return"], wfa_v1["stitched_metrics"]["total_return"])
+                    self.assertEqual(wr["metadata"]["data_provenance"]["snapshot_sha256"], wfa_v1["metadata"]["data_provenance"]["snapshot_sha256"])
+                    self.assertEqual(wr["metadata"]["fundamental_lag_days"], 30)
+
+                # (f) Negative offline API cases with nested params.input_manifest_id (zero jobs/history added!)
+                jobs_before = len(client.get("/api/jobs").json()["jobs"])
+                hist_before = len(client.get("/api/history").json()["runs"])
+                mismatch_patches = [
+                    {"dataset_id": "AMEX:SPY"},
+                    {"interval": "1h"},
+                    {"adjustment": "splits"},
+                    {"session_type": "extended"},
+                    {"fundamental_lag_days": 10},
+                ]
+                endpoints = [
+                    ("/api/backtest", {}),
+                    ("/api/runs", {}),
+                    ("/api/sweeps", sw_axes),
+                    ("/api/wfa", wfa_extra),
+                ]
+                for ep, ep_extra in endpoints:
+                    for patch_body in mismatch_patches:
+                        r_err = client.post(ep, json={"strategy": "PureMLStrategy", **patch_body, "params": {**base_replay_params, "input_manifest_id": mid_v1}, **ep_extra})
+                        self.assertEqual(r_err.status_code, 409, f"{ep} {patch_body} -> {r_err.status_code} {r_err.text}")
+                    # Nested lag mismatch
+                    r_nlag = client.post(ep, json={"strategy": "PureMLStrategy", "params": {**base_replay_params, "input_manifest_id": mid_v1, "fundamental_lag_days": 10}, **ep_extra})
+                    self.assertEqual(r_nlag.status_code, 409, f"{ep} nested lag -> {r_nlag.status_code} {r_nlag.text}")
+                    # Non-existent 64-hex nested manifest -> 404
+                    r_404 = client.post(ep, json={"strategy": "PureMLStrategy", "params": {**base_replay_params, "input_manifest_id": "0" * 64}, **ep_extra})
+                    self.assertEqual(r_404.status_code, 404, f"{ep} 404 -> {r_404.status_code} {r_404.text}")
+
+                self.assertEqual(len(client.get("/api/jobs").json()["jobs"]), jobs_before)
+                self.assertEqual(len(client.get("/api/history").json()["runs"]), hist_before)
+            finally:
+                client.close()
+                if iso_app.state.job_manager is not None:
+                    iso_app.state.job_manager.shutdown(wait=True)
+                if iso_app.state.history_store is not None:
+                    iso_app.state.history_store.close()
+
 
 class TestSection94IndependentPerturbationMatrix(unittest.TestCase):
     """Mandatory plan §9.4 independent Val, Tune, and Sealed Test perturbations across ALL 7 split/eval paths."""
@@ -1653,6 +1962,14 @@ class TestSection94IndependentPerturbationMatrix(unittest.TestCase):
         X_tr_a, X_te_a, y_tr_a, y_te_a = p_a.train_test_split_scale(0.8)
 
         df_m, cal_m, funds_m = _perturb_window(df, cal, funds, p_a.test_df.index[0])
+        _assert_perturbed_interval(
+            df, df_m, cal, cal_m, funds, funds_m,
+            p_a.test_df.index[0],
+            expected_first_ts=df.index[df.index >= p_a.test_df.index[0]][0],
+            expected_last_ts=df.index[-1],
+            require_cal_changed=True,
+            require_funds_changed=True,
+        )
         p_b = self._make_pipe(df_m, cal_m, funds_m)
         p_b.clean_and_prepare()
         X_tr_b, X_te_b, y_tr_b, y_te_b = p_b.train_test_split_scale(0.8)
@@ -1690,6 +2007,14 @@ class TestSection94IndependentPerturbationMatrix(unittest.TestCase):
 
         # (A) Independent Val-only perturbation strictly inside [val.index[0], test.index[0])
         df_v, cal_v, funds_v = _perturb_window(df, cal, funds, p_a.val_df.index[0], p_a.test_df.index[0])
+        _assert_perturbed_interval(
+            df, df_v, cal, cal_v, funds, funds_v,
+            p_a.val_df.index[0], p_a.test_df.index[0],
+            expected_first_ts=df.index[df.index >= p_a.val_df.index[0]][0],
+            expected_last_ts=df.index[df.index < p_a.test_df.index[0]][-1],
+            require_cal_changed=True,
+            require_funds_changed=True,
+        )
         p_v = self._make_pipe(df_v, cal_v, funds_v)
         p_v.clean_and_prepare()
         X_tr_v, X_va_v, _, y_tr_v, y_va_v, _ = p_v.train_val_test_split_scale(0.65, 0.15)
@@ -1701,6 +2026,14 @@ class TestSection94IndependentPerturbationMatrix(unittest.TestCase):
 
         # (B) Independent Sealed Test perturbation strictly inside [test.index[0], None)
         df_t, cal_t, funds_t = _perturb_window(df, cal, funds, p_a.test_df.index[0])
+        _assert_perturbed_interval(
+            df, df_t, cal, cal_t, funds, funds_t,
+            p_a.test_df.index[0],
+            expected_first_ts=df.index[df.index >= p_a.test_df.index[0]][0],
+            expected_last_ts=df.index[-1],
+            require_cal_changed=True,
+            require_funds_changed=True,
+        )
         p_t = self._make_pipe(df_t, cal_t, funds_t)
         p_t.clean_and_prepare()
         X_tr_t, X_va_t, X_te_t, y_tr_t, y_va_t, y_te_t = p_t.train_val_test_split_scale(0.65, 0.15)
@@ -1771,6 +2104,14 @@ class TestSection94IndependentPerturbationMatrix(unittest.TestCase):
 
         # (A) Val-only perturbation strictly inside [val.index[0], tune.index[0]) -> Train & transform state invariant
         df_v, cal_v, funds_v = _perturb_window(df, cal, funds, p_a.val_df.index[0], p_a.tune_df.index[0])
+        _assert_perturbed_interval(
+            df, df_v, cal, cal_v, funds, funds_v,
+            p_a.val_df.index[0], p_a.tune_df.index[0],
+            expected_first_ts=df.index[df.index >= p_a.val_df.index[0]][0],
+            expected_last_ts=df.index[df.index < p_a.tune_df.index[0]][-1],
+            require_cal_changed=True,
+            require_funds_changed=True,
+        )
         p_v = self._make_pipe(df_v, cal_v, funds_v)
         p_v.clean_and_prepare()
         X_tr_v, _, _, _, y_tr_v, y_va_v, *_ = p_v.train_val_tune_test_split_scale(0.55, 0.12, 0.13)
@@ -1781,6 +2122,14 @@ class TestSection94IndependentPerturbationMatrix(unittest.TestCase):
 
         # (B) Tune-only perturbation strictly inside [tune.index[0], test.index[0]) -> Train/Val/transforms + fixed Trial 1 early-stopping & weights invariant; Tune score changes!
         df_tu, cal_tu, funds_tu = _perturb_window(df, cal, funds, p_a.tune_df.index[0], p_a.test_df.index[0])
+        _assert_perturbed_interval(
+            df, df_tu, cal, cal_tu, funds, funds_tu,
+            p_a.tune_df.index[0], p_a.test_df.index[0],
+            expected_first_ts=df.index[df.index >= p_a.tune_df.index[0]][0],
+            expected_last_ts=df.index[df.index < p_a.test_df.index[0]][-1],
+            require_cal_changed=True,
+            require_funds_changed=True,
+        )
         p_tu = self._make_pipe(df_tu, cal_tu, funds_tu)
         p_tu.clean_and_prepare()
         X_tr_tu, X_va_tu, X_tu_tu, X_te_tu, y_tr_tu, y_va_tu, y_tu_tu, y_te_tu_chk = p_tu.train_val_tune_test_split_scale(0.55, 0.12, 0.13)
@@ -1819,6 +2168,14 @@ class TestSection94IndependentPerturbationMatrix(unittest.TestCase):
 
         # (C) Sealed Test-only perturbation strictly inside [test.index[0], None) -> ALL trials, selection, winning weights bit-identical!
         df_te, cal_te, funds_te = _perturb_window(df, cal, funds, p_a.test_df.index[0])
+        _assert_perturbed_interval(
+            df, df_te, cal, cal_te, funds, funds_te,
+            p_a.test_df.index[0],
+            expected_first_ts=df.index[df.index >= p_a.test_df.index[0]][0],
+            expected_last_ts=df.index[-1],
+            require_cal_changed=True,
+            require_funds_changed=True,
+        )
         p_te = self._make_pipe(df_te, cal_te, funds_te)
         p_te.clean_and_prepare()
         X_tr_te, X_va_te, X_tu_te, _, y_tr_te, y_va_te, y_tu_te, y_te_te = p_te.train_val_tune_test_split_scale(0.55, 0.12, 0.13)
@@ -1851,6 +2208,12 @@ class TestSection94IndependentPerturbationMatrix(unittest.TestCase):
 
             # Path 4: independent Fold-Val-only [val, test) & Fold-Test-only [test, None) perturbations
             df_v, cal_v, funds_v = _perturb_window(df, cal, funds, f_a["val_df"].index[0], f_a["test_df"].index[0])
+            _assert_perturbed_interval(
+                df, df_v, cal, cal_v, funds, funds_v,
+                f_a["val_df"].index[0], f_a["test_df"].index[0],
+                expected_first_ts=df.index[df.index >= f_a["val_df"].index[0]][0],
+                expected_last_ts=df.index[df.index < f_a["test_df"].index[0]][-1],
+            )
             p_v = self._make_pipe(df_v, cal_v, funds_v)
             p_v.clean_and_prepare()
             f_v = p_v.generate_walk_forward_splits(n_folds=3, mode=mode, val_ratio=0.15)[-1]
@@ -1859,6 +2222,12 @@ class TestSection94IndependentPerturbationMatrix(unittest.TestCase):
             _assert_transform_states_equal(f_a["transform_state"], f_v["transform_state"])
 
             df_t, cal_t, funds_t = _perturb_window(df, cal, funds, f_a["test_df"].index[0])
+            _assert_perturbed_interval(
+                df, df_t, cal, cal_t, funds, funds_t,
+                f_a["test_df"].index[0],
+                expected_first_ts=df.index[df.index >= f_a["test_df"].index[0]][0],
+                expected_last_ts=df.index[-1],
+            )
             p_t = self._make_pipe(df_t, cal_t, funds_t)
             p_t.clean_and_prepare()
             f_t = p_t.generate_walk_forward_splits(n_folds=3, mode=mode, val_ratio=0.15)[-1]
@@ -1877,9 +2246,21 @@ class TestSection94IndependentPerturbationMatrix(unittest.TestCase):
         p_cv_a.clean_and_prepare()
         f_last_ts = p_cv_a.generate_walk_forward_splits(n_folds=3, mode="expanding", val_ratio=0.0)[-1]["test_df"].index[0]
         df_cv_t, cal_cv_t, funds_cv_t = _perturb_window(df, cal, funds, f_last_ts)
+        _assert_perturbed_interval(
+            df, df_cv_t, cal, cal_cv_t, funds, funds_cv_t,
+            f_last_ts,
+            expected_first_ts=df.index[df.index >= f_last_ts][0],
+            expected_last_ts=df.index[-1],
+        )
         p_cv_t = self._make_pipe(df_cv_t, cal_cv_t, funds_cv_t)
         p_cv_t.clean_and_prepare()
         df_cv_t2, cal_cv_t2, funds_cv_t2 = _perturb_window(df, cal, funds, f_last_ts + pd.Timedelta(days=10))
+        _assert_perturbed_interval(
+            df, df_cv_t2, cal, cal_cv_t2, funds, funds_cv_t2,
+            f_last_ts + pd.Timedelta(days=10),
+            expected_first_ts=df.index[df.index >= f_last_ts + pd.Timedelta(days=10)][0],
+            expected_last_ts=df.index[-1],
+        )
         p_cv_t2 = self._make_pipe(df_cv_t2, cal_cv_t2, funds_cv_t2)
         p_cv_t2.clean_and_prepare()
         cv_a = engine._run_walk_forward_cv(
@@ -1904,6 +2285,7 @@ class TestSection94IndependentPerturbationMatrix(unittest.TestCase):
         for k_inv in ("total_return", "benchmark_return", "sharpe_ratio", "max_drawdown", "win_rate", "total_trades", "best_params"):
             self.assertEqual(cv_a["folds"][1][k_inv], cv_t["folds"][1][k_inv])
         self.assertEqual(cv_a["folds"][:2], cv_t2["folds"][:2])
+        self.assertNotEqual(cv_a["folds"][2]["accuracy"], cv_t["folds"][2]["accuracy"])
 
         # Path 6: _inner_hpo_purged_split + _fit_predict_fold_ml(enable_hpo=True) on expanding full_quant (LSTM + XGBoost)
         p_a = self._make_pipe(df, cal, funds)
@@ -1914,6 +2296,12 @@ class TestSection94IndependentPerturbationMatrix(unittest.TestCase):
 
         # Inner-Val-only perturbation [iv_start_ts, fold_val_start) -> inner_train & inner_state invariant
         df_iv, cal_iv, funds_iv = _perturb_window(df, cal, funds, iv_start_ts, f_a["val_df"].index[0])
+        _assert_perturbed_interval(
+            df, df_iv, cal, cal_iv, funds, funds_iv,
+            iv_start_ts, f_a["val_df"].index[0],
+            expected_first_ts=df.index[df.index >= iv_start_ts][0],
+            expected_last_ts=df.index[df.index < f_a["val_df"].index[0]][-1],
+        )
         p_iv = self._make_pipe(df_iv, cal_iv, funds_iv)
         p_iv.clean_and_prepare()
         f_iv = p_iv.generate_walk_forward_splits(n_folds=3, mode="expanding", val_ratio=0.15)[-1]
@@ -1933,6 +2321,12 @@ class TestSection94IndependentPerturbationMatrix(unittest.TestCase):
 
         # Inner-Tune-only (= fold val_df) perturbation [fold_val_start, fold_test_start)
         df_itu, cal_itu, funds_itu = _perturb_window(df, cal, funds, f_a["val_df"].index[0], f_a["test_df"].index[0])
+        _assert_perturbed_interval(
+            df, df_itu, cal, cal_itu, funds, funds_itu,
+            f_a["val_df"].index[0], f_a["test_df"].index[0],
+            expected_first_ts=df.index[df.index >= f_a["val_df"].index[0]][0],
+            expected_last_ts=df.index[df.index < f_a["test_df"].index[0]][-1],
+        )
         p_itu = self._make_pipe(df_itu, cal_itu, funds_itu)
         p_itu.clean_and_prepare()
         f_itu = p_itu.generate_walk_forward_splits(n_folds=3, mode="expanding", val_ratio=0.15)[-1]
@@ -1951,6 +2345,12 @@ class TestSection94IndependentPerturbationMatrix(unittest.TestCase):
 
         # Fold-Test-only perturbation [fold_test_start, None) -> inner split + _fit_predict_fold_ml winning model weights bit-identical!
         df_te, cal_te, funds_te = _perturb_window(df, cal, funds, f_a["test_df"].index[0])
+        _assert_perturbed_interval(
+            df, df_te, cal, cal_te, funds, funds_te,
+            f_a["test_df"].index[0],
+            expected_first_ts=df.index[df.index >= f_a["test_df"].index[0]][0],
+            expected_last_ts=df.index[-1],
+        )
         p_te = self._make_pipe(df_te, cal_te, funds_te)
         p_te.clean_and_prepare()
         f_te = p_te.generate_walk_forward_splits(n_folds=3, mode="expanding", val_ratio=0.15)[-1]
@@ -1983,11 +2383,14 @@ class TestSection94IndependentPerturbationMatrix(unittest.TestCase):
                 np.testing.assert_array_equal(r_a["model"].predict_proba(f_a["X_val"]), r_te["model"].predict_proba(f_te["X_val"]))
 
     def test_path5_wfa_and_path7_sweep_independent_perturbations(self):
+        from pipeline import to_daily_session_df
+
         df_raw, cal, funds = self._base_equity_inputs(n=900, seed=31)
+        # Re-index ONCE onto genuine XNYS sessions; NEVER reindex after perturbing!
         df = to_session_frame(df_raw, start="2020-01-02")
         s_d, e_d = df.index.min().strftime("%Y-%m-%d"), df.index.max().strftime("%Y-%m-%d")
 
-        # Path 5: WFA future-fold OOS perturbation leaves earlier folds' IS/OOS & final fold IS/params bit-identical
+        # Path 5: WFA future-fold OOS perturbation directly on session-indexed df
         with tempfile.TemporaryDirectory(prefix="qb_p4_s94_wfa_") as td:
             c1 = make_stub_cache(Path(td) / "c1", {"NASDAQ:AAPL": df}, split_frames={"NASDAQ:AAPL": df}, fundamentals={"NASDAQ:AAPL": funds}, calendar_df=cal)
             cfg = {
@@ -1996,31 +2399,93 @@ class TestSection94IndependentPerturbationMatrix(unittest.TestCase):
                 "params": {"model_type": "logistic_regression", "feature_set": "full_quant", "n_epochs": 100},
             }
             w1 = walk_forward.run_walk_forward_analysis(cfg, cache=c1)
-            last_oos_ts = pd.Timestamp(w1["folds"][-1]["oos_start_timestamp"], unit="s", tz="UTC")
-            df_m_raw, cal_m, funds_m = _perturb_window(df_raw, cal, funds, last_oos_ts)
-            df_m = to_session_frame(df_m_raw, start="2020-01-02")
+            last_oos_day = pd.Timestamp(w1["folds"][-1]["oos_start"], tz="UTC")
+            exp_wfa_first = df.index[df.index >= last_oos_day][0]
+            self.assertEqual(exp_wfa_first.strftime("%Y-%m-%d"), w1["folds"][-1]["oos_start"])
+            self.assertEqual(int(exp_wfa_first.timestamp()), int(w1["folds"][-1]["oos_start_timestamp"]))
+
+            df_m, cal_m, funds_m = _perturb_window(df, cal, funds, last_oos_day)
+            _assert_perturbed_interval(
+                df, df_m, cal, cal_m, funds, funds_m,
+                last_oos_day,
+                expected_first_ts=exp_wfa_first,
+                expected_last_ts=df.index[-1],
+                require_cal_changed=True,
+                require_funds_changed=True,
+            )
             c2 = make_stub_cache(Path(td) / "c2", {"NASDAQ:AAPL": df_m}, split_frames={"NASDAQ:AAPL": df_m}, fundamentals={"NASDAQ:AAPL": funds_m}, calendar_df=cal_m)
             w2 = walk_forward.run_walk_forward_analysis(cfg, cache=c2)
-            for k in (0, 1):
-                self.assertEqual(w1["folds"][k]["is_return"], w2["folds"][k]["is_return"])
-                self.assertEqual(w1["folds"][k]["oos_return"], w2["folds"][k]["oos_return"])
+            self.assertEqual(w1["folds"][0]["is_return"], w2["folds"][0]["is_return"])
+            self.assertEqual(w1["folds"][0]["oos_return"], w2["folds"][0]["oos_return"])
+            self.assertEqual(w1["folds"][0]["oos_accuracy"], w2["folds"][0]["oos_accuracy"])
+            self.assertEqual(w1["folds"][0]["best_params"], w2["folds"][0]["best_params"])
+            self.assertEqual(w1["folds"][1]["is_return"], w2["folds"][1]["is_return"])
+            self.assertEqual(w1["folds"][1]["oos_return"], w2["folds"][1]["oos_return"])
+            self.assertEqual(w1["folds"][1]["best_params"], w2["folds"][1]["best_params"])
             self.assertEqual(w1["folds"][-1]["is_return"], w2["folds"][-1]["is_return"])
             self.assertEqual(w1["folds"][-1]["best_params"], w2["folds"][-1]["best_params"])
+            # Non-vacuous: final fold OOS return must change!
+            self.assertNotEqual(w1["folds"][-1]["oos_return"], w2["folds"][-1]["oos_return"])
 
-            # Path 7: sweep val_tune Sealed Test invariance ([test_df.index[0], None)) + Tune-only sensitivity ([tu_start, te_start))
-            probe = self._make_pipe(df, cal, funds)
+            # Also verify val_ratio > 0 WFA path (xgboost) with exact same un-reindexed perturbation
+            cfg_xgb = {
+                **cfg,
+                "params": {"model_type": "xgboost", "feature_set": "full_quant", "tree_n_estimators": 15, "tree_patience": 4},
+            }
+            wx1 = walk_forward.run_walk_forward_analysis(cfg_xgb, cache=c1)
+            wx2 = walk_forward.run_walk_forward_analysis(cfg_xgb, cache=c2)
+            self.assertEqual(wx1["folds"][0]["is_return"], wx2["folds"][0]["is_return"])
+            self.assertEqual(wx1["folds"][0]["oos_return"], wx2["folds"][0]["oos_return"])
+            self.assertEqual(wx1["folds"][0]["oos_accuracy"], wx2["folds"][0]["oos_accuracy"])
+            self.assertEqual(wx1["folds"][1]["is_return"], wx2["folds"][1]["is_return"])
+            self.assertEqual(wx1["folds"][1]["oos_return"], wx2["folds"][1]["oos_return"])
+            self.assertEqual(wx1["folds"][-1]["is_return"], wx2["folds"][-1]["is_return"])
+            self.assertEqual(wx1["folds"][-1]["best_params"], wx2["folds"][-1]["best_params"])
+            self.assertNotEqual(wx1["folds"][-1]["oos_return"], wx2["folds"][-1]["oos_return"])
+
+            # Path 7: sweep val_tune independent Val / Tune / Sealed Test perturbations directly on session-indexed df
+            df_daily = to_daily_session_df(df, calendar_id="XNYS")
+            probe = self._make_pipe(df_daily, cal, funds)
             probe.clean_and_prepare()
             probe.train_val_tune_test_split_scale(0.55, 0.12, 0.13)
-            te_start = probe.test_df.index[0]
-            tu_start = probe.tune_df.index[0]
+            va_start = pd.Timestamp(probe.val_df.index[0], tz="UTC")
+            tu_start = pd.Timestamp(probe.tune_df.index[0], tz="UTC")
+            te_start = pd.Timestamp(probe.test_df.index[0], tz="UTC")
 
-            df_te_raw, cal_te, funds_te = _perturb_window(df_raw, cal, funds, te_start)
-            df_te = to_session_frame(df_te_raw, start="2020-01-02")
-            c_te = make_stub_cache(Path(td) / "c_te", {"NASDAQ:AAPL": df_te}, split_frames={"NASDAQ:AAPL": df_te}, fundamentals={"NASDAQ:AAPL": funds_te}, calendar_df=cal_te)
+            df_va, cal_va, funds_va = _perturb_window(df, cal, funds, va_start, tu_start)
+            _assert_perturbed_interval(
+                df, df_va, cal, cal_va, funds, funds_va,
+                va_start, tu_start,
+                expected_first_ts=df.index[df.index >= va_start][0],
+                expected_last_ts=df.index[df.index < tu_start][-1],
+                require_cal_changed=True,
+                require_funds_changed=True,
+            )
+            c_va = make_stub_cache(Path(td) / "c_va", {"NASDAQ:AAPL": df_va}, split_frames={"NASDAQ:AAPL": df_va}, fundamentals={"NASDAQ:AAPL": funds_va}, calendar_df=cal_va)
 
-            df_tu_raw, cal_tu, funds_tu = _perturb_window(df_raw, cal, funds, tu_start, te_start)
-            df_tu = to_session_frame(df_tu_raw, start="2020-01-02")
+            df_tu, cal_tu, funds_tu = _perturb_window(df, cal, funds, tu_start, te_start)
+            _assert_perturbed_interval(
+                df, df_tu, cal, cal_tu, funds, funds_tu,
+                tu_start, te_start,
+                expected_first_ts=df.index[df.index >= tu_start][0],
+                expected_last_ts=df.index[df.index < te_start][-1],
+                require_cal_changed=True,
+                require_funds_changed=True,
+            )
+            # Explicit zero Tune spill into Sealed Test
+            pd.testing.assert_frame_equal(df.loc[df.index >= te_start], df_tu.loc[df_tu.index >= te_start])
             c_tu = make_stub_cache(Path(td) / "c_tu", {"NASDAQ:AAPL": df_tu}, split_frames={"NASDAQ:AAPL": df_tu}, fundamentals={"NASDAQ:AAPL": funds_tu}, calendar_df=cal_tu)
+
+            df_te, cal_te, funds_te = _perturb_window(df, cal, funds, te_start)
+            _assert_perturbed_interval(
+                df, df_te, cal, cal_te, funds, funds_te,
+                te_start,
+                expected_first_ts=df.index[df.index >= te_start][0],
+                expected_last_ts=df.index[-1],
+                require_cal_changed=True,
+                require_funds_changed=True,
+            )
+            c_te = make_stub_cache(Path(td) / "c_te", {"NASDAQ:AAPL": df_te}, split_frames={"NASDAQ:AAPL": df_te}, fundamentals={"NASDAQ:AAPL": funds_te}, calendar_df=cal_te)
 
             for strat_id, x_ax, y_ax in (
                 ("MLHybridStrategy", {"name": "threshold", "type": "number", "min": 0.2, "max": 0.6, "steps": 2}, {"name": "smooth_window", "type": "integer", "min": 1, "max": 3, "steps": 2}),
@@ -2028,16 +2493,23 @@ class TestSection94IndependentPerturbationMatrix(unittest.TestCase):
             ):
                 sw_cfg = {
                     "dataset_id": "NASDAQ:AAPL", "strategy": strat_id, "start_date": s_d, "end_date": e_d,
-                    "params": {"model_type": "lstm", "feature_set": "full_quant", "seq_len": 12, "torch_epochs": 3, "patience": 2},
+                    "params": {"model_type": "lstm", "feature_set": "full_quant", "seq_len": 12, "torch_epochs": 5, "patience": 2},
                     "x_axis": x_ax, "y_axis": y_ax,
                 }
                 s1 = sweep.run_parameter_sweep(sw_cfg, cache=c1)
-                s_te = sweep.run_parameter_sweep(sw_cfg, cache=c_te)
+                s_va = sweep.run_parameter_sweep(sw_cfg, cache=c_va)
                 s_tu = sweep.run_parameter_sweep(sw_cfg, cache=c_tu)
+                s_te = sweep.run_parameter_sweep(sw_cfg, cache=c_te)
+                # Sealed Test invariance under val_tune
                 self.assertEqual(s1["cells"], s_te["cells"])
                 self.assertEqual(s1["top_combos"], s_te["top_combos"])
-                # Tune perturbation MUST move sweep evaluation (non-vacuous)
+                # Non-vacuous Tune and Val perturbations
                 self.assertNotEqual(s1["cells"], s_tu["cells"])
+                self.assertNotEqual(s1["cells"], s_va["cells"])
+                # Non-vacuous Sealed Test perturbation when sweep_eval_split='test'
+                s_test_1 = sweep.run_parameter_sweep({**sw_cfg, "sweep_eval_split": "test"}, cache=c1)
+                s_test_te = sweep.run_parameter_sweep({**sw_cfg, "sweep_eval_split": "test"}, cache=c_te)
+                self.assertNotEqual(s_test_1["cells"], s_test_te["cells"])
 
     def test_variable_length_target_cutoffs_1h_early_close_invariance(self):
         from zoneinfo import ZoneInfo
@@ -2073,10 +2545,17 @@ class TestSection94IndependentPerturbationMatrix(unittest.TestCase):
                 self.assertTrue((p_a.get_target_ref_ts(p_a.train_df.index) < p_a.val_df.index[0]).all())
                 self.assertTrue((p_a.get_target_ref_ts(p_a.val_df.index) < p_a.test_df.index[0]).all())
                 # Perturb STRICTLY at val.index[0] (no gap buffer!)
-                df_mut, _, _ = _perturb_window(df_1h, cal_df, {}, p_a.val_df.index[0], p_a.test_df.index[0])
+                df_mut, cal_mut, funds_mut = _perturb_window(df_1h, cal_df, {}, p_a.val_df.index[0], p_a.test_df.index[0])
+                _assert_perturbed_interval(
+                    df_1h, df_mut, cal_df, cal_mut, {}, funds_mut,
+                    p_a.val_df.index[0], p_a.test_df.index[0],
+                    expected_first_ts=df_1h.index[df_1h.index >= p_a.val_df.index[0]][0],
+                    expected_last_ts=df_1h.index[df_1h.index < p_a.test_df.index[0]][-1],
+                )
                 p_b = Pipeline(df_mut, ticker="AMEX:SPY", feature_set="extended", lookback_mode=mode, interval="1h", calendar_id="XNYS", prediction_horizon_bars=5)
                 p_b.clean_and_prepare()
-                X_tr_b, _, _, y_tr_b, _, _ = p_b.train_val_test_split_scale(0.65, 0.15)
+                X_tr_b, _, _, y_tr_b, y_va_b, _ = p_b.train_val_test_split_scale(0.65, 0.15)
+                self.assertFalse(np.array_equal(y_va_a, y_va_b))
                 np.testing.assert_array_equal(X_tr_a, X_tr_b)
                 np.testing.assert_array_equal(y_tr_a, y_tr_b)
                 np.testing.assert_array_equal(p_a.train_df["forward_return"].to_numpy(), p_b.train_df["forward_return"].to_numpy())
@@ -2121,6 +2600,10 @@ class TestCarbonAuditRegressions(unittest.TestCase):
             self.assertTrue(mut_mask.any())
             df_mut.loc[mut_mask, ["Open", "High", "Low", "Close"]] *= 2.3
             df_mut.loc[mut_mask, "Volume"] *= 7.0
+            changed_cv = df_base.index[(df_base[["Open", "High", "Low", "Close", "Volume"]] != df_mut[["Open", "High", "Low", "Close", "Volume"]]).any(axis=1)]
+            self.assertEqual(changed_cv[0], df_base.index[mut_mask][0])
+            self.assertEqual(changed_cv[-1], df_base.index[-1])
+            pd.testing.assert_frame_equal(df_base.loc[~mut_mask], df_mut.loc[~mut_mask])
             c2 = make_stub_cache(Path(td) / "c2", {"AMEX:SPY": df_mut})
             r2 = engine.run_backtest(cfg, cache=c2)
             cv2 = r2.ml_diagnostics["cross_validation"]
@@ -2129,6 +2612,8 @@ class TestCarbonAuditRegressions(unittest.TestCase):
             self.assertEqual(cv1["folds"][0]["roc_auc"], cv2["folds"][0]["roc_auc"])
             self.assertEqual(cv1["folds"][0]["total_return"], cv2["folds"][0]["total_return"])
             self.assertEqual(cv1["folds"][0]["accuracy"], cv2["folds"][0]["accuracy"])
+            # Non-vacuous: final fold must reflect the mutation
+            self.assertNotEqual(cv1["folds"][-1]["total_return"], cv2["folds"][-1]["total_return"])
 
     def test_p0_3_macro_cutoffs_early_close_weekly_fx_prewindow_and_scaling(self):
         # 1. US equity 1h closing bar (15:30 ET = 20:30Z) excludes 16:15 ET (21:15Z) post-close event!

@@ -163,7 +163,15 @@ class _DailyDataOptionsMixin(BaseModel):
     def _apply_unified_phase4(self, *, is_sweep: bool = False, is_wfa: bool = False) -> None:
         raw_top = {k: getattr(self, k) for k in self.__class__.model_fields}
         fields_set = set(self.model_fields_set)
-        if self.input_manifest_id is None:
+        resolved = resolve_and_validate_phase4_options(
+            raw_top,
+            self.params,
+            explicit_top_keys=fields_set,
+            is_sweep=is_sweep,
+            is_wfa=is_wfa,
+        )
+        effective_manifest_id = resolved.get("input_manifest_id")
+        if effective_manifest_id is None:
             if "dataset_id" in fields_set and self.dataset_id is None:
                 raise ValueError("dataset_id cannot be null unless input_manifest_id is specified.")
             if raw_top.get("dataset_id") is None:
@@ -174,15 +182,8 @@ class _DailyDataOptionsMixin(BaseModel):
                 raw_top["adjustment"] = "dividends"
             if raw_top.get("session_type") is None:
                 raw_top["session_type"] = "regular"
-        resolved = resolve_and_validate_phase4_options(
-            raw_top,
-            self.params,
-            explicit_top_keys=fields_set,
-            is_sweep=is_sweep,
-            is_wfa=is_wfa,
-        )
         synced = sync_phase4_options_into_config(raw_top, resolved, is_sweep=is_sweep)
-        if self.input_manifest_id is None:
+        if effective_manifest_id is None:
             object.__setattr__(self, "dataset_id", synced.get("dataset_id") or "AMEX:SPY")
             object.__setattr__(self, "interval", synced.get("interval") or "1D")
             object.__setattr__(self, "adjustment", synced.get("adjustment") or "dividends")
