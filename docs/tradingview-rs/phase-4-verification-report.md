@@ -3,13 +3,21 @@
 - **Branch:** `codex/tradingview-rs-migration`
 - **Starting commit (Phase 4 base):** `d210f4cf3e3a6196582a1c27598925f35949a1bb` (approved Phase 3 code `07be8d3ef32ae0ccd4a349724afb0000c26293f8`)
 - **Prior Phase 4 submissions:** `4945d506bb71c54d39ba1dc3daafa36f3782974a` (parent source `755273add56b200754c779e1063ceff2d3f4fb76`), `0fb6f0bffd85b83825d9eb0debe00e4f6f827240` (parent code `28622784000b7a9c34d632ba814d64fcedfd2829`)
-- **Candidate code commit (this pass):** `6db334af070520f1e30ee5a883a9058317b881c0`
+- **Candidate code commit (this pass):** `91dca9bba3e5710bcb121744ced79fa16937b560`
 - **Frozen `v3`:** `5bd22a699ab1e949c88b849160f8eb82bbf6f612` (unchanged)
 - **Upstream `tradingview-rs`:** `/Users/jasonpham/tradingview-rs/tradingview-rs` at `5794fe4a6f0cfc94383d588f59a389b2ab193389` (binding `0.4.7`, read-only, clean)
 - **Evidence JSON:** [phase-4-evidence.json](phase-4-evidence.json)
-- **Status:** The three Astra blockers on `34d6826` and the ensemble boundary follow-up are corrected and verified on the exact source commit below; awaiting fresh isolated review. Phase 5+ not implemented; nothing pushed.
+- **Status:** The three Astra blockers on `43f1727` are corrected and verified on the exact source commit below; awaiting fresh isolated review. Phase 5+ not implemented; nothing pushed.
 
-## Astra Remediation of `34d6826`
+## Astra Remediation of `43f1727`
+
+1. **Expected session closes:** Intraday `trading_day_scaled` targets and close-based lookbacks use the calendar's expected final bar. A truncated July 11 cannot flip the July 1 labels by substituting an earlier price; target/reference remain unknown. Prior-session features match the absence of that session's close. Legitimate early closes and DST are verified across equity session modes, FX and crypto. No missing prices are fabricated, and the finalized partial-window backtest is covered.
+2. **Normalized calendar schema and counts:** Both incoming and persisted frames require the complete normalized calendar schema, including surprise inputs. `NaN`/missing numeric values remain valid. Acquisition counts must be integral and internally consistent before initial/refresh publication; existing payloads survive rejection. New pointers retain raw-event counts, and persisted reads validate available count metadata. Older well-formed pointers lacking that newly stored count remain readable.
+3. **Persisted inference:** Actual JSON-roundtripped single/sweep/CV/WFA summaries directly drive target-free inference without external key remapping. Existing `mean`/`std` names remain supported alongside internal aliases. New summaries include missing-flag/fallback metadata, and older summaries remain compatible. Shape/order, version, finite-scaler and complete-transform checks reject malformed states. Both 24F and optional-flag schemas are exercised.
+
+All four new regression methods fail on a disposable archive of `43f17276d7e11945acb2e722f3a78d0d05d1590f` using the exact committed test file (66 reported failures including subtests, zero errors). All four and the preceding 59 methods pass on this candidate. Two in-memory test generators now use calendar-correct closing timestamps; assertions, tolerances and all frozen fixtures are unchanged.
+
+## Historical Astra Remediation of `34d6826`
 
 1. **Observable history and supervised samples:** Macro EWM uses all observable events, even when their associated rows lack future labels. Sequence windows and prior context use a separate feature-valid history; supervised samples are selected after transformation. The missing-November-10 reproduction now matches target-free inference exactly for `1D` and `1h`, across single splits, four-way splits and CV folds. Train-only fitting and purging remain intact.
 2. **Sequence callers and the ensemble boundary:** Observable coordinates survive HPO slicing, soft-voting conversion and permutation diagnostics. Real LSTM, HPO, ensemble, backtest/CV and WFA fits/predictions are checked against independent inference windows. At the beginning of available feature history, ensemble predictions preserve left padding and 1-to-1 row alignment using only the first known row; stale or future context cannot alter that padding.
@@ -70,6 +78,8 @@ All seven new regression methods fail on a disposable archive of `0b1fc7fa7125b2
 | `3fbaeb87ecd722d583be750b63ac64056178e74f` | phase4: corroborate provider dense quarters and normalize GC paths |
 | `34d68264b4cf599249572764a8fc698fcee2b167` | docs(phase4): record ownership session and CV remediation evidence |
 | `6db334af070520f1e30ee5a883a9058317b881c0` | phase4: preserve observable history and validate auxiliary publication |
+| `43f17276d7e11945acb2e722f3a78d0d05d1590f` | docs(phase4): record observable history and publication verification |
+| `91dca9bba3e5710bcb121744ced79fa16937b560` | phase4: require session closes and restore persisted inference states |
 
 *(Followed by the latest report/evidence docs commit.)*
 
@@ -108,9 +118,9 @@ All seven new regression methods fail on a disposable archive of `0b1fc7fa7125b2
 - Quarterly fiscal-period reconstruction (`Q2 == Q3` preservation), strict backward `merge_asof(..., allow_exact_matches=False)` with `fundamental_lag_days`, split-only `Close` denominator for `fund_earnings_yield`, currency mismatch & `total_equity <= 0` guards, `tradingview-rs 0.4.7` string-keyed maps, TTM rejection on unsupported IDs, adaptive `<= 60d` calendar chunking.
 - CLI flags in `scripts/fetch_data.py` (`--with-fundamentals`, `--with-calendar`, `--fundamental-lag-days`, `--calendar-countries`, `--calendar-min-importance`), `TradingNotebook.ipynb` explicit `legacy_v1` + offline-safe Phase 4 Appendix.
 
-## Verification Results (Executed Directly on `6db334af070520f1e30ee5a883a9058317b881c0`)
+## Verification Results (Executed Directly on `91dca9bba3e5710bcb121744ced79fa16937b560`)
 
-Counts are per gate; overlapping gates are not summed. Every application/test import used disposable `QUANT_RUNS_DB_PATH`, `QUANT_TV_CACHE_ROOT`, and `MPLCONFIGDIR`. Main execution used `.venv-tv-migration/bin/python`; the separately named legacy baseline check also ran in `.venv`. Full commands and timestamps are recorded in `phase-4-evidence.json`; raw logs are at `/private/tmp/quant-phase4-round4`.
+Counts are per gate; overlapping gates are not summed. Every application/test import used disposable `QUANT_RUNS_DB_PATH`, `QUANT_TV_CACHE_ROOT`, and `MPLCONFIGDIR`. Main execution used `.venv-tv-migration/bin/python`; the separately named legacy baseline check also ran in `.venv`. Full commands and timestamps are recorded in `phase-4-evidence.json`; raw logs are at `/private/tmp/quant-phase4-round5`.
 
 | Gate | Result |
 | :--- | :--- |
@@ -118,10 +128,10 @@ Counts are per gate; overlapping gates are not summed. Every application/test im
 | Phase 1 offline | PASS — 47/47 |
 | Phase 2 offline | PASS — 53/53 |
 | Phase 3 intraday/calendar | PASS — 10/10 |
-| Phase 4 offline, including CLI flags and frozen Baseline B parity | PASS — 59/59 (40 original + 14 prior Astra + 5 current regressions), zero failures/errors/skips |
+| Phase 4 offline, including CLI flags and frozen Baseline B parity | PASS — 63/63 (40 original + 19 prior Astra + 4 current regressions), zero failures/errors/skips |
 | Baseline A, migration and legacy environments | PASS — 313/313 checks each, zero mismatches |
 | Phase 4 Baseline B no-write safety guard | PASS — expected exit 2; fixture SHA-256 unchanged |
-| Candidate regression, WS-A and WS-B | 206/206 unit/API and 89/89 E2E in each; M1, M4 and stress pass; only known M2/M3 failures remain |
+| Candidate regression, WS-A and WS-B | 210/210 unit/API and 89/89 E2E in each; M1, M4 and stress pass; only known M2/M3 failures remain |
 | Regression delta | No new regressions, changed signatures or reduced discovery |
 | Frontend `npm run build` (`tsc && vite build`) | PASS; existing bundle-size warning retained |
 | Phase 2 browser regression | PASS — 21 scenarios; zero unexpected console/page errors |
@@ -158,3 +168,6 @@ Current gates were run after the local implementation commit with no pending sou
 
 - **Sequence boundary:** Without earlier observable feature history, ensemble left padding repeats only the first known feature row. Missing prices and non-finite core feature rows are not filled.
 - **Provider fault evidence:** No live provider misrouting was observed; initial/refresh rejection was verified by deliberate fault injection.
+
+- **Session completion:** A finalized individual intraday bar does not imply the expected session-closing bar is present. Missing closes remain unknown; interior coverage still uses the existing diagnostics.
+- **Saved inference:** Use one fitted state with a compatible configured pipeline; select a CV/WFA fold leaf explicitly. Malformed or unsupported states are rejected.
