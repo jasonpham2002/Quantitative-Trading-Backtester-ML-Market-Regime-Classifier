@@ -3,13 +3,21 @@
 - **Branch:** `codex/tradingview-rs-migration`
 - **Starting commit (Phase 4 base):** `d210f4cf3e3a6196582a1c27598925f35949a1bb` (approved Phase 3 code `07be8d3ef32ae0ccd4a349724afb0000c26293f8`)
 - **Prior Phase 4 submissions:** `4945d506bb71c54d39ba1dc3daafa36f3782974a` (parent source `755273add56b200754c779e1063ceff2d3f4fb76`), `0fb6f0bffd85b83825d9eb0debe00e4f6f827240` (parent code `28622784000b7a9c34d632ba814d64fcedfd2829`)
-- **Candidate code commit (this pass):** `0f7fa2cf6030588e47a0d5b2946a3b6c3d2172e6`
+- **Candidate code commit (this pass):** `d8d58897d2588c88c544a299d005e8004756afbe`
 - **Frozen `v3`:** `5bd22a699ab1e949c88b849160f8eb82bbf6f612` (unchanged)
 - **Upstream `tradingview-rs`:** `/Users/jasonpham/tradingview-rs/tradingview-rs` at `5794fe4a6f0cfc94383d588f59a389b2ab193389` (binding `0.4.7`, read-only, clean)
 - **Evidence JSON:** [phase-4-evidence.json](phase-4-evidence.json)
-- **Status:** The three Astra blockers on `7aa089f` are corrected and verified on the exact source commit below; awaiting fresh isolated review. Phase 5+ not implemented; nothing pushed.
+- **Status:** The three Astra blockers on `990d828` are corrected and verified on the exact source commit below; awaiting fresh isolated review. Phase 5+ not implemented; nothing pushed.
 
-## Astra Remediation of `7aa089f`
+## Astra Remediation of `990d828`
+
+1. **Raw fundamental time coordinates:** Point and DataFrame fallback paths require integer nonboolean Unix seconds within the nanosecond timestamp representation. Missing, Boolean, nonintegral, string/container, nonfinite and out-of-range values raise before conversion or deduplication/publication. DataFrame validation reads the original typed column so iterrows upcasts cannot reject valid integer data. Both initial-fetch and refresh matrices leave cache payloads unchanged; real binding inputs, nullable observations, future timestamps and genuine empty results remain supported.
+2. **Raw calendar coordinates and importance:** Dates use the shared timestamp guard. Importance accepts genuine pinned-binding enums, integer -1/0/1 and existing named levels, while malformed/missing/Boolean/nonintegral/out-of-domain inputs raise instead of becoming medium. Every returned row validates before chunk subdivision, deduplication and window filtering. A malformed date therefore cannot silently replace a healthy year with an empty partition. True empty calendar results remain publishable and readable offline.
+3. **Retained derived source and result graphs:** The read-only reference registry includes input-manifest pins in History and retained completed-job configurations, top-level and nested, alongside result provenance. Existing records gain protection without rewriting configs or changing SQLite schema. The existing shared GC lock covers both source/result validation and atomic persistence. The actual saved configs for changed backtest, sweep and WFA jobs are resubmitted unchanged after a 91-day GC and preserve metrics and result-manifest IDs. Tests verify source/result ownership through History deletion and job expiry. An independent exact-source probe with no job rows confirms an existing nested-pin History config alone protects both graphs and releases them on deletion.
+
+Five new test methods pass. Against the exact prior `990d828` archive, the four defect regressions fail with 70 assertions and 19 old conversion/range errors across subtests; the typed-input/nullable/empty-result control passes on both versions. All 74 prior Phase 4 methods remain green. The initial precommit API test used an integer-axis default for fractional thresholds; its test fixture now explicitly specifies numeric axes, without changing production behavior or any existing assertions/fixtures.
+
+## Historical Astra Remediation of `7aa089f`
 
 1. **Settings and fitted provenance:** Pinned API requests preserve unspecified controls through schema/model-dump round trips; direct and API runs inherit recorded feature set, split policy, lookback, horizon, flags, lag and fallback. Explicit false/default values remain overrides. An inherited horizon is validated against WFA purge settings before job creation. Exact replay retains its original metrics, 19-feature schema and manifest ID; legitimate changed or cross-mode analyses write immutable manifests matching actual settings and fitted states. Original bytes are preserved. History and completed-job persistence reject contradictory fitted summaries; History also validates explicit config settings.
 2. **Retained-job GC protection:** The existing read-only reference provider reads completed retained job provenance in addition to History references. Existing saved sweep/WFA jobs gain protection immediately, without SQLite schema changes or a backfill. Input-manifest closure protects primary/split snapshots and manifests plus fundamental/calendar partitions. New completed TradingView results validate and commit under the shared GC lock. Tests remove all disposable active pointers, advance 91 days, verify every dependency survives and replay works, then expire jobs through the existing 50-record policy and verify their roots and unreferenced artifacts are released. Independent History references remain protected.
@@ -100,6 +108,8 @@ All seven new regression methods fail on a disposable archive of `0b1fc7fa7125b2
 | `10f116c61d6a5712fe380ac0d39776c21077d8db` | phase4: require durable replay inputs and preserve diagnostics |
 | `7aa089f38292fb83456850006c610be2e814f436` | docs(phase4): record durable replay and diagnostics verification |
 | `0f7fa2cf6030588e47a0d5b2946a3b6c3d2172e6` | phase4: inherit replay settings and protect retained job inputs |
+| `990d82896ac26430737261d7965c786919775fee` | docs(phase4): record replay settings and retained job verification |
+| `d8d58897d2588c88c544a299d005e8004756afbe` | phase4: reject raw coordinate faults and retain source manifests |
 
 *(Followed by the latest report/evidence docs commit.)*
 
@@ -138,9 +148,9 @@ All seven new regression methods fail on a disposable archive of `0b1fc7fa7125b2
 - Quarterly fiscal-period reconstruction (`Q2 == Q3` preservation), strict backward `merge_asof(..., allow_exact_matches=False)` with `fundamental_lag_days`, split-only `Close` denominator for `fund_earnings_yield`, currency mismatch & `total_equity <= 0` guards, `tradingview-rs 0.4.7` string-keyed maps, TTM rejection on unsupported IDs, adaptive `<= 60d` calendar chunking.
 - CLI flags in `scripts/fetch_data.py` (`--with-fundamentals`, `--with-calendar`, `--fundamental-lag-days`, `--calendar-countries`, `--calendar-min-importance`), `TradingNotebook.ipynb` explicit `legacy_v1` + offline-safe Phase 4 Appendix.
 
-## Verification Results (Executed Directly on `0f7fa2cf6030588e47a0d5b2946a3b6c3d2172e6`)
+## Verification Results (Executed Directly on `d8d58897d2588c88c544a299d005e8004756afbe`)
 
-Counts are per gate; overlapping gates are not summed. Every application/test import used disposable `QUANT_RUNS_DB_PATH`, `QUANT_TV_CACHE_ROOT`, and `MPLCONFIGDIR`. Main execution used `.venv-tv-migration/bin/python`; the separately named legacy baseline check also ran in `.venv`. Full commands and timestamps are recorded in `phase-4-evidence.json`; raw logs are at `/private/tmp/quant-phase4-round7`.
+Counts are per gate; overlapping gates are not summed. Every application/test import used disposable `QUANT_RUNS_DB_PATH`, `QUANT_TV_CACHE_ROOT`, and `MPLCONFIGDIR`. Main execution used `.venv-tv-migration/bin/python`; the separately named legacy baseline check also ran in `.venv`. Full commands and timestamps are recorded in `phase-4-evidence.json`; raw logs are at `/private/tmp/quant-phase4-round8`.
 
 | Gate | Result |
 | :--- | :--- |
@@ -148,10 +158,10 @@ Counts are per gate; overlapping gates are not summed. Every application/test im
 | Phase 1 offline | PASS — 47/47 |
 | Phase 2 offline | PASS — 53/53 |
 | Phase 3 intraday/calendar | PASS — 10/10 |
-| Phase 4 offline, including CLI flags and frozen Baseline B parity | PASS — 74/74 (40 original + 28 prior Astra + 6 current regressions), zero failures/errors/skips |
+| Phase 4 offline, including CLI flags and frozen Baseline B parity | PASS — 79/79 (40 original + 34 prior Astra + 5 current regressions), zero failures/errors/skips |
 | Baseline A, migration and legacy environments | PASS — 313/313 checks each, zero mismatches |
 | Phase 4 Baseline B no-write safety guard | PASS — expected exit 2; fixture SHA-256 unchanged |
-| Candidate regression, WS-A and WS-B | 221/221 unit/API and 89/89 E2E in each; M1, M4 and stress pass; only known M2/M3 failures remain |
+| Candidate regression, WS-A and WS-B | 226/226 unit/API and 89/89 E2E in each; M1, M4 and stress pass; only known M2/M3 failures remain |
 | Regression delta | No new regressions, changed signatures or reduced discovery |
 | Frontend `npm run build` (`tsc && vite build`) | PASS; existing bundle-size warning retained |
 | Phase 2 browser regression | PASS — 21 scenarios; zero unexpected console/page errors |
@@ -195,3 +205,5 @@ Current gates were run after the local implementation commit with no pending sou
 - **Incomplete historical inputs:** Multi-input records without a durable input manifest remain readable but exact replay is blocked. Re-run on Latest creates a complete new record; old history and protected cache bytes are preserved.
 
 - **Derived provenance:** Explicit preprocessing changes and cross-mode refits can produce a new input-manifest ID. Omitted Phase 4 settings inherit the source manifest. Completed retained jobs are GC roots until expiry; History retention remains independent.
+
+- **Source-config lifetime:** Source and result input manifests are independent GC roots while referenced by retained configs/results. History deletion and job expiry release their own roots; existing configs are never silently rewritten.
