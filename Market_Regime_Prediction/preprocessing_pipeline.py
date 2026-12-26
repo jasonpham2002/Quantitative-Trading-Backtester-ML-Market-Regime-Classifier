@@ -427,6 +427,9 @@ class Pipeline:
                     {"_d": sess_series.values, "Close": close.values, "Volume": volume.values}
                 ).groupby("_d", sort=True).agg(sess_close=("Close", "last"), sess_vol=("Volume", "mean"))
                 sess_df = sess_df.reindex(self._expected_sessions(ex_dates))
+                close_positions = self._session_close_positions(df.index, ex_dates)
+                sess_df["sess_close"] = pd.Series({d:close.iloc[p] for d,p in close_positions.items()})
+                sess_df.loc[~sess_df.index.isin(close_positions), "sess_vol"] = np.nan
                 sc = sess_df["sess_close"]
                 sv = sess_df["sess_vol"]
                 s_ret = sc.pct_change(fill_method=None)
@@ -541,6 +544,20 @@ class Pipeline:
         if self.split_policy == "legacy_v1":
             return sorted(set(dates))
         return get_market_calendar(self.calendar_id or "XNYS").expected_sessions(min(dates), max(dates)) if dates else []
+
+    def _session_close_positions(self, index: pd.DatetimeIndex, dates: Sequence[str]) -> dict[str, int]:
+        if self.split_policy == "legacy_v1":
+            return {d:i for i,d in enumerate(dates)}
+        from market_calendar import get_market_calendar
+        cal = get_market_calendar(self.calendar_id or "XNYS")
+        sessions = set(self._expected_sessions(dates))
+        observed = {ts:i for i,ts in enumerate(_to_utc_index(index))}
+        result = {}
+        for d in set(dates).intersection(sessions):
+            bars = cal.expected_bars_in_session(d, self.interval, self.session_type)
+            if bars and pd.Timestamp(bars[-1][0]) in observed:
+                result[d] = observed[pd.Timestamp(bars[-1][0])]
+        return result
 
     def _weekly_session_positions(self, index: pd.DatetimeIndex) -> np.ndarray:
         """Maps weekly observations to actual exchange-session ordinals, including holiday weeks."""
@@ -678,9 +695,7 @@ class Pipeline:
                         utc_idx, interval=self.interval, calendar_id=self.calendar_id, session_type=self.session_type
                     )
                 unique_sessions = self._expected_sessions(ex_dates)
-                sess_to_last_pos: dict[str, int] = {}
-                for i, d in enumerate(ex_dates):
-                    sess_to_last_pos[d] = i
+                sess_to_last_pos = self._session_close_positions(utc_idx, ex_dates)
                 sess_to_idx = {d: k for k, d in enumerate(unique_sessions)}
                 # Prior-session 50-day SMA matches trading_day_scaled features
                 sess_close = pd.Series({d: c_arr[p] for d, p in sess_to_last_pos.items()}).reindex(unique_sessions)
@@ -1561,6 +1576,69 @@ class Pipeline:
 
         return folds
 
+    def _load_fitted_state(self, supplied: dict[str, Any]) -> dict[str, Any]:
+        """Accepts runtime states and JSON manifest summaries through one validated inference boundary."""
+        if not isinstance(supplied, dict):
+            raise ValueError("Expected one fitted transform state; select a fold before inference")
+        state = dict(supplied)
+        version = state.get("schema_version", state.get("feature_schema_version"))
+        if version != FEATURE_SCHEMA_VERSION or state.get("transform_version") != TRANSFORM_VERSION:
+            raise ValueError("Unsupported fitted transform/schema version")
+        if "feature_schema_version" in state and state["feature_schema_version"] != version:
+            raise ValueError("Conflicting fitted schema versions")
+        effective = state.get("effective_feature_set")
+        requested = state.get("requested_feature_set")
+        if not isinstance(effective, str) or effective not in SUPPORTED_FEATURE_SETS or requested != self.requested_feature_set:
+            raise ValueError("Fitted feature set does not match this inference pipeline")
+        names = state.get("feature_names")
+        if not isinstance(names, list) or any(not isinstance(c, str) for c in names):
+            raise ValueError("Invalid fitted feature names")
+        flags = state.get("include_missing_flags")
+        if "include_missing_flags" not in state:
+            flags = names == feature_names_for_set(effective, include_missing_flags=True)
+        if type(flags) is not bool or names != feature_names_for_set(effective, include_missing_flags=flags):
+            raise ValueError("Invalid fitted feature names/order or missing flags")
+        for runtime, saved in (("mean_", "mean"), ("std_", "std")):
+            value = state.get(runtime, state.get(saved))
+            try:
+                arr = np.asarray(value)
+                if arr.ndim != 1 or len(arr) != len(names) or arr.dtype.kind not in "iuf" or not np.isfinite(arr).all():
+                    raise ValueError("invalid numeric vector")
+                if runtime == "std_" and (arr <= 0).any():
+                    raise ValueError("nonpositive standard deviation")
+                if runtime in state and saved in state and not np.array_equal(arr, np.asarray(state[saved])):
+                    raise ValueError("conflicting scaler aliases")
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid fitted {saved}") from exc
+            state[runtime] = arr.astype("float64")
+        if effective in {"macro", "full_quant"}:
+            macro = state.get("macro_scale_state")
+            if not isinstance(macro, dict) or not isinstance(macro.get("per_indicator_sigma"), dict):
+                raise ValueError("Missing fitted macro scales")
+            values = [macro.get("global_sigma"), *macro["per_indicator_sigma"].values()]
+            if any(not isinstance(v, (int, float)) or isinstance(v, bool) or not np.isfinite(v) or v <= 0 for v in values):
+                raise ValueError("Invalid fitted macro scales")
+            count = macro.get("train_surprise_count")
+            if type(count) is not int or count < 0:
+                raise ValueError("Invalid fitted macro observation count")
+        if effective == "full_quant":
+            fund = state.get("fund_transform_state")
+            try:
+                if not isinstance(fund, dict):
+                    raise ValueError("missing fundamental transforms")
+                for col in FUNDAMENTAL_FEATURE_COLS:
+                    bounds = np.asarray(fund["winsor_bounds"][col])
+                    median = fund["medians"][col]
+                    if (bounds.shape != (2,) or bounds.dtype.kind not in "iuf" or not np.isfinite(bounds).all() or bounds[0] > bounds[1]
+                            or isinstance(median, (bool, np.bool_)) or not isinstance(median, (int, float, np.integer, np.floating)) or not np.isfinite(median)):
+                        raise ValueError("invalid fundamental bounds/median")
+            except (TypeError, ValueError, KeyError) as exc:
+                raise ValueError("Invalid fitted fundamental transforms") from exc
+        if "non_equity_fallback" in state and (not isinstance(state["non_equity_fallback"], str) or state["non_equity_fallback"] not in {"macro", "fixed_width_imputed", "error"}):
+            raise ValueError("Invalid fitted fallback policy")
+        state.update(schema_version=version, include_missing_flags=flags)
+        return state
+
     def prepare_inference_features(
         self,
         *,
@@ -1572,11 +1650,13 @@ class Pipeline:
         Applies the frozen Train-only ``fitted_state`` (never re-fits on inference data) and matches
         training-mode scaled features bit-for-bit on all overlapping timestamps ``<= T - H``.
         """
-        state = fitted_state or self.fitted_transform_state
+        state = fitted_state if fitted_state is not None else self.fitted_transform_state
         if state is None:
             raise ValueError(
                 "prepare_inference_features requires a fitted_state from a prior training split."
             )
+
+        state = self._load_fitted_state(state)
 
         work_src = self.raw_data.copy() if df_override is None else df_override.copy()
         if isinstance(work_src.columns, pd.MultiIndex):

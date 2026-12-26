@@ -137,7 +137,9 @@ class TestPhase4OwnershipSessionsCv(unittest.TestCase):
     def session_data(self, interval):
         df = prior.support.to_session_frame(prior.support._make_daily_ohlcv(220, seed=19), start="2022-01-03")
         if interval == "1h":
-            df.index = df.index + pd.Timedelta(hours=1)
+            from market_calendar import get_market_calendar
+            cal = get_market_calendar("XNYS")
+            df.index = pd.DatetimeIndex([cal.expected_bars_in_session(d, "1h")[-1][0] for d in df.index.strftime("%Y-%m-%d")])
         return df
 
     def pipe(self, df, interval, horizon=5, policy="purged_v2"):

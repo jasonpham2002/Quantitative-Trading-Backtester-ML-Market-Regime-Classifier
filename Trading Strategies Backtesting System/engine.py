@@ -2104,6 +2104,8 @@ def _summarize_fitted_transform(state: dict[str, Any]) -> dict[str, Any]:
         "effective_feature_set": state.get("effective_feature_set"),
         "feature_fallback_reason": state.get("feature_fallback_reason"),
         "feature_names": state.get("feature_names", []),
+        "include_missing_flags": state.get("include_missing_flags", False),
+        "non_equity_fallback": state.get("non_equity_fallback", "macro"),
         "mean": np.asarray(state.get("mean_", [])),
         "std": np.asarray(state.get("std_", [])),
         "macro_scale_state": state.get("macro_scale_state"),

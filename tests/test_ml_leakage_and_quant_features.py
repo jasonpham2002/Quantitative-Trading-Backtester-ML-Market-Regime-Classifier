@@ -115,24 +115,13 @@ def _make_interval_ohlcv(interval: str, n: int = 400, seed: int = 7) -> pd.DataF
         "1D": "1D",
         "1W": "7D",
     }
-    if interval in ("1m", "5m", "15m"):
-        # Multi-session intraday (e.g., 60 sessions * 10 bars or enough bars for trading_day_scaled)
-        bars_per_day = {"1m": 10, "5m": 10, "15m": 10}[interval]
-        days = sessions[:65]
+    if interval in ("1m", "5m", "15m", "1h", "4h"):
+        count = 65 if interval in ("1m", "5m", "15m") else (70 if interval == "1h" else 75)
         stamps = []
-        step_min = {"1m": 1, "5m": 5, "15m": 15}[interval]
-        for d in days:
-            base = d + pd.Timedelta(hours=14, minutes=30)
-            for b in range(bars_per_day):
-                stamps.append(base + pd.Timedelta(minutes=b * step_min))
-        idx = pd.DatetimeIndex(stamps, tz="UTC")
-    elif interval == "1h":
-        days = sessions[:70]
-        stamps = [d + pd.Timedelta(hours=14 + b) for d in days for b in range(6)]
-        idx = pd.DatetimeIndex(stamps, tz="UTC")
-    elif interval == "4h":
-        days = sessions[:75]
-        stamps = [d + pd.Timedelta(hours=14 + b * 4) for d in days for b in range(2)]
+        for d in sessions[:count]:
+            bars = get_market_calendar("XNYS").expected_bars_in_session(d.date(), interval)
+            selected = bars[:10] + bars[-1:] if interval in ("1m", "5m", "15m") else bars
+            stamps.extend(a for a, _ in selected)
         idx = pd.DatetimeIndex(stamps, tz="UTC")
     elif interval == "1W":
         idx = pd.date_range("2021-01-03", periods=150, freq="7D", tz="UTC")

@@ -3705,9 +3705,13 @@ class MarketDataCache:
                 if np.isinf(pd.to_numeric(frame["value"], errors="raise").to_numpy(dtype=float)).any():
                     raise ValueError("infinite fundamental value")
             else:
-                required = {"event_ts_utc", "timestamp", "country", "importance", "event_id"}
+                required = {"event_ts_utc", "timestamp", "country", "importance", "event_id", "indicator", "ticker", "title", "actual", "forecast", "previous"}
                 if not required <= set(frame):
                     raise ValueError("missing calendar columns")
+                for column in ("actual", "forecast", "previous"):
+                    values = pd.to_numeric(frame[column], errors="raise").to_numpy(dtype=float, na_value=np.nan)
+                    if np.isinf(values).any():
+                        raise ValueError(f"infinite calendar {column}")
                 events = pd.to_datetime(frame["event_ts_utc"], utc=True)
                 if events.isna().any() or not (events.dt.year == identity["year"]).all():
                     raise ValueError("calendar year mismatch")
@@ -3723,6 +3727,20 @@ class MarketDataCache:
                     raise ValueError("calendar timestamp mismatch")
         except (ValueError, TypeError, KeyError) as exc:
             raise SnapshotIdentityMismatchError(f"Auxiliary snapshot {sha} content mismatch: {exc}") from exc
+
+    def _validate_calendar_counts(self, metadata: dict[str, Any], event_count: int) -> None:
+        chunks, subdivisions = metadata.get("chunk_count"), metadata.get("subdivisions")
+        raw_count = metadata.get("raw_event_count")
+        if (not _is_int(chunks) or chunks < 1 or not _is_int(subdivisions)
+                or subdivisions < 0 or chunks < 2 * subdivisions + 1
+                or ("raw_event_count" in metadata and (not _is_int(raw_count) or raw_count < event_count))):
+            raise CacheCorruptionError("Invalid calendar acquisition counts")
+        overlaps = metadata.get("overlap_conflicts", [])
+        if not isinstance(overlaps, list):
+            raise CacheCorruptionError("Invalid calendar overlap conflicts")
+        conflicts = metadata.get("overlap_conflict_count", len(overlaps))
+        if not _is_int(conflicts) or conflicts < len(overlaps) or (raw_count is not None and conflicts > raw_count - event_count):
+            raise CacheCorruptionError("Invalid calendar overlap conflict count")
 
     def _read_aux_pointer(self, path: Path, expected: dict[str, Any] | None = None) -> tuple[dict[str, Any], pd.DataFrame]:
         path = self._ensure_safe_file(path)
@@ -3755,6 +3773,7 @@ class MarketDataCache:
                 if self._calendar_meta_path(tuple(countries), year, importance) != path:
                     raise ValueError("calendar pointer identity mismatch")
                 role, count = f"calendar:{'-'.join(countries)}:{year}", meta["event_count"]
+                self._validate_calendar_counts(meta, count)
             else:
                 raise ValueError("invalid auxiliary pointer kind")
             if expected is not None and identity != expected:
@@ -4169,6 +4188,7 @@ class MarketDataCache:
                         _parse_iso_utc_strict(res.fetched_at_utc, "calendar fetched_at_utc")
                     except (TypeError, ValueError) as exc:
                         raise SnapshotIdentityMismatchError("Invalid calendar provider partition metadata") from exc
+                    self._validate_calendar_counts(vars(res), res.deduplicated_count)
                     df_y = res.df.copy()
                     self._validate_aux_frame(self._calendar_identity(c_list, yr, imp_norm), df_y, "incoming", expected_count=res.deduplicated_count)
                     if not df_y.empty:
@@ -4192,6 +4212,7 @@ class MarketDataCache:
                             "event_count": len(df_y),
                             "chunk_count": res.chunk_count,
                             "subdivisions": res.subdivisions,
+                            "raw_event_count": res.raw_event_count,
                             "overlap_conflict_count": len(res.overlap_conflicts),
                             "overlap_conflicts": res.overlap_conflicts[:50],
                             "fetched_at_utc": res.fetched_at_utc,
