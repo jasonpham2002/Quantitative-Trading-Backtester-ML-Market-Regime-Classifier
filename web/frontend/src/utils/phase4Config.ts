@@ -21,6 +21,19 @@ export const PHASE4_SYNC_KEYS = [
 
 export type Phase4SyncKey = (typeof PHASE4_SYNC_KEYS)[number];
 
+export function predictionHorizonUnit(mode?: string): string {
+  return mode === "trading_day_scaled" ? "trading sessions" : mode === "calendar_time_scaled" ? "calendar days" : "bars";
+}
+
+export function predictionHorizonDescription(horizon: number, mode?: string, interval?: string): string {
+  if (mode === "trading_day_scaled") return `${horizon} trading sessions (calendar duration varies)`;
+  if (mode === "calendar_time_scaled") return `${horizon} calendar days (${horizon * 24}h minimum; next observed bar)`;
+  const seconds = ({ "1m": 60, "5m": 300, "15m": 900, "1h": 3600, "4h": 14400 } as Record<string, number>)[interval ?? ""];
+  const duration = seconds ? `${Number((horizon * seconds / 3600).toPrecision(6))}h nominal; gaps vary` :
+    interval ? `${horizon} ${interval === "1W" ? "weeks" : "sessions"} approximately` : "duration unavailable";
+  return `${horizon} bars (${duration})`;
+}
+
 export function isLegacyDatasetId(datasetId: string | null | undefined): boolean {
   if (!datasetId) return false;
   return datasetId === "LEGACY:SPY_5Y" || datasetId.startsWith("LEGACY_CSV:");

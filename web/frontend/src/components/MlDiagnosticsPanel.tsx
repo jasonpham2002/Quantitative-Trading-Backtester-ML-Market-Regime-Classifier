@@ -1,5 +1,6 @@
 import { Fragment, useMemo, useState } from "react";
 import type { MlDiagnostics, ThemeMode } from "../types/backtest";
+import { predictionHorizonDescription } from "../utils/phase4Config";
 
 function fcorrBg(r: number): string {
   const v = Math.max(-1, Math.min(1, r));
@@ -289,7 +290,7 @@ export function MlDiagnosticsPanel({ diagnostics, theme }: MlDiagnosticsPanelPro
             lookback: {diagnostics.lookback_mode ?? "bar_native"}
           </span>
           <span className="badge badge--neutral">
-            H={diagnostics.prediction_horizon_bars ?? 5}
+            {diagnostics.prediction_horizon_description ?? predictionHorizonDescription(diagnostics.prediction_horizon_bars ?? 5, diagnostics.lookback_mode, diagnostics.interval)}
           </span>
           {diagnostics.requested_feature_set && (
             <span

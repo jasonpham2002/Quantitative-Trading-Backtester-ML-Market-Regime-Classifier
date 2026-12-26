@@ -39,6 +39,7 @@ from pipeline import (
     normalize_phase2_session,
     normalize_supported_interval,
     public_adjustment_label,
+    prediction_horizon_details,
     resolve_and_validate_phase4_options,
     sync_phase4_options_into_config,
     to_daily_session_df,
@@ -68,6 +69,7 @@ from preprocessing_pipeline import (
     FEATURE_SCHEMA_VERSION,
     Pipeline,
     TRANSFORM_VERSION,
+    LEGACY_TRANSFORM_VERSION,
 )
 from fundamental_features import is_non_equity_asset
 from LogisticRegression import LogisticRegression
@@ -1144,7 +1146,7 @@ def _shared_ml_param_schemas(is_pure: bool) -> list[dict[str, Any]]:
         },
         {
             "name": "prediction_horizon_bars",
-            "label": "Prediction horizon (bars)",
+            "label": "Prediction horizon (mode units)",
             "type": "integer",
             "default": 5,
             "min": 1,
@@ -1640,6 +1642,9 @@ def _resolve_input_manifest_pins(
         if _im_cache is None:
             raise ValueError(f"Cannot resolve input_manifest_id={input_manifest_id!r} without an available cache.")
         m_body = _im_cache.read_input_manifest(str(input_manifest_id))
+        if m_body.get("transform_version", LEGACY_TRANSFORM_VERSION) not in {TRANSFORM_VERSION, LEGACY_TRANSFORM_VERSION}:
+            from tv_cache import SnapshotIdentityMismatchError
+            raise SnapshotIdentityMismatchError("Unsupported pinned transform version")
         for key, default in {"feature_set": None, "split_policy": "purged_v2", "lookback_mode": "bar_native",
                              "prediction_horizon_bars": 5, "include_missing_flags": False, "non_equity_fallback": "macro"}.items():
             if phase4_opts.get(key) is None:
@@ -1891,6 +1896,7 @@ def _prepare_phase4_ml_inputs(
         input_meta["statement_currency"] = stmt_ccy
         input_meta["snapshot_refs"] = list(m_body.get("snapshot_refs") or [])
         data_provenance["input_manifest_id"] = str(pin_mid)
+        data_provenance["transform_version"] = m_body.get("transform_version", LEGACY_TRANSFORM_VERSION)
         data_provenance["input_manifest"] = {**m_body, "primary_ohlcv": {**p_info_rep,
             "start_date": _format_manifest_bound(window_df.index.min(), interval=interval),
             "end_date": _format_manifest_bound(window_df.index.max(), interval=interval),
@@ -2151,6 +2157,7 @@ def _record_phase4_fitted_transforms(
         return
     body = {**provenance["input_manifest"], "fitted_transforms_summary": summary}
     body.update(requested_feature_set=ml_pipe.requested_feature_set, split_policy=ml_pipe.split_policy,
+                transform_version=ml_pipe.transform_version,
                 lookback_mode=ml_pipe.lookback_mode, prediction_horizon_bars=ml_pipe.prediction_horizon_bars,
                 include_missing_flags=ml_pipe.include_missing_flags, non_equity_fallback=ml_pipe.non_equity_fallback)
     body["effective_feature_set"] = summaries[0]["effective_feature_set"] if len(summaries) == 1 else [s["effective_feature_set"] for s in summaries]
@@ -3112,7 +3119,9 @@ def _fit_regime_model_split(
             "effective_feature_set": eff_fs,
             "feature_fallback_reason": fb_reason,
             "feature_schema_version": FEATURE_SCHEMA_VERSION,
-            "transform_version": TRANSFORM_VERSION,
+            "transform_version": ml_pipe.transform_version,
+            "interval": ml_pipe.interval,
+            **prediction_horizon_details(ml_pipe.lookback_mode, ml_pipe.prediction_horizon_bars, ml_pipe.interval),
             "split_policy": getattr(ml_pipe, "split_policy", "purged_v2"),
             "lookback_mode": getattr(ml_pipe, "lookback_mode", "bar_native"),
             "prediction_horizon_bars": int(getattr(ml_pipe, "_last_horizon", 5)),
@@ -3594,6 +3603,7 @@ def run_backtest(
             window_df.copy(),
             ticker=ticker,
             feature_set=feature_set,
+            transform_version=data_provenance["transform_version"],
             split_policy=phase4_cfg["split_policy"],
             lookback_mode=phase4_cfg["lookback_mode"],
             interval=canon_interval,
@@ -3825,6 +3835,7 @@ def run_backtest(
         "params": resolved_params,
         "runtime_ms": runtime_ms,
         "data_provenance": data_provenance,
+        **(prediction_horizon_details(ml_pipe.lookback_mode, ml_pipe.prediction_horizon_bars, ml_pipe.interval) if ml_diagnostics is not None else {}),
     }
 
     _emit(progress_cb, {"stage": "complete", "percent": 100, "message": f"Completed in {runtime_ms:.0f} ms"})

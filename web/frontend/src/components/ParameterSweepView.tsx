@@ -15,7 +15,7 @@ import type {
   SweepSchema,
 } from "../types/backtest";
 import { ALL_INTERVALS } from "../utils/chartTime";
-import { hasAnyReplayPin, isLegacyDatasetId, readEffectivePhase4Param } from "../utils/phase4Config";
+import { hasAnyReplayPin, isLegacyDatasetId, readEffectivePhase4Param, predictionHorizonDescription, predictionHorizonUnit } from "../utils/phase4Config";
 
 interface ParameterSweepViewProps {
   datasets: DatasetInfo[];
@@ -572,10 +572,11 @@ export function ParameterSweepView({
                 <div className="field-row-2">
                   <div className="field">
                     <label className="field__label" htmlFor="sweep-prediction-horizon">
-                      Prediction horizon
+                      Prediction horizon ({predictionHorizonUnit(lookbackMode)})
                     </label>
                     <input
                       id="sweep-prediction-horizon"
+                      aria-describedby="sweep-horizon-description"
                       type="number"
                       className="input input--mono"
                       min={1}
@@ -583,6 +584,7 @@ export function ParameterSweepView({
                       value={predictionHorizonBars}
                       onChange={(e) => setPredictionHorizonBars(Math.max(1, Math.min(60, parseInt(e.target.value, 10) || 5)))}
                     />
+                    <span id="sweep-horizon-description" className="field__hint">{predictionHorizonDescription(predictionHorizonBars, lookbackMode, interval)}</span>
                   </div>
                   <div className="field">
                     <label className="field__label" htmlFor="sweep-fundamental-lag">
@@ -931,6 +933,7 @@ export function ParameterSweepView({
                   {result.metadata.ticker} · {result.metadata.interval ?? "1D"} ·{" "}
                   {result.metadata.valid_cells}/{result.metadata.total_cells} valid ·{" "}
                   {result.metadata.runtime_ms.toFixed(0)} ms
+                  {result.metadata.prediction_horizon_description ? ` · ${result.metadata.prediction_horizon_description}` : ""}
                   {result.metadata.sweep_eval_split ? ` · eval=${result.metadata.sweep_eval_split}` : ""}
                   {result.metadata.test_partition_sealed ? " (test sealed)" : ""}
                 </span>

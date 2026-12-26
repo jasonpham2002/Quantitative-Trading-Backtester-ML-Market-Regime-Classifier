@@ -21,6 +21,8 @@ import {
   hasAnyReplayPin,
   isLegacyDatasetId,
   readEffectivePhase4Param,
+  predictionHorizonDescription,
+  predictionHorizonUnit,
   unpinConfig,
 } from "../utils/phase4Config";
 import { DynamicParamField } from "./DynamicParamField";
@@ -319,6 +321,9 @@ export function ConfigSidebar({
     return config.params[param.name] ?? param.default;
   };
   const decorateParam = (param: StrategyParamSchema): StrategyParamSchema => {
+    if (param.name === "prediction_horizon_bars") {
+      return { ...param, label: `Prediction horizon (${predictionHorizonUnit(String(readEffectivePhase4Param(config, "lookback_mode") ?? "bar_native"))})` };
+    }
     if (param.name === "split_policy" && param.options && !isLegacyDataset && !hasReplayPin) {
       return {
         ...param,
@@ -710,6 +715,7 @@ export function ConfigSidebar({
               onChange={handleParamChange}
               disabled={hpoEnabled && (param.name === "train_ratio" || param.name === "val_ratio")}
               disabledNote="4-way split"
+              hint={param.name === "prediction_horizon_bars" ? predictionHorizonDescription(Number(resolveParamValue(param)), String(readEffectivePhase4Param(config, "lookback_mode") ?? "bar_native"), config.interval ?? "1D") : undefined}
             />
           ))}
 

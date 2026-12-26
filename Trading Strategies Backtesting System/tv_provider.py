@@ -385,7 +385,9 @@ def _raw_timestamp_seconds(value: Any, field: str) -> int:
     if not isinstance(value, (int, np.integer)) or isinstance(value, (bool, np.bool_)):
         raise ProviderError(f"Invalid raw {field}; expected integer Unix seconds")
     try:
-        pd.Timestamp(int(value), unit="s", tz="UTC").as_unit("ns")
+        stamp = pd.Timestamp(int(value), unit="s", tz="UTC").as_unit("ns")
+        if pd.isna(stamp):
+            raise ValueError("NaT timestamp sentinel")
     except (ValueError, OverflowError) as exc:
         raise ProviderError(f"Raw {field} is outside the supported timestamp range") from exc
     return int(value)
@@ -1066,6 +1068,8 @@ def normalize_fundamental_series(
     warnings: list[str] = []
     pts = getattr(series, "points", None)
     if pts is not None:
+        if not isinstance(pts, (list, tuple)):
+            raise ProviderError("Malformed fundamental points collection")
         for p in pts:
             ts_raw = getattr(p, "timestamp", None)
             val_raw = getattr(p, "value", None)
@@ -1089,6 +1093,8 @@ def normalize_fundamental_series(
             )
     elif hasattr(series, "to_pandas"):
         pdf = series.to_pandas()
+        if not isinstance(pdf, pd.DataFrame):
+            raise ProviderError("Malformed fundamental DataFrame response")
         if isinstance(pdf, pd.DataFrame) and not pdf.empty:
             for pos, (r_idx, rec) in enumerate(pdf.iterrows()):
                 ts_raw = pdf["timestamp"].iloc[pos] if "timestamp" in pdf else None
@@ -1105,6 +1111,8 @@ def normalize_fundamental_series(
                         "period": period,
                     }
                 )
+    else:
+        raise ProviderError("Malformed fundamental response; expected points or a DataFrame")
     if not rows:
         return _empty_fundamental_df(), None, "empty", warnings
 
@@ -2358,7 +2366,9 @@ class TradingViewProvider:
                     )
 
                 res = await _dispatch_leased(lease, _start_cal, self.config.request_timeout_sec)
-                return list(res or [])
+                if not isinstance(res, (list, tuple)):
+                    raise ProviderError("Malformed calendar response; expected an event collection")
+                return list(res)
             except ProviderCancelledError:
                 raise
             except Exception as exc:

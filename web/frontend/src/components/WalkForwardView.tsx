@@ -24,7 +24,7 @@ import type {
   WalkForwardResultPayload,
 } from "../types/backtest";
 import { ALL_INTERVALS, isIntradayInterval, toChartTime } from "../utils/chartTime";
-import { hasAnyReplayPin, isLegacyDatasetId, readEffectivePhase4Param } from "../utils/phase4Config";
+import { hasAnyReplayPin, isLegacyDatasetId, readEffectivePhase4Param, predictionHorizonDescription, predictionHorizonUnit } from "../utils/phase4Config";
 
 interface WalkForwardViewProps {
   datasets: DatasetInfo[];
@@ -674,9 +674,10 @@ export function WalkForwardView({
               </div>
               <div className="field-row">
                 <div className="field">
-                  <label className="field__label" htmlFor="wfa-prediction-horizon">Prediction horizon</label>
+                  <label className="field__label" htmlFor="wfa-prediction-horizon">Prediction horizon ({predictionHorizonUnit(lookbackMode)})</label>
                   <input
                     id="wfa-prediction-horizon"
+                    aria-describedby="wfa-horizon-description"
                     className="input"
                     type="number"
                     min={1}
@@ -684,6 +685,7 @@ export function WalkForwardView({
                     value={predictionHorizonBars}
                     onChange={(e) => setPredictionHorizonBars(Math.max(1, Math.min(60, parseInt(e.target.value, 10) || 5)))}
                   />
+                  <span id="wfa-horizon-description" className="field__hint">{predictionHorizonDescription(predictionHorizonBars, lookbackMode, interval)}</span>
                 </div>
                 <div className="field">
                   <label className="field__label" htmlFor="wfa-fundamental-lag">Fund. lag (days)</label>
@@ -865,6 +867,7 @@ export function WalkForwardView({
                     {wfaResult.metadata.ticker} · {wfaResult.metadata.interval ?? "1D"} ·{" "}
                     {wfaResult.metadata.simulated_oos_bars ?? wfaResult.metadata.simulated_oos_days} OOS{" "}
                     {wfaResult.metadata.unit_label ?? "days"} · {wfaResult.metadata.runtime_ms.toFixed(0)} ms
+                    {wfaResult.metadata.prediction_horizon_description ? ` · ${wfaResult.metadata.prediction_horizon_description}` : ""}
                   </span>
                 </div>
                 <div className="legend-row">

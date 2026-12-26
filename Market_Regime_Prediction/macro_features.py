@@ -59,6 +59,8 @@ MACRO_MISSING_FLAG_COLS: tuple[str, ...] = ("macro_surprise_available",)
 CAP_DAYS: float = 30.0
 SURPRISE_CLIP: float = 5.0
 DEFAULT_HALF_LIFE_SESSIONS: float = 5.0
+LEGACY_TRANSFORM_VERSION = "train_only_zscore_winsor_v1"
+TRANSFORM_VERSION = "train_only_zscore_winsor_v2"
 
 _INTRADAY_BAR_SECONDS: dict[str, int] = {
     "1m": 60,
@@ -467,6 +469,7 @@ def transform_macro_surprise_ewm(
     half_life_sessions: float = DEFAULT_HALF_LIFE_SESSIONS,
     pre_window_events: Sequence[tuple[str, str, str, float]] | None = None,
     calendar_id: str | None = None,
+    transform_version: str = TRANSFORM_VERSION,
 ) -> np.ndarray:
     """Causally computes clipped standardized macro surprise EWM across bars.
 
@@ -475,6 +478,9 @@ def transform_macro_surprise_ewm(
     a session preserve the 5-session half-life, weekly bars decay across ~5 sessions, and
     pre-window events decay cleanly by elapsed sessions prior to bar 0.
     """
+    if transform_version not in {TRANSFORM_VERSION, LEGACY_TRANSFORM_VERSION}:
+        raise ValueError("Unsupported macro transform version")
+    legacy = transform_version == LEGACY_TRANSFORM_VERSION
     n_total = len(aligned_events)
     if indices is None:
         pos_list = list(range(n_total))
@@ -520,7 +526,7 @@ def transform_macro_surprise_ewm(
                 ewm_val *= decay ** step
             bz = _bar_z(by_date[ev_d])
             if bz is not None:
-                ewm_val = ewm_val + (1.0 - decay) * (bz - ewm_val)
+                ewm_val += (1.0 - decay) * (bz - ewm_val if legacy else bz)
             prev_date = ev_d
         if prev_date is not None and first_bar_date > prev_date:
             step = _elapsed_sessions(prev_date, first_bar_date, cal_obj, sess_cache)
@@ -541,6 +547,6 @@ def transform_macro_surprise_ewm(
         if evs:
             bz = _bar_z(evs)
             if bz is not None:
-                ewm_val = ewm_val + (1.0 - decay) * (bz - ewm_val)
+                ewm_val += (1.0 - decay) * (bz - ewm_val if legacy else bz)
         out[k] = ewm_val
     return out

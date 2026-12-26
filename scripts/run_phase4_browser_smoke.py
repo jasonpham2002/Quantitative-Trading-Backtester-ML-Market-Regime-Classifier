@@ -693,6 +693,35 @@ def main() -> int:
                 assert saved_latest["split_policy"] == "purged_v2"
                 scenarios["incomplete_saved_inputs_block_exact_replay_allow_latest"] = {"passed": True, "posted_config": latest_payload}
                 page.unroute("**/api/runs", _cap_9)
+                # Mode changes update units/duration before submission; results retain their own semantics.
+                page.get_by_role("button", name="Backtest").first.click()
+                page.locator("#param-prediction_horizon_bars").fill("5")
+                page.locator("#param-lookback_mode").select_option("bar_native")
+                page.locator("#interval-select").select_option("1h")
+                assert "5h nominal" in page.locator("#param-prediction_horizon_bars-help").inner_text()
+                page.locator("#interval-select").select_option("1D")
+                horizon_modes = {}
+                for mode, unit, duration in (("bar_native", "bars", "sessions approximately"), ("trading_day_scaled", "trading sessions", "calendar duration varies"), ("calendar_time_scaled", "calendar days", "120h minimum")):
+                    page.locator("#param-lookback_mode").select_option(mode)
+                    assert unit in page.locator('label[for="param-prediction_horizon_bars"]').inner_text()
+                    description = page.locator("#param-prediction_horizon_bars-help").inner_text()
+                    assert duration in description, description
+                    for tab, prefix in (("Sweep", "sweep"), ("Walk-Forward", "wfa")):
+                        page.get_by_role("button", name=tab).first.click()
+                        assert mode == page.locator(f"#{prefix}-lookback-mode").input_value()
+                        assert unit in page.locator(f'label[for="{prefix}-prediction-horizon"]').inner_text()
+                        assert duration in page.locator(f"#{prefix}-horizon-description").inner_text()
+                    page.get_by_role("button", name="Backtest").first.click()
+                    seen_mode = {j["job_id"] for j in page.request.get(f"{url}/api/jobs").json()["jobs"]}
+                    page.get_by_role("button", name="Run backtest").click()
+                    mode_job = _wait_new_terminal_job(page, url, seen_mode)
+                    assert mode_job["status"] == "completed", mode_job
+                    detail = page.request.get(f"{url}/api/jobs/{mode_job['job_id']}").json()["result"]
+                    assert detail["metadata"]["prediction_horizon_unit"] == unit
+                    assert detail["ml_diagnostics"]["prediction_horizon_description"] == description
+                    assert description in page.locator("body").inner_text()
+                    horizon_modes[mode] = {"unit": unit, "description": description}
+                scenarios["mode_specific_horizon_units_duration_and_metadata"] = {"passed": True, "modes": horizon_modes}
             finally:
                 browser.close()
     finally:

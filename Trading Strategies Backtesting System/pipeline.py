@@ -572,6 +572,22 @@ def _p4_strict_sha64(val: Any, name: str) -> str:
     return val
 
 
+def prediction_horizon_details(mode: str, horizon: int, interval: str) -> dict[str, Any]:
+    if mode == "trading_day_scaled":
+        unit, seconds = "trading sessions", None
+        text = f"{horizon} trading sessions (calendar duration varies)"
+    elif mode == "calendar_time_scaled":
+        unit, seconds = "calendar days", horizon * 86400
+        text = f"{horizon} calendar days ({horizon * 24}h minimum; next observed bar)"
+    else:
+        unit = "bars"
+        per_bar = {"1m": 60, "5m": 300, "15m": 900, "1h": 3600, "4h": 14400}.get(interval)
+        seconds = horizon * per_bar if per_bar else None
+        duration = f"{seconds / 3600:g}h nominal; gaps vary" if seconds else f"{horizon} {'weeks' if interval == '1W' else 'sessions'} approximately"
+        text = f"{horizon} bars ({duration})"
+    return {"prediction_horizon_unit": unit, "prediction_horizon_description": text, "prediction_horizon_duration_seconds": seconds}
+
+
 def resolve_and_validate_phase4_options(
     config: dict[str, Any] | None,
     params: dict[str, Any] | None = None,

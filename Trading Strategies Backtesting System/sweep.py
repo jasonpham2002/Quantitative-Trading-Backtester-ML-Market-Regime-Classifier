@@ -32,6 +32,7 @@ from engine import (
 from market_calendar import format_series_timestamp, get_annualization_factor, is_intraday_interval
 from pipeline import (
     normalize_phase2_session,
+    prediction_horizon_details,
     normalize_supported_interval,
     resolve_and_validate_phase4_options,
     sync_phase4_options_into_config,
@@ -274,6 +275,7 @@ def run_parameter_sweep(
             window_df.copy(),
             ticker=ticker,
             feature_set=feature_set,
+            transform_version=data_provenance["transform_version"],
             split_policy=phase4_cfg["split_policy"],
             lookback_mode=phase4_cfg["lookback_mode"],
             interval=canon_interval,
@@ -405,6 +407,7 @@ def run_parameter_sweep(
         )
 
         phase4_meta = {
+            **prediction_horizon_details(ml_pipe.lookback_mode, horizon_bars, canon_interval),
             "split_policy": ml_pipe.split_policy,
             "lookback_mode": ml_pipe.lookback_mode,
             "prediction_horizon_bars": horizon_bars,

@@ -6,6 +6,7 @@ interface DynamicParamFieldProps {
   onChange: (name: string, next: ParamValue) => void;
   disabled?: boolean;
   disabledNote?: string;
+  hint?: string;
 }
 
 export function DynamicParamField({
@@ -14,6 +15,7 @@ export function DynamicParamField({
   onChange,
   disabled = false,
   disabledNote,
+  hint,
 }: DynamicParamFieldProps) {
   const inputId = `param-${param.name}`;
 
@@ -135,6 +137,7 @@ export function DynamicParamField({
       <div className="slider-pair">
         <input
           type="range"
+          aria-describedby={hint ? `${inputId}-help` : undefined}
           className="slider"
           aria-label={`${param.label} slider`}
           disabled={disabled}
@@ -147,6 +150,7 @@ export function DynamicParamField({
         <input
           id={inputId}
           type="number"
+          aria-describedby={hint ? `${inputId}-help` : undefined}
           className="input input--mono"
           disabled={disabled}
           min={min}
@@ -156,6 +160,7 @@ export function DynamicParamField({
           onChange={(e) => handleNumericChange(e.target.value)}
         />
       </div>
+      {hint && <span id={`${inputId}-help`} className="field__hint">{hint}</span>}
     </div>
   );
 }

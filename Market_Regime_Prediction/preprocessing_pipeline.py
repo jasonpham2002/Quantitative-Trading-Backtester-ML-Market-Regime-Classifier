@@ -40,6 +40,8 @@ try:
     from .macro_features import (
         MACRO_FEATURE_COLS,
         MACRO_MISSING_FLAG_COLS,
+        TRANSFORM_VERSION,
+        LEGACY_TRANSFORM_VERSION,
         compute_decision_cutoffs,
         fit_macro_surprise_scales,
         prepare_macro_raw_features,
@@ -57,6 +59,8 @@ except ImportError:
     from macro_features import (
         MACRO_FEATURE_COLS,
         MACRO_MISSING_FLAG_COLS,
+        TRANSFORM_VERSION,
+        LEGACY_TRANSFORM_VERSION,
         compute_decision_cutoffs,
         fit_macro_surprise_scales,
         prepare_macro_raw_features,
@@ -64,7 +68,6 @@ except ImportError:
     )
 
 FEATURE_SCHEMA_VERSION = "phase4_quant_v1"
-TRANSFORM_VERSION = "train_only_zscore_winsor_v1"
 
 BASIC_FEATURES: list[str] = ["ret_5d", "vol_20d", "rsi_14", "sma50_ratio"]
 EXTENDED_FEATURES: list[str] = [
@@ -217,6 +220,7 @@ class Pipeline:
         calendar_df: pd.DataFrame | None = None,
         fundamental_series: dict[str, pd.DataFrame] | None = None,
         split_adjusted_close: pd.Series | np.ndarray | None = None,
+        transform_version: str = TRANSFORM_VERSION,
     ):
         fs_norm = str(feature_set or "basic").strip().lower()
         if fs_norm not in SUPPORTED_FEATURE_SETS:
@@ -243,6 +247,9 @@ class Pipeline:
         if not isinstance(fundamental_lag_days, int) or isinstance(fundamental_lag_days, bool) or fundamental_lag_days < 0:
             raise ValueError(f"fundamental_lag_days must be int >= 0, got {fundamental_lag_days!r}")
 
+        if transform_version not in {TRANSFORM_VERSION, LEGACY_TRANSFORM_VERSION}:
+            raise ValueError("Unsupported transform version")
+        self.transform_version = transform_version
         self.raw_data = dataset.copy()
         self.ticker = ticker
         self.feature_set = fs_norm
@@ -584,6 +591,8 @@ class Pipeline:
             )
 
         if self.feature_set in {"macro", "full_quant"}:
+            if self.transform_version == LEGACY_TRANSFORM_VERSION:
+                self.pit_disclosures.append("Legacy v1 macro decay retains historical event-day damping for exact replay; Re-run on Latest uses corrected elapsed-session decay (v2).")
             m_idx = pd.DatetimeIndex(self.df.index)
             macro_df, m_state = prepare_macro_raw_features(
                 m_idx,
@@ -850,7 +859,7 @@ class Pipeline:
         eff_cols = feature_names_for_set(eff_fs, include_missing_flags=self.include_missing_flags)
         base_state: dict[str, Any] = {
             "schema_version": FEATURE_SCHEMA_VERSION,
-            "transform_version": TRANSFORM_VERSION,
+            "transform_version": self.transform_version,
             "requested_feature_set": self.requested_feature_set,
             "effective_feature_set": eff_fs,
             "feature_fallback_reason": fb_reason,
@@ -908,6 +917,7 @@ class Pipeline:
             ewm = transform_macro_surprise_ewm(
                 events, state["macro_scale_state"], indices=range(max(positions) + 1) if len(positions) else [],
                 exchange_dates=dates, pre_window_events=pre, calendar_id=self.calendar_id,
+                transform_version=state["transform_version"],
             )
             work["macro_surprise_ewm"] = ewm[positions]
 
@@ -1583,7 +1593,7 @@ class Pipeline:
             raise ValueError("Expected one fitted transform state; select a fold before inference")
         state = dict(supplied)
         version = state.get("schema_version", state.get("feature_schema_version"))
-        if version != FEATURE_SCHEMA_VERSION or state.get("transform_version") != TRANSFORM_VERSION:
+        if version != FEATURE_SCHEMA_VERSION or state.get("transform_version") not in {TRANSFORM_VERSION, LEGACY_TRANSFORM_VERSION}:
             raise ValueError("Unsupported fitted transform/schema version")
         if "feature_schema_version" in state and state["feature_schema_version"] != version:
             raise ValueError("Conflicting fitted schema versions")
@@ -1714,6 +1724,7 @@ class Pipeline:
             ewm = transform_macro_surprise_ewm(
                 macro_events, state["macro_scale_state"], indices=range(len(feat_df)),
                 exchange_dates=ex_dates, pre_window_events=inf_pre_events, calendar_id=self.calendar_id,
+                transform_version=state["transform_version"],
             )
             valid_df["macro_surprise_ewm"] = ewm[valid_pos]
         X_scaled, infer_df = self._apply_transform_state(valid_df, range(len(valid_df)), state)

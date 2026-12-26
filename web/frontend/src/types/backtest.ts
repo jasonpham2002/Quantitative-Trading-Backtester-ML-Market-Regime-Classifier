@@ -255,6 +255,9 @@ export interface TradeRecord {
 }
 
 export interface BacktestMetadata {
+  prediction_horizon_description?: string;
+  prediction_horizon_unit?: string;
+  prediction_horizon_duration_seconds?: number | null;
   dataset_id: string;
   ticker: string;
   strategy: string;
@@ -454,6 +457,10 @@ export interface RegimeBreakdown {
 }
 
 export interface MlDiagnostics {
+  interval?: string;
+  prediction_horizon_description?: string;
+  prediction_horizon_unit?: string;
+  prediction_horizon_duration_seconds?: number | null;
   model_type: string;
   model_label: string;
   feature_set: string;
@@ -636,6 +643,9 @@ export interface SweepCell {
 
 export interface SweepResultPayload {
   metadata: {
+    prediction_horizon_description?: string;
+    prediction_horizon_unit?: string;
+    prediction_horizon_duration_seconds?: number | null;
     dataset_id: string;
     ticker: string;
     strategy: string;
@@ -801,6 +811,9 @@ export interface WalkForwardFold {
 
 export interface WalkForwardResultPayload {
   metadata: {
+    prediction_horizon_description?: string;
+    prediction_horizon_unit?: string;
+    prediction_horizon_duration_seconds?: number | null;
     base_params?: Record<string, ParamValue>;
     dataset_id: string;
     ticker: string;
