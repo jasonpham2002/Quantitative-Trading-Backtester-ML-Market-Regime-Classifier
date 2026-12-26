@@ -1125,6 +1125,15 @@ class RunHistoryStore:
                 "SELECT snapshot_sha256, replay_manifest_id FROM snapshot_refs WHERE kind = ?",
                 (str(kind),),
             ).fetchall()
+            if kind == "input_manifest":
+                configs = ro_conn.execute("SELECT config_json FROM runs").fetchall()
+                if _table_exists(ro_conn, "jobs"):
+                    configs += ro_conn.execute("SELECT config_json FROM jobs WHERE status = 'completed'").fetchall()
+                for (payload,) in configs:
+                    cfg = json.loads(payload or "{}")
+                    for owner in (cfg, cfg.get("params") or {}):
+                        if owner.get("input_manifest_id"):
+                            rows.append((owner["input_manifest_id"], None))
             if _table_exists(ro_conn, "jobs"):
                 for (payload,) in ro_conn.execute("SELECT result_json FROM jobs WHERE status = 'completed' AND result_json IS NOT NULL"):
                     prov = (json.loads(payload).get("metadata") or {}).get("data_provenance") or {}
@@ -1596,6 +1605,7 @@ class RunHistoryStore:
                 extra_refs=prov.get("snapshot_refs") or (),
                 input_manifest_id=prov.get("input_manifest_id"),
                 fitted_transforms_summary=prov.get("fitted_transforms_summary"),
+                source_input_manifest_id=config.get("input_manifest_id") or (config.get("params") or {}).get("input_manifest_id"),
                 register_with_meta_fn=_reg_cb,
             )
             return run_id
@@ -1784,6 +1794,7 @@ class RunHistoryStore:
                 snapshot_sha256=prov.get("snapshot_sha256"), replay_manifest_id=prov.get("replay_manifest_id"),
                 expected_dataset_version=prov.get("dataset_version"), extra_refs=prov.get("snapshot_refs") or (),
                 input_manifest_id=prov.get("input_manifest_id"), fitted_transforms_summary=prov.get("fitted_transforms_summary"),
+                source_input_manifest_id=(record.get("config") or {}).get("input_manifest_id") or ((record.get("config") or {}).get("params") or {}).get("input_manifest_id"),
                 register_fn=lambda *_: self._upsert_job_record(**record),
             )
         else:

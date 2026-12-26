@@ -371,21 +371,24 @@ def _economic_importance_to_enum(importance: str, mod: Any) -> Any:
 
 
 def _importance_to_int(val: Any) -> int:
-    if isinstance(val, int) and not isinstance(val, bool) and val in (-1, 0, 1):
-        return val
-    v_attr = getattr(val, "value", None)
-    if isinstance(v_attr, int) and v_attr in (-1, 0, 1):
-        return v_attr
-    name = str(getattr(val, "name", val)).strip().lower()
-    if name in _ECONOMIC_IMPORTANCE_INT:
+    raw = getattr(val, "value", val)
+    if isinstance(raw, (int, np.integer)) and not isinstance(raw, (bool, np.bool_)) and raw in (-1, 0, 1):
+        return int(raw)
+    name = getattr(val, "name", val)
+    if isinstance(raw, str) and isinstance(name, str) and name.strip().lower() in _ECONOMIC_IMPORTANCE_INT:
+        name = name.strip().lower()
         return _ECONOMIC_IMPORTANCE_INT[name]
+    raise ProviderError("Invalid raw calendar importance; expected Low/Medium/High or -1/0/1")
+
+
+def _raw_timestamp_seconds(value: Any, field: str) -> int:
+    if not isinstance(value, (int, np.integer)) or isinstance(value, (bool, np.bool_)):
+        raise ProviderError(f"Invalid raw {field}; expected integer Unix seconds")
     try:
-        iv = int(val)
-        if iv in (-1, 0, 1):
-            return iv
-    except Exception:
-        pass
-    return 0
+        pd.Timestamp(int(value), unit="s", tz="UTC").as_unit("ns")
+    except (ValueError, OverflowError) as exc:
+        raise ProviderError(f"Raw {field} is outside the supported timestamp range") from exc
+    return int(value)
 
 
 def _coerce_utc_datetime(val: dt.datetime | str | int | float, name: str) -> dt.datetime:
@@ -1069,14 +1072,12 @@ def normalize_fundamental_series(
             if val_raw is not None and val_raw is not pd.NA and (not isinstance(val_raw, Real) or isinstance(val_raw, (bool, np.bool_))):
                 raise ProviderError("Invalid fundamental numeric value")
             idx_raw = getattr(p, "index", 0)
-            if ts_raw is None:
-                continue
+            ts_i = _raw_timestamp_seconds(ts_raw, "fundamental timestamp")
             try:
-                ts_i = int(ts_raw)
                 val_f = float(val_raw) if val_raw is not None and val_raw is not pd.NA else float("nan")
                 idx_i = int(idx_raw) if idx_raw is not None else 0
-            except Exception:
-                continue
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ProviderError("Malformed raw fundamental point") from exc
             rows.append(
                 {
                     "timestamp": ts_i,
@@ -1089,17 +1090,15 @@ def normalize_fundamental_series(
     elif hasattr(series, "to_pandas"):
         pdf = series.to_pandas()
         if isinstance(pdf, pd.DataFrame) and not pdf.empty:
-            for r_idx, rec in pdf.iterrows():
-                ts_raw = rec.get("timestamp")
+            for pos, (r_idx, rec) in enumerate(pdf.iterrows()):
+                ts_raw = pdf["timestamp"].iloc[pos] if "timestamp" in pdf else None
                 val_raw = rec.get("value")
                 if val_raw is not None and val_raw is not pd.NA and (not isinstance(val_raw, Real) or isinstance(val_raw, (bool, np.bool_))):
                     raise ProviderError("Invalid fundamental numeric value")
                 idx_raw = rec.get("index", r_idx)
-                if ts_raw is None or pd.isna(ts_raw):
-                    continue
                 rows.append(
                     {
-                        "timestamp": int(ts_raw),
+                        "timestamp": _raw_timestamp_seconds(ts_raw, "fundamental timestamp"),
                         "value": float(val_raw) if val_raw is not None and not pd.isna(val_raw) else float("nan"),
                         "raw_index": int(idx_raw) if idx_raw is not None and not pd.isna(idx_raw) else 0,
                         "fund_id": fund_id,
@@ -1148,7 +1147,7 @@ def _event_to_record(ev: Any) -> dict[str, Any]:
         if raw is not None and not isinstance(raw, str):
             raise ProviderError(f"Invalid calendar {field} string")
     if isinstance(ev, dict):
-        ev_id = str(ev.get("id", "")).strip()
+        ev_id = str(ev.get("id", "") or "").strip()
         ts_val = ev.get("date")
         imp = _importance_to_int(ev.get("importance"))
         country = str(ev.get("country", "") or "").strip().upper()
@@ -1161,7 +1160,7 @@ def _event_to_record(ev: Any) -> dict[str, Any]:
     else:
         ev_id = str(getattr(ev, "id", "") or "").strip()
         ts_val = getattr(ev, "date", None)
-        imp = _importance_to_int(getattr(ev, "importance", 0))
+        imp = _importance_to_int(getattr(ev, "importance", None))
         country = str(getattr(ev, "country", "") or "").strip().upper()
         indicator = str(getattr(ev, "indicator", "") or "").strip()
         ticker = str(getattr(ev, "ticker", "") or "").strip()
@@ -1177,7 +1176,7 @@ def _event_to_record(ev: Any) -> dict[str, Any]:
             raise ProviderError("Invalid calendar numeric observation")
         return float(v)
 
-    ts_int = int(ts_val) if ts_val is not None else 0
+    ts_int = _raw_timestamp_seconds(ts_val, "calendar date")
     if not ev_id:
         ev_id = f"{country}|{indicator}|{ticker}|{ts_int}|{title}"
     return {
@@ -2242,6 +2241,7 @@ class TradingViewProvider:
             events = await self._fetch_calendar_chunk(
                 c_list, c_start, c_end, imp_enum, mod, cancel_event=cancel_event
             )
+            events = [_event_to_record(ev) for ev in events]
             chunk_count += 1
             n_ev = len(events)
             if n_ev >= thresh and (c_end - c_start) > min_chunk_sec:
@@ -2262,8 +2262,7 @@ class TradingViewProvider:
                 )
 
             raw_count += n_ev
-            for ev in events:
-                rec = _event_to_record(ev)
+            for rec in events:
                 eid = rec["event_id"]
                 if eid in dedup_map:
                     diff_fields = _events_field_diff(dedup_map[eid], rec)

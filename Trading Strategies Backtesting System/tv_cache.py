@@ -4505,6 +4505,7 @@ class MarketDataCache:
         extra_refs: Sequence[dict[str, Any]] | None = None,
         input_manifest_id: str | None = None,
         fitted_transforms_summary: dict[str, Any] | None = None,
+        source_input_manifest_id: str | None = None,
     ) -> dict[str, Any]:
         """Atomically validates and registers a durable snapshot+manifest reference against GC races.
 
@@ -4561,20 +4562,20 @@ class MarketDataCache:
                 self.manifests_dir / f"{replay_manifest_id}.json",
             ]
             # Phase 4 (P1-1): validate ALL secondary snapshots & input_manifest under LOCK_SH before SQLite commit!
-            if input_manifest_id is not None:
-                if not _is_sha64(input_manifest_id):
-                    raise CacheCorruptionError(f"Invalid input_manifest_id: {input_manifest_id!r}")
+            for mid in dict.fromkeys(m for m in (input_manifest_id, source_input_manifest_id) if m is not None):
+                if not _is_sha64(mid):
+                    raise CacheCorruptionError(f"Invalid input_manifest_id: {mid!r}")
                 self._ensure_safe_dir(self.input_manifests_dir)
-                im_fp = self._ensure_safe_file(self.input_manifests_dir / f"{input_manifest_id}.json")
+                im_fp = self._ensure_safe_file(self.input_manifests_dir / f"{mid}.json")
                 if not im_fp.is_file():
-                    raise SnapshotNotFoundError(f"Input manifest missing on disk: {input_manifest_id}")
+                    raise SnapshotNotFoundError(f"Input manifest missing on disk: {mid}")
                 env = json.loads(im_fp.read_text(encoding="utf-8"))
-                if not isinstance(env, dict) or env.get("input_manifest_id") != input_manifest_id:
-                    raise CacheCorruptionError(f"Input manifest envelope mismatch for {input_manifest_id}")
+                if not isinstance(env, dict) or env.get("input_manifest_id") != mid:
+                    raise CacheCorruptionError(f"Input manifest envelope mismatch for {mid}")
                 im_body = env.get("body")
-                if not isinstance(im_body, dict) or _sha256_json(im_body) != input_manifest_id:
-                    raise CacheCorruptionError(f"Input manifest digest mismatch for {input_manifest_id}")
-                if fitted_transforms_summary is not None and im_body.get("fitted_transforms_summary") != fitted_transforms_summary:
+                if not isinstance(im_body, dict) or _sha256_json(im_body) != mid:
+                    raise CacheCorruptionError(f"Input manifest digest mismatch for {mid}")
+                if mid == input_manifest_id and fitted_transforms_summary is not None and im_body.get("fitted_transforms_summary") != fitted_transforms_summary:
                     raise SnapshotIdentityMismatchError("Input manifest fitted transforms contradict the result being persisted")
                 touch_paths.append(im_fp)
 
