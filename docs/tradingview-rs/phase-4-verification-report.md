@@ -3,13 +3,22 @@
 - **Branch:** `codex/tradingview-rs-migration`
 - **Starting commit (Phase 4 base):** `d210f4cf3e3a6196582a1c27598925f35949a1bb` (approved Phase 3 code `07be8d3ef32ae0ccd4a349724afb0000c26293f8`)
 - **Prior Phase 4 submissions:** `4945d506bb71c54d39ba1dc3daafa36f3782974a` (parent source `755273add56b200754c779e1063ceff2d3f4fb76`), `0fb6f0bffd85b83825d9eb0debe00e4f6f827240` (parent code `28622784000b7a9c34d632ba814d64fcedfd2829`)
-- **Candidate code commit (this pass):** `09321862dd786728e252d2d81dba183a1e4e23f4`
+- **Candidate code commit (this pass):** `3fbaeb87ecd722d583be750b63ac64056178e74f`
 - **Frozen `v3`:** `5bd22a699ab1e949c88b849160f8eb82bbf6f612` (unchanged)
 - **Upstream `tradingview-rs`:** `/Users/jasonpham/tradingview-rs/tradingview-rs` at `5794fe4a6f0cfc94383d588f59a389b2ab193389` (binding `0.4.7`, read-only, clean)
 - **Evidence JSON:** [phase-4-evidence.json](phase-4-evidence.json)
-- **Status:** All six Astra findings on `0b1fc7f` corrected and verified on the exact source commit below; awaiting fresh isolated review. Phase 5+ not implemented; nothing pushed.
+- **Status:** All four Astra findings on `fb5cd7e` corrected and verified on the exact source commit below; awaiting fresh isolated review. Phase 5+ not implemented; nothing pushed.
 
-## Astra Remediation of `0b1fc7f`
+## Astra Remediation of `fb5cd7e`
+
+1. **Auxiliary ownership and contents:** Fundamental and calendar snapshots bind their identity in immutable Parquet metadata. Cache reads, pinned replay and GC share ownership/content validation. Valid hashes pointing to the wrong metric, symbol, year, country or importance are rejected even when pointer counts look plausible. Tests also forge matching identity headers around incompatible rows, check row-count mismatches, and compare every cache file byte before/after aborted GC. Corruption is propagated rather than converted into unavailable inputs.
+2. **Missing exchange sessions:** `purged_v2` daily and intraday `trading_day_scaled` windows use the expected exchange calendar. Removing July 6, 2022 preserves the July 1 five-session target on July 11 and the July 11 five-session return. When the target session itself is absent, label/reference stay unknown. No synthetic OHLCV rows or filled prices are returned. Non-session input rows remain unknown; legacy and weekly contracts are preserved.
+3. **Causal fiscal periods:** A short timestamp gap cannot create an additional sparse quarter. Dense rows use explicit period markers or synchronized joint study transitions across all seven metric prefixes, each validated against 70..115-day cadence. The actual provider-column shape with daily raw indices produces exactly the same Train matrix as explicit fiscal markers; equal revenue quarters survive. Single-study noise and uncorroborated flat spans fail closed. Future marker changes preserve Train matrices and eligibility.
+4. **Actual selected CV transforms:** The main-backtest CV path records each selected fold's requested/effective schema, fallback, eligibility and complete fitted transforms in diagnostics and the input manifest. The real XGBoost/HPO test selects 18F/24F/24F across three folds, compares stored means/stds and eligibility to the selected states, and checks identical offline replay diagnostics and metrics.
+
+All seven new regression methods fail against a disposable archive of `fb5cd7ea3f191f001991bc6e9636bfdc449fdccc` using the exact committed test file (50 reported failures including subtests, zero errors), and pass on this candidate. The previous 47 Phase 4 methods also pass. The short intraday interval test generator now uses actual exchange sessions instead of business weekdays containing holidays, retaining its session counts, assertions and tolerances; frozen fixtures are unchanged.
+
+## Historical Astra Remediation of `0b1fc7f`
 
 1. **Causal fundamental eligibility:** Revenue period density and identity are evaluated on availability prefixes. A fold consults only its available training prefix. Adding 25 daily revenue timestamps entirely in Sealed Test preserves Train schema, matrices, labels, macro scales, winsorization bounds, medians and Z-score values. Direct Pipeline, WFA and sweep checks cover these values; WFA and sweep also compare actual fitted logistic weights.
 2. **Split-only primary replay:** When the pinned primary is already split-adjusted and no secondary split role exists, replay reuses that primary Close. Tests disable the provider, advance the pointer, and compare all backtest metrics/equity points, sweep cells and WFA stitched metrics.
@@ -47,6 +56,9 @@ All seven new regression methods fail on a disposable archive of `0b1fc7fa7125b2
 | `fec3b4d61ff3a6f24d14c641e676fd8e27bdd137` | phase4: normalize replay configs and preserve exact intraday windows |
 | `0b1fc7fa7125b2c43ae8c17a1aa1cfe0e1e0750c` | docs(phase4): record exact-commit remediation evidence |
 | `09321862dd786728e252d2d81dba183a1e4e23f4` | phase4: fix causal eligibility, replay, GC and fitted provenance |
+| `fb5cd7ea3f191f001991bc6e9636bfdc449fdccc` | docs(phase4): record exact-source Astra remediation evidence |
+| `58a5095b0c533d1eab8c5a7f2c94ed1bfe4105af` | phase4: validate auxiliary ownership and preserve session and CV provenance |
+| `3fbaeb87ecd722d583be750b63ac64056178e74f` | phase4: corroborate provider dense quarters and normalize GC paths |
 
 *(Followed by the latest report/evidence docs commit.)*
 
@@ -85,9 +97,9 @@ All seven new regression methods fail on a disposable archive of `0b1fc7fa7125b2
 - Quarterly fiscal-period reconstruction (`Q2 == Q3` preservation), strict backward `merge_asof(..., allow_exact_matches=False)` with `fundamental_lag_days`, split-only `Close` denominator for `fund_earnings_yield`, currency mismatch & `total_equity <= 0` guards, `tradingview-rs 0.4.7` string-keyed maps, TTM rejection on unsupported IDs, adaptive `<= 60d` calendar chunking.
 - CLI flags in `scripts/fetch_data.py` (`--with-fundamentals`, `--with-calendar`, `--fundamental-lag-days`, `--calendar-countries`, `--calendar-min-importance`), `TradingNotebook.ipynb` explicit `legacy_v1` + offline-safe Phase 4 Appendix.
 
-## Verification Results (Executed Directly on `09321862dd786728e252d2d81dba183a1e4e23f4`)
+## Verification Results (Executed Directly on `3fbaeb87ecd722d583be750b63ac64056178e74f`)
 
-Counts are per gate; overlapping gates are not summed. Every application/test import used disposable `QUANT_RUNS_DB_PATH`, `QUANT_TV_CACHE_ROOT`, and `MPLCONFIGDIR`. Main execution used `.venv-tv-migration/bin/python`; the separately named legacy baseline check also ran in `.venv`. Full commands and timestamps are recorded in `phase-4-evidence.json`; raw logs are at `/private/tmp/quant-phase4-astra`.
+Counts are per gate; overlapping gates are not summed. Every application/test import used disposable `QUANT_RUNS_DB_PATH`, `QUANT_TV_CACHE_ROOT`, and `MPLCONFIGDIR`. Main execution used `.venv-tv-migration/bin/python`; the separately named legacy baseline check also ran in `.venv`. Full commands and timestamps are recorded in `phase-4-evidence.json`; raw logs are at `/private/tmp/quant-phase4-round3`.
 
 | Gate | Result |
 | :--- | :--- |
@@ -95,10 +107,10 @@ Counts are per gate; overlapping gates are not summed. Every application/test im
 | Phase 1 offline | PASS — 47/47 |
 | Phase 2 offline | PASS — 53/53 |
 | Phase 3 intraday/calendar | PASS — 10/10 |
-| Phase 4 offline, including CLI flags and frozen Baseline B parity | PASS — 47/47 (40 original + 7 Astra regressions), zero failures/errors/skips |
+| Phase 4 offline, including CLI flags and frozen Baseline B parity | PASS — 54/54 (40 original + 7 prior Astra + 7 current regressions), zero failures/errors/skips |
 | Baseline A, migration and legacy environments | PASS — 313/313 checks each, zero mismatches |
 | Phase 4 Baseline B no-write safety guard | PASS — expected exit 2; fixture SHA-256 unchanged |
-| Candidate regression, WS-A and WS-B | 194/194 unit/API and 89/89 E2E in each; M1, M4 and stress pass; only known M2/M3 failures remain |
+| Candidate regression, WS-A and WS-B | 201/201 unit/API and 89/89 E2E in each; M1, M4 and stress pass; only known M2/M3 failures remain |
 | Regression delta | No new regressions, changed signatures or reduced discovery |
 | Frontend `npm run build` (`tsc && vite build`) | PASS; existing bundle-size warning retained |
 | Phase 2 browser regression | PASS — 21 scenarios; zero unexpected console/page errors |
@@ -107,7 +119,7 @@ Counts are per gate; overlapping gates are not summed. Every application/test im
 | Protected files | PASS — 14/14 reference hashes and sizes match, including three untracked backup files |
 | Frozen fixtures and refs | All 5 fixture hashes unchanged; `v3` `5bd22a699ab1e949c88b849160f8eb82bbf6f612` and clean upstream `5794fe4a6f0cfc94383d588f59a389b2ab193389` unchanged |
 
-The preliminary uncommitted Phase 2 run rejected the dirty source through its readiness positive control. After the local implementation commit, the unchanged check passed 53/53; no assertion was weakened. Historical prior pass results remain labeled by their original SHA in the JSON evidence, and historical live results remain separate.
+Current gates were run after the local implementation commit with no pending source modifications. The prior pass results remain labeled by their original SHA in JSON evidence, and live results remain historical. Precommit checks caught non-session synthetic inputs and insufficient valid-session warmup in the short interval test; the generator correction above preserves all assertions and tolerances.
 
 ## Known Pre-Existing Failures (Kept Strictly Separate)
 
@@ -128,3 +140,7 @@ The preliminary uncommitted Phase 2 run rejected the dirty source through its re
 
 - **Weekly sampling:** Exact session cutoffs operate on the available weekly observations; daily closes inside a weekly candle cannot be reconstructed. The selected target can therefore span more sessions than requested, and its actual observation timestamp is recorded.
 - **Short-fold HPO:** The pre-existing minimum-length condition can skip HPO on short WFA folds; this pass preserves that behavior and reports the actual selected transform state.
+
+- **Legacy auxiliary snapshots:** Older Parquet files without immutable ownership metadata are rejected on reads, refresh and pinned replay; an active pointer to one makes GC abort before deletion. Their bytes remain untouched. No unverified in-place migration was attempted.
+- **Missing target sessions:** Missing prices remain unknown and may reduce usable session-based warmup/training history; a longer input window can be required.
+- **Dense period evidence:** Uncorroborated seven-metric transitions fail closed to `macro`; a single study or daily row index never proves quarterly identity.
