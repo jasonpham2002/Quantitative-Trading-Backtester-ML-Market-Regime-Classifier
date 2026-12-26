@@ -4155,6 +4155,11 @@ class MarketDataCache:
         """Strictly offline deterministic replay of ALL roles in an immutable input_manifest."""
         body = self.read_input_manifest(input_manifest_id)
         p_info = body.get("primary_ohlcv") or {}
+        if p_info.get("provisional_bar_included") is True:
+            raise SnapshotIdentityMismatchError(
+                f"Input manifest {input_manifest_id} recorded provisional "
+                "bar(s) included; finalized snapshot replay cannot reproduce those bars deterministically."
+            )
 
         if expected_symbol is not None and str(expected_symbol).strip():
             req_sym_raw = str(expected_symbol).strip().upper()

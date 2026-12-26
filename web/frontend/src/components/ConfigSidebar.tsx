@@ -15,6 +15,14 @@ import type {
   StrategySchema,
 } from "../types/backtest";
 import { ALL_INTERVALS } from "../utils/chartTime";
+import {
+  PHASE4_SYNC_KEYS,
+  type Phase4SyncKey,
+  hasAnyReplayPin,
+  isLegacyDatasetId,
+  readEffectivePhase4Param,
+  unpinConfig,
+} from "../utils/phase4Config";
 import { DynamicParamField } from "./DynamicParamField";
 import { SymbolSearchInput } from "./SymbolSearchInput";
 
@@ -206,20 +214,22 @@ export function ConfigSidebar({
       const candidate = addYearsIso(end, 3);
       start = activeDataset?.start_date && candidate < floorStart ? floorStart : candidate;
     }
-    onChangeConfig((prev) => ({
-      ...prev,
-      start_date: start,
-      end_date: end,
-      snapshot_sha256: null,
-      replay_manifest_id: null,
-      input_manifest_id: null,
-      expected_dataset_version: null,
-    }));
+    onChangeConfig((prev) =>
+      unpinConfig(
+        {
+          ...prev,
+          start_date: start,
+          end_date: end,
+        },
+        { preserveExplicitCacheOnly: true, forceRefresh: false }
+      )
+    );
   };
 
   const handleParamChange = (name: string, next: ParamValue) => {
     onChangeConfig((prev) => {
-      const updated = { ...prev.params, [name]: next };
+      const updated: Record<string, ParamValue> = { ...prev.params, [name]: next };
+      delete updated.target_horizon;
       if (name === "model_type") {
         const m = String(next);
         if (m === "logistic_regression" || m === "random_forest") {
@@ -239,7 +249,7 @@ export function ConfigSidebar({
           updated.enable_hpo = false;
         }
       }
-      return { ...prev, params: updated };
+      return { ...prev, target_horizon: undefined, params: updated };
     });
   };
 
@@ -247,46 +257,46 @@ export function ConfigSidebar({
     setDropdownId(datasetId);
     const ds = datasets.find((d) => d.id === datasetId);
     const targetLegacy = datasetId === "LEGACY:SPY_5Y" || datasetId.startsWith("LEGACY_CSV:");
-    onChangeConfig((prev) => ({
-      ...prev,
-      dataset_id: datasetId,
-      interval: targetLegacy ? "1D" : (prev.interval ?? "1D"),
-      snapshot_sha256: null,
-      replay_manifest_id: null,
-      input_manifest_id: null,
-      expected_dataset_version: null,
-      cache_only: (prev.snapshot_sha256 || prev.replay_manifest_id || prev.input_manifest_id) ? false : prev.cache_only,
-      split_policy: !targetLegacy && prev.split_policy === "legacy_v1" ? "purged_v2" : prev.split_policy,
-      params:
-        !targetLegacy && prev.params.split_policy === "legacy_v1"
-          ? { ...prev.params, split_policy: "purged_v2" }
-          : prev.params,
-      start_date: ds && ds.start_date ? ds.start_date : prev.start_date,
-      end_date: ds && ds.end_date ? ds.end_date : prev.end_date,
-    }));
+    onChangeConfig((prev) =>
+      unpinConfig(
+        {
+          ...prev,
+          dataset_id: datasetId,
+          interval: targetLegacy ? "1D" : (prev.interval ?? "1D"),
+          split_policy: !targetLegacy && prev.split_policy === "legacy_v1" ? "purged_v2" : prev.split_policy,
+          params:
+            !targetLegacy && prev.params.split_policy === "legacy_v1"
+              ? { ...prev.params, split_policy: "purged_v2" }
+              : prev.params,
+          start_date: ds && ds.start_date ? ds.start_date : prev.start_date,
+          end_date: ds && ds.end_date ? ds.end_date : prev.end_date,
+        },
+        { preserveExplicitCacheOnly: true, forceRefresh: false }
+      )
+    );
   };
 
   const handleSearchSelect = (sym: string) => {
     const ds = datasets.find((d) => d.id === sym);
     if (ds) setDropdownId(ds.id);
     const targetLegacy = sym === "LEGACY:SPY_5Y" || sym.startsWith("LEGACY_CSV:");
-    onChangeConfig((prev) => ({
-      ...prev,
-      dataset_id: sym,
-      interval: targetLegacy ? "1D" : (prev.interval ?? "1D"),
-      snapshot_sha256: null,
-      replay_manifest_id: null,
-      input_manifest_id: null,
-      expected_dataset_version: null,
-      cache_only: (prev.snapshot_sha256 || prev.replay_manifest_id || prev.input_manifest_id) ? false : prev.cache_only,
-      split_policy: !targetLegacy && prev.split_policy === "legacy_v1" ? "purged_v2" : prev.split_policy,
-      params:
-        !targetLegacy && prev.params.split_policy === "legacy_v1"
-          ? { ...prev.params, split_policy: "purged_v2" }
-          : prev.params,
-      start_date: ds && ds.start_date ? ds.start_date : prev.start_date,
-      end_date: ds && ds.end_date ? ds.end_date : prev.end_date,
-    }));
+    onChangeConfig((prev) =>
+      unpinConfig(
+        {
+          ...prev,
+          dataset_id: sym,
+          interval: targetLegacy ? "1D" : (prev.interval ?? "1D"),
+          split_policy: !targetLegacy && prev.split_policy === "legacy_v1" ? "purged_v2" : prev.split_policy,
+          params:
+            !targetLegacy && prev.params.split_policy === "legacy_v1"
+              ? { ...prev.params, split_policy: "purged_v2" }
+              : prev.params,
+          start_date: ds && ds.start_date ? ds.start_date : prev.start_date,
+          end_date: ds && ds.end_date ? ds.end_date : prev.end_date,
+        },
+        { preserveExplicitCacheOnly: true, forceRefresh: false }
+      )
+    );
   };
 
   const isMlStrategy = config.strategy === "MLHybridStrategy" || config.strategy === "PureMLStrategy";
@@ -299,10 +309,15 @@ export function ConfigSidebar({
   const testPct = Math.max(0, 100 - trainPct - valPct - tunePct);
 
   const isCached = Boolean(activeDataset?.cached);
-  const isLegacyDataset = config.dataset_id === "LEGACY:SPY_5Y" || config.dataset_id.startsWith("LEGACY_CSV:");
-  const hasReplayPin = Boolean(
-    config.input_manifest_id || (config.cache_only && config.snapshot_sha256 && config.replay_manifest_id)
-  );
+  const isLegacyDataset = isLegacyDatasetId(config.dataset_id);
+  const hasReplayPin = hasAnyReplayPin(config);
+  const resolveParamValue = (param: StrategyParamSchema): ParamValue => {
+    if ((PHASE4_SYNC_KEYS as readonly string[]).includes(param.name)) {
+      const eff = readEffectivePhase4Param(config, param.name as Phase4SyncKey);
+      if (eff !== undefined) return eff;
+    }
+    return config.params[param.name] ?? param.default;
+  };
   const decorateParam = (param: StrategyParamSchema): StrategyParamSchema => {
     if (param.name === "split_policy" && param.options && !isLegacyDataset && !hasReplayPin) {
       return {
@@ -691,7 +706,7 @@ export function ConfigSidebar({
             <DynamicParamField
               key={param.name}
               param={decorateParam(param)}
-              value={config.params[param.name] ?? param.default}
+              value={resolveParamValue(param)}
               onChange={handleParamChange}
               disabled={hpoEnabled && (param.name === "train_ratio" || param.name === "val_ratio")}
               disabledNote="4-way split"

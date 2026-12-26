@@ -21,6 +21,12 @@ import { ParameterSweepView } from "./components/ParameterSweepView";
 import { PortfolioBuilderView } from "./components/PortfolioBuilderView";
 import { TopBar } from "./components/TopBar";
 import { WalkForwardView } from "./components/WalkForwardView";
+import {
+  hasAnyReplayPin,
+  readEffectivePhase4Param,
+  syncPhase4Fields,
+  unpinConfig,
+} from "./utils/phase4Config";
 import type {
   AppMode,
   BacktestConfig,
@@ -141,8 +147,9 @@ export function App() {
       setProgress({ stage: "starting", percent: 4, message: "Submitting backtest run..." });
 
       try {
+        const sanitized = syncPhase4Fields(targetConfig, { preserveReplayPin: hasAnyReplayPin(targetConfig) });
         const payload = await runBacktestStream(
-          { ...targetConfig, save_to_history: saveToHistory },
+          { ...sanitized, save_to_history: saveToHistory },
           (prog) => setProgress(prog),
           controller.signal
         );
@@ -230,11 +237,17 @@ export function App() {
           setUnknownSelectionBlocked(false);
           setPendingUnknownDatasetRun(null);
         }
+        const wasPinned = hasAnyReplayPin(prev);
         const pinChanged =
           next.snapshot_sha256 !== prev.snapshot_sha256 ||
           next.replay_manifest_id !== prev.replay_manifest_id ||
           next.input_manifest_id !== prev.input_manifest_id ||
           next.expected_dataset_version !== prev.expected_dataset_version;
+        const prevHasManifest = Boolean(prev.input_manifest_id || prev.params?.input_manifest_id);
+        const manifestFieldChanged =
+          prevHasManifest &&
+          (readEffectivePhase4Param(next, "fundamental_lag_days") !== readEffectivePhase4Param(prev, "fundamental_lag_days") ||
+            readEffectivePhase4Param(next, "feature_set") !== readEffectivePhase4Param(prev, "feature_set"));
         const incompatibleChange =
           next.dataset_id !== prev.dataset_id ||
           next.interval !== prev.interval ||
@@ -243,25 +256,12 @@ export function App() {
           next.start_date !== prev.start_date ||
           next.end_date !== prev.end_date ||
           next.drop_incomplete_last_bar !== prev.drop_incomplete_last_bar ||
-          next.allow_partial_history !== prev.allow_partial_history;
-        if (!pinChanged && incompatibleChange && (prev.snapshot_sha256 || prev.replay_manifest_id || prev.input_manifest_id)) {
-          const nextIsLegacy = next.dataset_id === "LEGACY:SPY_5Y" || next.dataset_id.startsWith("LEGACY_CSV:");
-          const nextParams =
-            !nextIsLegacy && next.params.split_policy === "legacy_v1"
-              ? { ...next.params, split_policy: "purged_v2" }
-              : next.params;
-          return {
-            ...next,
-            snapshot_sha256: null,
-            replay_manifest_id: null,
-            input_manifest_id: null,
-            expected_dataset_version: null,
-            cache_only: false,
-            params: nextParams,
-            ...(next.split_policy === "legacy_v1" && !nextIsLegacy ? { split_policy: "purged_v2" as const } : {}),
-          };
+          next.allow_partial_history !== prev.allow_partial_history ||
+          manifestFieldChanged;
+        if (!pinChanged && incompatibleChange && wasPinned) {
+          return unpinConfig(next, { preserveExplicitCacheOnly: false, forceRefresh: false });
         }
-        return next;
+        return syncPhase4Fields(next, { preserveReplayPin: hasAnyReplayPin(next) });
       });
     },
     []
@@ -270,11 +270,24 @@ export function App() {
   const handleSelectStrategy = (strategyId: BacktestConfig["strategy"]) => {
     const schema = strategies.find((s) => s.id === strategyId);
     setErrorMessage(null);
-    setConfig((prev) => ({
-      ...prev,
-      strategy: strategyId,
-      params: schema ? buildDefaultParams(schema) : {},
-    }));
+    setConfig((prev) =>
+      unpinConfig(
+        {
+          ...prev,
+          strategy: strategyId,
+          feature_set: undefined,
+          split_policy: undefined,
+          lookback_mode: undefined,
+          prediction_horizon_bars: undefined,
+          fundamental_lag_days: undefined,
+          include_missing_flags: undefined,
+          non_equity_fallback: undefined,
+          target_horizon: undefined,
+          params: schema ? buildDefaultParams(schema) : {},
+        },
+        { preserveExplicitCacheOnly: true, forceRefresh: false }
+      )
+    );
   };
 
   const handleLaunchFromParams = (
@@ -305,35 +318,30 @@ export function App() {
       ...(schema ? buildDefaultParams(schema) : {}),
       ...params,
     };
-    const explicitCacheOnly = Boolean(
-      config.cache_only && !(config.snapshot_sha256 || config.replay_manifest_id || config.input_manifest_id)
+    const explicitCacheOnly = Boolean(config.cache_only && !hasAnyReplayPin(config));
+    const baseNext = unpinConfig(
+      {
+        dataset_id: datasetId,
+        strategy,
+        start_date: startDate,
+        end_date: endDate,
+        starting_capital: startingCapital,
+        commission_pct: commissionPct,
+        slippage_bps: slippageBps,
+        interval: dataSource?.interval ?? config.interval ?? "1D",
+        execution_mode: dataSource?.execution_mode ?? config.execution_mode ?? "same_bar_close_legacy",
+        adjustment: dataSource?.adjustment ?? config.adjustment ?? "dividends",
+        session_type: dataSource?.session_type ?? config.session_type ?? "regular",
+        drop_incomplete_last_bar: dataSource?.drop_incomplete_last_bar ?? config.drop_incomplete_last_bar ?? true,
+        allow_partial_history: dataSource?.allow_partial_history ?? config.allow_partial_history ?? false,
+        params: mergedParams,
+      },
+      { preserveExplicitCacheOnly: false, forceRefresh: false }
     );
-    const isLegacyLaunch = datasetId === "LEGACY:SPY_5Y" || datasetId.startsWith("LEGACY_CSV:");
-    const cleanParams =
-      !isLegacyLaunch && mergedParams.split_policy === "legacy_v1"
-        ? { ...mergedParams, split_policy: "purged_v2" }
-        : mergedParams;
     const nextCfg: BacktestConfig = {
-      dataset_id: datasetId,
-      strategy,
-      start_date: startDate,
-      end_date: endDate,
-      starting_capital: startingCapital,
-      commission_pct: commissionPct,
-      slippage_bps: slippageBps,
-      interval: dataSource?.interval ?? config.interval ?? "1D",
-      execution_mode: dataSource?.execution_mode ?? config.execution_mode ?? "same_bar_close_legacy",
-      adjustment: dataSource?.adjustment ?? config.adjustment ?? "dividends",
-      session_type: dataSource?.session_type ?? config.session_type ?? "regular",
-      drop_incomplete_last_bar: dataSource?.drop_incomplete_last_bar ?? config.drop_incomplete_last_bar ?? true,
-      allow_partial_history: dataSource?.allow_partial_history ?? config.allow_partial_history ?? false,
-      snapshot_sha256: null,
-      replay_manifest_id: null,
-      input_manifest_id: null,
-      expected_dataset_version: null,
+      ...baseNext,
       cache_only: dataSource?.cache_only ?? explicitCacheOnly,
       force_refresh: false,
-      params: cleanParams,
     };
     setConfig(nextCfg);
     setActiveMode("backtest");
@@ -344,18 +352,15 @@ export function App() {
     const prov = run.data_provenance ?? run.metadata?.data_provenance ?? null;
     const provider = run.provider ?? prov?.provider ?? "legacy_unknown";
     const isUnknown = provider === "legacy_unknown";
-    const loadedCfg: BacktestConfig = {
-      ...run.config,
-      dataset_id: isUnknown ? run.config.dataset_id : (run.canonical_symbol ?? run.config.dataset_id),
-      interval: run.interval ?? run.config.interval ?? "1D",
-      execution_mode: run.config.execution_mode ?? run.metadata?.execution_mode ?? "same_bar_close_legacy",
-      snapshot_sha256: null,
-      replay_manifest_id: null,
-      input_manifest_id: null,
-      expected_dataset_version: null,
-      cache_only: false,
-      force_refresh: false,
-    };
+    const loadedCfg = unpinConfig(
+      {
+        ...run.config,
+        dataset_id: isUnknown ? run.config.dataset_id : (run.canonical_symbol ?? run.config.dataset_id),
+        interval: run.interval ?? run.config.interval ?? "1D",
+        execution_mode: run.config.execution_mode ?? run.metadata?.execution_mode ?? "same_bar_close_legacy",
+      },
+      { preserveExplicitCacheOnly: false, forceRefresh: false }
+    );
     setErrorMessage(null);
     setConfig(loadedCfg);
     // P2-05: Load populates configuration WITHOUT executing immediately.
@@ -369,22 +374,15 @@ export function App() {
     setPendingUnknownDatasetRun(null);
     setUnknownSelectionBlocked(false);
     setErrorMessage(null);
-    const isLegacyTarget = datasetId === "LEGACY:SPY_5Y" || datasetId.startsWith("LEGACY_CSV:");
-    setConfig((prev) => ({
-      ...prev,
-      dataset_id: datasetId,
-      snapshot_sha256: null,
-      replay_manifest_id: null,
-      input_manifest_id: null,
-      expected_dataset_version: null,
-      cache_only: false,
-      force_refresh: false,
-      split_policy: !isLegacyTarget && prev.split_policy === "legacy_v1" ? "purged_v2" : prev.split_policy,
-      params:
-        !isLegacyTarget && prev.params.split_policy === "legacy_v1"
-          ? { ...prev.params, split_policy: "purged_v2" }
-          : prev.params,
-    }));
+    setConfig((prev) =>
+      unpinConfig(
+        {
+          ...prev,
+          dataset_id: datasetId,
+        },
+        { preserveExplicitCacheOnly: false, forceRefresh: false }
+      )
+    );
   };
 
   const handleCancelUnknownDataset = () => {
@@ -409,18 +407,21 @@ export function App() {
     const manifestId = run.replay_manifest_id ?? prov?.replay_manifest_id ?? null;
     const inputManifestId = run.input_manifest_id ?? prov?.input_manifest_id ?? null;
     const dsVer = run.dataset_version ?? prov?.dataset_version ?? null;
-    const replayCfg: BacktestConfig = {
-      ...run.config,
-      dataset_id: run.canonical_symbol ?? run.config.dataset_id,
-      interval: run.interval ?? run.config.interval ?? "1D",
-      execution_mode: run.config.execution_mode ?? run.metadata?.execution_mode ?? "same_bar_close_legacy",
-      cache_only: true,
-      force_refresh: false,
-      snapshot_sha256: sha,
-      replay_manifest_id: manifestId,
-      input_manifest_id: inputManifestId,
-      expected_dataset_version: dsVer,
-    };
+    const replayCfg = syncPhase4Fields(
+      {
+        ...run.config,
+        dataset_id: run.canonical_symbol ?? run.config.dataset_id,
+        interval: run.interval ?? run.config.interval ?? "1D",
+        execution_mode: run.config.execution_mode ?? run.metadata?.execution_mode ?? "same_bar_close_legacy",
+        cache_only: true,
+        force_refresh: false,
+        snapshot_sha256: sha,
+        replay_manifest_id: manifestId,
+        input_manifest_id: inputManifestId,
+        expected_dataset_version: dsVer,
+      },
+      { preserveReplayPin: true }
+    );
     setConfig(replayCfg);
     setActiveMode("backtest");
     void executeRun(replayCfg, false);
@@ -431,24 +432,15 @@ export function App() {
     setUnknownSelectionBlocked(false);
     const targetDataset = explicitDatasetId || run.canonical_symbol || run.config.dataset_id;
     const isLegacyTarget = targetDataset === "LEGACY:SPY_5Y" || targetDataset.startsWith("LEGACY_CSV:");
-    const rerunParams =
-      !isLegacyTarget && run.config.params?.split_policy === "legacy_v1"
-        ? { ...run.config.params, split_policy: "purged_v2" }
-        : run.config.params;
-    const rerunCfg: BacktestConfig = {
-      ...run.config,
-      dataset_id: targetDataset,
-      interval: isLegacyTarget ? "1D" : (run.interval ?? run.config.interval ?? "1D"),
-      execution_mode: run.config.execution_mode ?? run.metadata?.execution_mode ?? "same_bar_close_legacy",
-      force_refresh: !isLegacyTarget,
-      cache_only: false,
-      snapshot_sha256: null,
-      replay_manifest_id: null,
-      input_manifest_id: null,
-      expected_dataset_version: null,
-      split_policy: !isLegacyTarget && run.config.split_policy === "legacy_v1" ? "purged_v2" : run.config.split_policy,
-      params: rerunParams,
-    };
+    const rerunCfg = unpinConfig(
+      {
+        ...run.config,
+        dataset_id: targetDataset,
+        interval: isLegacyTarget ? "1D" : (run.interval ?? run.config.interval ?? "1D"),
+        execution_mode: run.config.execution_mode ?? run.metadata?.execution_mode ?? "same_bar_close_legacy",
+      },
+      { preserveExplicitCacheOnly: false, forceRefresh: !isLegacyTarget }
+    );
     setConfig(rerunCfg);
     setActiveMode("backtest");
     void executeRun(rerunCfg, true);

@@ -24,6 +24,7 @@ import type {
   WalkForwardResultPayload,
 } from "../types/backtest";
 import { ALL_INTERVALS, isIntradayInterval, toChartTime } from "../utils/chartTime";
+import { hasAnyReplayPin, isLegacyDatasetId, readEffectivePhase4Param } from "../utils/phase4Config";
 
 interface WalkForwardViewProps {
   datasets: DatasetInfo[];
@@ -101,14 +102,12 @@ export function WalkForwardView({
   const [startingCapital, setStartingCapital] = useState(baseConfig.starting_capital);
   const [commissionPct, setCommissionPct] = useState(baseConfig.commission_pct);
   const [slippageBps, setSlippageBps] = useState(baseConfig.slippage_bps);
-  const derivedCacheOnly = Boolean(
-    baseConfig.cache_only && !(baseConfig.snapshot_sha256 || baseConfig.replay_manifest_id)
-  );
+  const derivedCacheOnly = Boolean(baseConfig.cache_only && !hasAnyReplayPin(baseConfig));
   const [cacheOnly, setCacheOnly] = useState(derivedCacheOnly);
 
   const isLegacyDataset = (() => {
     const ds = datasets.find((d) => d.id === datasetId);
-    return ds?.source === "legacy_csv" || ds?.source === "legacy_csv_local" || datasetId.startsWith("LEGACY:");
+    return ds?.source === "legacy_csv" || ds?.source === "legacy_csv_local" || isLegacyDatasetId(datasetId);
   })();
   const isMlStrategy = strategy === "MLHybridStrategy" || strategy === "PureMLStrategy";
 
@@ -145,26 +144,54 @@ export function WalkForwardView({
   const [mode, setMode] = useState<"rolling" | "expanding">("rolling");
   const [nFolds, setNFolds] = useState(5);
   const [trainRatio, setTrainRatio] = useState(0.55);
-  const [predictionHorizonBars, setPredictionHorizonBars] = useState<number>(baseConfig.prediction_horizon_bars ?? 5);
-  const [purgeGap, setPurgeGap] = useState(Math.max(5, baseConfig.prediction_horizon_bars ?? 5));
+  const initHorizon = Number(readEffectivePhase4Param(baseConfig, "prediction_horizon_bars") ?? 5);
+  const [predictionHorizonBars, setPredictionHorizonBars] = useState<number>(initHorizon);
+  const [purgeGap, setPurgeGap] = useState(Math.max(5, initHorizon));
   const [optimizeMetric, setOptimizeMetric] = useState<"sharpe_ratio" | "total_return">("sharpe_ratio");
 
   const [mlBase, setMlBase] = useState<"MACrossover" | "RSIMeanReversion">("MACrossover");
-  const [mlModel, setMlModel] = useState<string>("xgboost");
-  const [mlFeatureSet, setMlFeatureSet] = useState<string>("extended");
-  const [splitPolicy, setSplitPolicy] = useState<"purged_v2" | "legacy_v1">("purged_v2");
-  const [lookbackMode, setLookbackMode] = useState<LookbackMode>(baseConfig.lookback_mode ?? "bar_native");
-  const [fundamentalLagDays, setFundamentalLagDays] = useState<number>(baseConfig.fundamental_lag_days ?? 45);
-  const [includeMissingFlags, setIncludeMissingFlags] = useState<boolean>(Boolean(baseConfig.include_missing_flags));
-  const [nonEquityFallback, setNonEquityFallback] = useState<NonEquityFallback>(baseConfig.non_equity_fallback ?? "macro");
+  const [mlModel, setMlModel] = useState<string>(() => String(baseConfig.params?.model_type ?? "xgboost"));
+  const [mlFeatureSet, setMlFeatureSet] = useState<string>(() => String(readEffectivePhase4Param(baseConfig, "feature_set") ?? "extended"));
+  const [splitPolicy, setSplitPolicy] = useState<"purged_v2" | "legacy_v1">(() => {
+    const sp = readEffectivePhase4Param(baseConfig, "split_policy");
+    return sp === "legacy_v1" && isLegacyDatasetId(baseConfig.dataset_id) ? "legacy_v1" : "purged_v2";
+  });
+  const [lookbackMode, setLookbackMode] = useState<LookbackMode>(
+    () => (readEffectivePhase4Param(baseConfig, "lookback_mode") as LookbackMode | undefined) ?? "bar_native"
+  );
+  const [fundamentalLagDays, setFundamentalLagDays] = useState<number>(
+    () => Number(readEffectivePhase4Param(baseConfig, "fundamental_lag_days") ?? 45)
+  );
+  const [includeMissingFlags, setIncludeMissingFlags] = useState<boolean>(
+    () => Boolean(readEffectivePhase4Param(baseConfig, "include_missing_flags") ?? false)
+  );
+  const [nonEquityFallback, setNonEquityFallback] = useState<NonEquityFallback>(
+    () => (readEffectivePhase4Param(baseConfig, "non_equity_fallback") as NonEquityFallback | undefined) ?? "macro"
+  );
 
   useEffect(() => {
-    if (baseConfig.lookback_mode) setLookbackMode(baseConfig.lookback_mode);
-    if (baseConfig.prediction_horizon_bars != null) setPredictionHorizonBars(baseConfig.prediction_horizon_bars);
-    if (baseConfig.fundamental_lag_days != null) setFundamentalLagDays(baseConfig.fundamental_lag_days);
-    if (baseConfig.include_missing_flags != null) setIncludeMissingFlags(Boolean(baseConfig.include_missing_flags));
-    if (baseConfig.non_equity_fallback) setNonEquityFallback(baseConfig.non_equity_fallback);
+    if (baseConfig.params?.model_type) setMlModel(String(baseConfig.params.model_type));
+    const fs = readEffectivePhase4Param(baseConfig, "feature_set");
+    if (fs != null) setMlFeatureSet(String(fs));
+    const sp = readEffectivePhase4Param(baseConfig, "split_policy");
+    if (sp === "legacy_v1" || sp === "purged_v2") {
+      setSplitPolicy(sp === "legacy_v1" && isLegacyDatasetId(baseConfig.dataset_id) ? "legacy_v1" : "purged_v2");
+    }
+    const lb = readEffectivePhase4Param(baseConfig, "lookback_mode");
+    if (lb != null) setLookbackMode(String(lb) as LookbackMode);
+    const hz = readEffectivePhase4Param(baseConfig, "prediction_horizon_bars");
+    if (hz != null) setPredictionHorizonBars(Number(hz));
+    const lg = readEffectivePhase4Param(baseConfig, "fundamental_lag_days");
+    if (lg != null) setFundamentalLagDays(Number(lg));
+    const mf = readEffectivePhase4Param(baseConfig, "include_missing_flags");
+    if (mf != null) setIncludeMissingFlags(Boolean(mf));
+    const fb = readEffectivePhase4Param(baseConfig, "non_equity_fallback");
+    if (fb != null) setNonEquityFallback(String(fb) as NonEquityFallback);
   }, [
+    baseConfig.dataset_id,
+    baseConfig.params,
+    baseConfig.feature_set,
+    baseConfig.split_policy,
     baseConfig.lookback_mode,
     baseConfig.prediction_horizon_bars,
     baseConfig.fundamental_lag_days,
@@ -248,6 +275,7 @@ export function WalkForwardView({
           drop_incomplete_last_bar: baseConfig.drop_incomplete_last_bar ?? true,
           allow_partial_history: baseConfig.allow_partial_history ?? false,
           cache_only: cacheOnly,
+          feature_set: isMl ? mlFeatureSet : null,
           split_policy: effSplitPolicy,
           lookback_mode: lookbackMode,
           prediction_horizon_bars: predictionHorizonBars,
@@ -372,7 +400,7 @@ export function WalkForwardView({
     }
     if (!wfaResult) return;
     const strat = wfaResult.metadata.strategy as BacktestConfig["strategy"];
-    const merged: Record<string, ParamValue> = {};
+    const merged: Record<string, ParamValue> = { ...wfaResult.metadata.base_params };
     for (const [k, v] of Object.entries(f.best_params)) {
       if (v !== null && v !== undefined) merged[k] = v;
     }
@@ -380,7 +408,7 @@ export function WalkForwardView({
       wfaResult.metadata.dataset_id,
       strat,
       merged,
-      wfaResult.metadata.start_date,
+      f.is_start,
       f.oos_end,
       wfaResult.metadata.starting_capital,
       wfaResult.metadata.commission_pct,

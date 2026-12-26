@@ -1144,6 +1144,14 @@ class TestReplaySweepHistoryApiAndCli(unittest.TestCase):
             self.assertEqual(wfa_fq["metadata"]["effective_feature_set"], "full_quant")
             self.assertIsNotNone(wfa_fq["metadata"]["fundamentals_snapshot_sha256"])
             self.assertIsNotNone(wfa_fq["metadata"]["calendar_snapshot_sha256"])
+            for key, value in {
+                "feature_set": "full_quant", "split_policy": "purged_v2",
+                "lookback_mode": "bar_native", "prediction_horizon_bars": 5,
+                "fundamental_lag_days": 45, "include_missing_flags": False,
+                "non_equity_fallback": "macro",
+            }.items():
+                self.assertEqual(wfa_fq["metadata"]["base_params"][key], value)
+            self.assertFalse({"input_manifest_id", "snapshot_sha256", "cache_only", "force_refresh"} & wfa_fq["metadata"]["base_params"].keys())
 
     def test_soft_voting_ensemble_sequential_explicit_prior_context(self):
         from ensemble_models import SoftVotingRegimeEnsemble
@@ -1727,7 +1735,7 @@ class TestPhase4AuditOptionValidation(unittest.TestCase):
         for cls, extra in (
             (BacktestConfigRequest, {}),
             (ParameterSweepRequest, sw_axes),
-            (WalkForwardRequest, {}),
+            (WalkForwardRequest, {"purge_gap": 7}),
         ):
             with self.subTest(schema=cls.__name__):
                 r_top = cls(strategy="PureMLStrategy", input_manifest_id=fake_mid, params={}, **extra)
@@ -1928,6 +1936,242 @@ class TestPhase4AuditOptionValidation(unittest.TestCase):
 
                 self.assertEqual(len(client.get("/api/jobs").json()["jobs"]), jobs_before)
                 self.assertEqual(len(client.get("/api/history").json()["runs"]), hist_before)
+            finally:
+                client.close()
+                if iso_app.state.job_manager is not None:
+                    iso_app.state.job_manager.shutdown(wait=True)
+                if iso_app.state.history_store is not None:
+                    iso_app.state.history_store.close()
+
+    def test_sync_strips_nested_replay_pins_preserving_conflict_and_replay_contracts(self):
+        import json as _json
+        import sqlite3
+        import time
+        from fastapi.testclient import TestClient
+        from pydantic import ValidationError
+        from schemas import BacktestConfigRequest, ParameterSweepRequest, WalkForwardRequest
+        import app as fastapi_app_mod
+
+        fake_a = "a" * 64
+        fake_b = "b" * 64
+        pin_keys = (
+            "snapshot_sha256",
+            "replay_manifest_id",
+            "input_manifest_id",
+            "expected_dataset_version",
+            "cache_only",
+            "force_refresh",
+        )
+        sw_axes = {
+            "x_axis": {"name": "entry_threshold", "type": "number", "min": 0.45, "max": 0.65, "steps": 2},
+            "y_axis": {"name": "exit_threshold", "type": "number", "min": 0.20, "max": 0.40, "steps": 2},
+        }
+
+        for cls, extra in (
+            (BacktestConfigRequest, {}),
+            (ParameterSweepRequest, sw_axes),
+            (WalkForwardRequest, {"purge_gap": 7}),
+        ):
+            with self.subTest(schema=cls.__name__):
+                r_top = cls(strategy="PureMLStrategy", input_manifest_id=fake_a, params={}, **extra)
+                r_nest = cls(
+                    strategy="PureMLStrategy",
+                    params={
+                        "input_manifest_id": fake_a,
+                        "snapshot_sha256": fake_b,
+                        "replay_manifest_id": fake_a,
+                        "expected_dataset_version": 2,
+                        "cache_only": True,
+                        "force_refresh": False,
+                        "target_horizon": 7,
+                    },
+                    **extra,
+                )
+                d_top = r_top.model_dump()
+                d_nest = r_nest.model_dump()
+                self.assertEqual(d_top["input_manifest_id"], fake_a)
+                self.assertEqual(d_nest["input_manifest_id"], fake_a)
+                self.assertEqual(d_nest["snapshot_sha256"], fake_b)
+                self.assertEqual(d_nest["replay_manifest_id"], fake_a)
+                self.assertEqual(d_nest["expected_dataset_version"], 2)
+                self.assertTrue(d_nest["cache_only"])
+                self.assertFalse(d_nest["force_refresh"])
+                self.assertEqual(d_nest["prediction_horizon_bars"], 7)
+                for pk in (*pin_keys, "target_horizon", "sweep_eval_split"):
+                    self.assertNotIn(pk, d_top["params"])
+                    self.assertNotIn(pk, d_nest["params"])
+                # Revalidation stays 100% idempotent
+                self.assertEqual(cls.model_validate(d_nest).model_dump(), d_nest)
+
+                # Carbon repros #1, #2, #3: model_dump() round-trip unpin / cache_only toggle / pinned replay after nested force_refresh
+                a = cls(strategy="PureMLStrategy", params={"input_manifest_id": fake_a}, **extra).model_dump()
+                for pk in (*pin_keys, "target_horizon", "sweep_eval_split"):
+                    self.assertNotIn(pk, a["params"])
+                a.update(
+                    dataset_id="NASDAQ:AAPL",
+                    interval="1D",
+                    force_refresh=True,
+                    cache_only=False,
+                    input_manifest_id=None,
+                    replay_manifest_id=None,
+                    snapshot_sha256=None,
+                    expected_dataset_version=None,
+                )
+                a_val = cls.model_validate(a)
+                self.assertTrue(a_val.force_refresh)
+                self.assertFalse(a_val.cache_only)
+                self.assertIsNone(a_val.input_manifest_id)
+
+                b = cls(strategy="PureMLStrategy", params={"cache_only": True}, **extra).model_dump()
+                b.update(cache_only=False)
+                b_val = cls.model_validate(b)
+                self.assertFalse(b_val.cache_only)
+
+                c = cls(strategy="PureMLStrategy", params={"force_refresh": True}, **extra).model_dump()
+                c.update(force_refresh=False, cache_only=True, snapshot_sha256=fake_b, replay_manifest_id=fake_a)
+                c_val = cls.model_validate(c)
+                self.assertFalse(c_val.force_refresh)
+                self.assertTrue(c_val.cache_only)
+                self.assertEqual(c_val.snapshot_sha256, fake_b)
+                self.assertEqual(c_val.replay_manifest_id, fake_a)
+
+                # Explicit top-level None vs non-None nested pin MUST raise ValidationError (no silent resurrection)
+                for null_pin, null_val in (
+                    ("input_manifest_id", fake_a),
+                    ("snapshot_sha256", fake_b),
+                    ("replay_manifest_id", fake_a),
+                    ("expected_dataset_version", 2),
+                ):
+                    with self.assertRaises(ValidationError, msg=f"{cls.__name__} resurrected nested {null_pin}"):
+                        cls(
+                            dataset_id="NASDAQ:AAPL",
+                            strategy="PureMLStrategy",
+                            **{null_pin: None},
+                            params={null_pin: null_val},
+                            **extra,
+                        )
+                    with self.assertRaises(ValueError):
+                        engine._extract_phase4_ml_settings(
+                            {null_pin: None}, {null_pin: null_val}
+                        )
+
+                # Backend conflict rejections MUST remain fully intact
+                for bad in (
+                    {"params": {"input_manifest_id": fake_a}, "force_refresh": True},
+                    {"input_manifest_id": fake_a, "params": {"input_manifest_id": fake_b}},
+                    {"params": {"cache_only": True}, "force_refresh": True},
+                    {"feature_set": "full_quant", "params": {"feature_set": "basic"}},
+                    {"prediction_horizon_bars": 5, "params": {"target_horizon": 9}},
+                    {"params": {"split_policy": "legacy_v1"}},
+                ):
+                    with self.assertRaises(ValidationError, msg=f"{cls.__name__} accepted {bad}"):
+                        cls(strategy="PureMLStrategy", **bad, **extra)
+
+        # Confirm ParameterSweepRequest strips nested sweep_eval_split from params too
+        sw_nested = ParameterSweepRequest(
+            strategy="PureMLStrategy",
+            params={"sweep_eval_split": "test", "input_manifest_id": fake_a},
+            **sw_axes,
+        ).model_dump()
+        self.assertEqual(sw_nested["sweep_eval_split"], "test")
+        self.assertNotIn("sweep_eval_split", sw_nested["params"])
+        self.assertNotIn("input_manifest_id", sw_nested["params"])
+
+        # Persisted /api/runs with nested input_manifest_id stores ZERO nested pins in SQLite config_json["params"],
+        # while legacy DB records containing nested pins remain readable by RunHistoryStore!
+        df = to_session_frame(_make_daily_ohlcv(560, seed=73), start="2020-01-02")
+        sp_df = df.copy()
+        sp_df[["Open", "High", "Low", "Close"]] *= 1.09
+        funds = {"NASDAQ:AAPL": _make_equity_fundamentals(start_date="2020-03-31", n_quarters=16)}
+        cal = _make_calendar_df(start_date="2020-01-10", n_events=55)
+        with tempfile.TemporaryDirectory(prefix="qb_p4r_pins_") as td:
+            root = Path(td)
+            cache = make_stub_cache(
+                root / "tv_cache",
+                {"NASDAQ:AAPL": df},
+                split_frames={"NASDAQ:AAPL": sp_df},
+                fundamentals=funds,
+                calendar_df=cal,
+            )
+            s_d = df.index.min().strftime("%Y-%m-%d")
+            e_d = df.index.max().strftime("%Y-%m-%d")
+            init = engine.run_backtest(
+                {
+                    "dataset_id": "NASDAQ:AAPL",
+                    "strategy": "PureMLStrategy",
+                    "start_date": s_d,
+                    "end_date": e_d,
+                    "params": {"model_type": "logistic_regression", "feature_set": "full_quant", "n_epochs": 100},
+                },
+                cache=cache,
+            )
+            mid = init.metadata["data_provenance"]["input_manifest_id"]
+            db_path = root / "runs.db"
+            iso_app = fastapi_app_mod.create_app(db_path=db_path, cache_root=root / "tv_cache", cache=cache)
+            client = TestClient(iso_app)
+            try:
+                r = client.post(
+                    "/api/runs",
+                    json={
+                        "strategy": "PureMLStrategy",
+                        "save_to_history": True,
+                        "params": {
+                            "model_type": "logistic_regression",
+                            "feature_set": "full_quant",
+                            "input_manifest_id": mid,
+                            "n_epochs": 100,
+                        },
+                    },
+                )
+                self.assertEqual(r.status_code, 200, r.text)
+                rid = r.json()["run_id"]
+                for _ in range(160):
+                    st = client.get(f"/api/runs/{rid}").json()
+                    if st["status"] in ("completed", "failed"):
+                        self.assertEqual(st["status"], "completed", st)
+                        break
+                    time.sleep(0.05)
+                saved = client.get(f"/api/history/{rid}").json()
+                self.assertEqual(saved["config"]["input_manifest_id"], mid)
+                for pk in (*pin_keys, "target_horizon", "sweep_eval_split"):
+                    self.assertNotIn(pk, saved["config"]["params"])
+
+                # Sweep metadata.base_params also contains ZERO nested pin/transport/alias keys
+                sw_res = sweep.run_parameter_sweep(
+                    {
+                        "strategy": "PureMLStrategy",
+                        "params": {
+                            "model_type": "logistic_regression",
+                            "feature_set": "full_quant",
+                            "input_manifest_id": mid,
+                            "sweep_eval_split": "val_tune",
+                            "cache_only": True,
+                            "force_refresh": False,
+                            "target_horizon": 5,
+                            "n_epochs": 100,
+                        },
+                        **sw_axes,
+                    },
+                    cache=cache,
+                )
+                for pk in (*pin_keys, "target_horizon", "sweep_eval_split"):
+                    self.assertNotIn(pk, sw_res["metadata"]["base_params"])
+
+                # Simulate an old saved record with nested pins inside SQLite config_json and verify RunHistoryStore still reads it cleanly
+                con = sqlite3.connect(str(db_path))
+                try:
+                    raw_cfg = _json.loads(con.execute("SELECT config_json FROM runs WHERE run_id = ?", (rid,)).fetchone()[0])
+                    raw_cfg["params"]["input_manifest_id"] = mid
+                    raw_cfg["params"]["cache_only"] = True
+                    raw_cfg["params"]["force_refresh"] = False
+                    raw_cfg["params"]["target_horizon"] = 5
+                    con.execute("UPDATE runs SET config_json = ? WHERE run_id = ?", (_json.dumps(raw_cfg), rid))
+                    con.commit()
+                finally:
+                    con.close()
+                reloaded = client.get(f"/api/history/{rid}").json()
+                self.assertEqual(reloaded["config"]["params"]["input_manifest_id"], mid)
+                self.assertTrue(reloaded["config"]["params"]["cache_only"])
             finally:
                 client.close()
                 if iso_app.state.job_manager is not None:
@@ -3013,6 +3257,448 @@ class TestCarbonAuditRegressions(unittest.TestCase):
                 purge_gap=59,
                 params={"model_type": "logistic_regression"},
             )
+
+    def test_intraday_input_manifest_exact_bounds_partial_day_rollover_dst_and_fx(self):
+        import time
+        from zoneinfo import ZoneInfo
+        from fastapi.testclient import TestClient
+        import app as fastapi_app_mod
+        from tv_cache import SnapshotIdentityMismatchError
+
+        ET = ZoneInfo("America/New_York")
+
+        def _make_us_1h(start_d: str, end_d: str, *, session: str, seed: int) -> pd.DataFrame:
+            holidays = {
+                dt.date(2024, 1, 1), dt.date(2024, 1, 15), dt.date(2024, 2, 19),
+                dt.date(2024, 3, 29), dt.date(2024, 5, 27), dt.date(2024, 6, 19),
+                dt.date(2024, 7, 4), dt.date(2024, 9, 2), dt.date(2024, 11, 28),
+                dt.date(2024, 12, 25), dt.date(2025, 1, 1), dt.date(2025, 1, 9), dt.date(2025, 1, 20),
+            }
+            early = {dt.date(2024, 7, 3), dt.date(2024, 11, 29), dt.date(2024, 12, 24)}
+            stamps: list[pd.Timestamp] = []
+            for d in pd.bdate_range(start_d, end_d, tz="UTC"):
+                if d.date() in holidays:
+                    continue
+                if session == "extended":
+                    open_h, open_m, n_bars = 4, 0, (13 if d.date() in early else 16)
+                else:
+                    open_h, open_m, n_bars = 9, 30, (4 if d.date() in early else 7)
+                op = pd.Timestamp(dt.datetime(d.year, d.month, d.day, open_h, open_m, tzinfo=ET)).tz_convert("UTC")
+                for b in range(n_bars):
+                    stamps.append(op + pd.Timedelta(hours=b))
+            idx = pd.DatetimeIndex(stamps, tz="UTC")
+            rng = np.random.default_rng(seed)
+            close = 150.0 * np.exp(np.cumsum(rng.normal(0.0002, 0.004, size=len(idx))))
+            open_p = close * (1.0 + rng.normal(0.0, 0.001, size=len(idx)))
+            return pd.DataFrame(
+                {
+                    "Open": open_p,
+                    "High": np.maximum(open_p, close) * 1.003,
+                    "Low": np.minimum(open_p, close) * 0.997,
+                    "Close": close,
+                    "Volume": rng.integers(100_000, 800_000, size=len(idx)).astype(float),
+                },
+                index=idx,
+            )
+
+        def _make_fx_1h(start_d: str, end_d: str, *, seed: int) -> pd.DataFrame:
+            stamps: list[pd.Timestamp] = []
+            cur = dt.date.fromisoformat(start_d)
+            stop = dt.date.fromisoformat(end_d)
+            while cur <= stop:
+                if cur.weekday() == 6:  # Sunday 17:00 ET opens FX week
+                    op = pd.Timestamp(dt.datetime(cur.year, cur.month, cur.day, 17, 0, tzinfo=ET)).tz_convert("UTC")
+                    for b in range(7):
+                        stamps.append(op + pd.Timedelta(hours=b))
+                elif cur.weekday() < 4:  # Mon..Thu 24h
+                    op = pd.Timestamp(dt.datetime(cur.year, cur.month, cur.day, 0, 0, tzinfo=ET)).tz_convert("UTC")
+                    for b in range(24):
+                        stamps.append(op + pd.Timedelta(hours=b))
+                elif cur.weekday() == 4:  # Fri 00:00..16:00 ET closes week
+                    op = pd.Timestamp(dt.datetime(cur.year, cur.month, cur.day, 0, 0, tzinfo=ET)).tz_convert("UTC")
+                    for b in range(17):
+                        stamps.append(op + pd.Timedelta(hours=b))
+                cur += dt.timedelta(days=1)
+            idx = pd.DatetimeIndex(sorted(set(stamps)), tz="UTC")
+            rng = np.random.default_rng(seed)
+            close = 1.08 * np.exp(np.cumsum(rng.normal(0.00002, 0.0012, size=len(idx))))
+            open_p = close * (1.0 + rng.normal(0.0, 0.0004, size=len(idx)))
+            return pd.DataFrame(
+                {
+                    "Open": open_p,
+                    "High": np.maximum(open_p, close) * 1.001,
+                    "Low": np.minimum(open_p, close) * 0.999,
+                    "Close": close,
+                    "Volume": np.full(len(idx), 50_000.0),
+                },
+                index=idx,
+            )
+
+        funds = {"NASDAQ:AAPL": _make_equity_fundamentals(start_date="2021-03-31", n_quarters=18)}
+        cal = _make_calendar_df(start_date="2024-01-05", n_events=25)
+        sw_axes = {
+            "x_axis": {"name": "entry_threshold", "type": "number", "min": 0.45, "max": 0.65, "steps": 2},
+            "y_axis": {"name": "exit_threshold", "type": "number", "min": 0.20, "max": 0.40, "steps": 2},
+        }
+        wfa_extra = {"n_folds": 3, "train_ratio": 0.50, "purge_gap": 5}
+
+        # Case 1: Partial-day 1h US equity (regular, full_quant, crossing Jul 3 early close) across direct, /api/backtest, /api/runs, /api/sweeps, /api/wfa
+        df_1h = _make_us_1h("2024-06-03", "2024-09-25", session="regular", seed=17)
+        sp_1h = df_1h.copy()
+        sp_1h[["Open", "High", "Low", "Close"]] *= 1.05
+        df_1h_v2 = df_1h.copy()
+        df_1h_v2[["Open", "High", "Low", "Close"]] *= 2.5
+
+        with tempfile.TemporaryDirectory(prefix="qb_p4r_intra_") as td:
+            root = Path(td)
+            cache_root = root / "tv_cache"
+            cache_v1 = make_stub_cache(
+                cache_root,
+                {"NASDAQ:AAPL": df_1h},
+                split_frames={"NASDAQ:AAPL": sp_1h},
+                fundamentals=funds,
+                calendar_df=cal,
+            )
+            cache_v1.get_ohlcv("NASDAQ:AAPL", interval="1h", start_date="2024-06-03", end_date="2024-09-25")
+            cache_v1.get_ohlcv("NASDAQ:AAPL", interval="1h", start_date="2024-06-03", end_date="2024-09-25", adjustment="splits")
+
+            s_iso = "2024-06-03T15:30:00Z"
+            e_iso = "2024-09-20T17:30:00Z"
+            base_params = {"model_type": "logistic_regression", "feature_set": "full_quant", "n_epochs": 80}
+            cfg_1 = {
+                "dataset_id": "NASDAQ:AAPL",
+                "strategy": "PureMLStrategy",
+                "interval": "1h",
+                "start_date": s_iso,
+                "end_date": e_iso,
+                "params": dict(base_params),
+            }
+            r_init = engine.run_backtest(cfg_1, cache=cache_v1)
+            sw_init = sweep.run_parameter_sweep({**cfg_1, **sw_axes}, cache=cache_v1)
+            wfa_init = walk_forward.run_walk_forward_analysis({**cfg_1, **wfa_extra}, cache=cache_v1)
+            mid_1 = r_init.metadata["data_provenance"]["input_manifest_id"]
+            mb_1 = cache_v1.read_input_manifest(mid_1)
+            self.assertEqual(mb_1["primary_ohlcv"]["start_date"], s_iso)
+            self.assertEqual(mb_1["primary_ohlcv"]["end_date"], e_iso)
+            self.assertEqual(mb_1["split_adjusted_ohlcv"]["start_date"], s_iso)
+            self.assertEqual(mb_1["split_adjusted_ohlcv"]["end_date"], e_iso)
+            init_ts = [int(pt["timestamp"]) for pt in r_init.to_dict()["equity_curve"]]
+            init_ev = r_init.ml_diagnostics["missingness_diagnostics"]["macro_event_count"]
+
+            # Advance pointer to v2 (2.5x prices)
+            cache_v2 = make_stub_cache(
+                cache_root,
+                {"NASDAQ:AAPL": df_1h_v2},
+                split_frames={"NASDAQ:AAPL": sp_1h},
+                fundamentals=funds,
+                calendar_df=cal,
+            )
+            cache_v2.get_ohlcv("NASDAQ:AAPL", interval="1h", start_date="2024-06-03", end_date="2024-09-25", force_refresh=True)
+
+            off_cache = tv_cache.MarketDataCache(cache_root=cache_root, provider=None)
+            r_dir = engine.run_backtest({"strategy": "PureMLStrategy", "input_manifest_id": mid_1, "params": dict(base_params)}, cache=off_cache)
+            self.assertEqual(len(r_dir.equity_curve), len(r_init.equity_curve))
+            self.assertEqual([int(pt["timestamp"]) for pt in r_dir.to_dict()["equity_curve"]], init_ts)
+            self.assertEqual(r_dir.metrics["total_return"], r_init.metrics["total_return"])
+            self.assertEqual(r_dir.ml_diagnostics["missingness_diagnostics"]["macro_event_count"], init_ev)
+
+            iso_app = fastapi_app_mod.create_app(db_path=root / "runs.db", cache_root=cache_root, cache=off_cache)
+            client = TestClient(iso_app)
+
+            def _wait_j(jid: str) -> dict:
+                for _ in range(160):
+                    st = client.get(f"/api/runs/{jid}").json()
+                    if st["status"] in ("completed", "failed"):
+                        self.assertEqual(st["status"], "completed", st)
+                        return st
+                    time.sleep(0.05)
+                self.fail(f"Job {jid} timed out")
+
+            try:
+                for mode_name, pin_patch in (
+                    ("top", {"input_manifest_id": mid_1, "params": dict(base_params)}),
+                    ("nested", {"params": {**base_params, "input_manifest_id": mid_1}}),
+                ):
+                    with self.subTest(replay_mode=mode_name):
+                        bt_r = client.post("/api/backtest", json={"strategy": "PureMLStrategy", **pin_patch})
+                        self.assertEqual(bt_r.status_code, 200, bt_r.text)
+                        bt_j = bt_r.json()
+                        self.assertEqual([int(pt["timestamp"]) for pt in bt_j["equity_curve"]], init_ts)
+                        self.assertEqual(bt_j["metrics"]["total_return"], r_init.metrics["total_return"])
+
+                        run_id = client.post("/api/runs", json={"strategy": "PureMLStrategy", "save_to_history": False, **pin_patch}).json()["run_id"]
+                        run_j = _wait_j(run_id)["result"]
+                        self.assertEqual([int(pt["timestamp"]) for pt in run_j["equity_curve"]], init_ts)
+                        self.assertEqual(run_j["metrics"]["total_return"], r_init.metrics["total_return"])
+
+                        sw_id = client.post("/api/sweeps", json={"strategy": "PureMLStrategy", **pin_patch, **sw_axes}).json()["run_id"]
+                        sw_j = _wait_j(sw_id)["result"]
+                        self.assertEqual(sw_j["cells"], sw_init["cells"])
+                        self.assertEqual(sw_j["metadata"]["simulated_bars"], sw_init["metadata"]["simulated_bars"])
+
+                        wf_id = client.post("/api/wfa", json={"strategy": "PureMLStrategy", **pin_patch, **wfa_extra}).json()["run_id"]
+                        wf_j = _wait_j(wf_id)["result"]
+                        self.assertEqual(wf_j["stitched_metrics"]["total_return"], wfa_init["stitched_metrics"]["total_return"])
+                        self.assertEqual(wf_j["metadata"]["simulated_oos_bars"], wfa_init["metadata"]["simulated_oos_bars"])
+
+                # Incompatible identity checks -> 409
+                for bad in (
+                    {"dataset_id": "AMEX:SPY"},
+                    {"interval": "1D"},
+                    {"session_type": "extended"},
+                    {"adjustment": "splits"},
+                    {"fundamental_lag_days": 10},
+                ):
+                    with self.assertRaises(SnapshotIdentityMismatchError):
+                        engine.run_backtest({"strategy": "PureMLStrategy", "input_manifest_id": mid_1, **bad, "params": dict(base_params)}, cache=off_cache)
+                    rr = client.post("/api/backtest", json={"strategy": "PureMLStrategy", "input_manifest_id": mid_1, **bad, "params": dict(base_params)})
+                    self.assertEqual(rr.status_code, 409, f"{bad} -> {rr.status_code} {rr.text}")
+            finally:
+                client.close()
+                if iso_app.state.job_manager is not None:
+                    iso_app.state.job_manager.shutdown(wait=True)
+                if iso_app.state.history_store is not None:
+                    iso_app.state.history_store.close()
+
+            # Old saved manifest compatibility (date-only bounds + omitted calendar_window_*_utc)
+            old_body = dict(mb_1)
+            old_p = dict(old_body["primary_ohlcv"])
+            old_p["start_date"] = "2024-06-03"
+            old_p["end_date"] = "2024-09-20"
+            old_body["primary_ohlcv"] = old_p
+            if old_body.get("split_adjusted_ohlcv"):
+                old_s = dict(old_body["split_adjusted_ohlcv"])
+                old_s["start_date"] = "2024-06-03"
+                old_s["end_date"] = "2024-09-20"
+                old_body["split_adjusted_ohlcv"] = old_s
+            old_body.pop("calendar_window_start_utc", None)
+            old_body.pop("calendar_window_end_utc", None)
+            old_mid, _ = off_cache.write_input_manifest(old_body)
+            r_old = engine.run_backtest({"strategy": "PureMLStrategy", "input_manifest_id": old_mid, "params": dict(base_params)}, cache=off_cache)
+            self.assertGreater(len(r_old.equity_curve), 0)
+
+        # Case 2: EST winter UTC date rollover (2025-01-23 19:00 ET == 2025-01-24T00:00:00Z, excluding full 2025-01-24 ET session!)
+        df_ext = _make_us_1h("2024-12-02", "2025-01-24", session="extended", seed=29)
+        df_ext_v2 = df_ext.copy()
+        df_ext_v2[["Open", "High", "Low", "Close"]] *= 2.1
+        with tempfile.TemporaryDirectory(prefix="qb_p4r_roll_") as td:
+            root = Path(td)
+            c1 = make_stub_cache(root / "tv_cache", {"NASDAQ:AAPL": df_ext}, split_frames={"NASDAQ:AAPL": df_ext}, fundamentals=funds, calendar_df=cal)
+            c1.get_ohlcv("NASDAQ:AAPL", interval="1h", session_type="extended", start_date="2024-12-02", end_date="2025-01-24")
+            c1.get_ohlcv("NASDAQ:AAPL", interval="1h", session_type="extended", start_date="2024-12-02", end_date="2025-01-24", adjustment="splits")
+            cfg_r = {
+                "dataset_id": "NASDAQ:AAPL", "strategy": "MLHybridStrategy", "interval": "1h", "session_type": "extended",
+                "start_date": "2024-12-02", "end_date": "2025-01-23",
+                "params": {"model_type": "logistic_regression", "feature_set": "macro", "n_epochs": 80},
+            }
+            ri = engine.run_backtest(cfg_r, cache=c1)
+            mid_r = ri.metadata["data_provenance"]["input_manifest_id"]
+            mbr = c1.read_input_manifest(mid_r)
+            self.assertEqual(mbr["primary_ohlcv"]["end_date"], "2025-01-24T00:00:00Z")
+            c2 = make_stub_cache(root / "tv_cache", {"NASDAQ:AAPL": df_ext_v2}, split_frames={"NASDAQ:AAPL": df_ext_v2}, fundamentals=funds, calendar_df=cal)
+            c2.get_ohlcv("NASDAQ:AAPL", interval="1h", session_type="extended", start_date="2024-12-02", end_date="2025-01-24", force_refresh=True)
+            off = tv_cache.MarketDataCache(cache_root=root / "tv_cache", provider=None)
+            rr = engine.run_backtest({"strategy": "MLHybridStrategy", "input_manifest_id": mid_r, "params": cfg_r["params"]}, cache=off)
+            self.assertEqual([int(pt["timestamp"]) for pt in rr.to_dict()["equity_curve"]], [int(pt["timestamp"]) for pt in ri.to_dict()["equity_curve"]])
+            self.assertEqual(rr.metadata["requested_end_date"], "2025-01-24T00:00:00Z")
+            self.assertEqual(rr.metadata["simulated_bars"], ri.metadata["simulated_bars"])
+            self.assertLess(
+                max(int(pt["timestamp"]) for pt in rr.to_dict()["equity_curve"]),
+                int(pd.Timestamp("2025-01-24T09:00:00Z").timestamp()),
+            )
+            self.assertEqual(rr.metrics["total_return"], ri.metrics["total_return"])
+
+        # Case 3: Spring DST transition (2024-02-20T14:00:00Z EST .. 2024-03-22T20:00:00Z EDT across 2024-03-10)
+        df_dst = _make_us_1h("2024-02-20", "2024-03-28", session="extended", seed=37)
+        df_dst_v2 = df_dst.copy()
+        df_dst_v2[["Open", "High", "Low", "Close"]] *= 1.9
+        with tempfile.TemporaryDirectory(prefix="qb_p4r_dst_") as td:
+            root = Path(td)
+            c1 = make_stub_cache(root / "tv_cache", {"NASDAQ:AAPL": df_dst}, split_frames={"NASDAQ:AAPL": df_dst}, fundamentals=funds, calendar_df=cal)
+            c1.get_ohlcv("NASDAQ:AAPL", interval="1h", session_type="extended", start_date="2024-02-20", end_date="2024-03-28")
+            cfg_d = {
+                "dataset_id": "NASDAQ:AAPL", "strategy": "MLHybridStrategy", "interval": "1h", "session_type": "extended",
+                "start_date": "2024-02-20T14:00:00Z", "end_date": "2024-03-22T20:00:00Z",
+                "params": {"model_type": "logistic_regression", "feature_set": "macro", "n_epochs": 80},
+            }
+            di = engine.run_backtest(cfg_d, cache=c1)
+            mid_d = di.metadata["data_provenance"]["input_manifest_id"]
+            mbd = c1.read_input_manifest(mid_d)
+            self.assertEqual(mbd["primary_ohlcv"]["start_date"], "2024-02-20T14:00:00Z")
+            self.assertEqual(mbd["primary_ohlcv"]["end_date"], "2024-03-22T20:00:00Z")
+            c2 = make_stub_cache(root / "tv_cache", {"NASDAQ:AAPL": df_dst_v2}, split_frames={"NASDAQ:AAPL": df_dst_v2}, fundamentals=funds, calendar_df=cal)
+            c2.get_ohlcv("NASDAQ:AAPL", interval="1h", session_type="extended", start_date="2024-02-20", end_date="2024-03-28", force_refresh=True)
+            off = tv_cache.MarketDataCache(cache_root=root / "tv_cache", provider=None)
+            dr = engine.run_backtest({"strategy": "MLHybridStrategy", "input_manifest_id": mid_d, "params": cfg_d["params"]}, cache=off)
+            self.assertEqual([int(pt["timestamp"]) for pt in dr.to_dict()["equity_curve"]], [int(pt["timestamp"]) for pt in di.to_dict()["equity_curve"]])
+            self.assertEqual(dr.metrics["total_return"], di.metrics["total_return"])
+
+        # Case 4: Non-US / overnight FX_IDC:EURUSD (FX_24_5, Sun 17:00 ET open 2024-03-03T22:00:00Z crossing DST 2024-03-10)
+        df_fx = _make_fx_1h("2024-02-18", "2024-03-22", seed=43)
+        df_fx_v2 = df_fx.copy()
+        df_fx_v2[["Open", "High", "Low", "Close"]] *= 1.4
+        with tempfile.TemporaryDirectory(prefix="qb_p4r_fx_") as td:
+            root = Path(td)
+            c1 = make_stub_cache(root / "tv_cache", {"FX_IDC:EURUSD": df_fx}, calendar_df=cal)
+            c1.get_ohlcv("FX_IDC:EURUSD", interval="1h", start_date="2024-02-18", end_date="2024-03-22")
+            cfg_fx = {
+                "dataset_id": "FX_IDC:EURUSD", "strategy": "MLHybridStrategy", "interval": "1h",
+                "start_date": "2024-03-03T22:00:00Z", "end_date": "2024-03-21T19:00:00Z",
+                "params": {"model_type": "logistic_regression", "feature_set": "full_quant", "non_equity_fallback": "macro", "n_epochs": 80},
+            }
+            fi = engine.run_backtest(cfg_fx, cache=c1)
+            self.assertEqual(fi.metadata["data_provenance"]["calendar_id"], "FX_24_5")
+            self.assertEqual(fi.ml_diagnostics["effective_feature_set"], "macro")
+            mid_fx = fi.metadata["data_provenance"]["input_manifest_id"]
+            mbfx = c1.read_input_manifest(mid_fx)
+            self.assertEqual(mbfx["primary_ohlcv"]["start_date"], "2024-03-03T22:00:00Z")
+            self.assertEqual(mbfx["primary_ohlcv"]["end_date"], "2024-03-21T19:00:00Z")
+            c2 = make_stub_cache(root / "tv_cache", {"FX_IDC:EURUSD": df_fx_v2}, calendar_df=cal)
+            c2.get_ohlcv("FX_IDC:EURUSD", interval="1h", start_date="2024-02-18", end_date="2024-03-22", force_refresh=True)
+            off = tv_cache.MarketDataCache(cache_root=root / "tv_cache", provider=None)
+            fr = engine.run_backtest({"strategy": "MLHybridStrategy", "input_manifest_id": mid_fx, "params": cfg_fx["params"]}, cache=off)
+            self.assertEqual([int(pt["timestamp"]) for pt in fr.to_dict()["equity_curve"]], [int(pt["timestamp"]) for pt in fi.to_dict()["equity_curve"]])
+            self.assertEqual(fr.metrics["total_return"], fi.metrics["total_return"])
+
+    def test_provisional_manifest_rejected_synchronously_on_all_async_endpoints(self):
+        import sqlite3
+        import time
+        from fastapi.testclient import TestClient
+        from tv_cache import SnapshotIdentityMismatchError
+        import app as fastapi_app_mod
+        import sweep
+        import walk_forward
+
+        df = to_session_frame(_make_daily_ohlcv(560, seed=91), start="2020-01-02")
+        sp_df = df.copy()
+        sp_df[["Open", "High", "Low", "Close"]] *= 1.07
+        funds = {"NASDAQ:AAPL": _make_equity_fundamentals(start_date="2020-03-31", n_quarters=16)}
+        cal = _make_calendar_df(start_date="2020-01-10", n_events=55)
+        sw_axes = {
+            "x_axis": {"name": "entry_threshold", "type": "number", "min": 0.45, "max": 0.65, "steps": 2},
+            "y_axis": {"name": "exit_threshold", "type": "number", "min": 0.20, "max": 0.40, "steps": 2},
+        }
+        wfa_extra = {"n_folds": 3, "train_ratio": 0.50, "purge_gap": 5}
+        base_params = {"model_type": "logistic_regression", "feature_set": "full_quant", "n_epochs": 80}
+
+        with tempfile.TemporaryDirectory(prefix="qb_p4r_prov_") as td:
+            root = Path(td)
+            cache = make_stub_cache(
+                root / "tv_cache",
+                {"NASDAQ:AAPL": df},
+                split_frames={"NASDAQ:AAPL": sp_df},
+                fundamentals=funds,
+                calendar_df=cal,
+            )
+            s_d = df.index.min().strftime("%Y-%m-%d")
+            e_d = df.index.max().strftime("%Y-%m-%d")
+            init = engine.run_backtest(
+                {
+                    "dataset_id": "NASDAQ:AAPL",
+                    "strategy": "PureMLStrategy",
+                    "start_date": s_d,
+                    "end_date": e_d,
+                    "params": dict(base_params),
+                },
+                cache=cache,
+            )
+            base_mid = init.metadata["data_provenance"]["input_manifest_id"]
+            base_body = cache.read_input_manifest(base_mid)
+
+            # Non-replayable provisional manifest (provisional_bar_included=True)
+            prov_body = dict(base_body)
+            prov_p = dict(prov_body["primary_ohlcv"])
+            prov_p["incomplete_bar_policy"] = "include_incomplete_last_bar_explicit"
+            prov_p["provisional_bar_included"] = True
+            prov_p["observed_window_bar_count"] = len(df)
+            prov_body["primary_ohlcv"] = prov_p
+            prov_mid, _ = cache.write_input_manifest(prov_body)
+            provisional_ids = [prov_mid]
+            for policy in (None, "drop_incomplete_last_bar"):
+                other_primary = {**prov_p, "incomplete_bar_policy": policy}
+                other_mid, _ = cache.write_input_manifest({**prov_body, "primary_ohlcv": other_primary})
+                provisional_ids.append(other_mid)
+
+            # Finalized manifest with include_incomplete_last_bar_explicit and provisional_bar_included=False
+            fin_body = dict(base_body)
+            fin_p = dict(fin_body["primary_ohlcv"])
+            fin_p["incomplete_bar_policy"] = "include_incomplete_last_bar_explicit"
+            fin_p["provisional_bar_included"] = False
+            fin_p["observed_window_bar_count"] = len(df)
+            fin_body["primary_ohlcv"] = fin_p
+            fin_mid, _ = cache.write_input_manifest(fin_body)
+
+            off_cache = tv_cache.MarketDataCache(cache_root=root / "tv_cache", provider=None)
+
+            # Direct calls MUST raise SnapshotIdentityMismatchError synchronously
+            with self.assertRaises(SnapshotIdentityMismatchError):
+                off_cache.replay_input_manifest(prov_mid)
+            with self.assertRaises(SnapshotIdentityMismatchError):
+                engine.run_backtest({"strategy": "PureMLStrategy", "input_manifest_id": prov_mid, "params": dict(base_params)}, cache=off_cache)
+            with self.assertRaises(SnapshotIdentityMismatchError):
+                sweep.run_parameter_sweep({"strategy": "PureMLStrategy", "input_manifest_id": prov_mid, "params": dict(base_params), **sw_axes}, cache=off_cache)
+            with self.assertRaises(SnapshotIdentityMismatchError):
+                walk_forward.run_walk_forward_analysis({"strategy": "PureMLStrategy", "input_manifest_id": prov_mid, "params": dict(base_params), **wfa_extra}, cache=off_cache)
+
+            iso_app = fastapi_app_mod.create_app(db_path=root / "runs.db", cache_root=root / "tv_cache", cache=off_cache)
+            client = TestClient(iso_app)
+
+            def _wait_j(jid: str) -> dict:
+                for _ in range(160):
+                    st = client.get(f"/api/runs/{jid}").json()
+                    if st["status"] in ("completed", "failed"):
+                        self.assertEqual(st["status"], "completed", st)
+                        return st
+                    time.sleep(0.05)
+                self.fail(f"Job {jid} timed out")
+
+            try:
+                jobs_before = len(client.get("/api/jobs").json()["jobs"])
+                hist_before = len(client.get("/api/history").json()["runs"])
+                with sqlite3.connect(root / "runs.db") as conn:
+                    persisted_before = conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+                for ep, ep_extra in (
+                    ("/api/backtest", {}),
+                    ("/api/runs", {"save_to_history": True}),
+                    ("/api/sweeps", sw_axes),
+                    ("/api/wfa", wfa_extra),
+                ):
+                    for mid in provisional_ids:
+                        for mode_name, pin_patch in (
+                            ("top", {"input_manifest_id": mid, "params": dict(base_params)}),
+                            ("nested", {"params": {**base_params, "input_manifest_id": mid}}),
+                        ):
+                            with self.subTest(endpoint=ep, mode=mode_name, manifest=mid):
+                                resp = client.post(ep, json={"strategy": "PureMLStrategy", **pin_patch, **ep_extra})
+                                self.assertEqual(resp.status_code, 409, f"{ep} ({mode_name}) -> {resp.status_code} {resp.text}")
+                                self.assertIn("provisional", resp.text.lower())
+                                self.assertEqual(len(client.get("/api/jobs").json()["jobs"]), jobs_before)
+                                self.assertEqual(len(client.get("/api/history").json()["runs"]), hist_before)
+                                with sqlite3.connect(root / "runs.db") as conn:
+                                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], persisted_before)
+
+                # Finalized manifest (provisional_bar_included=False) MUST still replay cleanly on all 4 endpoints
+                bt_ok = client.post("/api/backtest", json={"strategy": "PureMLStrategy", "input_manifest_id": fin_mid, "params": dict(base_params)})
+                self.assertEqual(bt_ok.status_code, 200, bt_ok.text)
+                self.assertEqual(bt_ok.json()["metrics"]["total_return"], init.metrics["total_return"])
+
+                r_ok = client.post("/api/runs", json={"strategy": "PureMLStrategy", "save_to_history": False, "input_manifest_id": fin_mid, "params": dict(base_params)})
+                self.assertEqual(r_ok.status_code, 200, r_ok.text)
+                self.assertEqual(_wait_j(r_ok.json()["run_id"])["result"]["metrics"]["total_return"], init.metrics["total_return"])
+
+                sw_ok = client.post("/api/sweeps", json={"strategy": "PureMLStrategy", "input_manifest_id": fin_mid, "params": dict(base_params), **sw_axes})
+                self.assertEqual(sw_ok.status_code, 200, sw_ok.text)
+                _wait_j(sw_ok.json()["run_id"])
+
+                wf_ok = client.post("/api/wfa", json={"strategy": "PureMLStrategy", "input_manifest_id": fin_mid, "params": dict(base_params), **wfa_extra})
+                self.assertEqual(wf_ok.status_code, 200, wf_ok.text)
+                _wait_j(wf_ok.json()["run_id"])
+            finally:
+                client.close()
+                if iso_app.state.job_manager is not None:
+                    iso_app.state.job_manager.shutdown(wait=True)
+                if iso_app.state.history_store is not None:
+                    iso_app.state.history_store.close()
 
 
 if __name__ == "__main__":

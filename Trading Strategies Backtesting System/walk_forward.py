@@ -598,6 +598,7 @@ def run_walk_forward_analysis(
             "dataset_id": dataset_id,
             "ticker": ticker,
             "strategy": strategy_id,
+            "base_params": params,
             "interval": canon_interval,
             "session_type": canon_sess,
             "calendar_id": calendar_id,

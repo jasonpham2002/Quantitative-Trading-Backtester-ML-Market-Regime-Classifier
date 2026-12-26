@@ -1634,6 +1634,11 @@ def _resolve_input_manifest_pins(
             raise ValueError(f"Cannot resolve input_manifest_id={input_manifest_id!r} without an available cache.")
         m_body = _im_cache.read_input_manifest(str(input_manifest_id))
         _p_info = m_body.get("primary_ohlcv") or {}
+        if _p_info.get("provisional_bar_included") is True:
+            raise SnapshotIdentityMismatchError(
+                f"Input manifest {input_manifest_id} recorded provisional "
+                "bar(s) included; finalized snapshot replay cannot reproduce those bars deterministically."
+            )
 
         if raw_ds is not None and str(raw_ds).strip():
             req_raw = str(raw_ds).strip().upper()
@@ -1739,6 +1744,16 @@ def _resolve_input_manifest_pins(
         "force_refresh": force_refresh,
         "manifest_body": m_body,
     }
+
+
+def _format_manifest_bound(ts: Any, *, interval: str) -> str:
+    """Formats manifest start/end bounds: date-only YYYY-MM-DD for 1D, exact UTC ISO-8601 instant otherwise."""
+    canon_iv = normalize_supported_interval(interval)
+    t = pd.Timestamp(ts)
+    if canon_iv == "1D":
+        return t.strftime("%Y-%m-%d")
+    t_u = t.tz_localize("UTC") if t.tzinfo is None else t.tz_convert("UTC")
+    return t_u.isoformat().replace("+00:00", "Z")
 
 
 def _prepare_phase4_ml_inputs(
@@ -1859,6 +1874,8 @@ def _prepare_phase4_ml_inputs(
     if tv_cache is not None and not window_df.empty:
         win_start = pd.Timestamp(window_df.index.min())
         win_end = pd.Timestamp(window_df.index.max())
+        win_start_bound = _format_manifest_bound(win_start, interval=interval)
+        win_end_bound = _format_manifest_bound(win_end, interval=interval)
         s_utc = (win_start.tz_localize("UTC") if win_start.tzinfo is None else win_start.tz_convert("UTC")) - pd.Timedelta(days=60)
         e_utc = (win_end.tz_localize("UTC") if win_end.tzinfo is None else win_end.tz_convert("UTC")) + pd.Timedelta(days=45)
         try:
@@ -1904,8 +1921,8 @@ def _prepare_phase4_ml_inputs(
                     sp_res = tv_cache.get_ohlcv(
                         ticker,
                         interval=interval,
-                        start_date=win_start.strftime("%Y-%m-%d"),
-                        end_date=win_end.strftime("%Y-%m-%d"),
+                        start_date=win_start_bound,
+                        end_date=win_end_bound,
                         adjustment="splits",
                         session_type=session_type,
                         drop_incomplete_last_bar=drop_incomplete_last_bar,
@@ -1924,8 +1941,8 @@ def _prepare_phase4_ml_inputs(
                         "session_type": session_type,
                         "snapshot_sha256": sp_res.provenance.snapshot_sha256,
                         "replay_manifest_id": sp_res.provenance.replay_manifest_id,
-                        "start_date": win_start.strftime("%Y-%m-%d"),
-                        "end_date": win_end.strftime("%Y-%m-%d"),
+                        "start_date": win_start_bound,
+                        "end_date": win_end_bound,
                     }
                 except Exception as exc:
                     input_meta["warnings"].append(
@@ -2014,8 +2031,8 @@ def _prepare_phase4_ml_inputs(
                     "snapshot_sha256": data_provenance.get("snapshot_sha256"),
                     "replay_manifest_id": data_provenance.get("replay_manifest_id"),
                     "dataset_version": data_provenance.get("dataset_version"),
-                    "start_date": win_start.strftime("%Y-%m-%d"),
-                    "end_date": win_end.strftime("%Y-%m-%d"),
+                    "start_date": win_start_bound,
+                    "end_date": win_end_bound,
                     "observed_window_bar_count": int(len(window_df)),
                     "provisional_bar_included": bool(
                         not drop_incomplete_last_bar

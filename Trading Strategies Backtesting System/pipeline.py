@@ -601,9 +601,11 @@ def resolve_and_validate_phase4_options(
         raise ValueError(f"params must be a dictionary (got {type(params).__name__}).")
     prm = dict(params if params is not None else (cfg.get("params") or {}))
 
-    def _top_explicit(key: str) -> bool:
-        if key not in cfg or cfg[key] is None:
+    def _top_explicit(key: str, *, allow_explicit_none: bool = False) -> bool:
+        if key not in cfg:
             return False
+        if cfg[key] is None:
+            return allow_explicit_none and (explicit_top_keys is None or key in explicit_top_keys)
         if explicit_top_keys is not None:
             return key in explicit_top_keys
         return True
@@ -617,6 +619,7 @@ def resolve_and_validate_phase4_options(
         validator,
         *,
         aliases: tuple[str, ...] = (),
+        allow_explicit_none: bool = False,
     ) -> tuple[Any, bool]:
         found: list[tuple[str, Any]] = []
         for slot_name, is_top, k in (
@@ -624,9 +627,9 @@ def resolve_and_validate_phase4_options(
             + [(f"config.{a}", True, a) for a in aliases]
             + [(f"params.{a}", False, a) for a in aliases]
         ):
-            if (is_top and _top_explicit(k)) or (not is_top and _prm_explicit(k)):
+            if (is_top and _top_explicit(k, allow_explicit_none=allow_explicit_none)) or (not is_top and _prm_explicit(k)):
                 raw = cfg[k] if is_top else prm[k]
-                norm = validator(raw, slot_name)
+                norm = None if (is_top and allow_explicit_none and raw is None) else validator(raw, slot_name)
                 found.append((slot_name, norm))
         if not found:
             return default, False
@@ -655,7 +658,7 @@ def resolve_and_validate_phase4_options(
         aliases=("target_horizon",),
     )
     input_manifest_id, _ = _resolve_field(
-        "input_manifest_id", None, _p4_strict_sha64
+        "input_manifest_id", None, _p4_strict_sha64, allow_explicit_none=True
     )
     lag_default = None if input_manifest_id is not None else 45
     fundamental_lag_days, _ = _resolve_field(
@@ -673,13 +676,13 @@ def resolve_and_validate_phase4_options(
         "sweep_eval_split", "val_tune", lambda v, n: _p4_strict_enum(v, n, PHASE4_SWEEP_EVAL_SPLITS)
     )
     snapshot_sha256, _ = _resolve_field(
-        "snapshot_sha256", None, _p4_strict_sha64
+        "snapshot_sha256", None, _p4_strict_sha64, allow_explicit_none=True
     )
     replay_manifest_id, _ = _resolve_field(
-        "replay_manifest_id", None, _p4_strict_sha64
+        "replay_manifest_id", None, _p4_strict_sha64, allow_explicit_none=True
     )
     expected_dataset_version, _ = _resolve_field(
-        "expected_dataset_version", None, lambda v, n: _p4_strict_int(v, n, min_v=1)
+        "expected_dataset_version", None, lambda v, n: _p4_strict_int(v, n, min_v=1), allow_explicit_none=True
     )
     cache_only, _ = _resolve_field("cache_only", False, _p4_strict_bool)
     force_refresh, _ = _resolve_field("force_refresh", False, _p4_strict_bool)
@@ -794,10 +797,15 @@ def sync_phase4_options_into_config(
                     params.pop(key, None)
                 else:
                     params[key] = resolved[key]
-    for pin_key in ("snapshot_sha256", "replay_manifest_id", "input_manifest_id", "expected_dataset_version", "cache_only", "force_refresh"):
-        if pin_key in params:
-            params[pin_key] = resolved[pin_key]
-    if "sweep_eval_split" in params:
-        params["sweep_eval_split"] = resolved["sweep_eval_split"]
+    for pin_key in (
+        "snapshot_sha256",
+        "replay_manifest_id",
+        "input_manifest_id",
+        "expected_dataset_version",
+        "cache_only",
+        "force_refresh",
+        "sweep_eval_split",
+    ):
+        params.pop(pin_key, None)
     out["params"] = params
     return out

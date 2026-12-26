@@ -15,6 +15,7 @@ import type {
   SweepSchema,
 } from "../types/backtest";
 import { ALL_INTERVALS } from "../utils/chartTime";
+import { hasAnyReplayPin, isLegacyDatasetId, readEffectivePhase4Param } from "../utils/phase4Config";
 
 interface ParameterSweepViewProps {
   datasets: DatasetInfo[];
@@ -105,14 +106,12 @@ export function ParameterSweepView({
   const [startingCapital, setStartingCapital] = useState(baseConfig.starting_capital);
   const [commissionPct, setCommissionPct] = useState(baseConfig.commission_pct);
   const [slippageBps, setSlippageBps] = useState(baseConfig.slippage_bps);
-  const derivedCacheOnly = Boolean(
-    baseConfig.cache_only && !(baseConfig.snapshot_sha256 || baseConfig.replay_manifest_id)
-  );
+  const derivedCacheOnly = Boolean(baseConfig.cache_only && !hasAnyReplayPin(baseConfig));
   const [cacheOnly, setCacheOnly] = useState(derivedCacheOnly);
 
   const isLegacyDataset = useMemo(() => {
     const ds = datasets.find((d) => d.id === datasetId);
-    return ds?.source === "legacy_csv" || ds?.source === "legacy_csv_local" || datasetId.startsWith("LEGACY:");
+    return ds?.source === "legacy_csv" || ds?.source === "legacy_csv_local" || isLegacyDatasetId(datasetId);
   }, [datasets, datasetId]);
 
   useEffect(() => {
@@ -144,15 +143,28 @@ export function ParameterSweepView({
       setIntervalMode("1D");
     }
   }, [isLegacyDataset, interval]);
-  const [mlModelType, setMlModelType] = useState("xgboost");
-  const [mlFeatureSet, setMlFeatureSet] = useState<string>("extended");
+  const [mlModelType, setMlModelType] = useState(() => String(baseConfig.params?.model_type ?? "xgboost"));
+  const [mlFeatureSet, setMlFeatureSet] = useState<string>(() => String(readEffectivePhase4Param(baseConfig, "feature_set") ?? "extended"));
   const [sweepEvalSplit, setSweepEvalSplit] = useState<"val_tune" | "test">("val_tune");
-  const [splitPolicy, setSplitPolicy] = useState<"purged_v2" | "legacy_v1">("purged_v2");
-  const [lookbackMode, setLookbackMode] = useState<LookbackMode>(baseConfig.lookback_mode ?? "bar_native");
-  const [predictionHorizonBars, setPredictionHorizonBars] = useState<number>(baseConfig.prediction_horizon_bars ?? 5);
-  const [fundamentalLagDays, setFundamentalLagDays] = useState<number>(baseConfig.fundamental_lag_days ?? 45);
-  const [includeMissingFlags, setIncludeMissingFlags] = useState<boolean>(Boolean(baseConfig.include_missing_flags));
-  const [nonEquityFallback, setNonEquityFallback] = useState<NonEquityFallback>(baseConfig.non_equity_fallback ?? "macro");
+  const [splitPolicy, setSplitPolicy] = useState<"purged_v2" | "legacy_v1">(() => {
+    const sp = readEffectivePhase4Param(baseConfig, "split_policy");
+    return sp === "legacy_v1" && isLegacyDatasetId(baseConfig.dataset_id) ? "legacy_v1" : "purged_v2";
+  });
+  const [lookbackMode, setLookbackMode] = useState<LookbackMode>(
+    () => (readEffectivePhase4Param(baseConfig, "lookback_mode") as LookbackMode | undefined) ?? "bar_native"
+  );
+  const [predictionHorizonBars, setPredictionHorizonBars] = useState<number>(
+    () => Number(readEffectivePhase4Param(baseConfig, "prediction_horizon_bars") ?? 5)
+  );
+  const [fundamentalLagDays, setFundamentalLagDays] = useState<number>(
+    () => Number(readEffectivePhase4Param(baseConfig, "fundamental_lag_days") ?? 45)
+  );
+  const [includeMissingFlags, setIncludeMissingFlags] = useState<boolean>(
+    () => Boolean(readEffectivePhase4Param(baseConfig, "include_missing_flags") ?? false)
+  );
+  const [nonEquityFallback, setNonEquityFallback] = useState<NonEquityFallback>(
+    () => (readEffectivePhase4Param(baseConfig, "non_equity_fallback") as NonEquityFallback | undefined) ?? "macro"
+  );
   const [ensembleMembers, setEnsembleMembers] = useState<string[]>([
     "xgboost",
     "lightgbm",
@@ -160,12 +172,28 @@ export function ParameterSweepView({
   ]);
 
   useEffect(() => {
-    if (baseConfig.lookback_mode) setLookbackMode(baseConfig.lookback_mode);
-    if (baseConfig.prediction_horizon_bars != null) setPredictionHorizonBars(baseConfig.prediction_horizon_bars);
-    if (baseConfig.fundamental_lag_days != null) setFundamentalLagDays(baseConfig.fundamental_lag_days);
-    if (baseConfig.include_missing_flags != null) setIncludeMissingFlags(Boolean(baseConfig.include_missing_flags));
-    if (baseConfig.non_equity_fallback) setNonEquityFallback(baseConfig.non_equity_fallback);
+    if (baseConfig.params?.model_type) setMlModelType(String(baseConfig.params.model_type));
+    const fs = readEffectivePhase4Param(baseConfig, "feature_set");
+    if (fs != null) setMlFeatureSet(String(fs));
+    const sp = readEffectivePhase4Param(baseConfig, "split_policy");
+    if (sp === "legacy_v1" || sp === "purged_v2") {
+      setSplitPolicy(sp === "legacy_v1" && isLegacyDatasetId(baseConfig.dataset_id) ? "legacy_v1" : "purged_v2");
+    }
+    const lb = readEffectivePhase4Param(baseConfig, "lookback_mode");
+    if (lb != null) setLookbackMode(String(lb) as LookbackMode);
+    const hz = readEffectivePhase4Param(baseConfig, "prediction_horizon_bars");
+    if (hz != null) setPredictionHorizonBars(Number(hz));
+    const lg = readEffectivePhase4Param(baseConfig, "fundamental_lag_days");
+    if (lg != null) setFundamentalLagDays(Number(lg));
+    const mf = readEffectivePhase4Param(baseConfig, "include_missing_flags");
+    if (mf != null) setIncludeMissingFlags(Boolean(mf));
+    const fb = readEffectivePhase4Param(baseConfig, "non_equity_fallback");
+    if (fb != null) setNonEquityFallback(String(fb) as NonEquityFallback);
   }, [
+    baseConfig.dataset_id,
+    baseConfig.params,
+    baseConfig.feature_set,
+    baseConfig.split_policy,
     baseConfig.lookback_mode,
     baseConfig.prediction_horizon_bars,
     baseConfig.fundamental_lag_days,
@@ -299,6 +327,7 @@ export function ParameterSweepView({
           drop_incomplete_last_bar: baseConfig.drop_incomplete_last_bar ?? true,
           allow_partial_history: baseConfig.allow_partial_history ?? false,
           cache_only: cacheOnly,
+          feature_set: isMlSweep ? mlFeatureSet : null,
           split_policy: effSplitPolicy,
           lookback_mode: lookbackMode,
           prediction_horizon_bars: predictionHorizonBars,

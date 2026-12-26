@@ -414,6 +414,244 @@ def main() -> int:
                 assert captured_wfa[-1].get("prediction_horizon_bars") == 8, captured_wfa
                 page.unroute("**/api/wfa", _cap_wfa)
                 scenarios["wfa_phase4_lookback_and_purge_forwarded"] = {"passed": True}
+
+                # 9 & 10. Seed a legacy saved NASDAQ:AAPL record containing nested replay pins,
+                # cache_only, force_refresh, target_horizon, AND explicit top-level Phase 4 fields.
+                import sqlite3
+                legacy_run_id = "legacy_nested_pin_ui_test"
+                src_hist = page.request.get(f"{url}/api/history/{j_aapl_id}").json()
+                con = sqlite3.connect(str(td / "runs.db"))
+                try:
+                    row_vals = con.execute("SELECT * FROM runs WHERE run_id = ?", (j_aapl_id,)).fetchone()
+                    col_names = [d[0] for d in con.execute("SELECT * FROM runs WHERE run_id = ?", (j_aapl_id,)).description]
+                    row_dict = dict(zip(col_names, row_vals))
+                    row_dict["run_id"] = legacy_run_id
+                    row_dict["label"] = "LEGACY_NESTED_PIN_RECORD"
+                    cfg_patched = json.loads(row_dict["config_json"])
+                    cfg_patched["feature_set"] = "basic"
+                    cfg_patched["split_policy"] = "purged_v2"
+                    cfg_patched["lookback_mode"] = "bar_native"
+                    cfg_patched["prediction_horizon_bars"] = 5
+                    cfg_patched["fundamental_lag_days"] = 45
+                    cfg_patched["include_missing_flags"] = False
+                    cfg_patched["non_equity_fallback"] = "macro"
+                    cfg_patched["params"] = {
+                        **cfg_patched.get("params", {}),
+                        "feature_set": "basic",
+                        "model_type": "logistic_regression",
+                        "snapshot_sha256": src_hist["snapshot_sha256"],
+                        "replay_manifest_id": src_hist["replay_manifest_id"],
+                        "input_manifest_id": src_hist["input_manifest_id"],
+                        "expected_dataset_version": src_hist["dataset_version"],
+                        "cache_only": True,
+                        "force_refresh": False,
+                        "target_horizon": 5,
+                    }
+                    row_dict["config_json"] = json.dumps(cfg_patched)
+                    row_dict["created_at"] = float(row_dict["created_at"]) + 10.0
+                    cols_sql = ", ".join(col_names)
+                    qmarks = ", ".join("?" for _ in col_names)
+                    con.execute(f"INSERT INTO runs ({cols_sql}) VALUES ({qmarks})", [row_dict[c] for c in col_names])
+                    con.commit()
+                finally:
+                    con.close()
+
+                nested_pin_keys = (
+                    "snapshot_sha256", "replay_manifest_id", "input_manifest_id",
+                    "expected_dataset_version", "cache_only", "force_refresh", "target_horizon",
+                    "sweep_eval_split",
+                )
+                cap_9: list[dict[str, Any]] = []
+                def _cap_9(route, request):
+                    if request.method == "POST":
+                        try:
+                            cap_9.append(json.loads(request.post_data or "{}"))
+                        except Exception:
+                            pass
+                    route.continue_()
+                page.route("**/api/runs", _cap_9)
+
+                # Scenario 9: Rerun latest, Replay original, and strategy switch on seeded legacy nested-pin record
+                page.reload(wait_until="networkidle")
+                page.get_by_role("button", name="History").first.click()
+                page.wait_for_timeout(350)
+                leg_card = page.locator(".history-item", has_text="LEGACY_NESTED_PIN_RECORD").first
+                assert leg_card.count() == 1
+
+                seen_s9a = {j["job_id"] for j in page.request.get(f"{url}/api/jobs").json()["jobs"]}
+                leg_card.get_by_role("button", name="Re-run on Latest Refreshed Data").click()
+                j_s9a = _wait_new_terminal_job(page, url, seen_s9a)
+                assert j_s9a["status"] == "completed", j_s9a
+                p9a = cap_9[-1]
+                assert p9a.get("force_refresh") is True, p9a
+                assert p9a.get("cache_only") is False, p9a
+                for k_null in ("snapshot_sha256", "replay_manifest_id", "input_manifest_id", "expected_dataset_version"):
+                    assert p9a.get(k_null) is None, (k_null, p9a)
+                for k_drop in nested_pin_keys:
+                    assert k_drop not in (p9a.get("params") or {}), (k_drop, p9a)
+
+                page.get_by_role("button", name="History").first.click()
+                page.wait_for_timeout(300)
+                leg_card2 = page.locator(".history-item", has_text="LEGACY_NESTED_PIN_RECORD").first
+                seen_s9b = {j["job_id"] for j in page.request.get(f"{url}/api/jobs").json()["jobs"]}
+                leg_card2.get_by_role("button", name="Replay Original Snapshot").click()
+                j_s9b = _wait_new_terminal_job(page, url, seen_s9b)
+                assert j_s9b["status"] == "completed", j_s9b
+                p9b = cap_9[-1]
+                assert p9b.get("cache_only") is True and p9b.get("force_refresh") is False, p9b
+                assert p9b.get("input_manifest_id") == src_hist["input_manifest_id"], p9b
+                for k_drop in nested_pin_keys:
+                    assert k_drop not in (p9b.get("params") or {}), (k_drop, p9b)
+
+                # Confirm derivedCacheOnly stays false in Sweep & WFA when Backtest has input_manifest_id pin + cache_only=True
+                page.get_by_role("button", name="Sweep").first.click()
+                page.wait_for_timeout(200)
+                assert not page.locator("#sweep-cache-only").is_checked(), "Sweep derivedCacheOnly leaked True during manifest replay"
+                page.get_by_role("button", name="Walk-Forward").first.click()
+                page.wait_for_timeout(200)
+                assert not page.locator("#wfa-cache-only").is_checked(), "WFA derivedCacheOnly leaked True during manifest replay"
+
+                # Run 2x2 Sweep & click heatmap cell -> handleCellClick -> onLaunchCell -> handleLaunchFromParams
+                page.get_by_role("button", name="Sweep").first.click()
+                page.wait_for_timeout(200)
+                page.locator("#x-steps").fill("2")
+                page.locator("#y-steps").fill("2")
+                seen_sw9 = {j["job_id"] for j in page.request.get(f"{url}/api/jobs").json()["jobs"]}
+                page.get_by_role("button", name="Run parameter sweep").click()
+                j_sw9 = _wait_new_terminal_job(page, url, seen_sw9)
+                assert j_sw9["status"] == "completed", j_sw9
+                page.wait_for_selector(".sweep-cell:not(.sweep-cell--invalid)", timeout=15000)
+                seen_cell9 = {j["job_id"] for j in page.request.get(f"{url}/api/jobs").json()["jobs"]}
+                page.locator(".sweep-cell:not(.sweep-cell--invalid)").first.click()
+                j_cell9 = _wait_new_terminal_job(page, url, seen_cell9)
+                assert j_cell9["status"] == "completed", j_cell9
+                p_cell9 = cap_9[-1]
+                assert p_cell9.get("input_manifest_id") is None, p_cell9
+                assert p_cell9.get("cache_only") is False, p_cell9
+                assert p_cell9.get("force_refresh") is False, p_cell9
+                for k_drop in nested_pin_keys:
+                    assert k_drop not in (p_cell9.get("params") or {}), (k_drop, p_cell9)
+
+                page.get_by_role("button", name="Walk-Forward").first.click()
+                page.locator("#wfa-ml-model").select_option("logistic_regression")
+                page.locator("#wfa-feature-set").select_option("macro")
+                page.locator("#wfa-lookback-mode").select_option("calendar_time_scaled")
+                page.locator("#wfa-prediction-horizon").fill("8")
+                page.locator("#wfa-fundamental-lag").fill("60")
+                page.locator("#wfa-include-missing-flags").check()
+                page.locator("#wfa-non-equity-fallback").select_option("error")
+                page.locator("#wfa-folds").fill("3")
+                seen_fold_wfa = {j["job_id"] for j in page.request.get(f"{url}/api/jobs").json()["jobs"]}
+                page.get_by_role("button", name="Run walk-forward").click()
+                fold_wfa_job = _wait_new_terminal_job(page, url, seen_fold_wfa)
+                assert fold_wfa_job["status"] == "completed", fold_wfa_job
+                page.wait_for_selector(".sweep-row-click")
+                seen_fold_run = {j["job_id"] for j in page.request.get(f"{url}/api/jobs").json()["jobs"]}
+                page.locator(".sweep-row-click").first.click()
+                fold_run_job = _wait_new_terminal_job(page, url, seen_fold_run)
+                assert fold_run_job["status"] == "completed", fold_run_job
+                p_fold = cap_9[-1]
+                assert p_fold.get("input_manifest_id") is None and not p_fold.get("force_refresh"), p_fold
+                for k, v in {
+                    "feature_set": "macro", "split_policy": "purged_v2", "lookback_mode": "calendar_time_scaled",
+                    "prediction_horizon_bars": 8, "fundamental_lag_days": 60,
+                    "include_missing_flags": True, "non_equity_fallback": "error",
+                }.items():
+                    assert p_fold[k] == p_fold["params"][k] == v, (k, p_fold)
+                for k_drop in nested_pin_keys:
+                    assert k_drop not in p_fold["params"], (k_drop, p_fold)
+                scenarios["sweep_cell_and_wfa_fold_clear_saved_pins"] = {
+                    "passed": True, "cell_posted_config": p_cell9, "fold_posted_config": p_fold,
+                }
+
+                page.get_by_role("button", name="Backtest").first.click()
+                page.wait_for_timeout(200)
+                page.locator("#strategy-select").select_option("MACrossover")
+                page.wait_for_timeout(150)
+                seen_s9c = {j["job_id"] for j in page.request.get(f"{url}/api/jobs").json()["jobs"]}
+                page.get_by_role("button", name="Run backtest").click()
+                j_s9c = _wait_new_terminal_job(page, url, seen_s9c)
+                assert j_s9c["status"] == "completed", j_s9c
+                p9c = cap_9[-1]
+                assert p9c.get("input_manifest_id") is None and p9c.get("cache_only") is False, p9c
+                for k_ml in ("feature_set", "split_policy", "lookback_mode", "prediction_horizon_bars", "fundamental_lag_days", "include_missing_flags", "non_equity_fallback"):
+                    assert p9c.get(k_ml) is None, (k_ml, p9c)
+                scenarios["nested_pin_saved_history_rerun_replay_and_strategy_switch"] = {"passed": True}
+
+                # Scenario 10: History Load -> Sidebar model auto-switch + Phase 4 edits -> synchronized POST + Sweep/WFA hydration
+                page.get_by_role("button", name="History").first.click()
+                page.wait_for_timeout(300)
+                leg_card3 = page.locator(".history-item", has_text="LEGACY_NESTED_PIN_RECORD").first
+                leg_card3.get_by_role("button", name="Load").click()
+                page.wait_for_timeout(250)
+
+                page.locator("#param-model_type").select_option("xgboost")
+                page.wait_for_timeout(150)
+                assert page.locator("#param-feature_set").input_value() == "extended"
+                seen_auto = {j["job_id"] for j in page.request.get(f"{url}/api/jobs").json()["jobs"]}
+                page.get_by_role("button", name="Run backtest").click()
+                assert _wait_new_terminal_job(page, url, seen_auto)["status"] == "completed"
+                auto_payload = cap_9[-1]
+                assert auto_payload["feature_set"] == auto_payload["params"]["feature_set"] == "extended", auto_payload
+                scenarios["model_auto_feature_posted_config"] = {"passed": True, "posted_config": auto_payload}
+
+                page.locator("#param-feature_set").select_option("full_quant")
+                page.wait_for_timeout(150)
+                page.locator("#param-lookback_mode").select_option("trading_day_scaled")
+                page.locator("#param-prediction_horizon_bars").fill("8")
+                page.locator("#param-fundamental_lag_days").fill("60")
+                page.locator("#param-non_equity_fallback").select_option("error")
+                page.locator("#param-include_missing_flags").click()
+                page.wait_for_timeout(150)
+
+                seen_s10 = {j["job_id"] for j in page.request.get(f"{url}/api/jobs").json()["jobs"]}
+                page.get_by_role("button", name="Run backtest").click()
+                j_s10 = _wait_new_terminal_job(page, url, seen_s10)
+                assert j_s10["status"] == "completed", j_s10
+                p10 = cap_9[-1]
+                expected_sync = {
+                    "feature_set": "full_quant",
+                    "split_policy": "purged_v2",
+                    "lookback_mode": "trading_day_scaled",
+                    "prediction_horizon_bars": 8,
+                    "fundamental_lag_days": 60,
+                    "include_missing_flags": True,
+                    "non_equity_fallback": "error",
+                }
+                for k, v in expected_sync.items():
+                    assert p10.get(k) == v, f"top {k}: {p10.get(k)} != {v}"
+                    assert p10["params"].get(k) == v, f"params {k}: {p10['params'].get(k)} != {v}"
+                for k_drop in nested_pin_keys:
+                    assert k_drop not in p10["params"], (k_drop, p10)
+                det_s10 = page.request.get(f"{url}/api/jobs/{j_s10['job_id']}").json()["result"]["ml_diagnostics"]
+                assert det_s10["effective_feature_set"] == "full_quant", det_s10
+                assert det_s10["lookback_mode"] == "trading_day_scaled", det_s10
+                assert det_s10["prediction_horizon_bars"] == 8, det_s10
+                assert det_s10["fundamental_lag_days"] == 60, det_s10
+                assert det_s10["include_missing_flags"] is True, det_s10
+
+                # Confirm Sweep & WFA hydrate Phase 4 fields from loaded/edited Backtest config
+                page.get_by_role("button", name="Sweep").first.click()
+                page.wait_for_timeout(200)
+                assert page.locator("#sweep-lookback-mode").input_value() == "trading_day_scaled"
+                assert page.locator("#sweep-feature-set").input_value() == "full_quant"
+                page.get_by_role("button", name="Walk-Forward").first.click()
+                page.wait_for_timeout(200)
+                assert page.locator("#wfa-lookback-mode").input_value() == "trading_day_scaled"
+                assert page.locator("#wfa-feature-set").input_value() == "full_quant"
+                assert int(page.locator("#wfa-purge").input_value()) >= 8
+                scenarios["history_load_then_sidebar_phase4_edits_and_model_switch"] = {"passed": True, "posted_config": p10}
+
+                page.get_by_role("button", name="Backtest").first.click()
+                page.locator("#param-feature_set").select_option("macro")
+                seen_macro = {j["job_id"] for j in page.request.get(f"{url}/api/jobs").json()["jobs"]}
+                page.get_by_role("button", name="Run backtest").click()
+                assert _wait_new_terminal_job(page, url, seen_macro)["status"] == "completed"
+                macro_payload = cap_9[-1]
+                for k, v in {**expected_sync, "feature_set": "macro"}.items():
+                    assert macro_payload[k] == macro_payload["params"][k] == v, (k, macro_payload)
+                scenarios["full_quant_to_macro_posted_config"] = {"passed": True, "posted_config": macro_payload}
+                page.unroute("**/api/runs", _cap_9)
             finally:
                 browser.close()
     finally:

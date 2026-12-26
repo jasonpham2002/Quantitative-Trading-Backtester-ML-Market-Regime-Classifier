@@ -176,6 +176,7 @@ export interface BacktestConfig {
   split_policy?: SplitPolicy;
   lookback_mode?: LookbackMode;
   prediction_horizon_bars?: number;
+  target_horizon?: number | null;
   fundamental_lag_days?: number;
   include_missing_flags?: boolean;
   non_equity_fallback?: NonEquityFallback;
@@ -590,6 +591,7 @@ export interface SweepRequest {
   allow_partial_history?: boolean;
   force_refresh?: boolean;
   cache_only?: boolean;
+  feature_set?: string | null;
   split_policy?: SplitPolicy;
   lookback_mode?: LookbackMode;
   prediction_horizon_bars?: number;
@@ -763,6 +765,7 @@ export interface WalkForwardRequest {
   allow_partial_history?: boolean;
   force_refresh?: boolean;
   cache_only?: boolean;
+  feature_set?: string | null;
   split_policy?: SplitPolicy;
   lookback_mode?: LookbackMode;
   prediction_horizon_bars?: number;
@@ -798,6 +801,7 @@ export interface WalkForwardFold {
 
 export interface WalkForwardResultPayload {
   metadata: {
+    base_params?: Record<string, ParamValue>;
     dataset_id: string;
     ticker: string;
     strategy: string;
