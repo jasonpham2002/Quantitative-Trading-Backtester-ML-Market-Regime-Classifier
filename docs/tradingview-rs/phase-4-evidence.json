@@ -1,11 +1,11 @@
 {
   "phase": 4,
-  "pass": "codex_blocker_remediation_on_0fb6f0b",
+  "pass": "carbon_d358acf_remediation",
   "branch": "codex/tradingview-rs-migration",
   "starting_commit": "d210f4cf3e3a6196582a1c27598925f35949a1bb",
   "phase3_approved_code_commit": "07be8d3ef32ae0ccd4a349724afb0000c26293f8",
-  "audited_prior_head": "0fb6f0bffd85b83825d9eb0debe00e4f6f827240",
-  "candidate_code_commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
+  "audited_prior_head": "d358acf6ffdd64c28fefd079dcd7528c3586bb07",
+  "candidate_code_commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
   "frozen_v3_commit": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
   "upstream_tradingview_rs": {
     "path": "/Users/jasonpham/tradingview-rs/tradingview-rs",
@@ -14,6 +14,8 @@
     "clean": true
   },
   "commits": [
+    "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137 phase4: normalize replay configs and preserve exact intraday windows",
+    "d358acf6ffdd64c28fefd079dcd7528c3586bb07 phase4: update verification report and evidence for nested manifest pin and perturbation fixes",
     "d144e98375289fcc5ce6f8da465ec91890af493e phase4: resolve nested input_manifest_id before defaults and tighten session perturbation tests",
     "0fb6f0bffd85b83825d9eb0debe00e4f6f827240 phase4: update verification report and evidence for audit remediation",
     "28622784000b7a9c34d632ba814d64fcedfd2829 phase4: guard basic/extended legacy venv ex_dates and fix sweep smoke button label",
@@ -188,55 +190,130 @@
   ],
   "verification_suites": {
     "phase0_strict": {
-      "commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
-      "passed": 68,
+      "commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+      "discovered": 68,
       "executed": 68,
+      "passed": 68,
       "failed": 0,
       "errors": 0,
       "skipped": 0,
-      "verdict": "PASS"
+      "exit_code": 0,
+      "elapsed_sec": 28.311
     },
     "phase1_offline": {
-      "commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
-      "passed": 47,
+      "commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+      "discovered": 47,
       "executed": 47,
+      "passed": 47,
       "failed": 0,
       "errors": 0,
-      "skipped": 0
+      "skipped": 0,
+      "exit_code": 0,
+      "elapsed_sec": 111.396
     },
     "phase2_offline": {
-      "commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
-      "passed": 53,
+      "commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+      "discovered": 53,
       "executed": 53,
+      "passed": 53,
       "failed": 0,
       "errors": 0,
-      "skipped": 0
-    },
-    "phase3_intraday_and_calendar": {
-      "commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
-      "passed": 10,
-      "executed": 10,
-      "failed": 0,
-      "errors": 0,
-      "skipped": 0
+      "skipped": 0,
+      "exit_code": 0,
+      "elapsed_sec": 85.748
     },
     "phase4_offline": {
-      "commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
-      "passed": 37,
-      "executed": 37,
+      "commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+      "discovered": 40,
+      "executed": 40,
+      "passed": 40,
       "failed": 0,
       "errors": 0,
-      "skipped": 0
+      "skipped": 0,
+      "exit_code": 0,
+      "elapsed_sec": 107.922,
+      "test_ids": [
+        "tests.test_ml_leakage_and_quant_features.TestCarbonAuditRegressions.test_intraday_input_manifest_exact_bounds_partial_day_rollover_dst_and_fx",
+        "tests.test_ml_leakage_and_quant_features.TestCarbonAuditRegressions.test_p0_2_cv_hpo_no_future_fold_leakage",
+        "tests.test_ml_leakage_and_quant_features.TestCarbonAuditRegressions.test_p0_3_macro_cutoffs_early_close_weekly_fx_prewindow_and_scaling",
+        "tests.test_ml_leakage_and_quant_features.TestCarbonAuditRegressions.test_p0_4_manifest_replay_sweep_wfa_identity_calendar_window_and_api",
+        "tests.test_ml_leakage_and_quant_features.TestCarbonAuditRegressions.test_p1_1_atomic_secondary_validation_single_manifest_gc_and_canonical_aux",
+        "tests.test_ml_leakage_and_quant_features.TestCarbonAuditRegressions.test_p2_1_explicit_purge_gap_cv_reporting_and_wfa_horizon_60",
+        "tests.test_ml_leakage_and_quant_features.TestCarbonAuditRegressions.test_provisional_manifest_rejected_synchronously_on_all_async_endpoints",
+        "tests.test_ml_leakage_and_quant_features.TestLookbackModesAndInference.test_all_3_lookback_modes_across_all_7_intervals",
+        "tests.test_ml_leakage_and_quant_features.TestLookbackModesAndInference.test_prepare_inference_features_target_free_no_tail_drop_exact_parity",
+        "tests.test_ml_leakage_and_quant_features.TestMacroAndFundamentalFeatures.test_adaptive_chunked_calendar_recovers_over_700_events_and_logs_conflicts",
+        "tests.test_ml_leakage_and_quant_features.TestMacroAndFundamentalFeatures.test_fundamental_ttm_rejection_q2_eq_q3_yoy_split_only_and_guards",
+        "tests.test_ml_leakage_and_quant_features.TestMacroAndFundamentalFeatures.test_lag_safe_fundamental_cache_keys",
+        "tests.test_ml_leakage_and_quant_features.TestMacroAndFundamentalFeatures.test_macro_strict_cutoff_simultaneous_and_missing_exclusion",
+        "tests.test_ml_leakage_and_quant_features.TestMacroAndFundamentalFeatures.test_train_fold_only_eligibility_and_non_equity_fallbacks",
+        "tests.test_ml_leakage_and_quant_features.TestPhase4AuditOptionValidation.test_codex_repro_top_level_feature_set_preserved_and_legacy_blocked",
+        "tests.test_ml_leakage_and_quant_features.TestPhase4AuditOptionValidation.test_malformed_conflicts_strict_types_and_legitimate_nested_retention",
+        "tests.test_ml_leakage_and_quant_features.TestPhase4AuditOptionValidation.test_nested_and_top_level_input_manifest_pin_equivalence_and_replay",
+        "tests.test_ml_leakage_and_quant_features.TestPhase4AuditOptionValidation.test_rejected_requests_zero_side_effects_and_top_level_feature_set_e2e",
+        "tests.test_ml_leakage_and_quant_features.TestPhase4AuditOptionValidation.test_sync_strips_nested_replay_pins_preserving_conflict_and_replay_contracts",
+        "tests.test_ml_leakage_and_quant_features.TestReplaySweepHistoryApiAndCli.test_cli_fetch_data_with_fundamentals_and_calendar",
+        "tests.test_ml_leakage_and_quant_features.TestReplaySweepHistoryApiAndCli.test_fastapi_endpoints_phase4_controls",
+        "tests.test_ml_leakage_and_quant_features.TestReplaySweepHistoryApiAndCli.test_frozen_phase4_baseline_b_parity",
+        "tests.test_ml_leakage_and_quant_features.TestReplaySweepHistoryApiAndCli.test_inner_hpo_purged_split_and_contiguous_context",
+        "tests.test_ml_leakage_and_quant_features.TestReplaySweepHistoryApiAndCli.test_input_manifest_id_only_offline_replay_after_pointer_advance",
+        "tests.test_ml_leakage_and_quant_features.TestReplaySweepHistoryApiAndCli.test_multi_input_manifest_offline_replay_gc_and_sqlite_refs",
+        "tests.test_ml_leakage_and_quant_features.TestReplaySweepHistoryApiAndCli.test_soft_voting_ensemble_sequential_explicit_prior_context",
+        "tests.test_ml_leakage_and_quant_features.TestReplaySweepHistoryApiAndCli.test_sweep_pure_ml_val_tune_default_sealed_test",
+        "tests.test_ml_leakage_and_quant_features.TestReplaySweepHistoryApiAndCli.test_sweep_val_tune_default_sealed_test_and_warning_on_test",
+        "tests.test_ml_leakage_and_quant_features.TestReplaySweepHistoryApiAndCli.test_walk_forward_analysis_purged_v2_macro_and_full_quant",
+        "tests.test_ml_leakage_and_quant_features.TestSection94IndependentPerturbationMatrix.test_path1_train_test_sealed_test_perturbation_logreg_and_rf",
+        "tests.test_ml_leakage_and_quant_features.TestSection94IndependentPerturbationMatrix.test_path2_train_val_test_independent_val_and_sealed_test_lstm_xgb_ensemble",
+        "tests.test_ml_leakage_and_quant_features.TestSection94IndependentPerturbationMatrix.test_path3_four_way_hpo_independent_val_tune_and_sealed_test",
+        "tests.test_ml_leakage_and_quant_features.TestSection94IndependentPerturbationMatrix.test_path4_and_path6_wfcv_and_inner_hpo_independent_perturbations",
+        "tests.test_ml_leakage_and_quant_features.TestSection94IndependentPerturbationMatrix.test_path5_wfa_and_path7_sweep_independent_perturbations",
+        "tests.test_ml_leakage_and_quant_features.TestSection94IndependentPerturbationMatrix.test_variable_length_target_cutoffs_1h_early_close_invariance",
+        "tests.test_ml_leakage_and_quant_features.TestSplitPolicyAndPurging.test_exact_ordered_schemas_and_missing_flags",
+        "tests.test_ml_leakage_and_quant_features.TestSplitPolicyAndPurging.test_legacy_edge_cases_preserved",
+        "tests.test_ml_leakage_and_quant_features.TestSplitPolicyAndPurging.test_perturbation_invariance_val_tune_test_never_leak_into_train",
+        "tests.test_ml_leakage_and_quant_features.TestSplitPolicyAndPurging.test_prior_scaled_context_continuity_no_skip_across_purge_gap",
+        "tests.test_ml_leakage_and_quant_features.TestSplitPolicyAndPurging.test_purged_v2_default_vs_legacy_v1_exact_counts"
+      ]
+    },
+    "phase3_intraday_and_calendar": {
+      "commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+      "discovered": 10,
+      "executed": 10,
+      "passed": 10,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0,
+      "exit_code": 0,
+      "command": [
+        "/Users/jasonpham/PycharmProjects/QuantBacktester/.venv-tv-migration/bin/python",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests",
+        "-p",
+        "test_intraday_and_calendar.py",
+        "-v"
+      ],
+      "expected_exit_code": 0,
+      "elapsed_sec": 12.556
     },
     "frontend_build": {
-      "commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
-      "tsc_no_emit_exit": 0,
+      "commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+      "tsc_exit": 0,
       "vite_build_exit": 0,
-      "duration": "795ms"
+      "command": [
+        "npm",
+        "run",
+        "build"
+      ],
+      "exit_code": 0,
+      "elapsed_sec": 2.248,
+      "warning": "Existing Vite bundle exceeds 500 kB; build succeeds."
     }
   },
   "baseline_a_dual_venv": {
-    "commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
+    "commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
     "venv_tv_migration": {
       "status": "PASS",
       "checks": 313,
@@ -252,8 +329,8 @@
     "fixture_path": "tests/fixtures/tv_phase4_baseline_b.json",
     "fixture_file_sha256": "fbb3eec97905321edb9012d215644e44be4f90ff3ceb957b2e9f4b4107b958ca",
     "capture_script_no_write_exit_code": 2,
-    "capture_script_checked_at_commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
-    "parity_verified_at_commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
+    "capture_script_checked_at_commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+    "parity_verified_at_commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
     "keys": [
       "baseline_name",
       "captured_at_utc",
@@ -271,28 +348,100 @@
     ]
   },
   "regression_comparison": {
-    "candidate_commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
+    "candidate_commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
     "has_new_regression": false,
     "new_regressions": [],
     "changed_signatures": [],
     "reduced_discovery": [],
     "candidate_ws_a": {
-      "existing_unit_and_api": "184/184",
+      "existing_unit_and_api": "187/187",
       "e2e_4tier": "89/89",
-      "challenge_m1": 0,
-      "challenge_m2": 1,
-      "challenge_m3": 1,
-      "challenge_m4": 0,
-      "stress_test_challenger2": 0
+      "challenge_m1_harness": 0,
+      "challenge_m2_harness": 1,
+      "challenge_m3_harness": 1,
+      "challenge_m4_harness": 0,
+      "stress_test_challenger2": 0,
+      "source_provenance": {
+        "source_mode": "candidate",
+        "active_branch": "codex/tradingview-rs-migration",
+        "requested_source_ref": "HEAD",
+        "resolved_commit_sha": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+        "git_tree_sha": "5cdd7533bc5d5d81748712733599b604c2a93acf",
+        "has_pending_modifications": false,
+        "modified_files": {},
+        "added_files": {},
+        "deleted_files": [],
+        "renamed_files": [],
+        "pending_file_hashes": {},
+        "excluded_pending_files": [
+          {
+            "path": "data/runs.db.pre_v1.20261222T071633978371Z.bak",
+            "reason": "database"
+          },
+          {
+            "path": "data/runs.db.pre_v1.20261222T071633978371Z.bak-shm",
+            "reason": "database"
+          },
+          {
+            "path": "data/runs.db.pre_v1.20261222T071633978371Z.bak-wal",
+            "reason": "database"
+          }
+        ],
+        "excluded_self_referential_docs": [
+          "docs/tradingview-rs/phase-1-evidence.json",
+          "docs/tradingview-rs/phase-1-verification-report.md",
+          "docs/tradingview-rs/phase-1a-verification-record.md",
+          "docs/tradingview-rs/tradingview_rs_migration_plan.md"
+        ],
+        "candidate_snapshot_fingerprint": "85e70caa3fe7dec303a6d5180ed710ea03ce36c00e2365004d73b9681c8035a5",
+        "execution_source_fingerprint": "6668fb4e49c6b8ea8ae196989fa79cdca086e1843aa26ccc98d828946c46f86d",
+        "execution_file_count": 151
+      }
     },
     "candidate_ws_b": {
-      "existing_unit_and_api": "184/184",
+      "existing_unit_and_api": "187/187",
       "e2e_4tier": "89/89",
-      "challenge_m1": 0,
-      "challenge_m2": 1,
-      "challenge_m3": 1,
-      "challenge_m4": 0,
-      "stress_test_challenger2": 0
+      "challenge_m1_harness": 0,
+      "challenge_m2_harness": 1,
+      "challenge_m3_harness": 1,
+      "challenge_m4_harness": 0,
+      "stress_test_challenger2": 0,
+      "source_provenance": {
+        "source_mode": "candidate",
+        "active_branch": "codex/tradingview-rs-migration",
+        "requested_source_ref": "HEAD",
+        "resolved_commit_sha": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+        "git_tree_sha": "5cdd7533bc5d5d81748712733599b604c2a93acf",
+        "has_pending_modifications": false,
+        "modified_files": {},
+        "added_files": {},
+        "deleted_files": [],
+        "renamed_files": [],
+        "pending_file_hashes": {},
+        "excluded_pending_files": [
+          {
+            "path": "data/runs.db.pre_v1.20261222T071633978371Z.bak",
+            "reason": "database"
+          },
+          {
+            "path": "data/runs.db.pre_v1.20261222T071633978371Z.bak-shm",
+            "reason": "database"
+          },
+          {
+            "path": "data/runs.db.pre_v1.20261222T071633978371Z.bak-wal",
+            "reason": "database"
+          }
+        ],
+        "excluded_self_referential_docs": [
+          "docs/tradingview-rs/phase-1-evidence.json",
+          "docs/tradingview-rs/phase-1-verification-report.md",
+          "docs/tradingview-rs/phase-1a-verification-record.md",
+          "docs/tradingview-rs/tradingview_rs_migration_plan.md"
+        ],
+        "candidate_snapshot_fingerprint": "85e70caa3fe7dec303a6d5180ed710ea03ce36c00e2365004d73b9681c8035a5",
+        "execution_source_fingerprint": "6668fb4e49c6b8ea8ae196989fa79cdca086e1843aa26ccc98d828946c46f86d",
+        "execution_file_count": 151
+      }
     },
     "historical_prior_candidate_09fffc1_unit_and_api": "183/183",
     "historical_prior_candidate_ba7ee01_unit_and_api": "169/169",
@@ -318,6 +467,12 @@
     "known_pre_existing_failures_kept_separate": [
       "tests/challenge_m2_harness.py:383 SyntaxError: invalid decimal literal",
       "tests/challenge_m3_harness.py:445 GRU ROC-AUC 0.8482743164500225 < 0.85"
+    ],
+    "known_preexisting_failures": [
+      "workspace_A:tests/challenge_m2_harness.py:line383_SyntaxError",
+      "workspace_A:tests/challenge_m3_harness.py:GRU_ROC_AUC_LT_0.85",
+      "workspace_B:tests/challenge_m2_harness.py:line383_SyntaxError",
+      "workspace_B:tests/challenge_m3_harness.py:GRU_ROC_AUC_LT_0.85"
     ]
   },
   "live_integration_rerun_in_remediation_pass": false,
@@ -404,9 +559,9 @@
   },
   "browser_smoke": {
     "phase4": {
-      "candidate_commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
+      "candidate_commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+      "scenarios_count": 13,
       "passed": true,
-      "scenarios_count": 8,
       "scenarios": {
         "sidebar_phase4_controls": {
           "passed": true
@@ -436,15 +591,325 @@
         },
         "wfa_phase4_lookback_and_purge_forwarded": {
           "passed": true
+        },
+        "sweep_cell_and_wfa_fold_clear_saved_pins": {
+          "passed": true,
+          "cell_posted_config": {
+            "dataset_id": "NASDAQ:AAPL",
+            "strategy": "MLHybridStrategy",
+            "start_date": "2020-01-02",
+            "end_date": "2022-08-01",
+            "starting_capital": 100000,
+            "commission_pct": 0,
+            "slippage_bps": 0,
+            "interval": "1D",
+            "execution_mode": "same_bar_close_legacy",
+            "adjustment": "dividends",
+            "session_type": "regular",
+            "drop_incomplete_last_bar": true,
+            "allow_partial_history": false,
+            "params": {
+              "base_strategy": "MACrossover",
+              "short_window": 20,
+              "long_window": 50,
+              "time_window": 14,
+              "oversold": 30,
+              "overbought": 70,
+              "model_type": "logistic_regression",
+              "ensemble_members": [
+                "xgboost",
+                "lightgbm",
+                "logistic_regression"
+              ],
+              "ensemble_weighting": "val_auc",
+              "feature_set": "basic",
+              "split_policy": "purged_v2",
+              "lookback_mode": "bar_native",
+              "prediction_horizon_bars": 5,
+              "fundamental_lag_days": 45,
+              "non_equity_fallback": "macro",
+              "include_missing_flags": false,
+              "threshold": 0.15,
+              "smooth_window": 1,
+              "train_ratio": 0.8,
+              "val_ratio": 0.15,
+              "n_epochs": 3000,
+              "learning_rate": 0.05,
+              "tree_n_estimators": 200,
+              "tree_max_depth": 4,
+              "tree_lr": 0.05,
+              "tree_subsample": 0.85,
+              "tree_colsample": 0.85,
+              "lgb_num_leaves": 15,
+              "rf_min_samples_leaf": 5,
+              "tree_patience": 20,
+              "torch_epochs": 80,
+              "torch_lr": 0.001,
+              "hidden_dim": 32,
+              "seq_len": 20,
+              "patience": 15,
+              "enable_cv": false,
+              "cv_mode": "expanding",
+              "cv_folds": 4,
+              "cv_purge_gap": 5,
+              "enable_hpo": false,
+              "hpo_budget": "quick",
+              "hpo_metric": "roc_auc"
+            },
+            "snapshot_sha256": null,
+            "replay_manifest_id": null,
+            "input_manifest_id": null,
+            "expected_dataset_version": null,
+            "force_refresh": false,
+            "cache_only": false,
+            "feature_set": "basic",
+            "split_policy": "purged_v2",
+            "lookback_mode": "bar_native",
+            "prediction_horizon_bars": 5,
+            "fundamental_lag_days": 45,
+            "include_missing_flags": false,
+            "non_equity_fallback": "macro",
+            "save_to_history": true
+          },
+          "fold_posted_config": {
+            "dataset_id": "NASDAQ:AAPL",
+            "strategy": "MLHybridStrategy",
+            "start_date": "2020-02-21",
+            "end_date": "2021-10-27",
+            "starting_capital": 100000,
+            "commission_pct": 0,
+            "slippage_bps": 0,
+            "interval": "1D",
+            "execution_mode": "same_bar_close_legacy",
+            "adjustment": "dividends",
+            "session_type": "regular",
+            "drop_incomplete_last_bar": true,
+            "allow_partial_history": false,
+            "params": {
+              "base_strategy": "MACrossover",
+              "short_window": 20,
+              "long_window": 50,
+              "time_window": 14,
+              "oversold": 30,
+              "overbought": 70,
+              "model_type": "logistic_regression",
+              "ensemble_members": [
+                "xgboost",
+                "lightgbm",
+                "logistic_regression"
+              ],
+              "ensemble_weighting": "val_auc",
+              "feature_set": "macro",
+              "split_policy": "purged_v2",
+              "lookback_mode": "calendar_time_scaled",
+              "prediction_horizon_bars": 8,
+              "fundamental_lag_days": 60,
+              "non_equity_fallback": "error",
+              "include_missing_flags": true,
+              "threshold": 0.22,
+              "smooth_window": 3,
+              "train_ratio": 0.8,
+              "val_ratio": 0.15,
+              "n_epochs": 3000,
+              "learning_rate": 0.05,
+              "tree_n_estimators": 200,
+              "tree_max_depth": 4,
+              "tree_lr": 0.05,
+              "tree_subsample": 0.85,
+              "tree_colsample": 0.85,
+              "lgb_num_leaves": 15,
+              "rf_min_samples_leaf": 5,
+              "tree_patience": 20,
+              "torch_epochs": 80,
+              "torch_lr": 0.001,
+              "hidden_dim": 32,
+              "seq_len": 20,
+              "patience": 15,
+              "enable_cv": false,
+              "cv_mode": "expanding",
+              "cv_folds": 4,
+              "cv_purge_gap": 5,
+              "enable_hpo": false,
+              "hpo_budget": "quick",
+              "hpo_metric": "roc_auc"
+            },
+            "snapshot_sha256": null,
+            "replay_manifest_id": null,
+            "input_manifest_id": null,
+            "expected_dataset_version": null,
+            "force_refresh": false,
+            "cache_only": false,
+            "feature_set": "macro",
+            "split_policy": "purged_v2",
+            "lookback_mode": "calendar_time_scaled",
+            "prediction_horizon_bars": 8,
+            "fundamental_lag_days": 60,
+            "include_missing_flags": true,
+            "non_equity_fallback": "error",
+            "save_to_history": true
+          }
+        },
+        "nested_pin_saved_history_rerun_replay_and_strategy_switch": {
+          "passed": true
+        },
+        "model_auto_feature_posted_config": {
+          "passed": true,
+          "posted_config": {
+            "interval": "1D",
+            "adjustment": "dividends",
+            "session_type": "regular",
+            "drop_incomplete_last_bar": true,
+            "allow_partial_history": false,
+            "force_refresh": false,
+            "cache_only": false,
+            "snapshot_sha256": null,
+            "replay_manifest_id": null,
+            "input_manifest_id": null,
+            "expected_dataset_version": null,
+            "feature_set": "extended",
+            "split_policy": "purged_v2",
+            "lookback_mode": "bar_native",
+            "prediction_horizon_bars": 5,
+            "fundamental_lag_days": 45,
+            "include_missing_flags": false,
+            "non_equity_fallback": "macro",
+            "dataset_id": "NASDAQ:AAPL",
+            "strategy": "MLHybridStrategy",
+            "start_date": "2020-01-02",
+            "end_date": "2022-08-01",
+            "starting_capital": 100000,
+            "commission_pct": 0,
+            "slippage_bps": 0,
+            "execution_mode": "same_bar_close_legacy",
+            "fractional_qty_allowed": false,
+            "qty_step": 1,
+            "min_order_notional": 0,
+            "fallback_half_spread_bps": 0,
+            "params": {
+              "model_type": "xgboost",
+              "feature_set": "extended",
+              "split_policy": "purged_v2",
+              "lookback_mode": "bar_native",
+              "prediction_horizon_bars": 5,
+              "fundamental_lag_days": 45,
+              "n_epochs": 200,
+              "include_missing_flags": false,
+              "non_equity_fallback": "macro",
+              "train_ratio": 0.65,
+              "val_ratio": 0.15
+            },
+            "save_to_history": true,
+            "run_label": null
+          }
+        },
+        "history_load_then_sidebar_phase4_edits_and_model_switch": {
+          "passed": true,
+          "posted_config": {
+            "interval": "1D",
+            "adjustment": "dividends",
+            "session_type": "regular",
+            "drop_incomplete_last_bar": true,
+            "allow_partial_history": false,
+            "force_refresh": false,
+            "cache_only": false,
+            "snapshot_sha256": null,
+            "replay_manifest_id": null,
+            "input_manifest_id": null,
+            "expected_dataset_version": null,
+            "feature_set": "full_quant",
+            "split_policy": "purged_v2",
+            "lookback_mode": "trading_day_scaled",
+            "prediction_horizon_bars": 8,
+            "fundamental_lag_days": 60,
+            "include_missing_flags": true,
+            "non_equity_fallback": "error",
+            "dataset_id": "NASDAQ:AAPL",
+            "strategy": "MLHybridStrategy",
+            "start_date": "2020-01-02",
+            "end_date": "2022-08-01",
+            "starting_capital": 100000,
+            "commission_pct": 0,
+            "slippage_bps": 0,
+            "execution_mode": "same_bar_close_legacy",
+            "fractional_qty_allowed": false,
+            "qty_step": 1,
+            "min_order_notional": 0,
+            "fallback_half_spread_bps": 0,
+            "params": {
+              "model_type": "xgboost",
+              "feature_set": "full_quant",
+              "split_policy": "purged_v2",
+              "lookback_mode": "trading_day_scaled",
+              "prediction_horizon_bars": 8,
+              "fundamental_lag_days": 60,
+              "n_epochs": 200,
+              "include_missing_flags": true,
+              "non_equity_fallback": "error",
+              "train_ratio": 0.65,
+              "val_ratio": 0.15
+            },
+            "save_to_history": true,
+            "run_label": null
+          }
+        },
+        "full_quant_to_macro_posted_config": {
+          "passed": true,
+          "posted_config": {
+            "interval": "1D",
+            "adjustment": "dividends",
+            "session_type": "regular",
+            "drop_incomplete_last_bar": true,
+            "allow_partial_history": false,
+            "force_refresh": false,
+            "cache_only": false,
+            "snapshot_sha256": null,
+            "replay_manifest_id": null,
+            "input_manifest_id": null,
+            "expected_dataset_version": null,
+            "feature_set": "macro",
+            "split_policy": "purged_v2",
+            "lookback_mode": "trading_day_scaled",
+            "prediction_horizon_bars": 8,
+            "fundamental_lag_days": 60,
+            "include_missing_flags": true,
+            "non_equity_fallback": "error",
+            "dataset_id": "NASDAQ:AAPL",
+            "strategy": "MLHybridStrategy",
+            "start_date": "2020-01-02",
+            "end_date": "2022-08-01",
+            "starting_capital": 100000,
+            "commission_pct": 0,
+            "slippage_bps": 0,
+            "execution_mode": "same_bar_close_legacy",
+            "fractional_qty_allowed": false,
+            "qty_step": 1,
+            "min_order_notional": 0,
+            "fallback_half_spread_bps": 0,
+            "params": {
+              "model_type": "xgboost",
+              "feature_set": "macro",
+              "split_policy": "purged_v2",
+              "lookback_mode": "trading_day_scaled",
+              "prediction_horizon_bars": 8,
+              "fundamental_lag_days": 60,
+              "n_epochs": 200,
+              "include_missing_flags": true,
+              "non_equity_fallback": "error",
+              "train_ratio": 0.65,
+              "val_ratio": 0.15
+            },
+            "save_to_history": true,
+            "run_label": null
+          }
         }
       },
       "page_errors": [],
       "console_errors": []
     },
     "phase3_regression": {
-      "candidate_commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
-      "passed": true,
+      "candidate_commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
       "scenarios_count": 9,
+      "passed": true,
       "scenarios_passed": [
         "extended_session_1h",
         "history_compare_mixed_interval_overlay",
@@ -490,9 +955,172 @@
       },
       "console_errors": [],
       "page_errors": []
+    },
+    "phase2_regression": {
+      "candidate_commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+      "scenarios_count": 21,
+      "command": "scripts/run_phase2_browser_smoke.py --json-out /private/tmp/quant-phase4-finish-20261225/browser-phase2-committed.json",
+      "exit_code": 0,
+      "browser": "Google Chrome (Playwright channel=chrome, headless)",
+      "passed": true,
+      "scenarios_passed": [
+        "backtest_and_provenance",
+        "cold_cache_tv_default",
+        "explicit_legacy_spy_5y_and_csv_routing",
+        "explicit_offline_cache_only_miss",
+        "health_ok",
+        "history_replay_snapshot",
+        "history_rerun_latest",
+        "legacy_unknown_blocks_sweep_and_wfa_views",
+        "legacy_unknown_explicit_dataset_prompt",
+        "legacy_unknown_load_no_silent_execution",
+        "missing_snapshot_error",
+        "offline_cache_only_hit_sweep_wfa_and_derived_launches",
+        "offline_cache_only_propagates_to_sweep_and_wfa_miss",
+        "provider_unavailable_no_legacy_fallback",
+        "replay_pin_cache_only_not_propagated_to_sweep_or_wfa",
+        "replay_pin_cleared_on_config_change",
+        "return_from_legacy_to_tradingview",
+        "sweep_and_wfa_preserve_data_source_settings",
+        "symbol_search_autocomplete",
+        "view_navigation_preserves_unknown_block_zero_posts",
+        "warm_cache_tv_default"
+      ],
+      "scenarios": {
+        "health_ok": {
+          "passed": true,
+          "provider": "tradingview-rs",
+          "version": "0.4.7"
+        },
+        "cold_cache_tv_default": {
+          "passed": true,
+          "selected_dataset_id": "AMEX:SPY",
+          "provider": "tradingview",
+          "canonical_symbol": "AMEX:SPY"
+        },
+        "explicit_offline_cache_only_miss": {
+          "passed": true,
+          "status": "failed",
+          "error": "No valid local cache for {'provider': 'tradingview', 'canonical_symbol': 'NASDAQ:AAPL', 'interval': '1D', 'adjustment': 'dividends', 'session_type': 'regular'}"
+        },
+        "offline_cache_only_propagates_to_sweep_and_wfa_miss": {
+          "passed": true,
+          "sweep_dataset_id": "NASDAQ:AAPL",
+          "sweep_cache_only": true,
+          "sweep_status": "failed",
+          "sweep_provider_fetch_delta": 0,
+          "wfa_dataset_id": "NASDAQ:AAPL",
+          "wfa_cache_only": true,
+          "wfa_status": "failed",
+          "wfa_provider_fetch_delta": 0
+        },
+        "symbol_search_autocomplete": {
+          "passed": true,
+          "selected": "AMEX:SPY\nTV cached"
+        },
+        "backtest_and_provenance": {
+          "passed": true,
+          "run_id": "77c4b49e7aea",
+          "snapshot_sha256": "2d69fc278ed92ed3072ea1286da0e9cd6e099df6bd91faf4c644cd2b22a4ed9a",
+          "canonical_symbol": "AMEX:SPY"
+        },
+        "history_replay_snapshot": {
+          "passed": true,
+          "served_from": "manifest_replay",
+          "snapshot_sha256": "2d69fc278ed92ed3072ea1286da0e9cd6e099df6bd91faf4c644cd2b22a4ed9a"
+        },
+        "replay_pin_cache_only_not_propagated_to_sweep_or_wfa": {
+          "passed": true,
+          "sweep_cache_only_checked": false,
+          "wfa_cache_only_checked": false,
+          "backtest_replay_pin_preserved": true
+        },
+        "replay_pin_cleared_on_config_change": {
+          "passed": true,
+          "served_from_after_change": "provider",
+          "effective_adjustment": "splits"
+        },
+        "history_rerun_latest": {
+          "passed": true,
+          "new_snapshot_sha256": "2d4084f1d62b252accac0babbbfe549f0b875ee9a9d14bf9ee227c8a9350dc0e",
+          "differs": true
+        },
+        "missing_snapshot_error": {
+          "passed": true,
+          "status": "failed",
+          "error": "Snapshot missing: 0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "legacy_unknown_load_no_silent_execution": {
+          "passed": true,
+          "no_auto_exec": true,
+          "cancel_stays_blocked": true
+        },
+        "legacy_unknown_blocks_sweep_and_wfa_views": {
+          "passed": true,
+          "sweep_disabled": true,
+          "wfa_disabled": true,
+          "sweep_dataset_value": "",
+          "wfa_dataset_value": ""
+        },
+        "view_navigation_preserves_unknown_block_zero_posts": {
+          "passed": true,
+          "forbidden_post_count": 0,
+          "block_persisted_across_views": true
+        },
+        "explicit_legacy_spy_5y_and_csv_routing": {
+          "passed": true,
+          "spy_5y_provider": "legacy_csv",
+          "csv_spy_provider": "legacy_csv_local"
+        },
+        "return_from_legacy_to_tradingview": {
+          "passed": true,
+          "provider": "tradingview"
+        },
+        "sweep_and_wfa_preserve_data_source_settings": {
+          "passed": true,
+          "sweep_adjustment": "splits",
+          "sweep_session_type": "extended",
+          "cell_adjustment": "splits",
+          "cell_session_type": "extended",
+          "wfa_adjustment": "splits",
+          "wfa_session_type": "extended",
+          "fold_adjustment": "splits",
+          "fold_session_type": "extended",
+          "replay_pin_cleared": true
+        },
+        "legacy_unknown_explicit_dataset_prompt": {
+          "passed": true,
+          "runs_after": 10
+        },
+        "warm_cache_tv_default": {
+          "passed": true,
+          "served_from": "cache",
+          "provider_fetches": 0
+        },
+        "offline_cache_only_hit_sweep_wfa_and_derived_launches": {
+          "passed": true,
+          "sweep_cache_only": true,
+          "cell_cache_only": true,
+          "cell_served_from": "cache",
+          "wfa_cache_only": true,
+          "fold_cache_only": true,
+          "fold_served_from": "cache",
+          "provider_fetch_delta": 0
+        },
+        "provider_unavailable_no_legacy_fallback": {
+          "passed": true,
+          "status": "failed",
+          "selected_dataset_id": "AMEX:SPY",
+          "error": "Simulated TradingView upstream outage"
+        }
+      },
+      "console_errors": [],
+      "page_errors": []
     }
   },
   "integrity": {
+    "verified_at_commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+    "reference": "docs/tradingview-rs/phase-2-db-integrity-reference.json",
     "protected_passed": 14,
     "protected_total": 14,
     "checks": [
@@ -500,88 +1128,406 @@
         "group": "accepted_post_migration_identities",
         "path": "data/runs.db",
         "ok": true,
-        "sha256": "84753203b6c087b194e0d805e811ac3c39f5400b502b007712e2ea8d277d672c"
+        "sha256": "84753203b6c087b194e0d805e811ac3c39f5400b502b007712e2ea8d277d672c",
+        "bytes": 18366464
       },
       {
         "group": "accepted_post_migration_identities",
         "path": "data/runs.db-wal",
         "ok": true,
-        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "bytes": 0
       },
       {
         "group": "accepted_post_migration_identities",
         "path": "data/runs.db-shm",
         "ok": true,
-        "sha256": "fd4c9fda9cd3f9ae7c962b0ddf37232294d55580e1aa165aa06129b8549389eb"
+        "sha256": "fd4c9fda9cd3f9ae7c962b0ddf37232294d55580e1aa165aa06129b8549389eb",
+        "bytes": 32768
       },
       {
         "group": "retained_backup_identities",
         "path": "data/runs.db.pre_v1.20261222T071633978371Z.bak",
         "ok": true,
-        "sha256": "8c52ffde65d622f82f5f91f74a7e96ea8361378ac9271b9624dba92074d1c9c4"
+        "sha256": "8c52ffde65d622f82f5f91f74a7e96ea8361378ac9271b9624dba92074d1c9c4",
+        "bytes": 18366464
       },
       {
         "group": "retained_backup_identities",
         "path": "data/runs.db.pre_v1.20261222T071633978371Z.bak-wal",
         "ok": true,
-        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "bytes": 0
       },
       {
         "group": "retained_backup_identities",
         "path": "data/runs.db.pre_v1.20261222T071633978371Z.bak-shm",
         "ok": true,
-        "sha256": "fd4c9fda9cd3f9ae7c962b0ddf37232294d55580e1aa165aa06129b8549389eb"
+        "sha256": "fd4c9fda9cd3f9ae7c962b0ddf37232294d55580e1aa165aa06129b8549389eb",
+        "bytes": 32768
       },
       {
         "group": "untouched_protected_files_8",
         "path": "Trading Strategies Backtesting System/SPY_5_years",
         "ok": true,
-        "sha256": "b064ed66db2296ff6d4d8f1751c28d531bf955f110a57da26ea8821352d04237"
+        "sha256": "b064ed66db2296ff6d4d8f1751c28d531bf955f110a57da26ea8821352d04237",
+        "bytes": 115777
       },
       {
         "group": "untouched_protected_files_8",
         "path": "data/SPY.csv",
         "ok": true,
-        "sha256": "2adb569c1a52751aa43799cd85ca427f2943af88ceb543102e9cf92e849ea248"
+        "sha256": "2adb569c1a52751aa43799cd85ca427f2943af88ceb543102e9cf92e849ea248",
+        "bytes": 122043
       },
       {
         "group": "untouched_protected_files_8",
         "path": "data/AAPL.csv",
         "ok": true,
-        "sha256": "10944d1fe692f4b1dac6891ec9ef0b18966ccc35ed56060d0bc9c0119cc0e07e"
+        "sha256": "10944d1fe692f4b1dac6891ec9ef0b18966ccc35ed56060d0bc9c0119cc0e07e",
+        "bytes": 118423
       },
       {
         "group": "untouched_protected_files_8",
         "path": "data/NVDA.csv",
         "ok": true,
-        "sha256": "4038960e12e1f3a89727f7830a9129f9c3573c10235eedbd1bbc8efe0a12e890"
+        "sha256": "4038960e12e1f3a89727f7830a9129f9c3573c10235eedbd1bbc8efe0a12e890",
+        "bytes": 119382
       },
       {
         "group": "untouched_protected_files_8",
         "path": "data/AMZN.csv",
         "ok": true,
-        "sha256": "dd0587e17eea41a3f8cc08400348cca1c1a65e7e9c0a1c9a26bc9803d77689e"
+        "sha256": "dd0587e17eea41a3f8cc08400348cca1c1a65e7e9c0a1c9a26bc9803d776891e",
+        "bytes": 114283
       },
       {
         "group": "untouched_protected_files_8",
         "path": "data/GOOGL.csv",
         "ok": true,
-        "sha256": "f9db90a66d1a976af33d17996a427e334adf07809f8de0927a0213b10a9fe516"
+        "sha256": "f9db90a66d1a976af33d17996a427e334adf07809f8de0927a0213b10a9fe516",
+        "bytes": 521624
       },
       {
         "group": "untouched_protected_files_8",
         "path": "data/TSLA.csv",
         "ok": true,
-        "sha256": "1f92ea3c65381ba8846de4eefbcc49040c50381cf03e4804f501c134fdd0daeb"
+        "sha256": "1f92ea3c65381ba8846de4eefbcc49040c50381cf03e4804f501c134fdd0daeb",
+        "bytes": 112524
       },
       {
         "group": "untouched_protected_files_8",
         "path": ".venv/pyvenv.cfg",
         "ok": true,
-        "sha256": "408a219bbb15862f688619159bdb67d0a9ab3ed15791e3d99955d16dbd319168"
+        "sha256": "408a219bbb15862f688619159bdb67d0a9ab3ed15791e3d99955d16dbd319168",
+        "bytes": 517
       }
     ],
+    "frozen_fixture_sha256s": {
+      "tests/fixtures/__pycache__/synthetic_ohlcv.cpython-314.pyc": "3fa9bbc7b6e0d61e68502ba7c0cf9cf47b862c0b8c62c706cfb3ce3c9596c232",
+      "tests/fixtures/legacy_baselines.json": "d69f467f06fae4a6753d9d6ee3044ab29414bc5fa5e2db09a0f3770080989683",
+      "tests/fixtures/synthetic_ohlcv.py": "4e51e6d9a759a9c14ea1e8d010dfedae1914b6b1e900f961580ccaa98ef1b70d",
+      "tests/fixtures/tv_daily_baseline_b.json": "42440d947a7ff7c3f26ad1f2472cbdedba7b54e66e7bbd6ed9b9139066251be8",
+      "tests/fixtures/tv_phase4_baseline_b.json": "fbb3eec97905321edb9012d215644e44be4f90ff3ceb957b2e9f4b4107b958ca"
+    },
+    "frozen_fixtures_unchanged": true,
     "v3_sha": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
-    "immutable_files_diff_empty": true
-  }
+    "upstream_sha": "5794fe4a6f0cfc94383d588f59a389b2ab193389",
+    "upstream_clean": true,
+    "immutable_files_diff_empty": true,
+    "amzn_evidence_typo_corrected": true
+  },
+  "prior_offline_verification_summary": {
+    "commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
+    "verification_suites": {
+      "phase0_strict": {
+        "commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
+        "passed": 68,
+        "executed": 68,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0,
+        "verdict": "PASS"
+      },
+      "phase1_offline": {
+        "commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
+        "passed": 47,
+        "executed": 47,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "phase2_offline": {
+        "commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
+        "passed": 53,
+        "executed": 53,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "phase3_intraday_and_calendar": {
+        "commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
+        "passed": 10,
+        "executed": 10,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "phase4_offline": {
+        "commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
+        "passed": 37,
+        "executed": 37,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "frontend_build": {
+        "commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
+        "tsc_no_emit_exit": 0,
+        "vite_build_exit": 0,
+        "duration": "795ms"
+      }
+    },
+    "baseline_a_dual_venv": {
+      "commit": "d144e98375289fcc5ce6f8da465ec91890af493e",
+      "venv_tv_migration": {
+        "status": "PASS",
+        "checks": 313,
+        "mismatches": 0
+      },
+      "legacy_venv": {
+        "status": "PASS",
+        "checks": 313,
+        "mismatches": 0
+      }
+    },
+    "regression_candidate_ws_a": {
+      "existing_unit_and_api": "184/184",
+      "e2e_4tier": "89/89",
+      "challenge_m1": 0,
+      "challenge_m2": 1,
+      "challenge_m3": 1,
+      "challenge_m4": 0,
+      "stress_test_challenger2": 0
+    },
+    "regression_candidate_ws_b": {
+      "existing_unit_and_api": "184/184",
+      "e2e_4tier": "89/89",
+      "challenge_m1": 0,
+      "challenge_m2": 1,
+      "challenge_m3": 1,
+      "challenge_m4": 0,
+      "stress_test_challenger2": 0
+    },
+    "browser_scenarios": {
+      "phase4": 8,
+      "phase3_regression": 9
+    }
+  },
+  "verified_at_utc": "2026-12-26T05:01:20.053649+00:00",
+  "review_status": "Implementation and verification complete; awaiting independent Astra review. Phase 5 not started; nothing pushed.",
+  "final_carbon_d358acf_remediation": [
+    {
+      "id": "transport_pins",
+      "summary": "Hoist nested snapshot/replay/input pins, dataset version and cache/refresh flags into canonical top-level fields; strip nested copies and horizon aliases; reject explicit conflicts including null pins in API and direct callers; preserve model_dump idempotence.",
+      "tests": [
+        "TestPhase4AuditOptionValidation.test_sync_strips_nested_replay_pins_preserving_conflict_and_replay_contracts"
+      ]
+    },
+    {
+      "id": "ui_phase4_sync",
+      "summary": "Synchronize all seven Phase 4 fields and target_horizon alias across History Load/edit/unpin/Replay/Rerun Latest, model-driven feature changes, basic strategy switches, sweep cells and WFA folds. Derived Cache Only excludes input_manifest_id pins. WFA returns canonical base_params and launches from the fold training start.",
+      "tests": [
+        "TestReplaySweepHistoryApiAndCli.test_walk_forward_analysis_purged_v2_macro_and_full_quant",
+        "browser_smoke.phase4"
+      ]
+    },
+    {
+      "id": "intraday_manifest_bounds",
+      "summary": "Use exact UTC ISO-8601 primary and split-series window bounds for intraday manifests; preserve daily YYYY-MM-DD bounds. Replay remains offline after pointer advance across direct/API/jobs/sweep/WFA, partial days, early closes, DST, extended sessions and overnight FX. Existing date-only manifests remain readable.",
+      "tests": [
+        "TestCarbonAuditRegressions.test_intraday_input_manifest_exact_bounds_partial_day_rollover_dst_and_fx"
+      ]
+    },
+    {
+      "id": "provisional_preflight",
+      "summary": "Reject any primary provisional_bar_included=True independently of incomplete_bar_policy, synchronously with HTTP 409 before job creation/persistence on runs/sweeps/WFA. Test top-level and nested pins, missing/contradictory policy markers, empty jobs/history and unchanged persisted SQLite job count; finalized manifests still execute.",
+      "tests": [
+        "TestCarbonAuditRegressions.test_provisional_manifest_rejected_synchronously_on_all_async_endpoints"
+      ]
+    },
+    {
+      "id": "integrity_evidence",
+      "summary": "Recomputed all 14 identities against phase-2-db-integrity-reference.json; corrected the AMZN evidence typo to the verified 64-character digest. All five frozen fixtures, v3 and upstream HEAD remain unchanged."
+    }
+  ],
+  "verification_execution": {
+    "source_commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+    "git_tree_sha": "5cdd7533bc5d5d81748712733599b604c2a93acf",
+    "candidate_snapshot_fingerprint": "85e70caa3fe7dec303a6d5180ed710ea03ce36c00e2365004d73b9681c8035a5",
+    "has_pending_modifications": false,
+    "pre_import_isolation": [
+      "QUANT_RUNS_DB_PATH",
+      "QUANT_TV_CACHE_ROOT",
+      "MPLCONFIGDIR"
+    ],
+    "suite_gates": {
+      "source_commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+      "started_at_utc": "2026-12-26T04:53:56.434041+00:00",
+      "gates": {
+        "phase0": {
+          "command": [
+            "/Users/jasonpham/PycharmProjects/QuantBacktester/.venv-tv-migration/bin/python",
+            "scripts/run_all_tests.py",
+            "--phase0-only",
+            "--strict-phase0",
+            "--json-out",
+            "/private/tmp/quant-phase4-finish-20261225/phase0-committed.json"
+          ],
+          "exit_code": 0,
+          "elapsed_sec": 28.409
+        },
+        "phase1": {
+          "command": [
+            "/Users/jasonpham/PycharmProjects/QuantBacktester/.venv-tv-migration/bin/python",
+            "scripts/run_all_tests.py",
+            "--phase1-only",
+            "--json-out",
+            "/private/tmp/quant-phase4-finish-20261225/phase1-committed.json"
+          ],
+          "exit_code": 0,
+          "elapsed_sec": 111.494
+        },
+        "phase2": {
+          "command": [
+            "/Users/jasonpham/PycharmProjects/QuantBacktester/.venv-tv-migration/bin/python",
+            "scripts/run_all_tests.py",
+            "--phase2-only",
+            "--json-out",
+            "/private/tmp/quant-phase4-finish-20261225/phase2-committed.json"
+          ],
+          "exit_code": 0,
+          "elapsed_sec": 85.872
+        },
+        "phase4": {
+          "command": [
+            "/Users/jasonpham/PycharmProjects/QuantBacktester/.venv-tv-migration/bin/python",
+            "scripts/run_all_tests.py",
+            "--phase4-only",
+            "--json-out",
+            "/private/tmp/quant-phase4-finish-20261225/phase4-committed.json"
+          ],
+          "exit_code": 0,
+          "elapsed_sec": 108.028
+        }
+      }
+    },
+    "frontend_browser_gates": {
+      "source_commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+      "started_at_utc": "2026-12-26T04:54:27.135404+00:00",
+      "gates": {
+        "frontend_build": {
+          "command": [
+            "npm",
+            "run",
+            "build"
+          ],
+          "exit_code": 0,
+          "elapsed_sec": 2.248
+        },
+        "browser_phase4": {
+          "command": [
+            "/Users/jasonpham/PycharmProjects/QuantBacktester/.venv-tv-migration/bin/python",
+            "scripts/run_phase4_browser_smoke.py",
+            "--json-out",
+            "/private/tmp/quant-phase4-finish-20261225/browser-phase4-committed.json"
+          ],
+          "exit_code": 0,
+          "elapsed_sec": 28.83
+        },
+        "browser_phase3": {
+          "command": [
+            "/Users/jasonpham/PycharmProjects/QuantBacktester/.venv-tv-migration/bin/python",
+            "scripts/run_phase3_browser_smoke.py",
+            "--json-out",
+            "/private/tmp/quant-phase4-finish-20261225/browser-phase3-committed.json"
+          ],
+          "exit_code": 0,
+          "elapsed_sec": 11.115
+        }
+      }
+    },
+    "baseline_gates": {
+      "source_commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+      "started_at_utc": "2026-12-26T04:54:28.308507+00:00",
+      "gates": {
+        "intraday_calendar": {
+          "command": [
+            "/Users/jasonpham/PycharmProjects/QuantBacktester/.venv-tv-migration/bin/python",
+            "-m",
+            "unittest",
+            "discover",
+            "-s",
+            "tests",
+            "-p",
+            "test_intraday_and_calendar.py",
+            "-v"
+          ],
+          "exit_code": 0,
+          "expected_exit_code": 0,
+          "elapsed_sec": 12.556
+        },
+        "baseline_a_migration": {
+          "command": [
+            "/Users/jasonpham/PycharmProjects/QuantBacktester/.venv-tv-migration/bin/python",
+            "scripts/verify_legacy_baseline.py",
+            "--json-out",
+            "/private/tmp/quant-phase4-finish-20261225/baseline-a-migration-committed.json"
+          ],
+          "exit_code": 0,
+          "expected_exit_code": 0,
+          "elapsed_sec": 5.404
+        },
+        "baseline_a_legacy": {
+          "command": [
+            "/Users/jasonpham/PycharmProjects/QuantBacktester/.venv/bin/python",
+            "scripts/verify_legacy_baseline.py",
+            "--json-out",
+            "/private/tmp/quant-phase4-finish-20261225/baseline-a-legacy-committed.json"
+          ],
+          "exit_code": 0,
+          "expected_exit_code": 0,
+          "elapsed_sec": 5.114
+        },
+        "baseline_b_no_write": {
+          "command": [
+            "/Users/jasonpham/PycharmProjects/QuantBacktester/.venv-tv-migration/bin/python",
+            "scripts/capture_tv_phase4_baseline_b.py"
+          ],
+          "exit_code": 2,
+          "expected_exit_code": 2,
+          "elapsed_sec": 2.226
+        }
+      }
+    },
+    "raw_log_directory": "/private/tmp/quant-phase4-finish-20261225",
+    "regression_command": [
+      ".venv-tv-migration/bin/python",
+      "scripts/run_all_tests.py",
+      "--existing-only",
+      "--workspace-mode",
+      "both",
+      "--json-out",
+      "/private/tmp/quant-phase4-finish-20261225/regression-committed.json"
+    ],
+    "regression_exit_code": 1,
+    "regression_exit_reason": "Known pre-existing M2 syntax and M3 GRU threshold failures only."
+  },
+  "current_limitations": [
+    "Live probes were not rerun; ba7ee01 live evidence is historical.",
+    "Known M2 line 383 SyntaxError and M3 GRU ROC-AUC 0.8482743164500225 < 0.85 remain unchanged.",
+    "Old date-only intraday manifests retain their original coarse window semantics; missing original times cannot be recovered.",
+    "Vite reports the existing >500 kB bundle warning.",
+    "Awaiting independent Astra review; no Phase 5 work and no push."
+  ]
 }

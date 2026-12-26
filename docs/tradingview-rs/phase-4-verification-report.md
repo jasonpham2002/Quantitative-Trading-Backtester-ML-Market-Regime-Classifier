@@ -3,11 +3,20 @@
 - **Branch:** `codex/tradingview-rs-migration`
 - **Starting commit (Phase 4 base):** `d210f4cf3e3a6196582a1c27598925f35949a1bb` (approved Phase 3 code `07be8d3ef32ae0ccd4a349724afb0000c26293f8`)
 - **Prior Phase 4 submissions:** `4945d506bb71c54d39ba1dc3daafa36f3782974a` (parent source `755273add56b200754c779e1063ceff2d3f4fb76`), `0fb6f0bffd85b83825d9eb0debe00e4f6f827240` (parent code `28622784000b7a9c34d632ba814d64fcedfd2829`)
-- **Candidate code commit (this pass):** `d144e98375289fcc5ce6f8da465ec91890af493e`
+- **Candidate code commit (this pass):** `fec3b4d61ff3a6f24d14c641e676fd8e27bdd137`
 - **Frozen `v3`:** `5bd22a699ab1e949c88b849160f8eb82bbf6f612` (unchanged)
 - **Upstream `tradingview-rs`:** `/Users/jasonpham/tradingview-rs/tradingview-rs` at `5794fe4a6f0cfc94383d588f59a389b2ab193389` (binding `0.4.7`, read-only, clean)
-- **Evidence JSON:** [phase-4-evidence.json](file:///Users/jasonpham/PycharmProjects/QuantBacktester/docs/tradingview-rs/phase-4-evidence.json)
-- **Status:** Targeted Codex blocker remediation pass complete; submitted for fresh independent Carbon review (not self-approved; Phase 5+ not implemented; nothing pushed).
+- **Evidence JSON:** [phase-4-evidence.json](phase-4-evidence.json)
+- **Status:** Carbon review of `d358acf` remediated and verified on the committed source below; awaiting independent Astra review. Phase 5+ not implemented; nothing pushed.
+
+## Final Carbon Remediation of `d358acf`
+
+- Resumed the interrupted edits on `d358acf6ffdd64c28fefd079dcd7528c3586bb07` without resetting, changing branch, or touching the protected database/backups. Code and tests are committed locally as `fec3b4d61ff3a6f24d14c641e676fd8e27bdd137`.
+- Canonicalized nested snapshot/replay/input pins, dataset version and transport flags at the shared backend resolver. Legitimate nested inputs survive normalization; conflicting explicit fields, including null pins, fail closed. Model dumps revalidate idempotently and persist no stale nested transport or horizon aliases.
+- Added shared UI normalization for all seven Phase 4 fields. Verified real browser POSTs after old History Load/edit/Replay/Rerun Latest, model auto-feature changes, `full_quant -> macro`, strategy changes, sweep-cell launches and WFA-fold launches. Sweep/WFA derived Cache Only now includes input-manifest pins in its exclusion. WFA returns canonical `base_params` and launches a fold from its training start so it retains the feature configuration and sufficient warmup history.
+- Persisted exact UTC ISO-8601 primary/split-series bounds for intraday manifests, preserving daily date-only behavior. Offline replay after pointer advance matches bars and metrics across direct calls, synchronous API, jobs, sweeps and WFA, including non-midnight partial days, early closes, DST, extended-session UTC rollover and overnight FX. Old date-only manifests remain readable.
+- Rejected every `provisional_bar_included=True` manifest synchronously with HTTP 409 before queued jobs or SQLite writes, even when its policy marker is missing or contradictory. Tests check both nested/top-level pins, persisted job count, history count and finalized positive controls.
+- Recomputed all 14 protected identities against the accepted Phase 2 reference, corrected only the erroneous AMZN hash in the evidence, and verified all five frozen fixture hashes plus `v3` and upstream HEAD unchanged.
 
 ## Phase 4 Commits (Local Only)
 
@@ -23,8 +32,10 @@
 | `28622784000b7a9c34d632ba814d64fcedfd2829` | phase4: guard `basic`/`extended` legacy venv `ex_dates` and fix sweep smoke button label |
 | `0fb6f0bffd85b83825d9eb0debe00e4f6f827240` | phase4: update verification report and evidence for audit remediation |
 | `d144e98375289fcc5ce6f8da465ec91890af493e` | phase4: resolve nested `input_manifest_id` before defaults and tighten session perturbation tests |
+| `d358acf6ffdd64c28fefd079dcd7528c3586bb07` | phase4: record nested manifest pin and perturbation verification evidence |
+| `fec3b4d61ff3a6f24d14c641e676fd8e27bdd137` | phase4: normalize replay configs and preserve exact intraday windows |
 
-*(Followed by this report/evidence docs commit.)*
+*(Followed by the final report/evidence docs commit.)*
 
 ## Targeted Blocker Remediation Pass (On Top of `0fb6f0b`)
 
@@ -61,27 +72,29 @@
 - Quarterly fiscal-period reconstruction (`Q2 == Q3` preservation), strict backward `merge_asof(..., allow_exact_matches=False)` with `fundamental_lag_days`, split-only `Close` denominator for `fund_earnings_yield`, currency mismatch & `total_equity <= 0` guards, `tradingview-rs 0.4.7` string-keyed maps, TTM rejection on unsupported IDs, adaptive `<= 60d` calendar chunking.
 - CLI flags in `scripts/fetch_data.py` (`--with-fundamentals`, `--with-calendar`, `--fundamental-lag-days`, `--calendar-countries`, `--calendar-min-importance`), `TradingNotebook.ipynb` explicit `legacy_v1` + offline-safe Phase 4 Appendix.
 
-## Verification Results (All Executed Directly on `d144e98375289fcc5ce6f8da465ec91890af493e`)
+## Verification Results (Executed Directly on `fec3b4d61ff3a6f24d14c641e676fd8e27bdd137`)
 
-All offline runs executed with disposable `QUANT_RUNS_DB_PATH`, `QUANT_TV_CACHE_ROOT`, and `MPLCONFIGDIR` set before imports; zero writes to production `data/runs.db*`, backups, datasets, fixtures, or upstream `tradingview-rs`.
+Counts are per gate; overlapping gates are not summed. Every application/test import used disposable `QUANT_RUNS_DB_PATH`, `QUANT_TV_CACHE_ROOT`, and `MPLCONFIGDIR`. Main execution used `.venv-tv-migration/bin/python`; the separately named legacy baseline check also ran in `.venv`. Full commands and timestamps are recorded in `phase-4-evidence.json`; raw logs are at `/private/tmp/quant-phase4-finish-20261225`.
 
-| Check | Commit | Result |
-| :--- | :--- | :--- |
-| Phase 4 offline (`scripts/run_all_tests.py --phase4-only`) | `d144e98` | **PASS — 37/37 passed, 0 failed, 0 errors, 0 skipped** (includes `test_frozen_phase4_baseline_b_parity`, `test_nested_and_top_level_input_manifest_pin_equivalence_and_replay`, tightened `TestSection94IndependentPerturbationMatrix`) |
-| Phase 0 strict (`scripts/run_all_tests.py --phase0-only --strict-phase0`) | `d144e98` | **PASS — 68/68 passed, 0 failed, 0 errors, 0 skipped** (`Strict Phase 0 Verdict (offline_contracts_only): PASS`) |
-| Phase 1 (`scripts/run_all_tests.py --phase1-only`) | `d144e98` | **PASS — 47/47 passed, 0 failed, 0 errors, 0 skipped** |
-| Phase 2 (`scripts/run_all_tests.py --phase2-only`) | `d144e98` | **PASS — 53/53 passed, 0 failed, 0 errors, 0 skipped** |
-| Phase 3 intraday/calendar (`tests/test_intraday_and_calendar.py`) | `d144e98` | **PASS — 10/10 passed, 0 failed** |
-| Baseline A dual-venv (`scripts/verify_legacy_baseline.py`, clean `git archive d144e98` + copied `SPY_5_years` + 6 `data/*.csv`) | `d144e98` | **PASS — 313/313 checks, 0 mismatches** in **both** `.venv-tv-migration` and legacy `.venv` |
-| Phase 4 Baseline B safety guard (`scripts/capture_tv_phase4_baseline_b.py` without `--write`) | `d144e98` | **PASS — exit `2`**, SHA-256 unchanged (`fbb3eec97905321edb9012d215644e44be4f90ff3ceb957b2e9f4b4107b958ca`) |
-| Candidate isolated regression (`scripts/run_all_tests.py --existing-only --workspace-mode both`) | `d144e98` | WS-A & WS-B both: `existing_unit_and_api` **184/184** (exit `0`), `e2e_4tier` **89/89** (exit `0`), `challenge_m1_harness` (exit `0`), `challenge_m4_harness` (exit `0`), `stress_test_challenger2` (exit `0`); `regression_delta`: `has_new_regression: false`, `new_regressions: []`, `changed_signatures: []`, `reduced_discovery: []` (runner exit `1` solely due to known pre-existing M2/M3) |
-| Frontend typecheck & build (`./node_modules/.bin/tsc --noEmit && ./node_modules/.bin/vite build`) | `d144e98` | **PASS — exit `0`**, 0 TS errors, built in `795ms` |
-| Phase 4 Playwright browser smoke (`scripts/run_phase4_browser_smoke.py`) | `d144e98` | **PASS — 8/8 scenarios**, 0 console errors, 0 page errors (`aapl_full_quant_24f_and_provenance` manifest `15eb7da9c6225c3b8e63dbc2eb6bbb7709095c51570451eac02f677785108ef4`) |
-| Phase 3 Playwright browser smoke (`scripts/run_phase3_browser_smoke.py`) | `d144e98` | **PASS — 9/9 scenarios**, 0 console errors, 0 page errors |
-| Protected 14-file integrity check (`docs/tradingview-rs/phase-2-db-integrity-reference.json`) | `d144e98` | **PASS — 14/14 matched** (3 accepted post-migration DB files + 3 retained untracked backups + 8 untouched protected files) |
-| Immutable refs & files | `d144e98` | `v3` == `5bd22a699ab1e949c88b849160f8eb82bbf6f612`; upstream `tradingview-rs` HEAD == `5794fe4a6f0cfc94383d588f59a389b2ab193389` (clean); `git diff 0fb6f0b..d144e98` empty for `LogisticRegression.py`, `legacy_baselines.json`, `tv_daily_baseline_b.json`, and `tv_phase4_baseline_b.json` |
+| Gate | Result |
+| :--- | :--- |
+| Phase 0 strict offline | PASS — 68/68 |
+| Phase 1 offline | PASS — 47/47 |
+| Phase 2 offline | PASS — 53/53 |
+| Phase 3 intraday/calendar | PASS — 10/10 |
+| Phase 4 offline, including CLI flags and frozen Baseline B parity | PASS — 40/40, zero failures/errors/skips |
+| Baseline A, migration and legacy environments | PASS — 313/313 checks each, zero mismatches |
+| Phase 4 Baseline B no-write safety guard | PASS — expected exit 2; fixture SHA-256 unchanged |
+| Candidate regression, WS-A and WS-B | 187/187 unit/API and 89/89 E2E in each; M1, M4 and stress pass; only known M2/M3 failures remain |
+| Regression delta | No new regressions, changed signatures or reduced discovery |
+| Frontend `npm run build` (`tsc && vite build`) | PASS; existing bundle-size warning retained |
+| Phase 2 browser regression | PASS — 21 scenarios; zero unexpected console/page errors |
+| Phase 3 browser regression | PASS — 9 scenarios; zero unexpected console/page errors |
+| Phase 4 browser | PASS — 13 scenarios; zero unexpected console/page errors; actual edited and derived POST configs retained in JSON evidence |
+| Protected files | PASS — 14/14 reference hashes and sizes match, including three untracked backup files |
+| Frozen fixtures and refs | All 5 fixture hashes unchanged; `v3` `5bd22a699ab1e949c88b849160f8eb82bbf6f612` and clean upstream `5794fe4a6f0cfc94383d588f59a389b2ab193389` unchanged |
 
-*Historical live network evidence:* The bounded live TradingView probe against `tradingview-rs 0.4.7` (recorded in `phase-4-evidence.json` under `historical_live_integration_ba7ee01`) passed on `ba7ee01` (`input_manifest_id: 907f9c3e...`, `offline_replay_parity: true`) and was **not** re-run during this offline blocker-remediation pass.
+The preliminary uncommitted Phase 2 run rejected the dirty source through its readiness positive control. After the local implementation commit, the unchanged check passed 53/53; no assertion was weakened. Historical prior pass results remain labeled by their original SHA in the JSON evidence, and historical live results remain separate.
 
 ## Known Pre-Existing Failures (Kept Strictly Separate)
 
@@ -97,3 +110,5 @@ All offline runs executed with disposable `QUANT_RUNS_DB_PATH`, `QUANT_TV_CACHE_
 - **Financial-sector revenue caveat:** Phase 0 Probe 3 noted JPM `total_revenue` diverged from SEC EDGAR (`$469M` unexplained gap in Q4 2024); treat bank/financial `fund_rev_yoy` with caution.
 - **Economic calendar revisions:** TradingView exposes latest revised `actual` values and potentially rescheduled event dates without first-release vintages.
 - **History tab hydration on out-of-band API runs:** `App.tsx` refreshes SQLite history on initial load and after UI-launched run completion, not automatically on tab switch if a run was submitted directly via `/api/runs` outside the UI (`run_phase4_browser_smoke.py` reloads before opening History).
+- **Old intraday manifests:** Date-only bounds retain their original coarse window semantics; the original missing times cannot be reconstructed. New manifests preserve exact observed bounds.
+- **Build warning:** Vite still warns about the existing bundle exceeding 500 kB; no bundle refactor was included in this correctness pass.
