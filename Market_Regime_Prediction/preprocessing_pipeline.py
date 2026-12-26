@@ -162,6 +162,36 @@ def _compute_rsi_series(close: pd.Series, window: int = 14, *, preserve_missing:
     return 100.0 - (100.0 / (1.0 + rs))
 
 
+class _ObservableFeatures(np.ndarray):
+    """Carries observable coordinates through supervised slices used by sequence builders."""
+    def __array_finalize__(self, source):
+        self.history = getattr(source, "history", None)
+        self.positions = getattr(source, "positions", None)
+
+    def __getitem__(self, key):
+        result = super().__getitem__(key)
+        if isinstance(result, _ObservableFeatures) and result.ndim != 2:
+            return np.asarray(result)
+        if isinstance(result, _ObservableFeatures) and self.positions is not None:
+            rows = key[0] if isinstance(key, tuple) else key
+            result.positions = self.positions[rows]
+            if isinstance(key, tuple) and len(key) > 1:
+                result.history = self.history[:, key[1]]
+        return result
+
+    def __array_ufunc__(self, ufunc, method, *inputs, **kwargs):
+        inputs = tuple(np.asarray(x) if isinstance(x, _ObservableFeatures) else x for x in inputs)
+        if "out" in kwargs:
+            kwargs["out"] = tuple(np.asarray(x) if isinstance(x, _ObservableFeatures) else x for x in kwargs["out"])
+        return getattr(ufunc, method)(*inputs, **kwargs)
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        if self.history is not None and self.ndim == 2:
+            self.history = self.history.copy()
+            self.history[self.positions] = np.asarray(self)
+
+
 class Pipeline:
     """Feature engineering, purging, train-only scaling, and target-free inference pipeline."""
 
@@ -265,6 +295,8 @@ class Pipeline:
             list(BASIC_FEATURES) if self.feature_set == "basic" else list(EXTENDED_FEATURES)
         )
 
+        self._observable_df: pd.DataFrame | None = None
+        self._has_label_gaps = False
         self.clean_df: pd.DataFrame | None = None
         self._raw_target_ref_ts: pd.Series | None = None
         self.target_ref_ts: pd.Series | None = None
@@ -718,6 +750,8 @@ class Pipeline:
         if "target" not in self.df.columns or self._raw_target_ref_ts is None:
             self.generate_target(horizon=self.prediction_horizon_bars)
         self.df = self.df.replace([np.inf, -np.inf], np.nan)
+        observable_mask = self.df[needed_check + ["Close"]].notna().all(axis=1).to_numpy()
+        self._observable_df = self.df.iloc[np.flatnonzero(observable_mask)].copy()
         required_cols = list(needed_check) + ["target", "Close", "forward_return"]
         mask = (
             self.df[required_cols].notna().all(axis=1).to_numpy()
@@ -728,6 +762,8 @@ class Pipeline:
         self.clean_df["target"] = self.clean_df["target"].astype(int)
         self.target_ref_ts = self._raw_target_ref_ts.iloc[orig_pos].copy()
         self._clean_row_orig_positions = orig_pos
+        supervised_positions = self._observable_df.index.get_indexer(self.clean_df.index)
+        self._has_label_gaps = bool((np.diff(supervised_positions) > 1).any())
 
         if self._macro_state is not None:
             raw_ev = self._macro_state["aligned_events"]
@@ -844,25 +880,20 @@ class Pipeline:
         eff_fs = state["effective_feature_set"]
 
         if eff_fs in {"macro", "full_quant"} and macro_events is not None and state.get("macro_scale_state") is not None:
-            # Causal EWM from start of series through requested indices using frozen Train-only sigma_train!
-            max_i = max(idx_list) if idx_list else -1
-            if max_i >= 0:
-                eff_pre = (
-                    pre_window_events
-                    if pre_window_events is not None
-                    else getattr(self, "_clean_macro_pre_window_events", None)
-                )
-                ewm_all = transform_macro_surprise_ewm(
-                    macro_events,
-                    state["macro_scale_state"],
-                    indices=range(max_i + 1),
-                    exchange_dates=exchange_dates,
-                    pre_window_events=eff_pre,
-                    calendar_id=self.calendar_id,
-                )
-                work["macro_surprise_ewm"] = ewm_all[idx_list]
+            # Label availability never removes an observable macro event from causal history.
+            if (df_frame is self.clean_df or df_frame is self._observable_df) and self._macro_state is not None:
+                events = self._macro_state["aligned_events"]
+                dates = self._macro_state["exchange_dates"]
+                positions = self.df.index.get_indexer(work.index)
+                pre = self._macro_state.get("pre_window_events")
             else:
-                work["macro_surprise_ewm"] = np.empty(0, dtype="float64")
+                events, dates, positions = macro_events, exchange_dates, idx_list
+                pre = pre_window_events if pre_window_events is not None else getattr(self, "_clean_macro_pre_window_events", None)
+            ewm = transform_macro_surprise_ewm(
+                events, state["macro_scale_state"], indices=range(max(positions) + 1) if len(positions) else [],
+                exchange_dates=dates, pre_window_events=pre, calendar_id=self.calendar_id,
+            )
+            work["macro_surprise_ewm"] = ewm[positions]
 
         if eff_fs == "full_quant" and state.get("fund_transform_state") is not None:
             f_clean = apply_fundamental_transforms(
@@ -901,6 +932,14 @@ class Pipeline:
         mean_ = np.asarray(state["mean_"], dtype="float64")
         std_ = np.asarray(state["std_"], dtype="float64")
         scaled = (raw_mat - mean_) / std_
+        if df_frame is self.clean_df and self._has_label_gaps:
+            history_raw = self._extract_transformed_matrix(
+                self._observable_df, range(len(self._observable_df)), state,
+                macro_events=self._clean_macro_aligned_events, exchange_dates=self._clean_exchange_dates,
+            )
+            scaled = scaled.view(_ObservableFeatures)
+            scaled.history = (history_raw - mean_) / std_
+            scaled.positions = self._observable_df.index.get_indexer(df_frame.iloc[idx_list].index)
 
         out_df = df_frame.iloc[idx_list].copy()
         for j, col in enumerate(state["feature_names"]):
@@ -969,6 +1008,27 @@ class Pipeline:
         if not isinstance(seq_len, int) or isinstance(seq_len, bool) or seq_len < 1:
             raise ValueError(f"seq_len must be a positive integer >= 1, got {seq_len}")
 
+        if isinstance(features_2d, _ObservableFeatures) and features_2d.history is not None:
+            if targets_1d is not None and len(targets_1d) != len(features_2d):
+                raise ValueError("features_2d and targets_1d length mismatch")
+            if prev_features_2d is not None:
+                context = np.asarray(prev_features_2d, dtype=float)
+                if context.ndim != 2 or context.shape[1] != features_2d.shape[1] or len(context) < seq_len - 1:
+                    raise ValueError("Insufficient or mismatched prior feature context")
+            selected = np.arange(len(features_2d)) if prev_features_2d is not None else np.arange(seq_len - 1, len(features_2d))
+            positions = features_2d.positions[selected]
+            if len(positions) == 0:
+                raise ValueError("Insufficient observable feature history for sequences")
+            windows = []
+            for i in positions:
+                window = features_2d.history[max(0, i-seq_len+1):i+1]
+                if len(window) < seq_len:
+                    # At the observable boundary, left padding can use only the first known row.
+                    window = np.vstack([np.repeat(features_2d.history[:1], seq_len-len(window), axis=0), window])
+                windows.append(window)
+            windows = np.stack(windows)
+            return (windows, np.asarray(targets_1d)[selected]) if targets_1d is not None else windows
+
         if isinstance(features_2d, (pd.DataFrame, pd.Series)):
             features_2d = features_2d.values
         if prev_features_2d is not None and isinstance(prev_features_2d, (pd.DataFrame, pd.Series)):
@@ -1028,14 +1088,15 @@ class Pipeline:
         need = max(0, int(seq_len) - 1)
         if need == 0:
             return np.empty((0, len(state["feature_names"])), dtype="float64")
-        start = max(0, int(partition_start_pos) - need)
-        idx_list = list(range(start, int(partition_start_pos)))
+        if int(partition_start_pos) == len(self.clean_df):
+            boundary = self._observable_df.index.get_loc(self.clean_df.index[-1]) + 1
+        else:
+            boundary = self._observable_df.index.get_loc(self.clean_df.index[int(partition_start_pos)])
+        idx_list = list(range(max(0, boundary - need), boundary))
         if not idx_list:
             return np.empty((0, len(state["feature_names"])), dtype="float64")
         ctx_scaled, _ = self._apply_transform_state(
-            self.clean_df,
-            idx_list,
-            state,
+            self._observable_df, idx_list, state,
             macro_events=self._clean_macro_aligned_events,
             exchange_dates=self._clean_exchange_dates,
         )
@@ -1046,7 +1107,7 @@ class Pipeline:
         if split_name not in self._partition_positions:
             return None
         start_pos, _ = self._partition_positions[split_name]
-        if start_pos < max(0, int(seq_len) - 1):
+        if self._observable_df.index.get_loc(self.clean_df.index[start_pos]) < max(0, int(seq_len) - 1):
             return None
         return self.get_prior_scaled_context(start_pos, seq_len)
 
@@ -1568,26 +1629,13 @@ class Pipeline:
         # Drop ONLY warmup rows (NO target, NO tail drop!)
         valid_pos = np.flatnonzero(feat_df[needed_check + ["Close"]].notna().all(axis=1).to_numpy())
         valid_df = feat_df.iloc[valid_pos].copy()
-        if macro_events is not None and len(valid_pos) > 0:
-            eff_pre_inf = list(inf_pre_events or [])
-            for p_drop in range(int(valid_pos[0])):
-                for ctry, ind, raw_s in macro_events[p_drop]:
-                    eff_pre_inf.append((ex_dates[p_drop], ctry, ind, raw_s))
-            valid_events = [macro_events[int(p)] for p in valid_pos]
-        else:
-            eff_pre_inf = inf_pre_events
-            valid_events = None
-        valid_dates = [ex_dates[int(p)] for p in valid_pos]
-
-        # Macro EWM matches training-mode indices & pre-window elapsed-session decay bit-for-bit!
-        X_scaled, infer_df = self._apply_transform_state(
-            valid_df,
-            range(len(valid_df)),
-            state,
-            macro_events=valid_events,
-            exchange_dates=valid_dates,
-            pre_window_events=eff_pre_inf,
-        )
+        if macro_events is not None and state.get("macro_scale_state") is not None:
+            ewm = transform_macro_surprise_ewm(
+                macro_events, state["macro_scale_state"], indices=range(len(feat_df)),
+                exchange_dates=ex_dates, pre_window_events=inf_pre_events, calendar_id=self.calendar_id,
+            )
+            valid_df["macro_surprise_ewm"] = ewm[valid_pos]
+        X_scaled, infer_df = self._apply_transform_state(valid_df, range(len(valid_df)), state)
         info = {
             "effective_feature_set": state["effective_feature_set"],
             "feature_fallback_reason": state["feature_fallback_reason"],

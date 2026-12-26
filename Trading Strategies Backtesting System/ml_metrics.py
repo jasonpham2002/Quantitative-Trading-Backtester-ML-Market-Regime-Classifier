@@ -218,7 +218,7 @@ def compute_permutation_importance(
     Computes permutation feature importance across 2D (N, F) or 3D (N, L, F) test arrays
     without re-training the model.
     """
-    X_arr = np.asarray(X_test_in, dtype=float)
+    X_arr = np.asanyarray(X_test_in, dtype=float)
     yt = np.asarray(y_test).ravel()
     if len(X_arr) < 5 or X_arr.ndim not in (2, 3):
         return []

@@ -3676,6 +3676,14 @@ class MarketDataCache:
             raise SnapshotIdentityMismatchError(f"Auxiliary snapshot {sha} has no verifiable immutable ownership; legacy file was left unchanged.") from exc
         if bound != identity:
             raise SnapshotIdentityMismatchError(f"Auxiliary snapshot {sha} binds {bound!r}, not {identity!r}")
+        self._validate_aux_frame(identity, frame, sha, expected_count=expected_count)
+        return frame
+
+    def _validate_aux_frame(
+        self, identity: dict[str, Any], frame: pd.DataFrame, sha: str,
+        *, expected_count: int | None = None,
+    ) -> None:
+        family = identity["kind"]
         if expected_count is not None and (not _is_int(expected_count) or expected_count != len(frame)):
             raise CacheCorruptionError(f"Auxiliary snapshot {sha} row count does not match its pointer")
         try:
@@ -3692,6 +3700,8 @@ class MarketDataCache:
                 available = pd.to_datetime(frame["assumed_available_ts_utc"], utc=True)
                 if not available.equals(points + pd.Timedelta(days=identity["fundamental_lag_days"])):
                     raise ValueError("fundamental availability/lag mismatch")
+                if "timestamp" not in frame or not np.array_equal(pd.DatetimeIndex(points).as_unit("ns").asi8 // 10**9, frame["timestamp"].to_numpy()):
+                    raise ValueError("fundamental timestamp mismatch")
                 if np.isinf(pd.to_numeric(frame["value"], errors="raise").to_numpy(dtype=float)).any():
                     raise ValueError("infinite fundamental value")
             else:
@@ -3713,7 +3723,6 @@ class MarketDataCache:
                     raise ValueError("calendar timestamp mismatch")
         except (ValueError, TypeError, KeyError) as exc:
             raise SnapshotIdentityMismatchError(f"Auxiliary snapshot {sha} content mismatch: {exc}") from exc
-        return frame
 
     def _read_aux_pointer(self, path: Path, expected: dict[str, Any] | None = None) -> tuple[dict[str, Any], pd.DataFrame]:
         path = self._ensure_safe_file(path)
@@ -3756,6 +3765,12 @@ class MarketDataCache:
             previous = meta["previous_snapshots"]
             if not isinstance(previous, list) or any(not _is_sha64(p.get("snapshot_sha256") if isinstance(p, dict) else p) for p in previous):
                 raise ValueError("invalid auxiliary history")
+            directory = self.fundamentals_snapshots_dir if identity["kind"] == "fundamentals" else self.calendar_snapshots_dir
+            for generation in previous:
+                historical_sha = generation.get("snapshot_sha256") if isinstance(generation, dict) else generation
+                historical_path = self._ensure_safe_file(directory / f"{historical_sha}.parquet")
+                if historical_path.exists():
+                    self._read_and_validate_aux_snapshot(identity, historical_sha)
             frame = self._read_and_validate_aux_snapshot(identity, meta["snapshot_sha256"], expected_count=count)
             if identity["kind"] == "fundamentals" and meta.get("statement_currency") != frame.attrs.get("statement_currency"):
                 raise ValueError("statement currency does not match immutable acquisition metadata")
@@ -3896,9 +3911,21 @@ class MarketDataCache:
                 res: FundamentalFetchResult = self.provider.get_fundamental(
                     canon, fid, period=norm_period, n_bars=n_bars, cancel_event=cancel_event
                 )
+                if (res.identity.canonical_symbol != canon or res.fund_id != fid or res.period != norm_period
+                        or not _is_int(res.point_count) or res.point_count != len(res.df)):
+                    raise SnapshotIdentityMismatchError("Fundamental provider result does not match the requested identity/count")
+                try:
+                    _parse_iso_utc_strict(res.fetched_at_utc, "fundamental fetched_at_utc")
+                except (TypeError, ValueError) as exc:
+                    raise SnapshotIdentityMismatchError("Invalid fundamental provider fetch timestamp") from exc
                 df = res.df.copy()
+                if not {"timestamp", "point_ts_utc", "value", "fund_id", "period"} <= set(df):
+                    raise SnapshotIdentityMismatchError("Fundamental provider result is missing required columns")
                 if not df.empty:
-                    df["point_ts_utc"] = pd.to_datetime(df["point_ts_utc"], utc=True).dt.as_unit("ns")
+                    try:
+                        df["point_ts_utc"] = pd.to_datetime(df["point_ts_utc"], utc=True).dt.as_unit("ns")
+                    except (ValueError, TypeError) as exc:
+                        raise SnapshotIdentityMismatchError("Invalid fundamental provider point timestamp") from exc
                     df["assumed_available_ts_utc"] = (
                         df["point_ts_utc"] + pd.Timedelta(days=lag)
                     ).dt.as_unit("ns")
@@ -3907,6 +3934,7 @@ class MarketDataCache:
                     df["assumed_available_ts_utc"] = pd.Series(dtype="datetime64[ns, UTC]")
                     df["fundamental_lag_days"] = pd.Series(dtype="int64")
 
+                self._validate_aux_frame(lkey, df, "incoming", expected_count=res.point_count)
                 df.attrs["statement_currency"] = res.statement_currency
                 pq_bytes = self._df_to_parquet_bytes(df, identity=lkey)
                 sha = hashlib.sha256(pq_bytes).hexdigest()
@@ -4132,7 +4160,17 @@ class MarketDataCache:
                         min_importance=imp_norm,
                         cancel_event=cancel_event,
                     )
+                    try:
+                        if (tuple(res.countries) != c_list or res.min_importance != imp_norm
+                                or pd.Timestamp(res.from_utc) != pd.Timestamp(y_start)
+                                or pd.Timestamp(res.to_utc) != pd.Timestamp(y_end)
+                                or not _is_int(res.deduplicated_count) or res.deduplicated_count != len(res.df)):
+                            raise SnapshotIdentityMismatchError("Calendar provider result does not match the requested partition/count")
+                        _parse_iso_utc_strict(res.fetched_at_utc, "calendar fetched_at_utc")
+                    except (TypeError, ValueError) as exc:
+                        raise SnapshotIdentityMismatchError("Invalid calendar provider partition metadata") from exc
                     df_y = res.df.copy()
+                    self._validate_aux_frame(self._calendar_identity(c_list, yr, imp_norm), df_y, "incoming", expected_count=res.deduplicated_count)
                     if not df_y.empty:
                         df_y["event_ts_utc"] = pd.to_datetime(df_y["event_ts_utc"], utc=True).dt.as_unit("ns")
                     pq_bytes = self._df_to_parquet_bytes(df_y, identity=self._calendar_identity(c_list, yr, imp_norm))

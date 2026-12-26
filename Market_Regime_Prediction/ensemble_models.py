@@ -345,7 +345,7 @@ def _create_member_sequences(
     prev_ctx: np.ndarray | None,
 ) -> tuple[np.ndarray, np.ndarray | None] | np.ndarray:
     """Builds 3D sequences aligned 1-to-1 with X_target, padding context safely on tiny slices."""
-    X_arr = np.asarray(X_target, dtype=float)
+    X_arr = np.asanyarray(X_target, dtype=float)
     n, f = X_arr.shape
     need = max(0, seq_len - 1)
     if need == 0:
@@ -449,10 +449,10 @@ class SoftVotingRegimeEnsemble:
         cancel_event: threading.Event | None = None,
         val_prev_ctx: np.ndarray | None = None,
     ) -> "SoftVotingRegimeEnsemble":
-        X_tr = np.asarray(X_train, dtype=float)
+        X_tr = np.asanyarray(X_train, dtype=float)
         y_tr = np.asarray(y_train).ravel().astype(int)
         has_val = X_val is not None and y_val is not None and len(X_val) > 0
-        X_v = np.asarray(X_val, dtype=float) if has_val else None
+        X_v = np.asanyarray(X_val, dtype=float) if has_val else None
         y_v = np.asarray(y_val).ravel().astype(int) if has_val else None
 
         n_members = len(self.member_models)
@@ -516,7 +516,7 @@ class SoftVotingRegimeEnsemble:
         X_2d: np.ndarray,
         prev_ctx_2d: np.ndarray | None = None,
     ) -> dict[str, np.ndarray]:
-        X_arr = np.asarray(X_2d, dtype=float)
+        X_arr = np.asanyarray(X_2d, dtype=float)
         if prev_ctx_2d is not None:
             self._default_prev_ctx = np.asarray(prev_ctx_2d, dtype=float)
         ctx = prev_ctx_2d if prev_ctx_2d is not None else self._default_prev_ctx
