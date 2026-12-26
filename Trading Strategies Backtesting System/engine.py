@@ -1640,6 +1640,11 @@ def _resolve_input_manifest_pins(
         if _im_cache is None:
             raise ValueError(f"Cannot resolve input_manifest_id={input_manifest_id!r} without an available cache.")
         m_body = _im_cache.read_input_manifest(str(input_manifest_id))
+        for key, default in {"feature_set": None, "split_policy": "purged_v2", "lookback_mode": "bar_native",
+                             "prediction_horizon_bars": 5, "include_missing_flags": False, "non_equity_fallback": "macro"}.items():
+            if phase4_opts.get(key) is None:
+                phase4_opts[key] = m_body.get("requested_feature_set" if key == "feature_set" else key, default)
+        resolve_and_validate_phase4_options({**phase4_opts, "strategy": cfg.get("strategy")})
         _p_info = m_body.get("primary_ohlcv") or {}
         if _p_info.get("provisional_bar_included") is True:
             raise SnapshotIdentityMismatchError(
@@ -1808,7 +1813,7 @@ def _prepare_phase4_ml_inputs(
     data_provenance["transform_version"] = TRANSFORM_VERSION
     data_provenance["split_policy"] = phase4_cfg["split_policy"]
     data_provenance["requested_feature_set"] = fs
-    if fs not in {"macro", "full_quant"}:
+    if fs not in {"macro", "full_quant"} and not phase4_cfg.get("input_manifest_id"):
         return None, None, None, input_meta
 
     from tv_cache import SnapshotIdentityMismatchError, CacheCorruptionError
@@ -1886,7 +1891,10 @@ def _prepare_phase4_ml_inputs(
         input_meta["statement_currency"] = stmt_ccy
         input_meta["snapshot_refs"] = list(m_body.get("snapshot_refs") or [])
         data_provenance["input_manifest_id"] = str(pin_mid)
-        data_provenance["input_manifest"] = m_body
+        data_provenance["input_manifest"] = {**m_body, "primary_ohlcv": {**p_info_rep,
+            "start_date": _format_manifest_bound(window_df.index.min(), interval=interval),
+            "end_date": _format_manifest_bound(window_df.index.max(), interval=interval),
+            "observed_window_bar_count": int(len(window_df))}}
         data_provenance["calendar_snapshot_sha256"] = input_meta["calendar_snapshot_sha256"]
         data_provenance["fundamentals_snapshot_sha256"] = input_meta["fundamentals_snapshot_sha256"]
         data_provenance["snapshot_refs"] = list(input_meta["snapshot_refs"])
@@ -2127,7 +2135,7 @@ def _summarize_fitted_transform(state: dict[str, Any]) -> dict[str, Any]:
 
 def _record_phase4_fitted_transforms(
     provenance: dict[str, Any], input_meta: dict[str, Any], states: list[dict[str, Any]],
-    *, cache: MarketDataCache | None, pinned: bool, ml_pipe: Pipeline, cross_validation: dict[str, Any] | None = None,
+    *, cache: MarketDataCache | None, ml_pipe: Pipeline, cross_validation: dict[str, Any] | None = None,
 ) -> None:
     summaries = [_summarize_fitted_transform(state) for state in states]
     summary = summaries[0] if len(summaries) == 1 else {"folds": summaries}
@@ -2141,9 +2149,10 @@ def _record_phase4_fitted_transforms(
             from tv_cache import CacheCorruptionError
             raise CacheCorruptionError("Multi-input run has no complete input manifest; refusing to return an unreplayable result.")
         return
-    if pinned:
-        return
     body = {**provenance["input_manifest"], "fitted_transforms_summary": summary}
+    body.update(requested_feature_set=ml_pipe.requested_feature_set, split_policy=ml_pipe.split_policy,
+                lookback_mode=ml_pipe.lookback_mode, prediction_horizon_bars=ml_pipe.prediction_horizon_bars,
+                include_missing_flags=ml_pipe.include_missing_flags, non_equity_fallback=ml_pipe.non_equity_fallback)
     body["effective_feature_set"] = summaries[0]["effective_feature_set"] if len(summaries) == 1 else [s["effective_feature_set"] for s in summaries]
     body["feature_fallback_reason"] = summaries[0]["feature_fallback_reason"] if len(summaries) == 1 else [s["feature_fallback_reason"] for s in summaries]
     try:
@@ -3670,7 +3679,7 @@ def run_backtest(
             })
 
         _record_phase4_fitted_transforms(
-            data_provenance, input_meta, [fitted_state], cache=cache, pinned=bool(input_manifest_id), ml_pipe=ml_pipe,
+            data_provenance, input_meta, [fitted_state], cache=cache, ml_pipe=ml_pipe,
             cross_validation=(ml_diagnostics or {}).get("cross_validation"),
         )
         if ml_diagnostics is not None:

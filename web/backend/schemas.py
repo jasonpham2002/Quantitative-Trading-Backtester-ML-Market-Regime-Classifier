@@ -100,13 +100,13 @@ class _DailyDataOptionsMixin(BaseModel):
     expected_dataset_version: int | None = Field(default=None, ge=1)
     # Phase 4 ML leakage/quant controls
     feature_set: Literal["basic", "extended", "macro", "full_quant"] | None = None
-    split_policy: Literal["purged_v2", "legacy_v1"] = "purged_v2"
-    lookback_mode: Literal["bar_native", "trading_day_scaled", "calendar_time_scaled"] = "bar_native"
-    prediction_horizon_bars: int = Field(default=5, ge=1, le=60)
+    split_policy: Literal["purged_v2", "legacy_v1"] | None = "purged_v2"
+    lookback_mode: Literal["bar_native", "trading_day_scaled", "calendar_time_scaled"] | None = "bar_native"
+    prediction_horizon_bars: int | None = Field(default=5, ge=1, le=60)
     target_horizon: int | None = Field(default=None, ge=1, le=60)
     fundamental_lag_days: int | None = Field(default=None, ge=0, le=180)
-    include_missing_flags: bool = False
-    non_equity_fallback: Literal["macro", "fixed_width_imputed", "error"] = "macro"
+    include_missing_flags: bool | None = False
+    non_equity_fallback: Literal["macro", "fixed_width_imputed", "error"] | None = "macro"
 
     @field_validator("prediction_horizon_bars", "target_horizon", "fundamental_lag_days", "expected_dataset_version", mode="before")
     @classmethod
@@ -120,7 +120,7 @@ class _DailyDataOptionsMixin(BaseModel):
     @field_validator("include_missing_flags", "cache_only", "force_refresh", "drop_incomplete_last_bar", "allow_partial_history", mode="before")
     @classmethod
     def validate_strict_bool_fields(cls, value: Any) -> Any:
-        if isinstance(value, bool):
+        if value is None or isinstance(value, bool):
             return value
         raise ValueError(f"Expected a strict boolean value, got {type(value).__name__}: {value!r}.")
 

@@ -1125,6 +1125,16 @@ class RunHistoryStore:
                 "SELECT snapshot_sha256, replay_manifest_id FROM snapshot_refs WHERE kind = ?",
                 (str(kind),),
             ).fetchall()
+            if _table_exists(ro_conn, "jobs"):
+                for (payload,) in ro_conn.execute("SELECT result_json FROM jobs WHERE status = 'completed' AND result_json IS NOT NULL"):
+                    prov = (json.loads(payload).get("metadata") or {}).get("data_provenance") or {}
+                    if kind == "input_manifest" and prov.get("input_manifest_id"):
+                        rows.append((prov["input_manifest_id"], None))
+                    if kind == "ohlcv" and prov.get("snapshot_sha256"):
+                        rows.append((prov["snapshot_sha256"], prov.get("replay_manifest_id")))
+                    for ref in prov.get("snapshot_refs") or []:
+                        if ref.get("kind") == kind:
+                            rows.append((ref.get("snapshot_sha256"), ref.get("replay_manifest_id")))
         finally:
             ro_conn.close()
         refs: set[str] = set()
@@ -1356,6 +1366,16 @@ class RunHistoryStore:
         metrics = result_dict.get("metrics") or {}
         ml_diag = result_dict.get("ml_diagnostics")
         prov = meta.get("data_provenance") if isinstance(meta.get("data_provenance"), dict) else None
+        if prov and prov.get("input_manifest_id") and cache is not None:
+            body = cache.read_input_manifest(prov["input_manifest_id"])
+            for key in ("feature_set", "split_policy", "lookback_mode", "prediction_horizon_bars", "fundamental_lag_days", "include_missing_flags", "non_equity_fallback"):
+                value = config.get(key)
+                if value is None:
+                    value = (config.get("params") or {}).get(key)
+                if key == "prediction_horizon_bars" and value is None:
+                    value = config.get("target_horizon") or (config.get("params") or {}).get("target_horizon")
+                if value is not None and value != body.get("requested_feature_set" if key == "feature_set" else key):
+                    raise PersistenceInvariantError(f"Saved config {key} contradicts its input manifest")
 
         ml_summary = None
         if ml_diag:
@@ -1575,6 +1595,7 @@ class RunHistoryStore:
                 expected_dataset_version=int(ds_ver),
                 extra_refs=prov.get("snapshot_refs") or (),
                 input_manifest_id=prov.get("input_manifest_id"),
+                fitted_transforms_summary=prov.get("fitted_transforms_summary"),
                 register_with_meta_fn=_reg_cb,
             )
             return run_id
@@ -1751,7 +1772,24 @@ class RunHistoryStore:
                 rows = self._conn.execute("SELECT * FROM snapshot_refs ORDER BY id").fetchall()
         return [dict(r) for r in rows]
 
-    def upsert_job(
+    def upsert_job(self, *, cache: Any = None, **record: Any) -> None:
+        result = record.get("result") or {}
+        prov = (result.get("metadata") or {}).get("data_provenance") or {}
+        if record.get("status") == "completed" and prov.get("provider") == "tradingview":
+            if cache is None:
+                raise PersistenceInvariantError("Persisting a TradingView job requires a cache to validate durable replay inputs")
+            if prov.get("requested_feature_set") in {"macro", "full_quant"} and not _is_sha64(prov.get("input_manifest_id")):
+                raise PersistenceInvariantError("Persisting a multi-input job requires a durable input_manifest_id")
+            cache.register_snapshot_reference(
+                snapshot_sha256=prov.get("snapshot_sha256"), replay_manifest_id=prov.get("replay_manifest_id"),
+                expected_dataset_version=prov.get("dataset_version"), extra_refs=prov.get("snapshot_refs") or (),
+                input_manifest_id=prov.get("input_manifest_id"), fitted_transforms_summary=prov.get("fitted_transforms_summary"),
+                register_fn=lambda *_: self._upsert_job_record(**record),
+            )
+        else:
+            self._upsert_job_record(**record)
+
+    def _upsert_job_record(
         self,
         *,
         job_id: str,

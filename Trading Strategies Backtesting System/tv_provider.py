@@ -34,6 +34,7 @@ import logging
 import os
 import random
 import re
+from numbers import Real
 import threading
 import time
 from typing import Any, Callable, Coroutine, Sequence, TypeVar
@@ -1065,12 +1066,14 @@ def normalize_fundamental_series(
         for p in pts:
             ts_raw = getattr(p, "timestamp", None)
             val_raw = getattr(p, "value", None)
+            if val_raw is not None and val_raw is not pd.NA and (not isinstance(val_raw, Real) or isinstance(val_raw, (bool, np.bool_))):
+                raise ProviderError("Invalid fundamental numeric value")
             idx_raw = getattr(p, "index", 0)
             if ts_raw is None:
                 continue
             try:
                 ts_i = int(ts_raw)
-                val_f = float(val_raw) if val_raw is not None else float("nan")
+                val_f = float(val_raw) if val_raw is not None and val_raw is not pd.NA else float("nan")
                 idx_i = int(idx_raw) if idx_raw is not None else 0
             except Exception:
                 continue
@@ -1089,6 +1092,8 @@ def normalize_fundamental_series(
             for r_idx, rec in pdf.iterrows():
                 ts_raw = rec.get("timestamp")
                 val_raw = rec.get("value")
+                if val_raw is not None and val_raw is not pd.NA and (not isinstance(val_raw, Real) or isinstance(val_raw, (bool, np.bool_))):
+                    raise ProviderError("Invalid fundamental numeric value")
                 idx_raw = rec.get("index", r_idx)
                 if ts_raw is None or pd.isna(ts_raw):
                     continue
@@ -1138,6 +1143,10 @@ def normalize_fundamental_series(
 
 
 def _event_to_record(ev: Any) -> dict[str, Any]:
+    for field in ("id", "country", "indicator", "ticker", "title"):
+        raw = ev.get(field) if isinstance(ev, dict) else getattr(ev, field, None)
+        if raw is not None and not isinstance(raw, str):
+            raise ProviderError(f"Invalid calendar {field} string")
     if isinstance(ev, dict):
         ev_id = str(ev.get("id", "")).strip()
         ts_val = ev.get("date")
@@ -1162,13 +1171,11 @@ def _event_to_record(ev: Any) -> dict[str, Any]:
         previous = getattr(ev, "previous", None)
 
     def _to_opt_float(v: Any) -> float:
-        if v is None:
+        if v is None or v is pd.NA:
             return float("nan")
-        try:
-            f = float(v)
-            return f if np.isfinite(f) else float("nan")
-        except Exception:
-            return float("nan")
+        if not isinstance(v, Real) or isinstance(v, (bool, np.bool_)) or np.isinf(v):
+            raise ProviderError("Invalid calendar numeric observation")
+        return float(v)
 
     ts_int = int(ts_val) if ts_val is not None else 0
     if not ev_id:

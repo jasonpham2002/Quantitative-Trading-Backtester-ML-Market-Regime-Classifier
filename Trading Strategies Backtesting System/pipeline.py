@@ -642,23 +642,23 @@ def resolve_and_validate_phase4_options(
                 )
         return first_val, True
 
+    input_manifest_id, _ = _resolve_field(
+        "input_manifest_id", None, _p4_strict_sha64, allow_explicit_none=True
+    )
     feature_set, _ = _resolve_field(
         "feature_set", None, lambda v, n: _p4_strict_enum(v, n, PHASE4_FEATURE_SETS)
     )
     split_policy, _ = _resolve_field(
-        "split_policy", "purged_v2", lambda v, n: _p4_strict_enum(v, n, PHASE4_SPLIT_POLICIES)
+        "split_policy", None if input_manifest_id else "purged_v2", lambda v, n: _p4_strict_enum(v, n, PHASE4_SPLIT_POLICIES)
     )
     lookback_mode, _ = _resolve_field(
-        "lookback_mode", "bar_native", lambda v, n: _p4_strict_enum(v, n, PHASE4_LOOKBACK_MODES)
+        "lookback_mode", None if input_manifest_id else "bar_native", lambda v, n: _p4_strict_enum(v, n, PHASE4_LOOKBACK_MODES)
     )
     prediction_horizon_bars, _ = _resolve_field(
         "prediction_horizon_bars",
-        5,
+        None if input_manifest_id else 5,
         lambda v, n: _p4_strict_int(v, n, min_v=1, max_v=60),
         aliases=("target_horizon",),
-    )
-    input_manifest_id, _ = _resolve_field(
-        "input_manifest_id", None, _p4_strict_sha64, allow_explicit_none=True
     )
     lag_default = None if input_manifest_id is not None else 45
     fundamental_lag_days, _ = _resolve_field(
@@ -667,10 +667,10 @@ def resolve_and_validate_phase4_options(
         lambda v, n: _p4_strict_int(v, n, min_v=0, max_v=180),
     )
     include_missing_flags, _ = _resolve_field(
-        "include_missing_flags", False, _p4_strict_bool
+        "include_missing_flags", None if input_manifest_id else False, _p4_strict_bool
     )
     non_equity_fallback, _ = _resolve_field(
-        "non_equity_fallback", "macro", lambda v, n: _p4_strict_enum(v, n, PHASE4_NON_EQUITY_FALLBACKS)
+        "non_equity_fallback", None if input_manifest_id else "macro", lambda v, n: _p4_strict_enum(v, n, PHASE4_NON_EQUITY_FALLBACKS)
     )
     sweep_eval_split, _ = _resolve_field(
         "sweep_eval_split", "val_tune", lambda v, n: _p4_strict_enum(v, n, PHASE4_SWEEP_EVAL_SPLITS)
@@ -712,7 +712,7 @@ def resolve_and_validate_phase4_options(
     strategy_id = str(cfg.get("strategy", "MACrossover"))
     if is_wfa and strategy_id in _PHASE4_ML_STRATEGIES and "purge_gap" in cfg and cfg["purge_gap"] is not None:
         pg = _p4_strict_int(cfg["purge_gap"], "purge_gap", min_v=0, max_v=60)
-        if pg < prediction_horizon_bars:
+        if prediction_horizon_bars is not None and pg < prediction_horizon_bars:
             raise ValueError(
                 f"ML Walk-Forward purge_gap ({pg} bars) must be >= prediction_horizon_bars ({prediction_horizon_bars} bars)."
             )
@@ -779,7 +779,7 @@ def sync_phase4_options_into_config(
             "include_missing_flags",
             "non_equity_fallback",
         ):
-            if key == "fundamental_lag_days" and resolved[key] is None:
+            if resolved[key] is None:
                 params.pop(key, None)
             else:
                 params[key] = resolved[key]
@@ -793,7 +793,7 @@ def sync_phase4_options_into_config(
             "non_equity_fallback",
         ):
             if key in params:
-                if key == "fundamental_lag_days" and resolved[key] is None:
+                if resolved[key] is None:
                     params.pop(key, None)
                 else:
                     params[key] = resolved[key]

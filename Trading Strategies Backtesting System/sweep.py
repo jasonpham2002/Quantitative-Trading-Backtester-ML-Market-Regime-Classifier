@@ -401,7 +401,7 @@ def run_parameter_sweep(
 
         _record_phase4_fitted_transforms(
             data_provenance, input_meta, [ml_pipe.fitted_transform_state or {}],
-            cache=cache, pinned=bool(phase4_cfg.get("input_manifest_id")), ml_pipe=ml_pipe,
+            cache=cache, ml_pipe=ml_pipe,
         )
 
         phase4_meta = {

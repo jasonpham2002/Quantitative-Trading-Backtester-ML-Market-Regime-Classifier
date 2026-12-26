@@ -126,6 +126,7 @@ def run_walk_forward_analysis(
     params = dict(config.get("params") or {})
     is_ml = strategy_id in {"MLHybridStrategy", "PureMLStrategy"}
     phase4_cfg = resolve_and_validate_phase4_options(config, params, is_wfa=True)
+    pin_info = _resolve_input_manifest_pins(config=config, phase4_opts=phase4_cfg, cache=cache)
     params = sync_phase4_options_into_config(config, phase4_cfg)["params"]
     target_horizon = int(phase4_cfg.get("prediction_horizon_bars", 5)) if is_ml else 0
     phase4_meta: dict[str, Any] = {}
@@ -150,7 +151,6 @@ def run_walk_forward_analysis(
     if optimize_metric not in {"sharpe_ratio", "total_return"}:
         raise ValueError(f"Unsupported optimize_metric '{optimize_metric}'.")
 
-    pin_info = _resolve_input_manifest_pins(config=config, phase4_opts=phase4_cfg, cache=cache)
     dataset_id = pin_info["dataset_id"]
     canon_interval = pin_info["interval"]
     adjustment = pin_info["adjustment"]
@@ -517,7 +517,7 @@ def run_walk_forward_analysis(
 
         _record_phase4_fitted_transforms(
             data_provenance, input_meta, fitted_states,
-            cache=cache, pinned=bool(phase4_cfg.get("input_manifest_id")), ml_pipe=ml_pipe,
+            cache=cache, ml_pipe=ml_pipe,
         )
 
         phase4_meta = {

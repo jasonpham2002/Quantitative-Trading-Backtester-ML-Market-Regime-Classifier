@@ -131,6 +131,7 @@ class BacktestJobManager:
                 phase4_opts=resolved,
                 cache=self.cache,
             )
+            eff_config = sync_phase4_options_into_config(eff_config, resolved, is_sweep=(kind == "sweep"))
             eff_config["dataset_id"] = pin_info["dataset_id"]
             eff_config["interval"] = pin_info["interval"]
             eff_config["adjustment"] = pin_info["adjustment"]
@@ -143,6 +144,7 @@ class BacktestJobManager:
                 eff_config["fundamental_lag_days"] = pin_info["fundamental_lag_days"]
                 if eff_config.get("strategy") in {"MLHybridStrategy", "PureMLStrategy"}:
                     eff_config["params"]["fundamental_lag_days"] = pin_info["fundamental_lag_days"]
+            resolve_and_validate_phase4_options(eff_config, eff_config.get("params") or {}, is_sweep=(kind == "sweep"), is_wfa=(kind == "wfa"))
         run_id = uuid.uuid4().hex[:12]
         label = _build_job_label(kind, eff_config)
         job = BacktestJob(
@@ -168,6 +170,7 @@ class BacktestJobManager:
             return
         # Keep stored job config lean for stress tests with large price arrays if needed
         self.history_store.upsert_job(
+            cache=self.cache,
             job_id=job.run_id,
             kind=job.kind,
             label=job.label,

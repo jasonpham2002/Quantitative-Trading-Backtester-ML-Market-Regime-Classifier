@@ -3703,7 +3703,9 @@ class MarketDataCache:
                     raise ValueError("fundamental availability/lag mismatch")
                 if "timestamp" not in frame or not np.array_equal(pd.DatetimeIndex(points).as_unit("ns").asi8 // 10**9, frame["timestamp"].to_numpy()):
                     raise ValueError("fundamental timestamp mismatch")
-                if np.isinf(pd.to_numeric(frame["value"], errors="raise").to_numpy(dtype=float)).any():
+                if not frame["value"].map(lambda v: v is None or v is pd.NA or (isinstance(v, Real) and not isinstance(v, (bool, np.bool_)))).all():
+                    raise ValueError("invalid fundamental numeric value")
+                if np.isinf(pd.to_numeric(frame["value"], errors="raise").to_numpy(dtype=float, na_value=np.nan)).any():
                     raise ValueError("infinite fundamental value")
             else:
                 required = {"event_ts_utc", "timestamp", "country", "importance", "event_id", "indicator", "ticker", "title", "actual", "forecast", "previous"}
@@ -4502,6 +4504,7 @@ class MarketDataCache:
         expected_dataset_version: int | None = None,
         extra_refs: Sequence[dict[str, Any]] | None = None,
         input_manifest_id: str | None = None,
+        fitted_transforms_summary: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Atomically validates and registers a durable snapshot+manifest reference against GC races.
 
@@ -4571,6 +4574,8 @@ class MarketDataCache:
                 im_body = env.get("body")
                 if not isinstance(im_body, dict) or _sha256_json(im_body) != input_manifest_id:
                     raise CacheCorruptionError(f"Input manifest digest mismatch for {input_manifest_id}")
+                if fitted_transforms_summary is not None and im_body.get("fitted_transforms_summary") != fitted_transforms_summary:
+                    raise SnapshotIdentityMismatchError("Input manifest fitted transforms contradict the result being persisted")
                 touch_paths.append(im_fp)
 
             for er in (extra_refs or ()):
