@@ -1,4 +1,4 @@
-import type { BacktestConfig, LookbackMode, NonEquityFallback, ParamValue, SplitPolicy } from "../types/backtest";
+import type { BacktestConfig, LookbackMode, NonEquityFallback, ParamValue, SavedRunSummary, SplitPolicy } from "../types/backtest";
 
 export const NESTED_REPLAY_PIN_KEYS = [
   "snapshot_sha256",
@@ -28,6 +28,17 @@ export function isLegacyDatasetId(datasetId: string | null | undefined): boolean
 
 export function isMlStrategyId(strategy: string | null | undefined): boolean {
   return strategy === "MLHybridStrategy" || strategy === "PureMLStrategy";
+}
+
+export function canReplaySavedRun(run: SavedRunSummary): boolean {
+  const prov = run.data_provenance ?? run.metadata?.data_provenance;
+  const fs = readEffectivePhase4Param(run.config, "feature_set");
+  const needsInputs = isMlStrategyId(run.strategy) && (fs === "macro" || fs === "full_quant" ||
+    Boolean(run.calendar_snapshot_sha256 ?? prov?.calendar_snapshot_sha256) ||
+    Boolean(run.fundamentals_snapshot_sha256 ?? prov?.fundamentals_snapshot_sha256));
+  return (run.provider ?? prov?.provider) === "tradingview" &&
+    Boolean((run.snapshot_sha256 ?? prov?.snapshot_sha256) && (run.replay_manifest_id ?? prov?.replay_manifest_id)) &&
+    (!needsInputs || Boolean(run.input_manifest_id ?? prov?.input_manifest_id));
 }
 
 export function stripNestedReplayAndAliasKeys(

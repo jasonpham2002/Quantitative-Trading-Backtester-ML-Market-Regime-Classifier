@@ -1451,6 +1451,10 @@ class RunHistoryStore:
                 )
         is_tv = expected_kind == "tradingview"
         if is_tv:
+            feature_set = config.get("feature_set") or (config.get("params") or {}).get("feature_set")
+            needs_inputs = feature_set in {"macro", "full_quant"} or prov.get("requested_feature_set") in {"macro", "full_quant"} or bool(prov.get("calendar_snapshot_sha256") or prov.get("fundamentals_snapshot_sha256"))
+            if strategy in {"MLHybridStrategy", "PureMLStrategy"} and needs_inputs and not _is_sha64(prov.get("input_manifest_id")):
+                raise PersistenceInvariantError("Multi-input history requires a durable input_manifest_id; refusing to persist incomplete replay provenance.")
             if prov.get("cache_status") == "bypass" or prov.get("ephemeral_bypass") is True:
                 raise PersistenceInvariantError(
                     "Unpinned TradingView bypass results are ephemeral and cannot be persisted as durable history. "

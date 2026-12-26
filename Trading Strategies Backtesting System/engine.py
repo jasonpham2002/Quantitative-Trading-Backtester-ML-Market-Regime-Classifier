@@ -1621,6 +1621,13 @@ def _resolve_input_manifest_pins(
     end_date = cfg.get("end_date")
     m_body: dict[str, Any] | None = None
 
+    if (cfg.get("strategy") in {"MLHybridStrategy", "PureMLStrategy"}
+            and phase4_opts.get("feature_set") in {"macro", "full_quant"}
+            and (snapshot_sha256 or replay_manifest_id or expected_dataset_version is not None)
+            and not input_manifest_id):
+        from tv_cache import SnapshotIdentityMismatchError
+        raise SnapshotIdentityMismatchError("Multi-input replay requires input_manifest_id; primary OHLCV pins cannot reproduce macro/fundamental inputs. Re-run on latest to create a complete manifest.")
+
     if input_manifest_id:
         from tv_cache import SnapshotIdentityMismatchError
 
@@ -1797,6 +1804,10 @@ def _prepare_phase4_ml_inputs(
         "snapshot_refs": [],
         "warnings": [],
     }
+    data_provenance["feature_schema_version"] = FEATURE_SCHEMA_VERSION
+    data_provenance["transform_version"] = TRANSFORM_VERSION
+    data_provenance["split_policy"] = phase4_cfg["split_policy"]
+    data_provenance["requested_feature_set"] = fs
     if fs not in {"macro", "full_quant"}:
         return None, None, None, input_meta
 
@@ -2082,7 +2093,7 @@ def _prepare_phase4_ml_inputs(
                     data_provenance["input_manifest_id"] = mid
                     data_provenance["input_manifest"] = stored_body
                 except Exception as exc:
-                    input_meta["warnings"].append(f"Failed to persist input_manifest: {exc}")
+                    raise CacheCorruptionError(f"Failed to persist input_manifest: {exc}") from exc
 
         data_provenance["fundamentals_snapshot_sha256"] = input_meta["fundamentals_snapshot_sha256"]
         data_provenance["calendar_snapshot_sha256"] = input_meta["calendar_snapshot_sha256"]
@@ -2116,15 +2127,20 @@ def _summarize_fitted_transform(state: dict[str, Any]) -> dict[str, Any]:
 
 def _record_phase4_fitted_transforms(
     provenance: dict[str, Any], input_meta: dict[str, Any], states: list[dict[str, Any]],
-    *, cache: MarketDataCache | None, pinned: bool, cross_validation: dict[str, Any] | None = None,
+    *, cache: MarketDataCache | None, pinned: bool, ml_pipe: Pipeline, cross_validation: dict[str, Any] | None = None,
 ) -> None:
-    if not isinstance(provenance.get("input_manifest"), dict):
-        return
     summaries = [_summarize_fitted_transform(state) for state in states]
     summary = summaries[0] if len(summaries) == 1 else {"folds": summaries}
     if cross_validation is not None:
         summary = {**summary, "cross_validation": cross_validation}
     provenance["fitted_transforms_summary"] = summary
+    provenance["pit_disclosures"] = list(ml_pipe.pit_disclosures)
+    provenance["missingness_diagnostics"] = dict(ml_pipe.missingness_diagnostics)
+    if not isinstance(provenance.get("input_manifest"), dict):
+        if provenance.get("provider") == "tradingview" and any(s["requested_feature_set"] in {"macro", "full_quant"} for s in summaries):
+            from tv_cache import CacheCorruptionError
+            raise CacheCorruptionError("Multi-input run has no complete input manifest; refusing to return an unreplayable result.")
+        return
     if pinned:
         return
     body = {**provenance["input_manifest"], "fitted_transforms_summary": summary}
@@ -2134,8 +2150,8 @@ def _record_phase4_fitted_transforms(
         target_cache = cache if cache is not None else get_shared_cache()
         mid, stored = target_cache.write_input_manifest(body)
     except Exception as exc:
-        input_meta["warnings"].append(f"Failed to persist enriched input_manifest: {exc}")
-        return
+        from tv_cache import CacheCorruptionError
+        raise CacheCorruptionError(f"Failed to persist enriched input_manifest: {exc}") from exc
     input_meta["input_manifest_id"] = mid
     provenance["input_manifest_id"] = mid
     provenance["input_manifest"] = stored
@@ -3654,7 +3670,7 @@ def run_backtest(
             })
 
         _record_phase4_fitted_transforms(
-            data_provenance, input_meta, [fitted_state], cache=cache, pinned=bool(input_manifest_id),
+            data_provenance, input_meta, [fitted_state], cache=cache, pinned=bool(input_manifest_id), ml_pipe=ml_pipe,
             cross_validation=(ml_diagnostics or {}).get("cross_validation"),
         )
         if ml_diagnostics is not None:

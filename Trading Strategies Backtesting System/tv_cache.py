@@ -32,6 +32,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import json
+from numbers import Real
 import os
 from pathlib import Path
 import re
@@ -3708,10 +3709,18 @@ class MarketDataCache:
                 required = {"event_ts_utc", "timestamp", "country", "importance", "event_id", "indicator", "ticker", "title", "actual", "forecast", "previous"}
                 if not required <= set(frame):
                     raise ValueError("missing calendar columns")
+                for column in ("event_id", "country", "indicator", "ticker", "title"):
+                    if not frame[column].map(lambda v: isinstance(v, str) and (bool(v.strip()) or column in {"ticker", "title"})).all():
+                        raise ValueError(f"invalid calendar {column} string")
                 for column in ("actual", "forecast", "previous"):
+                    if not frame[column].map(lambda v: v is None or v is pd.NA or (isinstance(v, Real) and not isinstance(v, (bool, np.bool_)))).all():
+                        raise ValueError(f"invalid calendar {column} numeric value")
                     values = pd.to_numeric(frame[column], errors="raise").to_numpy(dtype=float, na_value=np.nan)
                     if np.isinf(values).any():
                         raise ValueError(f"infinite calendar {column}")
+                for column in ("timestamp", "importance"):
+                    if not frame[column].map(lambda v: isinstance(v, (int, np.integer)) and not isinstance(v, (bool, np.bool_))).all():
+                        raise ValueError(f"invalid calendar {column} integer")
                 events = pd.to_datetime(frame["event_ts_utc"], utc=True)
                 if events.isna().any() or not (events.dt.year == identity["year"]).all():
                     raise ValueError("calendar year mismatch")
@@ -3725,6 +3734,8 @@ class MarketDataCache:
                 seconds = pd.DatetimeIndex(events).as_unit("ns").asi8 // 10**9
                 if not np.array_equal(seconds, frame["timestamp"].to_numpy()):
                     raise ValueError("calendar timestamp mismatch")
+                # Exercise the merge consumers before a candidate can replace an active pointer.
+                frame.sort_values(["timestamp", "event_id"], kind="mergesort").drop_duplicates(subset=["event_id"])
         except (ValueError, TypeError, KeyError) as exc:
             raise SnapshotIdentityMismatchError(f"Auxiliary snapshot {sha} content mismatch: {exc}") from exc
 

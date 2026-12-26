@@ -126,24 +126,23 @@ class BacktestJobManager:
                 resolved,
                 is_sweep=(kind == "sweep"),
             )
-            if resolved.get("input_manifest_id") and self.cache is not None:
-                pin_info = _resolve_input_manifest_pins(
-                    config=eff_config,
-                    phase4_opts=resolved,
-                    cache=self.cache,
-                )
-                eff_config["dataset_id"] = pin_info["dataset_id"]
-                eff_config["interval"] = pin_info["interval"]
-                eff_config["adjustment"] = pin_info["adjustment"]
-                eff_config["session_type"] = pin_info["session_type"]
-                if pin_info.get("start_date") is not None:
-                    eff_config["start_date"] = pin_info["start_date"]
-                if pin_info.get("end_date") is not None:
-                    eff_config["end_date"] = pin_info["end_date"]
-                if pin_info.get("fundamental_lag_days") is not None:
-                    eff_config["fundamental_lag_days"] = pin_info["fundamental_lag_days"]
-                    if eff_config.get("strategy") in {"MLHybridStrategy", "PureMLStrategy"}:
-                        eff_config["params"]["fundamental_lag_days"] = pin_info["fundamental_lag_days"]
+            pin_info = _resolve_input_manifest_pins(
+                config=eff_config,
+                phase4_opts=resolved,
+                cache=self.cache,
+            )
+            eff_config["dataset_id"] = pin_info["dataset_id"]
+            eff_config["interval"] = pin_info["interval"]
+            eff_config["adjustment"] = pin_info["adjustment"]
+            eff_config["session_type"] = pin_info["session_type"]
+            if pin_info.get("start_date") is not None:
+                eff_config["start_date"] = pin_info["start_date"]
+            if pin_info.get("end_date") is not None:
+                eff_config["end_date"] = pin_info["end_date"]
+            if pin_info.get("fundamental_lag_days") is not None:
+                eff_config["fundamental_lag_days"] = pin_info["fundamental_lag_days"]
+                if eff_config.get("strategy") in {"MLHybridStrategy", "PureMLStrategy"}:
+                    eff_config["params"]["fundamental_lag_days"] = pin_info["fundamental_lag_days"]
         run_id = uuid.uuid4().hex[:12]
         label = _build_job_label(kind, eff_config)
         job = BacktestJob(

@@ -22,6 +22,7 @@ import { PortfolioBuilderView } from "./components/PortfolioBuilderView";
 import { TopBar } from "./components/TopBar";
 import { WalkForwardView } from "./components/WalkForwardView";
 import {
+  canReplaySavedRun,
   hasAnyReplayPin,
   readEffectivePhase4Param,
   syncPhase4Fields,
@@ -400,6 +401,7 @@ export function App() {
   };
 
   const handleReplaySnapshot = (run: SavedRunSummary) => {
+    if (!canReplaySavedRun(run)) return;
     setPendingUnknownDatasetRun(null);
     setUnknownSelectionBlocked(false);
     const prov = run.data_provenance ?? run.metadata?.data_provenance ?? null;

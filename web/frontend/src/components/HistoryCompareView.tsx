@@ -15,6 +15,7 @@ import type {
   ThemeMode,
 } from "../types/backtest";
 import { isIntradayInterval, toChartTime } from "../utils/chartTime";
+import { canReplaySavedRun } from "../utils/phase4Config";
 
 interface HistoryCompareViewProps {
   runs: SavedRunSummary[];
@@ -324,8 +325,7 @@ export function HistoryCompareView({
                       const prov = run.data_provenance ?? run.metadata?.data_provenance ?? null;
                       const provider = run.provider ?? prov?.provider ?? "legacy_unknown";
                       const snapSha = run.snapshot_sha256 ?? prov?.snapshot_sha256 ?? null;
-                      const manifestId = run.replay_manifest_id ?? prov?.replay_manifest_id ?? null;
-                      const canReplay = provider === "tradingview" && Boolean(snapSha && manifestId);
+                      const canReplay = canReplaySavedRun(run);
                       const isUnknown = provider === "legacy_unknown";
                       return (
                         <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 4 }}>
@@ -355,7 +355,7 @@ export function HistoryCompareView({
                                 title={
                                   canReplay
                                     ? "Replay exact pinned immutable snapshot (zero refresh)"
-                                    : "Original immutable TradingView snapshot unavailable for this run"
+                                    : "Complete original input snapshots unavailable; use Re-run on Latest"
                                 }
                                 onClick={() => onReplaySnapshot(run)}
                               >

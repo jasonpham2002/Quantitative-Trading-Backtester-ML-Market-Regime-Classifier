@@ -620,6 +620,7 @@ class Pipeline:
             self.missingness_diagnostics["fundamental_period_branch"] = f_meta["period_branch"]
             self.missingness_diagnostics["fundamental_period_verified"] = f_meta["period_verified"]
             self.missingness_diagnostics["currency_mismatch_masked"] = f_meta["currency_mismatch_masked"]
+            self.missingness_diagnostics["fundamental_equity"] = f_meta["equity_diagnostics"]
             self.pit_disclosures.extend(f_meta["pit_disclosures"])
         else:
             self._fund_meta = None

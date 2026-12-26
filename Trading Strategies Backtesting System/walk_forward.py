@@ -517,7 +517,7 @@ def run_walk_forward_analysis(
 
         _record_phase4_fitted_transforms(
             data_provenance, input_meta, fitted_states,
-            cache=cache, pinned=bool(phase4_cfg.get("input_manifest_id")),
+            cache=cache, pinned=bool(phase4_cfg.get("input_manifest_id")), ml_pipe=ml_pipe,
         )
 
         phase4_meta = {

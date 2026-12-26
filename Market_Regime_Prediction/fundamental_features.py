@@ -380,6 +380,7 @@ def prepare_raw_fundamental_features(
             "period_branch": "none",
             "available_quarters_by_ts": [],
             "currency_mismatch_masked": False,
+            "equity_diagnostics": {"nonpositive_equity_masked": False, "nonpositive_equity_bars": 0, "missing_equity_bars": n},
             "missingness": {c: 1.0 for c in FUNDAMENTAL_FEATURE_COLS},
             "pit_disclosures": build_pit_disclosures(
                 ticker=ticker,
@@ -518,6 +519,11 @@ def prepare_raw_fundamental_features(
         "period_history": period_history,
         "available_quarters_by_ts": avail_quarters,
         "currency_mismatch_masked": bool(currency_mismatch_masked),
+        "equity_diagnostics": {
+            "nonpositive_equity_masked": bool((np.isfinite(equity_arr) & (equity_arr <= 0)).any()),
+            "nonpositive_equity_bars": int((np.isfinite(equity_arr) & (equity_arr <= 0)).sum()),
+            "missing_equity_bars": int((~np.isfinite(equity_arr)).sum()),
+        },
         "split_adjusted_close_provided": split_adjusted_close is not None,
         "statement_currency": stmt_ccy,
         "trading_currency": trad_ccy,

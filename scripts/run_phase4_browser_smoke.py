@@ -654,6 +654,44 @@ def main() -> int:
                 for k, v in {**expected_sync, "feature_set": "macro"}.items():
                     assert macro_payload[k] == macro_payload["params"][k] == v, (k, macro_payload)
                 scenarios["full_quant_to_macro_posted_config"] = {"passed": True, "posted_config": macro_payload}
+
+                # Old multi-input records without a durable manifest must offer latest only.
+                con = sqlite3.connect(str(td / "runs.db"))
+                try:
+                    row = con.execute("SELECT * FROM runs WHERE run_id = ?", (j_aapl_id,))
+                    columns = [d[0] for d in row.description]
+                    old = dict(zip(columns, row.fetchone()))
+                    old.update(run_id="incomplete_inputs_ui_test", label="INCOMPLETE_INPUTS_RECORD", created_at=float(old["created_at"]) + 20)
+                    for key in ("provenance_json", "metadata_json", "config_json"):
+                        doc = json.loads(old[key])
+                        doc.pop("input_manifest_id", None)
+                        if isinstance(doc.get("data_provenance"), dict):
+                            doc["data_provenance"].pop("input_manifest_id", None)
+                        if isinstance(doc.get("params"), dict):
+                            doc["params"].pop("input_manifest_id", None)
+                        old[key] = json.dumps(doc)
+                    con.execute(f"INSERT INTO runs ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})", [old[k] for k in columns])
+                    con.commit()
+                finally:
+                    con.close()
+                page.reload(wait_until="networkidle")
+                page.get_by_role("button", name="History").first.click()
+                old_card = page.locator(".history-item", has_text="INCOMPLETE_INPUTS_RECORD").first
+                assert old_card.get_by_role("button", name="Replay Original Snapshot").is_disabled()
+                seen_old = {j["job_id"] for j in page.request.get(f"{url}/api/jobs").json()["jobs"]}
+                old_card.get_by_role("button", name="Re-run on Latest Refreshed Data").click()
+                latest_job = _wait_new_terminal_job(page, url, seen_old)
+                assert latest_job["status"] == "completed", latest_job
+                latest_payload = cap_9[-1]
+                for key in ("input_manifest_id", "snapshot_sha256", "replay_manifest_id", "expected_dataset_version"):
+                    assert latest_payload.get(key) is None, latest_payload
+                    assert key not in latest_payload["params"], latest_payload
+                saved_latest = page.request.get(f"{url}/api/history/{latest_job['job_id']}").json()
+                assert saved_latest["input_manifest_id"]
+                assert len(saved_latest["data_provenance"]["pit_disclosures"]) >= 2
+                assert saved_latest["feature_schema_version"] == "phase4_quant_v1"
+                assert saved_latest["split_policy"] == "purged_v2"
+                scenarios["incomplete_saved_inputs_block_exact_replay_allow_latest"] = {"passed": True, "posted_config": latest_payload}
                 page.unroute("**/api/runs", _cap_9)
             finally:
                 browser.close()
