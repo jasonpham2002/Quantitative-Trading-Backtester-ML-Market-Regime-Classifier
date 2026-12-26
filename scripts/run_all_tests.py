@@ -69,6 +69,7 @@ PHASE2_OFFLINE_TESTS: tuple[str, ...] = (
 )
 PHASE4_OFFLINE_TESTS: tuple[str, ...] = (
     "test_ml_leakage_and_quant_features.py",
+    "test_phase4_astra_regressions.py",
 )
 LIVE_TESTS: tuple[str, ...] = ("test_live_tv_integration.py",)
 STANDALONE_HARNESSES: tuple[str, ...] = (

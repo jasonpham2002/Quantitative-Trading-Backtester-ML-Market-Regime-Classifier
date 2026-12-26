@@ -87,7 +87,7 @@ def _make_funds(start_date: str = "2020-03-31", n_q: int = 16) -> dict[str, pd.D
     eq = np.array([65.0 + 2.5 * i for i in range(n_q)], dtype="float64")
 
     def _f(fid: str, period: str, vals: np.ndarray) -> pd.DataFrame:
-        return pd.DataFrame({
+        frame = pd.DataFrame({
             "timestamp": ts_arr,
             "point_ts_utc": q_dates.as_unit("ns"),
             "value": vals,
@@ -95,6 +95,9 @@ def _make_funds(start_date: str = "2020-03-31", n_q: int = 16) -> dict[str, pd.D
             "fund_id": fid,
             "period": period,
         })
+        # Explicit reporting-currency metadata for this synthetic fixture only.
+        frame.attrs["statement_currency"] = "USD"
+        return frame
 
     return {
         "total_revenue": _f("total_revenue", "FQ", rev),

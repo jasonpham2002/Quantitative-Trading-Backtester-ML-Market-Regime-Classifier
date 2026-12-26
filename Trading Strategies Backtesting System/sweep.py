@@ -20,6 +20,7 @@ from engine import (
     _extract_phase4_ml_settings,
     _fit_regime_model_split,
     _prepare_phase4_ml_inputs,
+    _record_phase4_fitted_transforms,
     _resolve_input_manifest_pins,
     _safe_calendar,
     _sanitize_value,
@@ -264,6 +265,7 @@ def run_parameter_sweep(
             cache_only=cache_only,
             force_refresh=force_refresh,
             drop_incomplete_last_bar=bool(config.get("drop_incomplete_last_bar", True)),
+            defer_manifest_write=True,
         )
         horizon_bars = int(phase4_cfg["prediction_horizon_bars"])
 
@@ -396,6 +398,11 @@ def run_parameter_sweep(
             )
             ml_probs = split_res["probs"]
             sim_df = split_res["test_df"].copy()
+
+        _record_phase4_fitted_transforms(
+            data_provenance, input_meta, [ml_pipe.fitted_transform_state or {}],
+            cache=cache, pinned=bool(phase4_cfg.get("input_manifest_id")),
+        )
 
         phase4_meta = {
             "split_policy": ml_pipe.split_policy,

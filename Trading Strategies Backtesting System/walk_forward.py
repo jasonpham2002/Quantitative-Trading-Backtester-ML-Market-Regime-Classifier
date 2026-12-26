@@ -20,6 +20,7 @@ from engine import (
     _extract_phase4_ml_settings,
     _fit_predict_fold_ml,
     _prepare_phase4_ml_inputs,
+    _record_phase4_fitted_transforms,
     _resolve_input_manifest_pins,
     _safe_calendar,
     _sanitize_value,
@@ -342,6 +343,7 @@ def run_walk_forward_analysis(
             cache_only=cache_only,
             force_refresh=force_refresh,
             drop_incomplete_last_bar=bool(config.get("drop_incomplete_last_bar", True)),
+            defer_manifest_write=True,
         )
 
         ml_pipe = Pipeline(
@@ -378,6 +380,7 @@ def run_walk_forward_analysis(
             val_ratio=0.15 if uses_val else 0.0,
         )
 
+        fitted_states: list[dict[str, Any]] = []
         eff_sets: list[str] = []
         fb_reasons: list[str] = []
         for idx, fold in enumerate(folds, start=1):
@@ -387,11 +390,6 @@ def run_walk_forward_analysis(
                 "percent": 14 + int(78 * (idx / len(folds))),
                 "message": f"WFA Fold {idx}/{len(folds)} ({mode}): training {model_type}...",
             })
-            if fold.get("effective_feature_set"):
-                eff_sets.append(str(fold["effective_feature_set"]))
-            if fold.get("feature_fallback_reason"):
-                fb_reasons.append(str(fold["feature_fallback_reason"]))
-
             f_train_df = fold["train_df"]
             f_test_df = fold["test_df"]
             fold_res = _fit_predict_fold_ml(
@@ -421,6 +419,12 @@ def run_walk_forward_analysis(
                 test_start_pos=fold.get("test_start_pos"),
                 f_train_target_ref_ts=fold.get("train_target_ref_ts"),
             )
+
+            selected_state = fold_res.get("inner_transform_state") or fold["transform_state"]
+            fitted_states.append(selected_state)
+            eff_sets.append(selected_state["effective_feature_set"])
+            if selected_state.get("feature_fallback_reason"):
+                fb_reasons.append(selected_state["feature_fallback_reason"])
 
             best_fold_params = dict(fold_res["best_fold_params"])
             if strategy_id == "PureMLStrategy":
@@ -507,9 +511,14 @@ def run_walk_forward_analysis(
                 "oos_accuracy": float(eval_oos["Accuracy"]),
                 "purged_train_to_val": int(fold.get("purged_train_to_val", 0)),
                 "purged_val_to_test": int(fold.get("purged_val_to_test", purge_gap)),
-                "effective_feature_set": fold.get("effective_feature_set", feature_set),
-                "feature_fallback_reason": fold.get("feature_fallback_reason"),
+                "effective_feature_set": selected_state["effective_feature_set"],
+                "feature_fallback_reason": selected_state.get("feature_fallback_reason"),
             })
+
+        _record_phase4_fitted_transforms(
+            data_provenance, input_meta, fitted_states,
+            cache=cache, pinned=bool(phase4_cfg.get("input_manifest_id")),
+        )
 
         phase4_meta = {
             "split_policy": phase4_cfg["split_policy"],

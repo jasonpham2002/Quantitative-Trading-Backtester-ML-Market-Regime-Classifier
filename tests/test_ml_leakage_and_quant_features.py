@@ -162,7 +162,7 @@ def _make_equity_fundamentals(start_date: str = "2020-03-31", n_quarters: int = 
     equity = np.array([60.0 + 3.0 * i for i in range(n_quarters)], dtype="float64")
 
     def _df(fid: str, period: str, vals: np.ndarray) -> pd.DataFrame:
-        return pd.DataFrame(
+        frame = pd.DataFrame(
             {
                 "timestamp": ts_arr,
                 "point_ts_utc": q_dates.as_unit("ns"),
@@ -172,6 +172,9 @@ def _make_equity_fundamentals(start_date: str = "2020-03-31", n_quarters: int = 
                 "period": period,
             }
         )
+        # Explicit reporting-currency metadata for this synthetic fixture only.
+        frame.attrs["statement_currency"] = "USD"
+        return frame
 
     return {
         "total_revenue": _df("total_revenue", "FQ", rev),
@@ -268,7 +271,7 @@ class TestSplitPolicyAndPurging(unittest.TestCase):
         cal = _make_calendar_df()
         pipe = Pipeline(
             df,
-            ticker="NASDAQ:AAPL",
+            trading_currency="USD", statement_currency="USD", ticker="NASDAQ:AAPL",
             feature_set="full_quant",
             include_missing_flags=False,
             calendar_df=cal,
@@ -282,7 +285,7 @@ class TestSplitPolicyAndPurging(unittest.TestCase):
 
         pipe_flags = Pipeline(
             df,
-            ticker="NASDAQ:AAPL",
+            trading_currency="USD", statement_currency="USD", ticker="NASDAQ:AAPL",
             feature_set="full_quant",
             include_missing_flags=True,
             calendar_df=cal,
@@ -367,7 +370,7 @@ class TestSplitPolicyAndPurging(unittest.TestCase):
         cal_base = _make_calendar_df(start_date="2020-01-10", n_events=60)
 
         p_a = Pipeline(
-            df_base.copy(), ticker="NASDAQ:AAPL", feature_set="full_quant",
+            df_base.copy(), trading_currency="USD", statement_currency="USD", ticker="NASDAQ:AAPL", feature_set="full_quant",
             calendar_df=cal_base.copy(), fundamental_series={k: v.copy() for k, v in funds_base.items()},
             split_adjusted_close=df_base["Close"].copy(),
         )
@@ -387,7 +390,7 @@ class TestSplitPolicyAndPurging(unittest.TestCase):
         )
 
         p_b = Pipeline(
-            df_mut, ticker="NASDAQ:AAPL", feature_set="full_quant",
+            df_mut, trading_currency="USD", statement_currency="USD", ticker="NASDAQ:AAPL", feature_set="full_quant",
             calendar_df=cal_mut, fundamental_series=funds_mut,
             split_adjusted_close=df_mut["Close"].copy(),
         )
@@ -475,7 +478,7 @@ class TestLookbackModesAndInference(unittest.TestCase):
         funds = _make_equity_fundamentals(start_date="2020-03-31", n_quarters=16)
         cal = _make_calendar_df(start_date="2020-01-10", n_events=60)
         pipe = Pipeline(
-            df, ticker="NASDAQ:AAPL", feature_set="full_quant",
+            df, trading_currency="USD", statement_currency="USD", ticker="NASDAQ:AAPL", feature_set="full_quant",
             calendar_df=cal, fundamental_series=funds,
             split_adjusted_close=df["Close"],
         )
@@ -675,7 +678,7 @@ class TestMacroAndFundamentalFeatures(unittest.TestCase):
         # 4. All-NaN training column falls back even if TEST has finite values!
         late_only = _make_equity_fundamentals(start_date="2022-09-30", n_quarters=6)
         p_late = Pipeline(
-            df, ticker="NASDAQ:AAPL", feature_set="full_quant", non_equity_fallback="macro",
+            df, trading_currency="USD", statement_currency="USD", ticker="NASDAQ:AAPL", feature_set="full_quant", non_equity_fallback="macro",
             fundamental_series=late_only, split_adjusted_close=df["Close"],
         )
         p_late.clean_and_prepare()
@@ -2192,6 +2195,7 @@ class TestSection94IndependentPerturbationMatrix(unittest.TestCase):
     def _make_pipe(self, df, cal, funds, *, feature_set="full_quant", **kwargs):
         return Pipeline(
             df.copy(), ticker="NASDAQ:AAPL", feature_set=feature_set,
+            trading_currency="USD", statement_currency="USD",
             calendar_df=cal.copy(), fundamental_series={k: v.copy() for k, v in funds.items()},
             split_adjusted_close=df["Close"].copy(), **kwargs,
         )

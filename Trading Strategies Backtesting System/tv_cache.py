@@ -4765,6 +4765,69 @@ class MarketDataCache:
                         protected_manifests.add(mid)
                         changed = True
 
+            # Phase 4: Protect active pointer + keep_latest_per_key history & DB-referenced fundamentals/calendar/input_manifests!
+            def _protect_aux_meta_dir(meta_dir_p: Path, target_set: set[str]) -> str | None:
+                if not meta_dir_p.exists():
+                    return None
+                for mf in meta_dir_p.glob("*.meta.json"):
+                    if mf.is_symlink() or not mf.is_file():
+                        return mf.name
+                    try:
+                        mobj = json.loads(mf.read_text(encoding="utf-8"))
+                        family = "fundamentals" if meta_dir_p == self.fundamentals_meta_dir else "calendar"
+                        if not isinstance(mobj, dict) or mobj.get("kind") != family:
+                            raise ValueError("invalid auxiliary pointer kind")
+                        sha = mobj.get("snapshot_sha256")
+                        if not _is_sha64(sha) or not isinstance(mobj.get("fetched_at_utc"), str):
+                            raise ValueError("missing auxiliary snapshot identity or fetch timestamp")
+                        if family == "fundamentals":
+                            lag = mobj["fundamental_lag_days"]
+                            if not _is_int(lag) or lag < 0:
+                                raise ValueError("invalid fundamental lag")
+                            lkey = self._fundamental_logical_key(mobj["canonical_symbol"], mobj["fund_id"], mobj["period"], lag)
+                            if mobj.get("logical_key") != lkey or self._fundamental_meta_path(lkey).name != mf.name:
+                                raise ValueError("fundamental pointer identity mismatch")
+                            if mobj.get("role") != f"fundamentals:{mobj['fund_id']}:{mobj['period']}":
+                                raise ValueError("fundamental role mismatch")
+                            count = mobj.get("point_count")
+                            snapshot_dir = self.fundamentals_snapshots_dir
+                        else:
+                            countries = mobj["countries"]
+                            if not isinstance(countries, list) or not countries or any(not isinstance(c, str) or not c for c in countries):
+                                raise ValueError("invalid calendar countries")
+                            if not _is_int(mobj.get("year")) or not 1900 <= mobj["year"] <= 9999:
+                                raise ValueError("invalid calendar year")
+                            importance = normalize_economic_importance(mobj["min_importance"])
+                            if self._calendar_meta_path(tuple(countries), mobj["year"], importance).name != mf.name:
+                                raise ValueError("calendar pointer identity mismatch")
+                            if mobj.get("role") != f"calendar:{'-'.join(countries)}:{mobj['year']}":
+                                raise ValueError("calendar role mismatch")
+                            count = mobj.get("event_count")
+                            snapshot_dir = self.calendar_snapshots_dir
+                        if not _is_int(count) or count < 0:
+                            raise ValueError("invalid auxiliary row count")
+                        active = snapshot_dir / f"{sha}.parquet"
+                        if active.is_symlink() or not active.is_file() or _sha256_file(active) != sha:
+                            raise ValueError("auxiliary active snapshot missing or corrupt")
+                        prevs = mobj.get("previous_snapshots")
+                        if not isinstance(prevs, list) or any(not _is_sha64(p.get("snapshot_sha256") if isinstance(p, dict) else p) for p in prevs):
+                            raise ValueError("invalid auxiliary history")
+                        target_set.add(sha)
+                        kept = prevs[-keep_n:] if keep_n > 0 else []
+                        for p in kept:
+                            psha = p.get("snapshot_sha256") if isinstance(p, dict) else p
+                            if _is_sha64(psha):
+                                target_set.add(str(psha))
+                    except Exception:
+                        return mf.name
+                return None
+
+            bad_fm = _protect_aux_meta_dir(self.fundamentals_meta_dir, protected_fund_snaps)
+            if bad_fm is not None:
+                return {"status": "aborted_unreadable_meta", "deleted": [], "deleted_manifests": [], "meta_file": bad_fm}
+            bad_cm = _protect_aux_meta_dir(self.calendar_meta_dir, protected_cal_snaps)
+            if bad_cm is not None:
+                return {"status": "aborted_unreadable_meta", "deleted": [], "deleted_manifests": [], "meta_file": bad_cm}
             now_ts = self._now_utc().timestamp()
             min_age_sec = max(0.0, float(max_age_days)) * 86400.0
             deleted_snaps: list[str] = []
@@ -4809,34 +4872,6 @@ class MarketDataCache:
                     deleted_snaps.append(sha)
                 if deleted_snaps and not dry_run:
                     _fsync_dir(self.snapshots_dir)
-
-            # Phase 4: Protect active pointer + keep_latest_per_key history & DB-referenced fundamentals/calendar/input_manifests!
-            def _protect_aux_meta_dir(meta_dir_p: Path, target_set: set[str]) -> str | None:
-                if not meta_dir_p.exists():
-                    return None
-                for mf in meta_dir_p.glob("*.meta.json"):
-                    if mf.is_symlink() or mf.is_dir():
-                        continue
-                    try:
-                        mobj = json.loads(mf.read_text(encoding="utf-8"))
-                        if _is_sha64(mobj.get("snapshot_sha256")):
-                            target_set.add(mobj["snapshot_sha256"])
-                        prevs = mobj.get("previous_snapshots") or []
-                        kept = prevs[-keep_n:] if keep_n > 0 else []
-                        for p in kept:
-                            psha = p.get("snapshot_sha256") if isinstance(p, dict) else p
-                            if _is_sha64(psha):
-                                target_set.add(str(psha))
-                    except Exception:
-                        return mf.name
-                return None
-
-            bad_fm = _protect_aux_meta_dir(self.fundamentals_meta_dir, protected_fund_snaps)
-            if bad_fm is not None:
-                return {"status": "aborted_unreadable_meta", "deleted": [], "deleted_manifests": [], "meta_file": bad_fm}
-            bad_cm = _protect_aux_meta_dir(self.calendar_meta_dir, protected_cal_snaps)
-            if bad_cm is not None:
-                return {"status": "aborted_unreadable_meta", "deleted": [], "deleted_manifests": [], "meta_file": bad_cm}
 
             deleted_fundamentals: list[str] = []
             if self.fundamentals_snapshots_dir.exists():

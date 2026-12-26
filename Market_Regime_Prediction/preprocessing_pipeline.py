@@ -180,7 +180,7 @@ class Pipeline:
         asset_class: str | None = None,
         trading_currency: str | None = None,
         statement_currency: str | None = None,
-        strict_currency_match: bool = False,
+        strict_currency_match: bool = True,
         calendar_df: pd.DataFrame | None = None,
         fundamental_series: dict[str, pd.DataFrame] | None = None,
         split_adjusted_close: pd.Series | np.ndarray | None = None,
@@ -373,74 +373,53 @@ class Pipeline:
                 return df, ex_dates
 
             if self.interval == "1W":
-                # Scale trading-day windows cleanly to weekly session equivalents (5 trading days/week)
-                w1, w5, w10, w14, w20, w50 = 1, 1, 2, 3, 4, 10
-                w_returns = close.pct_change(w1)
-                df["ret_5d"] = close.pct_change(w5)
-                df["vol_20d"] = w_returns.rolling(window=w20).std()
-                df["rsi_14"] = _compute_rsi_series(close, window=w14)
-                df["sma50_ratio"] = close / close.rolling(window=w50).mean()
+                positions = self._weekly_session_positions(df.index)
+                utc_idx = pd.DatetimeIndex(pd.Timestamp("1970-01-01", tz="UTC") + pd.to_timedelta(positions, unit="D")).as_unit("ns")
+            else:
+                # Intraday (1m, 5m, 15m, 1h, 4h): build causal COMPLETED-session summary series!
+                # For any bar on session d_t, prior-session indicators strictly shift(1) so zero intra-session
+                # future close leaks into bar t.
+                sess_series = pd.Series(ex_dates, index=df.index)
+                sess_df = pd.DataFrame(
+                    {"_d": sess_series.values, "Close": close.values, "Volume": volume.values}
+                ).groupby("_d", sort=True).agg(sess_close=("Close", "last"), sess_vol=("Volume", "mean"))
+                sc = sess_df["sess_close"]
+                sv = sess_df["sess_vol"]
+                s_ret = sc.pct_change()
+                # Map COMPLETED prior-session rolling stats onto current session (shift(1) = strictly causal!)
+                prior_c1 = sc.shift(1)
+                prior_c5 = sc.shift(5)
+                prior_c10 = sc.shift(10)
+                prior_vol10 = s_ret.rolling(window=10).std().shift(1)
+                prior_vol20 = s_ret.rolling(window=20).std().shift(1)
+                prior_sma20 = sc.rolling(window=20).mean().shift(1)
+                prior_sma50 = sc.rolling(window=50).mean().shift(1)
+                prior_rsi14 = _compute_rsi_series(sc, window=14).shift(1)
+                prior_vol_sma20 = sv.rolling(window=20).mean().shift(1)
+                prior_ema12 = sc.ewm(span=12, adjust=False).mean().shift(1)
+                prior_ema26 = sc.ewm(span=26, adjust=False).mean().shift(1)
+                prior_macd = (prior_ema12 - prior_ema26)
+                prior_macd_sig = prior_macd.ewm(span=9, adjust=False).mean()
+
+                df["ret_5d"] = (close / sess_series.map(prior_c5).to_numpy()) - 1.0
+                df["vol_20d"] = sess_series.map(prior_vol20).to_numpy()
+                df["rsi_14"] = sess_series.map(prior_rsi14).to_numpy()
+                df["sma50_ratio"] = close / sess_series.map(prior_sma50).to_numpy()
+
                 if is_ext:
                     df["candle_body"] = (close - open_p) / open_p
                     df["intraday_range"] = (high - low) / close
-                    vol_sma = volume.rolling(window=w20).mean()
-                    df["volume_ratio"] = volume / (vol_sma + 1e-10)
-                    df["ret_1d"] = w_returns
-                    df["ret_10d"] = close.pct_change(w10)
-                    df["vol_10d"] = w_returns.rolling(window=w10).std()
-                    df["sma20_ratio"] = close / close.rolling(window=w20).mean()
-                    ema_12 = close.ewm(span=3, adjust=False).mean()
-                    ema_26 = close.ewm(span=6, adjust=False).mean()
-                    macd = ema_12 - ema_26
-                    df["macd_norm"] = macd / close
-                    df["macd_hist_norm"] = (macd - macd.ewm(span=2, adjust=False).mean()) / close
+                    df["volume_ratio"] = volume / (sess_series.map(prior_vol_sma20).to_numpy() + 1e-10)
+                    df["ret_1d"] = (close / sess_series.map(prior_c1).to_numpy()) - 1.0
+                    df["ret_10d"] = (close / sess_series.map(prior_c10).to_numpy()) - 1.0
+                    df["vol_10d"] = sess_series.map(prior_vol10).to_numpy()
+                    df["sma20_ratio"] = close / sess_series.map(prior_sma20).to_numpy()
+                    p_macd_arr = sess_series.map(prior_macd).to_numpy()
+                    p_hist_arr = sess_series.map(prior_macd - prior_macd_sig).to_numpy()
+                    df["macd_norm"] = p_macd_arr / close
+                    df["macd_hist_norm"] = p_hist_arr / close
                     df["vol_regime"] = df["vol_10d"] / (df["vol_20d"] + 1e-10)
                 return df, ex_dates
-
-            # Intraday (1m, 5m, 15m, 1h, 4h): build causal COMPLETED-session summary series!
-            # For any bar on session d_t, prior-session indicators strictly shift(1) so zero intra-session
-            # future close leaks into bar t.
-            sess_series = pd.Series(ex_dates, index=df.index)
-            sess_df = pd.DataFrame(
-                {"_d": sess_series.values, "Close": close.values, "Volume": volume.values}
-            ).groupby("_d", sort=True).agg(sess_close=("Close", "last"), sess_vol=("Volume", "mean"))
-            sc = sess_df["sess_close"]
-            sv = sess_df["sess_vol"]
-            s_ret = sc.pct_change()
-            # Map COMPLETED prior-session rolling stats onto current session (shift(1) = strictly causal!)
-            prior_c1 = sc.shift(1)
-            prior_c5 = sc.shift(5)
-            prior_c10 = sc.shift(10)
-            prior_vol10 = s_ret.rolling(window=10).std().shift(1)
-            prior_vol20 = s_ret.rolling(window=20).std().shift(1)
-            prior_sma20 = sc.rolling(window=20).mean().shift(1)
-            prior_sma50 = sc.rolling(window=50).mean().shift(1)
-            prior_rsi14 = _compute_rsi_series(sc, window=14).shift(1)
-            prior_vol_sma20 = sv.rolling(window=20).mean().shift(1)
-            prior_ema12 = sc.ewm(span=12, adjust=False).mean().shift(1)
-            prior_ema26 = sc.ewm(span=26, adjust=False).mean().shift(1)
-            prior_macd = (prior_ema12 - prior_ema26)
-            prior_macd_sig = prior_macd.ewm(span=9, adjust=False).mean()
-
-            df["ret_5d"] = (close / sess_series.map(prior_c5).to_numpy()) - 1.0
-            df["vol_20d"] = sess_series.map(prior_vol20).to_numpy()
-            df["rsi_14"] = sess_series.map(prior_rsi14).to_numpy()
-            df["sma50_ratio"] = close / sess_series.map(prior_sma50).to_numpy()
-
-            if is_ext:
-                df["candle_body"] = (close - open_p) / open_p
-                df["intraday_range"] = (high - low) / close
-                df["volume_ratio"] = volume / (sess_series.map(prior_vol_sma20).to_numpy() + 1e-10)
-                df["ret_1d"] = (close / sess_series.map(prior_c1).to_numpy()) - 1.0
-                df["ret_10d"] = (close / sess_series.map(prior_c10).to_numpy()) - 1.0
-                df["vol_10d"] = sess_series.map(prior_vol10).to_numpy()
-                df["sma20_ratio"] = close / sess_series.map(prior_sma20).to_numpy()
-                p_macd_arr = sess_series.map(prior_macd).to_numpy()
-                p_hist_arr = sess_series.map(prior_macd - prior_macd_sig).to_numpy()
-                df["macd_norm"] = p_macd_arr / close
-                df["macd_hist_norm"] = p_hist_arr / close
-                df["vol_regime"] = df["vol_10d"] / (df["vol_20d"] + 1e-10)
-            return df, ex_dates
 
         # calendar_time_scaled: exact UTC Timedelta rolling windows strictly causal (ts <= t)
         ts_ns = utc_idx.asi8
@@ -513,11 +492,29 @@ class Pipeline:
 
         return df, ex_dates
 
+    def _weekly_session_positions(self, index: pd.DatetimeIndex) -> np.ndarray:
+        """Maps weekly observations to actual exchange-session ordinals, including holiday weeks."""
+        from market_calendar import get_market_calendar
+        _, dates = compute_decision_cutoffs(
+            pd.DatetimeIndex(index), interval="1W", calendar_id=self.calendar_id, session_type=self.session_type
+        )
+        if not dates:
+            return np.array([], dtype="int64")
+        sessions = get_market_calendar(self.calendar_id or "XNYS").expected_sessions(dates[0], dates[-1])
+        ranks = {d: i for i, d in enumerate(sessions)}
+        return np.asarray([ranks[d] for d in dates], dtype="int64")
+
     def generate_features(self):
         """Calculates technical (+ raw macro & raw fundamental when requested) features."""
         self.df, ex_dates = self._compute_ohlcv_features_on(self.df)
         self._exchange_dates_all = ex_dates
         self.pit_disclosures = []
+        if self.interval == "1W" and self.lookback_mode == "trading_day_scaled":
+            self.pit_disclosures.append(
+                "Weekly session scaling counts actual exchange sessions: lags use the last observed weekly close "
+                "at/before the session cutoff; targets use the first observed weekly close at/after it. "
+                "Daily closes inside a weekly candle are unavailable; target_ref_ts records the observed bar."
+            )
 
         if self.feature_set in {"macro", "full_quant"}:
             m_idx = pd.DatetimeIndex(self.df.index)
@@ -599,13 +596,15 @@ class Pipeline:
                     for i in range(n - h):
                         ref_ts_list[i] = _to_utc_ts(idx_vals[i + h])
             elif self.interval == "1W":
-                step_w = max(1, int(round(h / 5.0)))
-                sma_50 = close.rolling(window=10).mean().to_numpy(dtype="float64")
-                if step_w < n:
-                    future_close[: n - step_w] = c_arr[step_w:]
-                    idx_vals = self.df.index
-                    for i in range(n - step_w):
-                        ref_ts_list[i] = _to_utc_ts(idx_vals[i + step_w])
+                positions = self._weekly_session_positions(self.df.index)
+                axis = pd.DatetimeIndex(pd.Timestamp("1970-01-01", tz="UTC") + pd.to_timedelta(positions, unit="D")).as_unit("ns")
+                sma_50 = pd.Series(c_arr, index=axis).rolling("50D", min_periods=1).mean().to_numpy(copy=True)
+                sma_50[(positions - positions[0]) < 50] = np.nan
+                targets = np.searchsorted(positions, positions + h, side="left")
+                for i, j in enumerate(targets):
+                    if j < n:
+                        future_close[i] = c_arr[j]
+                        ref_ts_list[i] = _to_utc_ts(self.df.index[j])
             else:
                 # Intraday: target is final bar of session (s_t + h)
                 utc_idx = _to_utc_index(self.df.index)
@@ -727,6 +726,7 @@ class Pipeline:
         fb_reason: str | None = None
         fund_state: dict[str, Any] | None = None
         macro_scale_state: dict[str, Any] | None = None
+        eligibility = None
 
         if self.requested_feature_set == "full_quant":
             eligible, reason = evaluate_fundamental_eligibility(
@@ -735,6 +735,13 @@ class Pipeline:
                 self._fund_meta or {},
                 non_equity_fallback=self.non_equity_fallback,
             )
+            cutoff = _to_utc_ts(df_frame.iloc[pos].index.max())
+            known_periods = [p for p in (self._fund_meta or {}).get("period_history", []) if pd.Timestamp(p["available_ts"]) < cutoff]
+            eligibility = {
+                "eligible": eligible, "reason": reason, "training_cutoff": cutoff.isoformat(),
+                "period": known_periods[-1] if known_periods else None,
+                "statement_currency": self.statement_currency, "trading_currency": self.trading_currency,
+            }
             if not eligible:
                 fb_reason = reason
                 if self.non_equity_fallback == "error":
@@ -765,6 +772,7 @@ class Pipeline:
             "feature_names": list(eff_cols),
             "macro_scale_state": macro_scale_state,
             "fund_transform_state": fund_state,
+            "fundamental_eligibility": eligibility,
             "mean_": None,
             "std_": None,
         }

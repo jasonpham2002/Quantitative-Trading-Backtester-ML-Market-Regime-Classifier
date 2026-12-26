@@ -255,7 +255,7 @@ class StubProvider:
             spacing_median_days=med_days,
             series_structure=structure,
             point_count=len(df),
-            statement_currency=kwargs.get("statement_currency", "USD"),
+            statement_currency=df.attrs.get("statement_currency"),
             warnings=[],
         )
 

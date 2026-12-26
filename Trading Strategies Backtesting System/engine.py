@@ -1756,6 +1756,14 @@ def _format_manifest_bound(ts: Any, *, interval: str) -> str:
     return t_u.isoformat().replace("+00:00", "Z")
 
 
+def _verified_statement_currency(metadata: dict[str, dict[str, Any]]) -> str | None:
+    values = [m.get("statement_currency") for m in metadata.values() if m.get("snapshot_sha256")]
+    if not values or any(not isinstance(v, str) or not v.strip() for v in values):
+        return None
+    currencies = {v.strip().upper() for v in values}
+    return next(iter(currencies)) if len(currencies) == 1 else None
+
+
 def _prepare_phase4_ml_inputs(
     *,
     dataset_id: str,
@@ -1778,7 +1786,7 @@ def _prepare_phase4_ml_inputs(
     fs = str(feature_set or "basic").lower()
     inst = data_provenance.get("instrument") or {}
     asset_class = inst.get("market_type") or inst.get("asset_class")
-    trading_ccy = inst.get("currency_code") or inst.get("currency")
+    trading_ccy = inst.get("quote_currency") or inst.get("currency_code") or inst.get("currency")
     input_meta: dict[str, Any] = {
         "asset_class": asset_class,
         "trading_currency": trading_ccy,
@@ -1849,7 +1857,11 @@ def _prepare_phase4_ml_inputs(
             _sp_df = to_interval_frame(_sp_df, interval=interval, calendar_id=data_provenance.get("calendar_id"))
             split_close = _sp_df["Close"].copy()
         else:
-            split_close = None
+            split_close = (
+                full_df["Close"].copy()
+                if str(data_provenance.get("effective_adjustment") or p_info_rep.get("adjustment")).lower() == "splits"
+                else None
+            )
         input_meta["input_manifest_id"] = str(pin_mid)
         cal_parts = m_body.get("calendar") or []
         if cal_parts:
@@ -1857,10 +1869,7 @@ def _prepare_phase4_ml_inputs(
         f_map = m_body.get("fundamentals") or {}
         if f_map:
             input_meta["fundamentals_snapshot_sha256"] = m_body.get("fundamentals_snapshot_sha256")
-            for _fk, fv in f_map.items():
-                if fv and fv.get("statement_currency"):
-                    stmt_ccy = fv["statement_currency"]
-                    break
+            stmt_ccy = _verified_statement_currency(f_map)
         input_meta["statement_currency"] = stmt_ccy
         input_meta["snapshot_refs"] = list(m_body.get("snapshot_refs") or [])
         data_provenance["input_manifest_id"] = str(pin_mid)
@@ -1868,6 +1877,8 @@ def _prepare_phase4_ml_inputs(
         data_provenance["calendar_snapshot_sha256"] = input_meta["calendar_snapshot_sha256"]
         data_provenance["fundamentals_snapshot_sha256"] = input_meta["fundamentals_snapshot_sha256"]
         data_provenance["snapshot_refs"] = list(input_meta["snapshot_refs"])
+        data_provenance["feature_schema_version"] = m_body.get("feature_schema_version") or FEATURE_SCHEMA_VERSION
+        data_provenance["split_policy"] = phase4_cfg["split_policy"]
         return cal_df, fund_series, split_close, input_meta
 
     # 2. Live/cache fetch path for macro / full_quant inputs
@@ -1903,10 +1914,7 @@ def _prepare_phase4_ml_inputs(
                     refresh=force_refresh,
                     cache_only=cache_only,
                 )
-                for _fk, fv in fund_meta_map.items():
-                    if fv.get("statement_currency"):
-                        stmt_ccy = fv["statement_currency"]
-                        break
+                stmt_ccy = _verified_statement_currency(fund_meta_map)
                 input_meta["statement_currency"] = stmt_ccy
             except Exception as exc:
                 input_meta["warnings"].append(f"Fundamentals unavailable ({type(exc).__name__}: {exc}).")
@@ -2076,7 +2084,51 @@ def _prepare_phase4_ml_inputs(
         data_provenance["split_policy"] = phase4_cfg["split_policy"]
         data_provenance["snapshot_refs"] = refs
 
+    data_provenance["feature_schema_version"] = FEATURE_SCHEMA_VERSION
+    data_provenance["split_policy"] = phase4_cfg["split_policy"]
     return cal_df, fund_series, split_close, input_meta
+
+
+def _summarize_fitted_transform(state: dict[str, Any]) -> dict[str, Any]:
+    """Serializable fitted values sufficient to audit a model's preprocessing coordinates."""
+    return _sanitize_value({
+        "feature_schema_version": state.get("schema_version"),
+        "transform_version": state.get("transform_version"),
+        "requested_feature_set": state.get("requested_feature_set"),
+        "effective_feature_set": state.get("effective_feature_set"),
+        "feature_fallback_reason": state.get("feature_fallback_reason"),
+        "feature_names": state.get("feature_names", []),
+        "mean": np.asarray(state.get("mean_", [])),
+        "std": np.asarray(state.get("std_", [])),
+        "macro_scale_state": state.get("macro_scale_state"),
+        "fund_transform_state": state.get("fund_transform_state"),
+        "fundamental_eligibility": state.get("fundamental_eligibility"),
+    })
+
+
+def _record_phase4_fitted_transforms(
+    provenance: dict[str, Any], input_meta: dict[str, Any], states: list[dict[str, Any]],
+    *, cache: MarketDataCache | None, pinned: bool,
+) -> None:
+    if not isinstance(provenance.get("input_manifest"), dict):
+        return
+    summaries = [_summarize_fitted_transform(state) for state in states]
+    summary = summaries[0] if len(summaries) == 1 else {"folds": summaries}
+    provenance["fitted_transforms_summary"] = summary
+    if pinned:
+        return
+    body = {**provenance["input_manifest"], "fitted_transforms_summary": summary}
+    body["effective_feature_set"] = summaries[0]["effective_feature_set"] if len(summaries) == 1 else [s["effective_feature_set"] for s in summaries]
+    body["feature_fallback_reason"] = summaries[0]["feature_fallback_reason"] if len(summaries) == 1 else [s["feature_fallback_reason"] for s in summaries]
+    try:
+        target_cache = cache if cache is not None else get_shared_cache()
+        mid, stored = target_cache.write_input_manifest(body)
+    except Exception as exc:
+        input_meta["warnings"].append(f"Failed to persist enriched input_manifest: {exc}")
+        return
+    input_meta["input_manifest_id"] = mid
+    provenance["input_manifest_id"] = mid
+    provenance["input_manifest"] = stored
 
 
 ALL_ML_MODEL_TYPES = {"logistic_regression", *TREE_MODELS, *ENSEMBLE_MODELS, *TORCH_MODELS}
@@ -3549,41 +3601,10 @@ def run_backtest(
         preds = split_res["preds"]
         test_df = split_res["test_df"]
         ml_diagnostics = split_res["ml_diagnostics"]
-        # Enrich freshly persisted input_manifest with resolved effective_feature_set,
-        # feature_fallback_reason & compact fitted_transforms_summary for full provenance!
-        if (
-            not input_manifest_id
-            and isinstance(data_provenance.get("input_manifest"), dict)
-            and ml_diagnostics is not None
-        ):
-            _f_state = getattr(ml_pipe, "fitted_transform_state", None) or {}
-            _m_sigma = ((_f_state.get("macro_scale_state") or {}).get("per_indicator_sigma") or {})
-            _fund_tr = _f_state.get("fund_transform_state") or {}
-            _enriched_body = dict(data_provenance["input_manifest"])
-            _enriched_body["effective_feature_set"] = ml_diagnostics.get("effective_feature_set")
-            _enriched_body["feature_fallback_reason"] = ml_diagnostics.get("feature_fallback_reason")
-            _enriched_body["fitted_transforms_summary"] = _sanitize_value({
-                "feature_names": list(ml_pipe.feature_names),
-                "mean": [float(v) for v in ml_pipe.mean_.tolist()] if ml_pipe.mean_ is not None else [],
-                "std": [float(v) for v in ml_pipe.std_.tolist()] if ml_pipe.std_ is not None else [],
-                "macro_indicator_sigma_count": len(_m_sigma),
-                "fund_winsor_bounds": _fund_tr.get("winsor_bounds") or {},
-                "fund_medians": _fund_tr.get("medians") or {},
-            })
-            _enrich_cache = cache
-            if _enrich_cache is None and not str(data_provenance.get("provider", "")).startswith("legacy"):
-                try:
-                    _enrich_cache = get_shared_cache()
-                except Exception:
-                    _enrich_cache = None
-            if _enrich_cache is not None:
-                try:
-                    _new_mid, _stored_enriched = _enrich_cache.write_input_manifest(_enriched_body)
-                    input_meta["input_manifest_id"] = _new_mid
-                    data_provenance["input_manifest_id"] = _new_mid
-                    data_provenance["input_manifest"] = _stored_enriched
-                except Exception as _exc:
-                    input_meta["warnings"].append(f"Failed to persist enriched input_manifest: {_exc}")
+        _record_phase4_fitted_transforms(
+            data_provenance, input_meta, [ml_pipe.fitted_transform_state or {}],
+            cache=cache, pinned=bool(input_manifest_id),
+        )
 
         if ml_diagnostics is not None:
             ml_diagnostics["input_manifest_id"] = input_meta.get("input_manifest_id")

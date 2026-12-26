@@ -344,7 +344,7 @@ def prepare_raw_fundamental_features(
     asset_class: str | None = None,
     trading_currency: str | None = None,
     statement_currency: str | None = None,
-    strict_currency_match: bool = False,
+    strict_currency_match: bool = True,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Builds raw (unwinsorized, unimputed) PIT fundamental columns aligned to price bar timestamps."""
     idx = pd.DatetimeIndex(index)
@@ -380,17 +380,32 @@ def prepare_raw_fundamental_features(
     for fid in REQUIRED_FUND_IDS:
         norm_map[fid] = _normalize_fund_frame(fundamental_series.get(fid), fid)
 
-    rev_q, period_verified, period_branch, period_reason = reconstruct_quarterly_periods(
-        norm_map["total_revenue"]
-    )
-    rev_yoy_pts = _compute_rev_yoy_series(rev_q, period_verified)
+    rev_q = norm_map["total_revenue"]
+    # Period density is known only from observations available at each release, never future rows.
+    period_history = []
+    verified_rows = []
+    for i, ts in enumerate(rev_q["point_ts_utc"]):
+        prefix, verified, branch, reason = reconstruct_quarterly_periods(rev_q.iloc[:i + 1])
+        verified_rows.append(verified)
+        period_history.append({
+            "available_ts": (ts + pd.Timedelta(days=int(fundamental_lag_days))).isoformat(),
+            "period_verified": verified, "period_branch": branch,
+            "unavailable_reason": reason, "quarter_count": len(prefix) if verified else 0,
+        })
+    period_verified = bool(verified_rows and verified_rows[-1])
+    period_branch = period_history[-1]["period_branch"] if period_history else "empty"
+    period_reason = period_history[-1]["unavailable_reason"] if period_history else "empty_series"
+    rev_yoy_pts = _compute_rev_yoy_series(rev_q, True)
+    rev_yoy_pts.loc[~np.asarray(verified_rows, dtype=bool), "value"] = np.nan
+    rev_fq_pts = rev_q.copy()
+    rev_fq_pts.loc[~np.asarray(verified_rows, dtype=bool), "value"] = np.nan
 
     # Align raw fundamental inputs strictly backward (allow_exact_matches=False)
     rev_yoy_arr = _strict_asof_join(
         bar_ts_utc, rev_yoy_pts, fundamental_lag_days=fundamental_lag_days, out_col="fund_rev_yoy"
     )
     rev_fq_arr = _strict_asof_join(
-        bar_ts_utc, rev_q if period_verified else _normalize_fund_frame(None, "total_revenue"),
+        bar_ts_utc, rev_fq_pts,
         fundamental_lag_days=fundamental_lag_days, out_col="rev_fq"
     )
     eps_ttm_arr = _strict_asof_join(
@@ -416,9 +431,10 @@ def prepare_raw_fundamental_features(
     stmt_ccy = str(statement_currency).strip().upper() if statement_currency else None
     trad_ccy = str(trading_currency).strip().upper() if trading_currency else None
     currency_mismatch_masked = False
+    # Currency verification is mandatory; strict_currency_match remains for older callers.
     if stmt_ccy and trad_ccy and stmt_ccy != trad_ccy:
         currency_mismatch_masked = True
-    elif strict_currency_match and (not stmt_ccy or not trad_ccy):
+    elif not stmt_ccy or not trad_ccy:
         currency_mismatch_masked = True
 
     earnings_yield = np.full(n, np.nan, dtype="float64")
@@ -478,6 +494,7 @@ def prepare_raw_fundamental_features(
         "unavailable_reason": period_reason,
         "period_verified": bool(period_verified),
         "period_branch": period_branch,
+        "period_history": period_history,
         "available_quarters_by_ts": avail_quarters,
         "currency_mismatch_masked": bool(currency_mismatch_masked),
         "split_adjusted_close_provided": split_adjusted_close is not None,
@@ -513,8 +530,6 @@ def evaluate_fundamental_eligibility(
 
     if fund_meta.get("non_equity_reason"):
         return False, str(fund_meta["non_equity_reason"])
-    if not fund_meta.get("period_verified", False):
-        return False, str(fund_meta.get("unavailable_reason") or "fundamental_period_identity_unverified")
 
     pos = [int(i) for i in train_indices]
     if not pos:
@@ -524,8 +539,21 @@ def evaluate_fundamental_eligibility(
     train_end_idx = pd.DatetimeIndex(train_slice.index)
     train_end_utc = (train_end_idx.tz_localize("UTC") if train_end_idx.tz is None else train_end_idx.tz_convert("UTC")).max()
 
+    history = fund_meta.get("period_history")
+    if history is not None:
+        known = [p for p in history if pd.Timestamp(p["available_ts"]) < train_end_utc]
+        period = known[-1] if known else {}
+    else:
+        period = fund_meta
+    if not period.get("period_verified", False):
+        return False, str(period.get("unavailable_reason") or "fundamental_period_identity_unverified")
+    if not fund_meta.get("statement_currency") or not fund_meta.get("trading_currency"):
+        return False, "statement_currency_unverified"
+    if fund_meta["statement_currency"] != fund_meta["trading_currency"]:
+        return False, "statement_currency_mismatch"
+
     avail_ts = fund_meta.get("available_quarters_by_ts") or []
-    train_q_count = sum(1 for s in avail_ts if pd.Timestamp(s) < train_end_utc)
+    train_q_count = period.get("quarter_count", sum(1 for s in avail_ts if pd.Timestamp(s) < train_end_utc))
     if train_q_count < int(min_quarters):
         return False, f"insufficient_train_fundamental_quarters:{train_q_count}<{int(min_quarters)}"
 
