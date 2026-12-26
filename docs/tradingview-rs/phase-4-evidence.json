@@ -1,11 +1,11 @@
 {
   "phase": 4,
-  "pass": "carbon_d358acf_remediation",
+  "pass": "astra_six_blocker_remediation_on_0b1fc7f",
   "branch": "codex/tradingview-rs-migration",
   "starting_commit": "d210f4cf3e3a6196582a1c27598925f35949a1bb",
   "phase3_approved_code_commit": "07be8d3ef32ae0ccd4a349724afb0000c26293f8",
-  "audited_prior_head": "d358acf6ffdd64c28fefd079dcd7528c3586bb07",
-  "candidate_code_commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+  "audited_prior_head": "0b1fc7fa7125b2c43ae8c17a1aa1cfe0e1e0750c",
+  "candidate_code_commit": "09321862dd786728e252d2d81dba183a1e4e23f4",
   "frozen_v3_commit": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
   "upstream_tradingview_rs": {
     "path": "/Users/jasonpham/tradingview-rs/tradingview-rs",
@@ -14,6 +14,8 @@
     "clean": true
   },
   "commits": [
+    "09321862dd786728e252d2d81dba183a1e4e23f4 phase4: fix causal eligibility, replay, GC and fitted provenance",
+    "0b1fc7fa7125b2c43ae8c17a1aa1cfe0e1e0750c docs(phase4): record exact-commit remediation evidence",
     "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137 phase4: normalize replay configs and preserve exact intraday windows",
     "d358acf6ffdd64c28fefd079dcd7528c3586bb07 phase4: update verification report and evidence for nested manifest pin and perturbation fixes",
     "d144e98375289fcc5ce6f8da465ec91890af493e phase4: resolve nested input_manifest_id before defaults and tighten session perturbation tests",
@@ -190,7 +192,7 @@
   ],
   "verification_suites": {
     "phase0_strict": {
-      "commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+      "commit": "09321862dd786728e252d2d81dba183a1e4e23f4",
       "discovered": 68,
       "executed": 68,
       "passed": 68,
@@ -198,10 +200,10 @@
       "errors": 0,
       "skipped": 0,
       "exit_code": 0,
-      "elapsed_sec": 28.311
+      "elapsed_sec": 26.171
     },
     "phase1_offline": {
-      "commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+      "commit": "09321862dd786728e252d2d81dba183a1e4e23f4",
       "discovered": 47,
       "executed": 47,
       "passed": 47,
@@ -209,10 +211,10 @@
       "errors": 0,
       "skipped": 0,
       "exit_code": 0,
-      "elapsed_sec": 111.396
+      "elapsed_sec": 115.278
     },
     "phase2_offline": {
-      "commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+      "commit": "09321862dd786728e252d2d81dba183a1e4e23f4",
       "discovered": 53,
       "executed": 53,
       "passed": 53,
@@ -220,18 +222,18 @@
       "errors": 0,
       "skipped": 0,
       "exit_code": 0,
-      "elapsed_sec": 85.748
+      "elapsed_sec": 82.11
     },
     "phase4_offline": {
-      "commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
-      "discovered": 40,
-      "executed": 40,
-      "passed": 40,
+      "commit": "09321862dd786728e252d2d81dba183a1e4e23f4",
+      "discovered": 47,
+      "executed": 47,
+      "passed": 47,
       "failed": 0,
       "errors": 0,
       "skipped": 0,
       "exit_code": 0,
-      "elapsed_sec": 107.922,
+      "elapsed_sec": 137.796,
       "test_ids": [
         "tests.test_ml_leakage_and_quant_features.TestCarbonAuditRegressions.test_intraday_input_manifest_exact_bounds_partial_day_rollover_dst_and_fx",
         "tests.test_ml_leakage_and_quant_features.TestCarbonAuditRegressions.test_p0_2_cv_hpo_no_future_fold_leakage",
@@ -272,18 +274,28 @@
         "tests.test_ml_leakage_and_quant_features.TestSplitPolicyAndPurging.test_legacy_edge_cases_preserved",
         "tests.test_ml_leakage_and_quant_features.TestSplitPolicyAndPurging.test_perturbation_invariance_val_tune_test_never_leak_into_train",
         "tests.test_ml_leakage_and_quant_features.TestSplitPolicyAndPurging.test_prior_scaled_context_continuity_no_skip_across_purge_gap",
-        "tests.test_ml_leakage_and_quant_features.TestSplitPolicyAndPurging.test_purged_v2_default_vs_legacy_v1_exact_counts"
-      ]
+        "tests.test_ml_leakage_and_quant_features.TestSplitPolicyAndPurging.test_purged_v2_default_vs_legacy_v1_exact_counts",
+        "tests.test_phase4_astra_regressions.TestAstraPhase4.test_currency_unknown_or_mismatch_falls_back_and_strict_fails",
+        "tests.test_phase4_astra_regressions.TestAstraPhase4.test_future_timestamp_density_cannot_change_training_features_or_fitted_values",
+        "tests.test_phase4_astra_regressions.TestAstraPhase4.test_gc_auxiliary_pointer_abort_is_non_destructive_for_every_family",
+        "tests.test_phase4_astra_regressions.TestAstraPhase4.test_hpo_wfa_reports_the_selected_inner_schema_and_actual_fitted_summary",
+        "tests.test_phase4_astra_regressions.TestAstraPhase4.test_split_primary_offline_replay_preserves_all_three_modes_and_provenance",
+        "tests.test_phase4_astra_regressions.TestAstraPhase4.test_weekly_scaled_horizons_and_lookbacks_use_actual_sessions",
+        "tests.test_phase4_astra_regressions.TestAstraPhase4.test_wfa_and_sweep_direct_train_state_invariance_to_sealed_timestamp_density"
+      ],
+      "per_file_discovered": {
+        "test_ml_leakage_and_quant_features.py": 40,
+        "test_phase4_astra_regressions.py": 7
+      }
     },
     "phase3_intraday_and_calendar": {
-      "commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+      "commit": "09321862dd786728e252d2d81dba183a1e4e23f4",
       "discovered": 10,
       "executed": 10,
       "passed": 10,
       "failed": 0,
       "errors": 0,
       "skipped": 0,
-      "exit_code": 0,
       "command": [
         "/Users/jasonpham/PycharmProjects/QuantBacktester/.venv-tv-migration/bin/python",
         "-m",
@@ -295,11 +307,12 @@
         "test_intraday_and_calendar.py",
         "-v"
       ],
+      "exit_code": 0,
       "expected_exit_code": 0,
-      "elapsed_sec": 12.556
+      "elapsed_sec": 15.324
     },
     "frontend_build": {
-      "commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+      "commit": "09321862dd786728e252d2d81dba183a1e4e23f4",
       "tsc_exit": 0,
       "vite_build_exit": 0,
       "command": [
@@ -308,12 +321,12 @@
         "build"
       ],
       "exit_code": 0,
-      "elapsed_sec": 2.248,
+      "elapsed_sec": 2.04,
       "warning": "Existing Vite bundle exceeds 500 kB; build succeeds."
     }
   },
   "baseline_a_dual_venv": {
-    "commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+    "commit": "09321862dd786728e252d2d81dba183a1e4e23f4",
     "venv_tv_migration": {
       "status": "PASS",
       "checks": 313,
@@ -329,8 +342,8 @@
     "fixture_path": "tests/fixtures/tv_phase4_baseline_b.json",
     "fixture_file_sha256": "fbb3eec97905321edb9012d215644e44be4f90ff3ceb957b2e9f4b4107b958ca",
     "capture_script_no_write_exit_code": 2,
-    "capture_script_checked_at_commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
-    "parity_verified_at_commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+    "capture_script_checked_at_commit": "09321862dd786728e252d2d81dba183a1e4e23f4",
+    "parity_verified_at_commit": "09321862dd786728e252d2d81dba183a1e4e23f4",
     "keys": [
       "baseline_name",
       "captured_at_utc",
@@ -348,13 +361,13 @@
     ]
   },
   "regression_comparison": {
-    "candidate_commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+    "candidate_commit": "09321862dd786728e252d2d81dba183a1e4e23f4",
     "has_new_regression": false,
     "new_regressions": [],
     "changed_signatures": [],
     "reduced_discovery": [],
     "candidate_ws_a": {
-      "existing_unit_and_api": "187/187",
+      "existing_unit_and_api": "194/194",
       "e2e_4tier": "89/89",
       "challenge_m1_harness": 0,
       "challenge_m2_harness": 1,
@@ -365,8 +378,8 @@
         "source_mode": "candidate",
         "active_branch": "codex/tradingview-rs-migration",
         "requested_source_ref": "HEAD",
-        "resolved_commit_sha": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
-        "git_tree_sha": "5cdd7533bc5d5d81748712733599b604c2a93acf",
+        "resolved_commit_sha": "09321862dd786728e252d2d81dba183a1e4e23f4",
+        "git_tree_sha": "e72fdbd454de4e93623a794a8c6904df2875d3e0",
         "has_pending_modifications": false,
         "modified_files": {},
         "added_files": {},
@@ -393,13 +406,13 @@
           "docs/tradingview-rs/phase-1a-verification-record.md",
           "docs/tradingview-rs/tradingview_rs_migration_plan.md"
         ],
-        "candidate_snapshot_fingerprint": "85e70caa3fe7dec303a6d5180ed710ea03ce36c00e2365004d73b9681c8035a5",
-        "execution_source_fingerprint": "6668fb4e49c6b8ea8ae196989fa79cdca086e1843aa26ccc98d828946c46f86d",
-        "execution_file_count": 151
+        "candidate_snapshot_fingerprint": "72055ba67fa5af3817b4bb27fcbabab01741f133e90fa0ee2a51e1c01d2876d2",
+        "execution_source_fingerprint": "1966c3f3cc4ad5c2667e0c82161fbfeafe8f429f773dfbaaf8c6639ba85d123b",
+        "execution_file_count": 152
       }
     },
     "candidate_ws_b": {
-      "existing_unit_and_api": "187/187",
+      "existing_unit_and_api": "194/194",
       "e2e_4tier": "89/89",
       "challenge_m1_harness": 0,
       "challenge_m2_harness": 1,
@@ -410,8 +423,8 @@
         "source_mode": "candidate",
         "active_branch": "codex/tradingview-rs-migration",
         "requested_source_ref": "HEAD",
-        "resolved_commit_sha": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
-        "git_tree_sha": "5cdd7533bc5d5d81748712733599b604c2a93acf",
+        "resolved_commit_sha": "09321862dd786728e252d2d81dba183a1e4e23f4",
+        "git_tree_sha": "e72fdbd454de4e93623a794a8c6904df2875d3e0",
         "has_pending_modifications": false,
         "modified_files": {},
         "added_files": {},
@@ -438,9 +451,9 @@
           "docs/tradingview-rs/phase-1a-verification-record.md",
           "docs/tradingview-rs/tradingview_rs_migration_plan.md"
         ],
-        "candidate_snapshot_fingerprint": "85e70caa3fe7dec303a6d5180ed710ea03ce36c00e2365004d73b9681c8035a5",
-        "execution_source_fingerprint": "6668fb4e49c6b8ea8ae196989fa79cdca086e1843aa26ccc98d828946c46f86d",
-        "execution_file_count": 151
+        "candidate_snapshot_fingerprint": "72055ba67fa5af3817b4bb27fcbabab01741f133e90fa0ee2a51e1c01d2876d2",
+        "execution_source_fingerprint": "1966c3f3cc4ad5c2667e0c82161fbfeafe8f429f773dfbaaf8c6639ba85d123b",
+        "execution_file_count": 152
       }
     },
     "historical_prior_candidate_09fffc1_unit_and_api": "183/183",
@@ -559,7 +572,7 @@
   },
   "browser_smoke": {
     "phase4": {
-      "candidate_commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+      "candidate_commit": "09321862dd786728e252d2d81dba183a1e4e23f4",
       "scenarios_count": 13,
       "passed": true,
       "scenarios": {
@@ -575,7 +588,7 @@
         "aapl_full_quant_24f_and_provenance": {
           "passed": true,
           "feature_count": 24,
-          "input_manifest_id": "15eb7da9c6225c3b8e63dbc2eb6bbb7709095c51570451eac02f677785108ef4"
+          "input_manifest_id": "5ab926b3581a8a6c69403a7ff5dfa9c3f9e4a8b01e27307396766a204ef8df10"
         },
         "sweep_val_tune_and_warning_ui": {
           "passed": true
@@ -907,7 +920,7 @@
       "console_errors": []
     },
     "phase3_regression": {
-      "candidate_commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+      "candidate_commit": "09321862dd786728e252d2d81dba183a1e4e23f4",
       "scenarios_count": 9,
       "passed": true,
       "scenarios_passed": [
@@ -957,9 +970,9 @@
       "page_errors": []
     },
     "phase2_regression": {
-      "candidate_commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+      "candidate_commit": "09321862dd786728e252d2d81dba183a1e4e23f4",
       "scenarios_count": 21,
-      "command": "scripts/run_phase2_browser_smoke.py --json-out /private/tmp/quant-phase4-finish-20261225/browser-phase2-committed.json",
+      "command": "scripts/run_phase2_browser_smoke.py --json-out /private/tmp/quant-phase4-astra/browser-phase2-committed.json",
       "exit_code": 0,
       "browser": "Google Chrome (Playwright channel=chrome, headless)",
       "passed": true,
@@ -1020,7 +1033,7 @@
         },
         "backtest_and_provenance": {
           "passed": true,
-          "run_id": "77c4b49e7aea",
+          "run_id": "a2c7b5e7aa10",
           "snapshot_sha256": "2d69fc278ed92ed3072ea1286da0e9cd6e099df6bd91faf4c644cd2b22a4ed9a",
           "canonical_symbol": "AMEX:SPY"
         },
@@ -1119,7 +1132,7 @@
     }
   },
   "integrity": {
-    "verified_at_commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+    "verified_at_commit": "09321862dd786728e252d2d81dba183a1e4e23f4",
     "reference": "docs/tradingview-rs/phase-2-db-integrity-reference.json",
     "protected_passed": 14,
     "protected_total": 14,
@@ -1324,8 +1337,8 @@
       "phase3_regression": 9
     }
   },
-  "verified_at_utc": "2026-12-26T05:01:20.053649+00:00",
-  "review_status": "Implementation and verification complete; awaiting independent Astra review. Phase 5 not started; nothing pushed.",
+  "verified_at_utc": "2026-12-26T05:31:14.835428+00:00",
+  "review_status": "Six Astra findings corrected and verified; awaiting fresh isolated review. Phase 5 not started; nothing pushed.",
   "final_carbon_d358acf_remediation": [
     {
       "id": "transport_pins",
@@ -1362,9 +1375,9 @@
     }
   ],
   "verification_execution": {
-    "source_commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
-    "git_tree_sha": "5cdd7533bc5d5d81748712733599b604c2a93acf",
-    "candidate_snapshot_fingerprint": "85e70caa3fe7dec303a6d5180ed710ea03ce36c00e2365004d73b9681c8035a5",
+    "source_commit": "09321862dd786728e252d2d81dba183a1e4e23f4",
+    "git_tree_sha": "e72fdbd454de4e93623a794a8c6904df2875d3e0",
+    "candidate_snapshot_fingerprint": "72055ba67fa5af3817b4bb27fcbabab01741f133e90fa0ee2a51e1c01d2876d2",
     "has_pending_modifications": false,
     "pre_import_isolation": [
       "QUANT_RUNS_DB_PATH",
@@ -1372,8 +1385,8 @@
       "MPLCONFIGDIR"
     ],
     "suite_gates": {
-      "source_commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
-      "started_at_utc": "2026-12-26T04:53:56.434041+00:00",
+      "source_commit": "09321862dd786728e252d2d81dba183a1e4e23f4",
+      "started_at_utc": "2026-12-26T05:22:53.270716+00:00",
       "gates": {
         "phase0": {
           "command": [
@@ -1382,10 +1395,10 @@
             "--phase0-only",
             "--strict-phase0",
             "--json-out",
-            "/private/tmp/quant-phase4-finish-20261225/phase0-committed.json"
+            "/private/tmp/quant-phase4-astra/phase0-committed.json"
           ],
           "exit_code": 0,
-          "elapsed_sec": 28.409
+          "elapsed_sec": 26.302
         },
         "phase1": {
           "command": [
@@ -1393,10 +1406,10 @@
             "scripts/run_all_tests.py",
             "--phase1-only",
             "--json-out",
-            "/private/tmp/quant-phase4-finish-20261225/phase1-committed.json"
+            "/private/tmp/quant-phase4-astra/phase1-committed.json"
           ],
           "exit_code": 0,
-          "elapsed_sec": 111.494
+          "elapsed_sec": 115.366
         },
         "phase2": {
           "command": [
@@ -1404,10 +1417,10 @@
             "scripts/run_all_tests.py",
             "--phase2-only",
             "--json-out",
-            "/private/tmp/quant-phase4-finish-20261225/phase2-committed.json"
+            "/private/tmp/quant-phase4-astra/phase2-committed.json"
           ],
           "exit_code": 0,
-          "elapsed_sec": 85.872
+          "elapsed_sec": 82.223
         },
         "phase4": {
           "command": [
@@ -1415,16 +1428,16 @@
             "scripts/run_all_tests.py",
             "--phase4-only",
             "--json-out",
-            "/private/tmp/quant-phase4-finish-20261225/phase4-committed.json"
+            "/private/tmp/quant-phase4-astra/phase4-committed.json"
           ],
           "exit_code": 0,
-          "elapsed_sec": 108.028
+          "elapsed_sec": 137.895
         }
       }
     },
     "frontend_browser_gates": {
-      "source_commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
-      "started_at_utc": "2026-12-26T04:54:27.135404+00:00",
+      "source_commit": "09321862dd786728e252d2d81dba183a1e4e23f4",
+      "started_at_utc": "2026-12-26T05:23:25.022338+00:00",
       "gates": {
         "frontend_build": {
           "command": [
@@ -1433,33 +1446,43 @@
             "build"
           ],
           "exit_code": 0,
-          "elapsed_sec": 2.248
+          "elapsed_sec": 2.04
         },
         "browser_phase4": {
           "command": [
             "/Users/jasonpham/PycharmProjects/QuantBacktester/.venv-tv-migration/bin/python",
             "scripts/run_phase4_browser_smoke.py",
             "--json-out",
-            "/private/tmp/quant-phase4-finish-20261225/browser-phase4-committed.json"
+            "/private/tmp/quant-phase4-astra/browser-phase4-committed.json"
           ],
           "exit_code": 0,
-          "elapsed_sec": 28.83
+          "elapsed_sec": 29.941
         },
         "browser_phase3": {
           "command": [
             "/Users/jasonpham/PycharmProjects/QuantBacktester/.venv-tv-migration/bin/python",
             "scripts/run_phase3_browser_smoke.py",
             "--json-out",
-            "/private/tmp/quant-phase4-finish-20261225/browser-phase3-committed.json"
+            "/private/tmp/quant-phase4-astra/browser-phase3-committed.json"
           ],
           "exit_code": 0,
-          "elapsed_sec": 11.115
+          "elapsed_sec": 12.463
+        },
+        "browser_phase2": {
+          "command": [
+            "/Users/jasonpham/PycharmProjects/QuantBacktester/.venv-tv-migration/bin/python",
+            "scripts/run_phase2_browser_smoke.py",
+            "--json-out",
+            "/private/tmp/quant-phase4-astra/browser-phase2-committed.json"
+          ],
+          "exit_code": 0,
+          "elapsed_sec": 14.226
         }
       }
     },
     "baseline_gates": {
-      "source_commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
-      "started_at_utc": "2026-12-26T04:54:28.308507+00:00",
+      "source_commit": "09321862dd786728e252d2d81dba183a1e4e23f4",
+      "started_at_utc": "2026-12-26T05:23:26.182644+00:00",
       "gates": {
         "intraday_calendar": {
           "command": [
@@ -1475,29 +1498,29 @@
           ],
           "exit_code": 0,
           "expected_exit_code": 0,
-          "elapsed_sec": 12.556
+          "elapsed_sec": 15.324
         },
         "baseline_a_migration": {
           "command": [
             "/Users/jasonpham/PycharmProjects/QuantBacktester/.venv-tv-migration/bin/python",
             "scripts/verify_legacy_baseline.py",
             "--json-out",
-            "/private/tmp/quant-phase4-finish-20261225/baseline-a-migration-committed.json"
+            "/private/tmp/quant-phase4-astra/baseline-a-migration-committed.json"
           ],
           "exit_code": 0,
           "expected_exit_code": 0,
-          "elapsed_sec": 5.404
+          "elapsed_sec": 5.254
         },
         "baseline_a_legacy": {
           "command": [
             "/Users/jasonpham/PycharmProjects/QuantBacktester/.venv/bin/python",
             "scripts/verify_legacy_baseline.py",
             "--json-out",
-            "/private/tmp/quant-phase4-finish-20261225/baseline-a-legacy-committed.json"
+            "/private/tmp/quant-phase4-astra/baseline-a-legacy-committed.json"
           ],
           "exit_code": 0,
           "expected_exit_code": 0,
-          "elapsed_sec": 5.114
+          "elapsed_sec": 4.963
         },
         "baseline_b_no_write": {
           "command": [
@@ -1506,28 +1529,141 @@
           ],
           "exit_code": 2,
           "expected_exit_code": 2,
-          "elapsed_sec": 2.226
+          "elapsed_sec": 1.985
         }
       }
     },
-    "raw_log_directory": "/private/tmp/quant-phase4-finish-20261225",
+    "raw_log_directory": "/private/tmp/quant-phase4-astra",
     "regression_command": [
       ".venv-tv-migration/bin/python",
       "scripts/run_all_tests.py",
       "--existing-only",
       "--workspace-mode",
-      "both",
-      "--json-out",
-      "/private/tmp/quant-phase4-finish-20261225/regression-committed.json"
+      "both"
     ],
     "regression_exit_code": 1,
-    "regression_exit_reason": "Known pre-existing M2 syntax and M3 GRU threshold failures only."
+    "regression_exit_reason": "Known M2 syntax and M3 GRU failures only."
   },
   "current_limitations": [
-    "Live probes were not rerun; ba7ee01 live evidence is historical.",
+    "No live probes rerun; ba7ee01 results remain historical, and its earlier 24F eligibility must not be read as evidence for the corrected policy.",
+    "Live Python fundamentals omit statement currency; current default full_quant requests therefore degrade to macro unless verified reporting metadata is actually provided. No reporting currency is inferred from symbol or quote currency.",
+    "Weekly candles lack intraweek daily closes; scaled windows count exact sessions and choose available weekly observations at/beyond the cutoff as disclosed.",
+    "Pre-existing short WFA folds can skip HPO under the unchanged minimum-length condition.",
     "Known M2 line 383 SyntaxError and M3 GRU ROC-AUC 0.8482743164500225 < 0.85 remain unchanged.",
-    "Old date-only intraday manifests retain their original coarse window semantics; missing original times cannot be recovered.",
-    "Vite reports the existing >500 kB bundle warning.",
-    "Awaiting independent Astra review; no Phase 5 work and no push."
+    "Old date-only intraday manifests retain their original coarse bounds.",
+    "Existing Vite bundle-size warning remains.",
+    "Fresh isolated review is pending; no Phase 5 work and nothing pushed."
+  ],
+  "historical_fec3b4d_verification_summary": {
+    "code_commit": "fec3b4d61ff3a6f24d14c641e676fd8e27bdd137",
+    "evidence_commit": "0b1fc7fa7125b2c43ae8c17a1aa1cfe0e1e0750c",
+    "verified_at_utc": "2026-12-26T05:01:20.053649+00:00",
+    "suites": {
+      "phase0_strict": {
+        "passed": 68,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "phase1_offline": {
+        "passed": 47,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "phase2_offline": {
+        "passed": 53,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "phase4_offline": {
+        "passed": 40,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "phase3_intraday_and_calendar": {
+        "passed": 10,
+        "failed": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "frontend_build": {}
+    },
+    "regression_ws_a": "187/187 unit/API, 89/89 E2E",
+    "regression_ws_b": "187/187 unit/API, 89/89 E2E",
+    "browser_counts": {
+      "phase4": 13,
+      "phase3_regression": 9,
+      "phase2_regression": 21
+    }
+  },
+  "astra_prior_commit_reproductions": {
+    "source_commit": "0b1fc7fa7125b2c43ae8c17a1aa1cfe0e1e0750c",
+    "method": "Read-only git archive in disposable storage plus exact committed new regression file. No checkout/branch changes.",
+    "regression_test_file_sha256": "74763d9b52f0e3effa06a5a2ad8ee414b4030709ab086d50d2218a810820e3c4",
+    "test_methods_executed": 7,
+    "test_methods_failed": 7,
+    "reported_failures_including_subtests": 9,
+    "errors": 0,
+    "failed_methods": [
+      "test_currency_unknown_or_mismatch_falls_back_and_strict_fails",
+      "test_future_timestamp_density_cannot_change_training_features_or_fitted_values",
+      "test_gc_auxiliary_pointer_abort_is_non_destructive_for_every_family",
+      "test_hpo_wfa_reports_the_selected_inner_schema_and_actual_fitted_summary",
+      "test_split_primary_offline_replay_preserves_all_three_modes_and_provenance",
+      "test_weekly_scaled_horizons_and_lookbacks_use_actual_sessions",
+      "test_wfa_and_sweep_direct_train_state_invariance_to_sealed_timestamp_density"
+    ],
+    "raw_log": "/private/tmp/quant-phase4-astra/baseline-reproductions-committed-tests.log",
+    "log_sha256": "0598e59725801ea2f11a715c8cd2f166dbc9854716e201aff6cb33243ebd5b56"
+  },
+  "astra_blockers_remediated": [
+    {
+      "id": "Astra-P0-1",
+      "summary": "Compute revenue period classification causally for each availability prefix; each training fold selects only its known prefix for eligibility. Future timestamp density cannot change Train columns, matrices, labels, preprocessing values or fitted logistic weights.",
+      "tests": [
+        "test_future_timestamp_density_cannot_change_training_features_or_fitted_values",
+        "test_wfa_and_sweep_direct_train_state_invariance_to_sealed_timestamp_density"
+      ]
+    },
+    {
+      "id": "Astra-P0-2",
+      "summary": "Replay reuses pinned primary Close when the effective adjustment is splits and no separate split snapshot exists; no provider access. Full metric/equity parity checked for single backtest, all sweep cells and WFA stitched metrics after pointer advance.",
+      "tests": [
+        "test_split_primary_offline_replay_preserves_all_three_modes_and_provenance"
+      ]
+    },
+    {
+      "id": "Astra-P1-3",
+      "summary": "Preflight fundamental/calendar pointer kind, role, identity, lag/partition fields, active snapshot digest, counts and history under Level 2 exclusive GC lock before deleting any family. Eight invalid-pointer cases preserve every cache file byte-for-byte; valid positive control deletes the orphan.",
+      "tests": [
+        "test_gc_auxiliary_pointer_abort_is_non_destructive_for_every_family"
+      ]
+    },
+    {
+      "id": "Astra-P1-4",
+      "summary": "Per-fold and aggregate WFA feature metadata and persisted fitted summaries use the selected HPO inner state, falling back to the outer state only when no inner refit ran. Real XGBoost HPO regression compares serialized fitted means/stds/macro scales to actual selected states.",
+      "tests": [
+        "test_hpo_wfa_reports_the_selected_inner_schema_and_actual_fitted_summary"
+      ]
+    },
+    {
+      "id": "Astra-P1-5",
+      "summary": "Weekly trading_day_scaled uses actual exchange-session ordinals for windows and horizon cutoffs. Targets select the first weekly observation at/after the exact session cutoff; lags select the last at/before it. Holiday weeks no longer use fixed 5-session multipliers. Weekly sampling policy is disclosed; bar_native formulas are unchanged.",
+      "tests": [
+        "test_weekly_scaled_horizons_and_lookbacks_use_actual_sessions"
+      ]
+    },
+    {
+      "id": "Astra-P1-6",
+      "summary": "Missing/mismatched reporting currency falls back to macro by default, with explicit reason, or errors in strict fallback mode. Reporting currency is accepted only from consistent supplied fundamental metadata; trading currency uses the verified instrument quote_currency field. Synthetic 24F fixtures explicitly supply reporting-currency metadata. Single/sweep/WFA manifests persist full fitted macro scales, fundamental winsorization/medians, eligibility, ordered columns, Z-score values and versions; replay restores top-level schema/policy provenance.",
+      "tests": [
+        "test_currency_unknown_or_mismatch_falls_back_and_strict_fails",
+        "test_split_primary_offline_replay_preserves_all_three_modes_and_provenance",
+        "test_hpo_wfa_reports_the_selected_inner_schema_and_actual_fitted_summary"
+      ]
+    }
   ]
 }
