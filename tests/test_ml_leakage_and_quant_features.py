@@ -103,7 +103,9 @@ def _make_daily_ohlcv(n: int = 1254, seed: int = 42, start: str = "2020-01-02") 
 
 
 def _make_interval_ohlcv(interval: str, n: int = 400, seed: int = 7) -> pd.DataFrame:
+    from market_calendar import get_market_calendar
     rng = np.random.default_rng(seed)
+    sessions = pd.to_datetime(get_market_calendar("XNYS").expected_sessions("2024-01-02", "2024-12-31")[:75], utc=True)
     freq_map = {
         "1m": "1min",
         "5m": "5min",
@@ -116,7 +118,7 @@ def _make_interval_ohlcv(interval: str, n: int = 400, seed: int = 7) -> pd.DataF
     if interval in ("1m", "5m", "15m"):
         # Multi-session intraday (e.g., 60 sessions * 10 bars or enough bars for trading_day_scaled)
         bars_per_day = {"1m": 10, "5m": 10, "15m": 10}[interval]
-        days = pd.bdate_range("2024-01-02", periods=65, tz="UTC")
+        days = sessions[:65]
         stamps = []
         step_min = {"1m": 1, "5m": 5, "15m": 15}[interval]
         for d in days:
@@ -125,11 +127,11 @@ def _make_interval_ohlcv(interval: str, n: int = 400, seed: int = 7) -> pd.DataF
                 stamps.append(base + pd.Timedelta(minutes=b * step_min))
         idx = pd.DatetimeIndex(stamps, tz="UTC")
     elif interval == "1h":
-        days = pd.bdate_range("2024-01-02", periods=70, tz="UTC")
+        days = sessions[:70]
         stamps = [d + pd.Timedelta(hours=14 + b) for d in days for b in range(6)]
         idx = pd.DatetimeIndex(stamps, tz="UTC")
     elif interval == "4h":
-        days = pd.bdate_range("2024-01-02", periods=75, tz="UTC")
+        days = sessions[:75]
         stamps = [d + pd.Timedelta(hours=14 + b * 4) for d in days for b in range(2)]
         idx = pd.DatetimeIndex(stamps, tz="UTC")
     elif interval == "1W":

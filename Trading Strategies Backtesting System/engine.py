@@ -1800,6 +1800,8 @@ def _prepare_phase4_ml_inputs(
     if fs not in {"macro", "full_quant"}:
         return None, None, None, input_meta
 
+    from tv_cache import SnapshotIdentityMismatchError, CacheCorruptionError
+
     pin_mid = phase4_cfg.get("input_manifest_id")
     is_legacy_ds = str(data_provenance.get("provider", "")).startswith("legacy")
     tv_cache: MarketDataCache | None = cache
@@ -1900,6 +1902,8 @@ def _prepare_phase4_ml_inputs(
             )
             input_meta["calendar_snapshot_sha256"] = cal_meta.get("calendar_snapshot_sha256")
             input_meta["warnings"].extend(cal_meta.get("warnings") or [])
+        except (SnapshotIdentityMismatchError, CacheCorruptionError):
+            raise
         except Exception as exc:
             input_meta["warnings"].append(f"Macro calendar unavailable ({type(exc).__name__}: {exc}); using empty calendar.")
             cal_df = None
@@ -1916,6 +1920,8 @@ def _prepare_phase4_ml_inputs(
                 )
                 stmt_ccy = _verified_statement_currency(fund_meta_map)
                 input_meta["statement_currency"] = stmt_ccy
+            except (SnapshotIdentityMismatchError, CacheCorruptionError):
+                raise
             except Exception as exc:
                 input_meta["warnings"].append(f"Fundamentals unavailable ({type(exc).__name__}: {exc}).")
                 fund_series = None
@@ -2108,12 +2114,14 @@ def _summarize_fitted_transform(state: dict[str, Any]) -> dict[str, Any]:
 
 def _record_phase4_fitted_transforms(
     provenance: dict[str, Any], input_meta: dict[str, Any], states: list[dict[str, Any]],
-    *, cache: MarketDataCache | None, pinned: bool,
+    *, cache: MarketDataCache | None, pinned: bool, cross_validation: dict[str, Any] | None = None,
 ) -> None:
     if not isinstance(provenance.get("input_manifest"), dict):
         return
     summaries = [_summarize_fitted_transform(state) for state in states]
     summary = summaries[0] if len(summaries) == 1 else {"folds": summaries}
+    if cross_validation is not None:
+        summary = {**summary, "cross_validation": cross_validation}
     provenance["fitted_transforms_summary"] = summary
     if pinned:
         return
@@ -3310,6 +3318,8 @@ def _run_walk_forward_cv(
             )
         )
 
+        selected_state = fold_res.get("inner_transform_state") or fold["transform_state"]
+        fitted_summary = _summarize_fitted_transform(selected_state)
         fold_rows.append({
             "fold": idx,
             "train_days": int(len(f_train_df) + (len(fold["val_df"]) if fold["val_df"] is not None else 0)),
@@ -3322,6 +3332,11 @@ def _run_walk_forward_cv(
             "test_start": _sanitize_value(f_test_df.index.min()),
             "test_end": _sanitize_value(f_test_df.index.max()),
             "best_params": fold_res["best_fold_params"],
+            "requested_feature_set": selected_state["requested_feature_set"],
+            "effective_feature_set": selected_state["effective_feature_set"],
+            "feature_fallback_reason": selected_state.get("feature_fallback_reason"),
+            "fundamental_eligibility": selected_state.get("fundamental_eligibility"),
+            "fitted_transforms_summary": fitted_summary,
             **({"hpo_applied": hpo_applied} if enable_hpo else {}),
             **({"hpo_fallback_reason": hpo_fb_reason} if hpo_fb_reason is not None else {}),
             "accuracy": float(eval_d["Accuracy"]),
@@ -3601,17 +3616,8 @@ def run_backtest(
         preds = split_res["preds"]
         test_df = split_res["test_df"]
         ml_diagnostics = split_res["ml_diagnostics"]
-        _record_phase4_fitted_transforms(
-            data_provenance, input_meta, [ml_pipe.fitted_transform_state or {}],
-            cache=cache, pinned=bool(input_manifest_id),
-        )
+        fitted_state = ml_pipe.fitted_transform_state or {}
 
-        if ml_diagnostics is not None:
-            ml_diagnostics["input_manifest_id"] = input_meta.get("input_manifest_id")
-            ml_diagnostics["fundamentals_snapshot_sha256"] = input_meta.get("fundamentals_snapshot_sha256")
-            ml_diagnostics["calendar_snapshot_sha256"] = input_meta.get("calendar_snapshot_sha256")
-            if input_meta.get("warnings"):
-                ml_diagnostics.setdefault("input_warnings", []).extend(input_meta["warnings"])
         resolved_params = dict(split_res["resolved_ml_params"])
         resolved_params["enable_cv"] = enable_cv
 
@@ -3644,6 +3650,17 @@ def run_backtest(
                 "cv_folds": cv_folds,
                 "cv_purge_gap": ml_diagnostics["cross_validation"]["purge_gap"],
             })
+
+        _record_phase4_fitted_transforms(
+            data_provenance, input_meta, [fitted_state], cache=cache, pinned=bool(input_manifest_id),
+            cross_validation=(ml_diagnostics or {}).get("cross_validation"),
+        )
+        if ml_diagnostics is not None:
+            ml_diagnostics["input_manifest_id"] = input_meta.get("input_manifest_id")
+            ml_diagnostics["fundamentals_snapshot_sha256"] = input_meta.get("fundamentals_snapshot_sha256")
+            ml_diagnostics["calendar_snapshot_sha256"] = input_meta.get("calendar_snapshot_sha256")
+            if input_meta.get("warnings"):
+                ml_diagnostics.setdefault("input_warnings", []).extend(input_meta["warnings"])
 
         strat, strat_resolved = _build_ml_strategy(strategy_id, test_df, full_df, ticker, params, probs, preds)
         resolved_params.update(strat_resolved)

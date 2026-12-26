@@ -149,10 +149,13 @@ def _to_utc_ts(val: Any) -> pd.Timestamp:
     return ts.tz_convert("UTC").as_unit("ns")
 
 
-def _compute_rsi_series(close: pd.Series, window: int = 14) -> pd.Series:
+def _compute_rsi_series(close: pd.Series, window: int = 14, *, preserve_missing: bool = False) -> pd.Series:
     delta = close.diff()
     gain = np.where(delta > 0, delta, 0.0)
     loss = np.where(delta < 0, -delta, 0.0)
+    if preserve_missing:
+        gain[delta.isna()] = np.nan
+        loss[delta.isna()] = np.nan
     roll_gain = pd.Series(gain, index=close.index).rolling(window=window).mean()
     roll_loss = pd.Series(loss, index=close.index).rolling(window=window).mean()
     rs = roll_gain / (roll_loss + 1e-10)
@@ -349,11 +352,16 @@ class Pipeline:
 
         if self.lookback_mode == "trading_day_scaled":
             if self.interval == "1D":
-                # 1 bar == 1 trading session: exact session lookbacks
-                daily_returns = close.pct_change()
-                df["ret_5d"] = close.pct_change(5)
+                # Keep absent exchange sessions unknown, rather than shifting every lag after a gap.
+                original_index = df.index
+                if self.split_policy != "legacy_v1":
+                    df.index = ex_dates
+                    df = df.reindex(self._expected_sessions(ex_dates))
+                    close, open_p, high, low, volume = (df[c] for c in ("Close", "Open", "High", "Low", "Volume"))
+                daily_returns = close.pct_change(fill_method=None)
+                df["ret_5d"] = close.pct_change(5, fill_method=None)
                 df["vol_20d"] = daily_returns.rolling(window=20).std()
-                df["rsi_14"] = _compute_rsi_series(close, window=14)
+                df["rsi_14"] = _compute_rsi_series(close, window=14, preserve_missing=self.split_policy != "legacy_v1")
                 df["sma50_ratio"] = close / close.rolling(window=50).mean()
                 if is_ext:
                     df["candle_body"] = (close - open_p) / open_p
@@ -361,7 +369,7 @@ class Pipeline:
                     vol_sma20 = volume.rolling(window=20).mean()
                     df["volume_ratio"] = volume / (vol_sma20 + 1e-10)
                     df["ret_1d"] = daily_returns
-                    df["ret_10d"] = close.pct_change(10)
+                    df["ret_10d"] = close.pct_change(10, fill_method=None)
                     df["vol_10d"] = daily_returns.rolling(window=10).std()
                     df["sma20_ratio"] = close / close.rolling(window=20).mean()
                     ema_12 = close.ewm(span=12, adjust=False).mean()
@@ -370,6 +378,9 @@ class Pipeline:
                     df["macd_norm"] = macd / close
                     df["macd_hist_norm"] = (macd - macd.ewm(span=9, adjust=False).mean()) / close
                     df["vol_regime"] = df["vol_10d"] / (df["vol_20d"] + 1e-10)
+                if self.split_policy != "legacy_v1":
+                    df = df.reindex(ex_dates)
+                    df.index = original_index
                 return df, ex_dates
 
             if self.interval == "1W":
@@ -383,9 +394,10 @@ class Pipeline:
                 sess_df = pd.DataFrame(
                     {"_d": sess_series.values, "Close": close.values, "Volume": volume.values}
                 ).groupby("_d", sort=True).agg(sess_close=("Close", "last"), sess_vol=("Volume", "mean"))
+                sess_df = sess_df.reindex(self._expected_sessions(ex_dates))
                 sc = sess_df["sess_close"]
                 sv = sess_df["sess_vol"]
-                s_ret = sc.pct_change()
+                s_ret = sc.pct_change(fill_method=None)
                 # Map COMPLETED prior-session rolling stats onto current session (shift(1) = strictly causal!)
                 prior_c1 = sc.shift(1)
                 prior_c5 = sc.shift(5)
@@ -394,7 +406,7 @@ class Pipeline:
                 prior_vol20 = s_ret.rolling(window=20).std().shift(1)
                 prior_sma20 = sc.rolling(window=20).mean().shift(1)
                 prior_sma50 = sc.rolling(window=50).mean().shift(1)
-                prior_rsi14 = _compute_rsi_series(sc, window=14).shift(1)
+                prior_rsi14 = _compute_rsi_series(sc, window=14, preserve_missing=self.split_policy != "legacy_v1").shift(1)
                 prior_vol_sma20 = sv.rolling(window=20).mean().shift(1)
                 prior_ema12 = sc.ewm(span=12, adjust=False).mean().shift(1)
                 prior_ema26 = sc.ewm(span=26, adjust=False).mean().shift(1)
@@ -491,6 +503,12 @@ class Pipeline:
             df["vol_regime"] = df["vol_10d"] / (df["vol_20d"] + 1e-10)
 
         return df, ex_dates
+
+    def _expected_sessions(self, dates: Sequence[str]) -> list[str]:
+        from market_calendar import get_market_calendar
+        if self.split_policy == "legacy_v1":
+            return sorted(set(dates))
+        return get_market_calendar(self.calendar_id or "XNYS").expected_sessions(min(dates), max(dates)) if dates else []
 
     def _weekly_session_positions(self, index: pd.DatetimeIndex) -> np.ndarray:
         """Maps weekly observations to actual exchange-session ordinals, including holiday weeks."""
@@ -589,12 +607,26 @@ class Pipeline:
                     ref_ts_list[i] = _to_utc_ts(idx_vals[i + h])
         elif self.lookback_mode == "trading_day_scaled":
             if self.interval == "1D":
-                sma_50 = close.rolling(window=50).mean().to_numpy(dtype="float64")
-                if h < n:
-                    future_close[: n - h] = c_arr[h:]
-                    idx_vals = self.df.index
-                    for i in range(n - h):
-                        ref_ts_list[i] = _to_utc_ts(idx_vals[i + h])
+                if self.split_policy == "legacy_v1":
+                    sma_50 = close.rolling(window=50).mean().to_numpy(dtype="float64")
+                    for i in range(max(0, n - h)):
+                        future_close[i] = c_arr[i + h]
+                        ref_ts_list[i] = _to_utc_ts(self.df.index[i + h])
+                else:
+                    _, dates = compute_decision_cutoffs(pd.DatetimeIndex(self.df.index), interval="1D", calendar_id=self.calendar_id, session_type=self.session_type)
+                    sessions = self._expected_sessions(dates)
+                    ranks = {d: i for i, d in enumerate(sessions)}
+                    observed = {d: i for i, d in enumerate(dates)}
+                    values = pd.Series(c_arr, index=dates).reindex(sessions)
+                    sma_50 = values.rolling(50).mean().reindex(dates).to_numpy(dtype=float)
+                    for i, d in enumerate(dates):
+                        if d not in ranks:
+                            continue
+                        target = ranks[d] + h
+                        j = observed.get(sessions[target]) if target < len(sessions) else None
+                        if j is not None:
+                            future_close[i] = c_arr[j]
+                            ref_ts_list[i] = _to_utc_ts(self.df.index[j])
             elif self.interval == "1W":
                 positions = self._weekly_session_positions(self.df.index)
                 axis = pd.DatetimeIndex(pd.Timestamp("1970-01-01", tz="UTC") + pd.to_timedelta(positions, unit="D")).as_unit("ns")
@@ -613,22 +645,25 @@ class Pipeline:
                     _, ex_dates = compute_decision_cutoffs(
                         utc_idx, interval=self.interval, calendar_id=self.calendar_id, session_type=self.session_type
                     )
-                unique_sessions = sorted(set(ex_dates))
+                unique_sessions = self._expected_sessions(ex_dates)
                 sess_to_last_pos: dict[str, int] = {}
                 for i, d in enumerate(ex_dates):
                     sess_to_last_pos[d] = i
                 sess_to_idx = {d: k for k, d in enumerate(unique_sessions)}
                 # Prior-session 50-day SMA matches trading_day_scaled features
-                sess_close = pd.Series({d: c_arr[sess_to_last_pos[d]] for d in unique_sessions}).sort_index()
+                sess_close = pd.Series({d: c_arr[p] for d, p in sess_to_last_pos.items()}).reindex(unique_sessions)
                 prior_sma50_map = sess_close.rolling(window=50).mean().shift(1)
                 sma_50 = np.array([prior_sma50_map.get(d, np.nan) for d in ex_dates], dtype="float64")
                 for i, d in enumerate(ex_dates):
+                    if d not in sess_to_idx:
+                        continue
                     s_idx = sess_to_idx[d]
                     tgt_s_idx = s_idx + h
                     if tgt_s_idx < len(unique_sessions):
-                        tgt_pos = sess_to_last_pos[unique_sessions[tgt_s_idx]]
-                        future_close[i] = c_arr[tgt_pos]
-                        ref_ts_list[i] = utc_idx[tgt_pos]
+                        tgt_pos = sess_to_last_pos.get(unique_sessions[tgt_s_idx])
+                        if tgt_pos is not None:
+                            future_close[i] = c_arr[tgt_pos]
+                            ref_ts_list[i] = utc_idx[tgt_pos]
         else:
             # calendar_time_scaled: first bar with ts >= ts_t + Timedelta(days=h)
             utc_idx = _to_utc_index(self.df.index)

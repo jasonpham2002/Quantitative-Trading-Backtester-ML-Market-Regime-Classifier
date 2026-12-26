@@ -3633,9 +3633,12 @@ class MarketDataCache:
                 prevs.append(str(old_sha))
         return prevs[-32:]
 
-    def _df_to_parquet_bytes(self, df: pd.DataFrame) -> bytes:
+    def _df_to_parquet_bytes(self, df: pd.DataFrame, *, identity: dict[str, Any] | None = None) -> bytes:
         sink = pa.BufferOutputStream()
         table = pa.Table.from_pandas(df, preserve_index=False)
+        if identity is not None:
+            table = table.replace_schema_metadata({**(table.schema.metadata or {}), b"quant_aux_identity": _canonical_json_bytes(identity),
+                b"quant_statement_currency": _canonical_json_bytes(df.attrs.get("statement_currency"))})
         pq.write_table(table, sink, compression="zstd")
         return sink.getvalue().to_pybytes()
 
@@ -3646,7 +3649,118 @@ class MarketDataCache:
         got = _sha256_file(safe)
         if got != expected_sha:
             raise CacheCorruptionError(f"Snapshot SHA-256 mismatch at {safe}: got {got}, expected {expected_sha}")
-        return pq.read_table(safe).to_pandas()
+        try:
+            return pq.read_table(safe).to_pandas()
+        except (OSError, pa.ArrowException, ValueError) as exc:
+            raise CacheCorruptionError(f"Unreadable auxiliary snapshot {expected_sha}") from exc
+
+    def _calendar_identity(self, countries: Sequence[str], year: int, importance: str) -> dict[str, Any]:
+        return {"kind": "calendar", "provider": "tradingview", "countries": sorted(countries),
+                "year": year, "min_importance": normalize_economic_importance(importance)}
+
+    def _read_and_validate_aux_snapshot(
+        self, identity: dict[str, Any], sha: str, *, expected_count: int | None = None,
+    ) -> pd.DataFrame:
+        """Verifies immutable ownership and row contents for cache reads, pins and GC alike."""
+        if not _is_sha64(sha):
+            raise CacheCorruptionError(f"Invalid auxiliary snapshot SHA: {sha!r}")
+        family = identity["kind"]
+        directory = self.fundamentals_snapshots_dir if family == "fundamentals" else self.calendar_snapshots_dir
+        path = directory / f"{sha}.parquet"
+        frame = self._read_aux_parquet(path, sha)
+        metadata = pq.read_schema(path).metadata or {}
+        try:
+            bound = json.loads(metadata[b"quant_aux_identity"])
+            frame.attrs["statement_currency"] = json.loads(metadata.get(b"quant_statement_currency", b"null"))
+        except (KeyError, ValueError, TypeError) as exc:
+            raise SnapshotIdentityMismatchError(f"Auxiliary snapshot {sha} has no verifiable immutable ownership; legacy file was left unchanged.") from exc
+        if bound != identity:
+            raise SnapshotIdentityMismatchError(f"Auxiliary snapshot {sha} binds {bound!r}, not {identity!r}")
+        if expected_count is not None and (not _is_int(expected_count) or expected_count != len(frame)):
+            raise CacheCorruptionError(f"Auxiliary snapshot {sha} row count does not match its pointer")
+        try:
+            if family == "fundamentals":
+                required = {"point_ts_utc", "value", "fund_id", "period", "fundamental_lag_days", "assumed_available_ts_utc"}
+                if not required <= set(frame):
+                    raise ValueError("missing fundamental columns")
+                points = pd.to_datetime(frame["point_ts_utc"], utc=True)
+                if points.isna().any() or points.duplicated().any() or not points.is_monotonic_increasing:
+                    raise ValueError("invalid fundamental timestamps")
+                for column in ("fund_id", "period", "fundamental_lag_days"):
+                    if len(frame) and (frame[column].isna().any() or set(frame[column]) != {identity[column]}):
+                        raise ValueError(f"fundamental {column} mismatch")
+                available = pd.to_datetime(frame["assumed_available_ts_utc"], utc=True)
+                if not available.equals(points + pd.Timedelta(days=identity["fundamental_lag_days"])):
+                    raise ValueError("fundamental availability/lag mismatch")
+                if np.isinf(pd.to_numeric(frame["value"], errors="raise").to_numpy(dtype=float)).any():
+                    raise ValueError("infinite fundamental value")
+            else:
+                required = {"event_ts_utc", "timestamp", "country", "importance", "event_id"}
+                if not required <= set(frame):
+                    raise ValueError("missing calendar columns")
+                events = pd.to_datetime(frame["event_ts_utc"], utc=True)
+                if events.isna().any() or not (events.dt.year == identity["year"]).all():
+                    raise ValueError("calendar year mismatch")
+                if not set(frame["country"]).issubset(set(identity["countries"])):
+                    raise ValueError("calendar country mismatch")
+                floor = {"low": -1, "medium": 0, "high": 1}[identity["min_importance"]]
+                if frame["importance"].isna().any() or not frame["importance"].isin(range(floor, 2)).all():
+                    raise ValueError("calendar importance mismatch")
+                if frame["event_id"].isna().any() or frame["event_id"].astype(str).eq("").any() or frame["event_id"].duplicated().any():
+                    raise ValueError("invalid calendar event identity")
+                seconds = pd.DatetimeIndex(events).as_unit("ns").asi8 // 10**9
+                if not np.array_equal(seconds, frame["timestamp"].to_numpy()):
+                    raise ValueError("calendar timestamp mismatch")
+        except (ValueError, TypeError, KeyError) as exc:
+            raise SnapshotIdentityMismatchError(f"Auxiliary snapshot {sha} content mismatch: {exc}") from exc
+        return frame
+
+    def _read_aux_pointer(self, path: Path, expected: dict[str, Any] | None = None) -> tuple[dict[str, Any], pd.DataFrame]:
+        try:
+            meta = json.loads(path.read_text(encoding="utf-8"))
+        except (ValueError, OSError) as exc:
+            raise CacheCorruptionError(f"Unreadable auxiliary pointer {path.name}") from exc
+        return meta, self._validate_aux_pointer(meta, path, expected)
+
+    def _validate_aux_pointer(self, meta: dict[str, Any], path: Path, expected: dict[str, Any] | None = None) -> pd.DataFrame:
+        try:
+            if not isinstance(meta, dict):
+                raise ValueError("auxiliary pointer must be an object")
+            if meta["kind"] == "fundamentals":
+                lag = meta["fundamental_lag_days"]
+                if not _is_int(lag) or lag < 0:
+                    raise ValueError("invalid fundamental lag")
+                identity = self._fundamental_logical_key(meta["canonical_symbol"], meta["fund_id"], meta["period"], lag)
+                if meta["logical_key"] != identity or self._fundamental_meta_path(identity) != path:
+                    raise ValueError("fundamental pointer identity mismatch")
+                role = f"fundamentals:{meta['fund_id']}:{meta['period']}"
+                count = meta["point_count"]
+            elif meta["kind"] == "calendar":
+                countries, year, importance = meta["countries"], meta["year"], meta["min_importance"]
+                if not isinstance(countries, list) or not countries or any(not isinstance(c, str) or not c for c in countries):
+                    raise ValueError("invalid calendar countries")
+                if not _is_int(year) or not 1900 <= year <= 9999 or importance not in {"low", "medium", "high"}:
+                    raise ValueError("invalid calendar partition")
+                identity = self._calendar_identity(countries, year, importance)
+                if self._calendar_meta_path(tuple(countries), year, importance) != path:
+                    raise ValueError("calendar pointer identity mismatch")
+                role, count = f"calendar:{'-'.join(countries)}:{year}", meta["event_count"]
+            else:
+                raise ValueError("invalid auxiliary pointer kind")
+            if expected is not None and identity != expected:
+                raise ValueError("auxiliary request/pointer identity mismatch")
+            if meta["role"] != role or not _is_int(count) or count < 0:
+                raise ValueError("invalid auxiliary role or row count")
+            _parse_iso_utc_strict(meta["fetched_at_utc"], "auxiliary fetched_at_utc")
+            previous = meta["previous_snapshots"]
+            if not isinstance(previous, list) or any(not _is_sha64(p.get("snapshot_sha256") if isinstance(p, dict) else p) for p in previous):
+                raise ValueError("invalid auxiliary history")
+            frame = self._read_and_validate_aux_snapshot(identity, meta["snapshot_sha256"], expected_count=count)
+            if identity["kind"] == "fundamentals" and meta.get("statement_currency") != frame.attrs.get("statement_currency"):
+                raise ValueError("statement currency does not match immutable acquisition metadata")
+            return frame
+        except (ValueError, TypeError, KeyError) as exc:
+            raise CacheCorruptionError(f"Invalid auxiliary pointer {path.name}: {exc}") from exc
 
     def _fundamental_logical_key(
         self,
@@ -3716,18 +3830,7 @@ class MarketDataCache:
             gc_fh = self._open_gc_lock(fcntl.LOCK_SH)
             try:
                 snap_fp = self.fundamentals_snapshots_dir / f"{pinned_snapshot_sha256}.parquet"
-                df = self._read_aux_parquet(snap_fp, pinned_snapshot_sha256)
-                if not df.empty:
-                    if "fundamental_lag_days" in df.columns:
-                        stored_lags = set(int(x) for x in df["fundamental_lag_days"].dropna().unique())
-                        if stored_lags and stored_lags != {lag}:
-                            raise SnapshotIdentityMismatchError(
-                                f"Pinned fundamental snapshot lag {sorted(stored_lags)} != requested {lag}"
-                            )
-                    if "fund_id" in df.columns and set(df["fund_id"].astype(str).unique()) != {fid}:
-                        raise SnapshotIdentityMismatchError(f"Pinned fundamental fund_id mismatch for {fid}")
-                    if "period" in df.columns and set(df["period"].astype(str).unique()) != {norm_period}:
-                        raise SnapshotIdentityMismatchError(f"Pinned fundamental period mismatch for {norm_period}")
+                df = self._read_and_validate_aux_snapshot(lkey, pinned_snapshot_sha256)
                 meta_out = {
                     "kind": "fundamentals",
                     "role": f"fundamentals:{fid}:{norm_period}",
@@ -3737,6 +3840,7 @@ class MarketDataCache:
                     "fundamental_lag_days": lag,
                     "snapshot_sha256": pinned_snapshot_sha256,
                     "point_count": len(df),
+                    "statement_currency": df.attrs.get("statement_currency"),
                     "cache_status": "replay",
                     "served_from": "manifest_replay",
                 }
@@ -3757,9 +3861,8 @@ class MarketDataCache:
                 if meta_fp.is_file():
                     gc_fh = self._open_gc_lock(fcntl.LOCK_SH)
                     try:
-                        meta = json.loads(meta_fp.read_text(encoding="utf-8"))
-                        if isinstance(meta, dict):
-                            existing_meta = meta
+                        meta, verified = self._read_aux_pointer(meta_fp, lkey)
+                        existing_meta = meta
                         if (
                             not refresh
                             and isinstance(meta, dict)
@@ -3770,12 +3873,12 @@ class MarketDataCache:
                             age = (now - fetched_dt).total_seconds()
                             if cache_only or age <= float(ttl_sec):
                                 snap_fp = self.fundamentals_snapshots_dir / f"{meta['snapshot_sha256']}.parquet"
-                                df = self._read_aux_parquet(snap_fp, meta["snapshot_sha256"])
+                                df = verified
                                 out_meta = dict(meta)
                                 out_meta["cache_status"] = "hit"
                                 out_meta["served_from"] = "cache"
                                 return df, out_meta
-                    except (SnapshotNotFoundError, CacheCorruptionError):
+                    except SnapshotNotFoundError:
                         if cache_only:
                             raise
                     finally:
@@ -3803,7 +3906,8 @@ class MarketDataCache:
                     df["assumed_available_ts_utc"] = pd.Series(dtype="datetime64[ns, UTC]")
                     df["fundamental_lag_days"] = pd.Series(dtype="int64")
 
-                pq_bytes = self._df_to_parquet_bytes(df)
+                df.attrs["statement_currency"] = res.statement_currency
+                pq_bytes = self._df_to_parquet_bytes(df, identity=lkey)
                 sha = hashlib.sha256(pq_bytes).hexdigest()
                 snap_fp = self.fundamentals_snapshots_dir / f"{sha}.parquet"
 
@@ -3874,7 +3978,9 @@ class MarketDataCache:
                 )
                 series_map[fid] = df
                 meta_map[key] = meta
-            except (CacheMissError, ProviderError, SnapshotNotFoundError, SnapshotIdentityMismatchError, CacheCorruptionError) as exc:
+            except (SnapshotIdentityMismatchError, CacheCorruptionError):
+                raise
+            except (CacheMissError, ProviderError, SnapshotNotFoundError) as exc:
                 if pinned_snapshots is not None and pin_sha is not None:
                     raise
                 try:
@@ -3950,7 +4056,7 @@ class MarketDataCache:
                     raise CacheCorruptionError(f"Invalid pinned calendar snapshot SHA: {pin_sha!r}")
                 gc_fh = self._open_gc_lock(fcntl.LOCK_SH)
                 try:
-                    df_y = self._read_aux_parquet(self.calendar_snapshots_dir / f"{pin_sha}.parquet", pin_sha)
+                    df_y = self._read_and_validate_aux_snapshot(self._calendar_identity(c_list, yr, imp_norm), pin_sha)
                 finally:
                     fcntl.flock(gc_fh.fileno(), fcntl.LOCK_UN)
                     gc_fh.close()
@@ -3981,9 +4087,8 @@ class MarketDataCache:
                     if meta_fp.is_file():
                         gc_fh = self._open_gc_lock(fcntl.LOCK_SH)
                         try:
-                            meta = json.loads(meta_fp.read_text(encoding="utf-8"))
-                            if isinstance(meta, dict):
-                                existing_meta = meta
+                            meta, verified = self._read_aux_pointer(meta_fp, self._calendar_identity(c_list, yr, imp_norm))
+                            existing_meta = meta
                             if (
                                 not refresh
                                 and isinstance(meta, dict)
@@ -3995,16 +4100,13 @@ class MarketDataCache:
                                 fetched_dt = _parse_iso_utc_strict(meta["fetched_at_utc"], "calendar fetched_at_utc")
                                 fresh = cache_only or is_past_year or ((now - fetched_dt).total_seconds() <= float(current_year_ttl_sec))
                                 if fresh:
-                                    df_y = self._read_aux_parquet(
-                                        self.calendar_snapshots_dir / f"{meta['snapshot_sha256']}.parquet",
-                                        meta["snapshot_sha256"],
-                                    )
+                                    df_y = verified
                                     part_dfs.append(df_y)
                                     m_copy = dict(meta)
                                     m_copy["cache_status"] = "hit"
                                     partitions_meta.append(m_copy)
                                     loaded = True
-                        except (SnapshotNotFoundError, CacheCorruptionError):
+                        except SnapshotNotFoundError:
                             if cache_only:
                                 raise
                         finally:
@@ -4032,7 +4134,7 @@ class MarketDataCache:
                     df_y = res.df.copy()
                     if not df_y.empty:
                         df_y["event_ts_utc"] = pd.to_datetime(df_y["event_ts_utc"], utc=True).dt.as_unit("ns")
-                    pq_bytes = self._df_to_parquet_bytes(df_y)
+                    pq_bytes = self._df_to_parquet_bytes(df_y, identity=self._calendar_identity(c_list, yr, imp_norm))
                     sha = hashlib.sha256(pq_bytes).hexdigest()
                     snap_fp = self.calendar_snapshots_dir / f"{sha}.parquet"
 
@@ -4260,7 +4362,7 @@ class MarketDataCache:
         for _key, finfo in f_map.items():
             if not finfo or not finfo.get("snapshot_sha256"):
                 continue
-            df_f, _ = self.get_or_fetch_fundamental(
+            df_f, verified_fmeta = self.get_or_fetch_fundamental(
                 finfo["canonical_symbol"],
                 finfo["fund_id"],
                 period=finfo["period"],
@@ -4268,6 +4370,8 @@ class MarketDataCache:
                 cache_only=True,
                 pinned_snapshot_sha256=finfo["snapshot_sha256"],
             )
+            if finfo.get("statement_currency") != verified_fmeta.get("statement_currency"):
+                raise SnapshotIdentityMismatchError("Input manifest statement currency differs from immutable snapshot metadata")
             out["fundamental_series"][finfo["fund_id"]] = df_f
 
         cal_parts = body.get("calendar") or []
@@ -4773,46 +4877,9 @@ class MarketDataCache:
                     if mf.is_symlink() or not mf.is_file():
                         return mf.name
                     try:
-                        mobj = json.loads(mf.read_text(encoding="utf-8"))
-                        family = "fundamentals" if meta_dir_p == self.fundamentals_meta_dir else "calendar"
-                        if not isinstance(mobj, dict) or mobj.get("kind") != family:
-                            raise ValueError("invalid auxiliary pointer kind")
-                        sha = mobj.get("snapshot_sha256")
-                        if not _is_sha64(sha) or not isinstance(mobj.get("fetched_at_utc"), str):
-                            raise ValueError("missing auxiliary snapshot identity or fetch timestamp")
-                        if family == "fundamentals":
-                            lag = mobj["fundamental_lag_days"]
-                            if not _is_int(lag) or lag < 0:
-                                raise ValueError("invalid fundamental lag")
-                            lkey = self._fundamental_logical_key(mobj["canonical_symbol"], mobj["fund_id"], mobj["period"], lag)
-                            if mobj.get("logical_key") != lkey or self._fundamental_meta_path(lkey).name != mf.name:
-                                raise ValueError("fundamental pointer identity mismatch")
-                            if mobj.get("role") != f"fundamentals:{mobj['fund_id']}:{mobj['period']}":
-                                raise ValueError("fundamental role mismatch")
-                            count = mobj.get("point_count")
-                            snapshot_dir = self.fundamentals_snapshots_dir
-                        else:
-                            countries = mobj["countries"]
-                            if not isinstance(countries, list) or not countries or any(not isinstance(c, str) or not c for c in countries):
-                                raise ValueError("invalid calendar countries")
-                            if not _is_int(mobj.get("year")) or not 1900 <= mobj["year"] <= 9999:
-                                raise ValueError("invalid calendar year")
-                            importance = normalize_economic_importance(mobj["min_importance"])
-                            if self._calendar_meta_path(tuple(countries), mobj["year"], importance).name != mf.name:
-                                raise ValueError("calendar pointer identity mismatch")
-                            if mobj.get("role") != f"calendar:{'-'.join(countries)}:{mobj['year']}":
-                                raise ValueError("calendar role mismatch")
-                            count = mobj.get("event_count")
-                            snapshot_dir = self.calendar_snapshots_dir
-                        if not _is_int(count) or count < 0:
-                            raise ValueError("invalid auxiliary row count")
-                        active = snapshot_dir / f"{sha}.parquet"
-                        if active.is_symlink() or not active.is_file() or _sha256_file(active) != sha:
-                            raise ValueError("auxiliary active snapshot missing or corrupt")
-                        prevs = mobj.get("previous_snapshots")
-                        if not isinstance(prevs, list) or any(not _is_sha64(p.get("snapshot_sha256") if isinstance(p, dict) else p) for p in prevs):
-                            raise ValueError("invalid auxiliary history")
-                        target_set.add(sha)
+                        mobj, _ = self._read_aux_pointer(mf)
+                        target_set.add(mobj["snapshot_sha256"])
+                        prevs = mobj["previous_snapshots"]
                         kept = prevs[-keep_n:] if keep_n > 0 else []
                         for p in kept:
                             psha = p.get("snapshot_sha256") if isinstance(p, dict) else p

@@ -168,7 +168,8 @@ def _normalize_fund_frame(df: pd.DataFrame | None, fund_id: str) -> pd.DataFrame
     work = work.sort_values("point_ts_utc", kind="mergesort").drop_duplicates(
         subset=["point_ts_utc"], keep="last"
     )
-    return work[["point_ts_utc", "value"]].reset_index(drop=True)
+    markers = [c for c in ("fiscal_period_id", "point_index", "raw_index") if c in work]
+    return work[["point_ts_utc", "value", *markers]].reset_index(drop=True)
 
 
 def reconstruct_quarterly_periods(
@@ -176,44 +177,49 @@ def reconstruct_quarterly_periods(
     *,
     joint_transition_dates: Sequence[pd.Timestamp] | None = None,
 ) -> tuple[pd.DataFrame, bool, str, str | None]:
-    """Reconstructs distinct fiscal quarters without collapsing equal adjacent values.
-
-    Branch A (sparse periodic, median positive diff >= 45d): every timestamp is a distinct period.
-    Branch B (dense step, median positive diff < 45d): requires verified calendar/joint period
-      boundaries (never ``value.diff() != 0``). If unverified, returns ``verified=False``.
-    """
-    if df is None or df.empty:
-        return _normalize_fund_frame(None, "unknown"), False, "empty", "empty_series"
+    """Accepts corroborated quarter cadence; never promotes a short timestamp gap into a quarter."""
     work = _normalize_fund_frame(df, "period")
+    if work.empty:
+        return work, False, "empty", "empty_series"
     if len(work) == 1:
         return work, True, "single_point", None
-
-    ts_ns = work["point_ts_utc"].dt.as_unit("ns").astype("int64").to_numpy()
-    diffs_days = np.diff(ts_ns) / (86400.0 * 1e9)
-    pos_diffs = diffs_days[diffs_days > 0]
-    if len(pos_diffs) == 0:
-        return work, False, "degenerate", "non_increasing_timestamps"
-
-    med_days = float(np.median(pos_diffs))
-    if med_days >= 45.0:
-        # Branch A: Sparse quarterly points (observed live on tradingview-rs 0.4.7).
-        # Preserve ALL rows even when consecutive values are identical (Q2 == Q3 == 110.0)!
+    gaps = np.diff(pd.DatetimeIndex(work["point_ts_utc"]).as_unit("ns").asi8) / (86400.0 * 1e9)
+    missing_steps = np.maximum(1, np.rint(gaps / 91.0))
+    if (gaps >= 70).all() and ((gaps / missing_steps >= 70) & (gaps / missing_steps <= 115)).all():
         return work, True, "sparse_periodic", None
-
-    # Branch B: Dense step series — value-independent calendar verification ONLY!
-    if joint_transition_dates:
-        j_set = {pd.Timestamp(t).tz_convert("UTC") if pd.Timestamp(t).tzinfo else pd.Timestamp(t, tz="UTC") for t in joint_transition_dates}
-        sub = work[work["point_ts_utc"].isin(j_set)].reset_index(drop=True)
+    if joint_transition_dates is not None and len(joint_transition_dates):
+        dates = pd.to_datetime(list(joint_transition_dates), utc=True)
+        sub = work[work["point_ts_utc"].isin(dates)].reset_index(drop=True)
         if len(sub) >= 2:
-            s_diffs = np.diff(sub["point_ts_utc"].dt.as_unit("ns").astype("int64").to_numpy()) / (86400.0 * 1e9)
-            if float(np.median(s_diffs)) >= 60.0 and float(np.median(s_diffs)) <= 120.0:
+            gaps = np.diff(pd.DatetimeIndex(sub["point_ts_utc"]).as_unit("ns").asi8) / (86400.0 * 1e9)
+            stale = (work["point_ts_utc"].iloc[-1] - sub["point_ts_utc"].iloc[-1]).total_seconds() / 86400 > 120
+            if ((gaps >= 70) & (gaps <= 115)).all() and not stale:
                 return sub, True, "dense_step_joint_verified", None
-
-    # Unverified dense step series: refuse to guess periods from value changes!
     return work, False, "dense_step_unverified", "unverified_dense_step_period_identity"
 
 
-def _compute_rev_yoy_series(rev_quarters: pd.DataFrame, verified: bool) -> pd.DataFrame:
+def _joint_period_transitions(series: dict[str, pd.DataFrame], cutoff: pd.Timestamp) -> list[pd.Timestamp]:
+    """Corroborates period-marker transitions across all seven metrics using only the current prefix."""
+    shared = None
+    for fid in REQUIRED_FUND_IDS:
+        frame = series[fid]
+        frame = frame[frame["point_ts_utc"] <= cutoff]
+        if frame.empty:
+            return []
+        markers = next((c for c in ("fiscal_period_id", "point_index", "raw_index") if c in frame and frame[c].notna().all()), None)
+        if markers is None:
+            return []
+        changed = frame[markers].ne(frame[markers].shift())
+        dates = set(frame.loc[changed, "point_ts_utc"])
+        if len(dates) > 1:
+            gaps = np.diff(pd.DatetimeIndex(sorted(dates)).as_unit("ns").asi8) / (86400.0 * 1e9)
+            if not ((gaps >= 70) & (gaps <= 115)).all():
+                return []
+        shared = dates if shared is None else shared.intersection(dates)
+    return sorted(shared or [])
+
+
+def _compute_rev_yoy_series(rev_quarters: pd.DataFrame, verified: bool, *, last_only: bool = False) -> pd.DataFrame:
     if rev_quarters.empty or not verified:
         return pd.DataFrame(
             {
@@ -228,7 +234,7 @@ def _compute_rev_yoy_series(rev_quarters: pd.DataFrame, verified: bool) -> pd.Da
     max_ns = int(395 * 86400 * 1e9)
     target_ns = int(365 * 86400 * 1e9)
 
-    for i in range(len(rev_quarters)):
+    for i in range(len(rev_quarters) - 1 if last_only else 0, len(rev_quarters)):
         cur_v = vals[i]
         if not np.isfinite(cur_v):
             continue
@@ -381,24 +387,29 @@ def prepare_raw_fundamental_features(
         norm_map[fid] = _normalize_fund_frame(fundamental_series.get(fid), fid)
 
     rev_q = norm_map["total_revenue"]
-    # Period density is known only from observations available at each release, never future rows.
     period_history = []
-    verified_rows = []
+    yoy_values, fq_values = [], []
+    periods = rev_q.iloc[:0]
     for i, ts in enumerate(rev_q["point_ts_utc"]):
-        prefix, verified, branch, reason = reconstruct_quarterly_periods(rev_q.iloc[:i + 1])
-        verified_rows.append(verified)
+        prefix = rev_q.iloc[:i + 1]
+        periods, verified, branch, reason = reconstruct_quarterly_periods(prefix)
+        if not verified:
+            periods, verified, branch, reason = reconstruct_quarterly_periods(
+                prefix, joint_transition_dates=_joint_period_transitions(norm_map, ts)
+            )
+        yoy = _compute_rev_yoy_series(periods, verified, last_only=True)
+        yoy_values.append(yoy["value"].iloc[-1] if not yoy.empty else np.nan)
+        fq_values.append(float(periods["value"].iloc[-1]) if verified else np.nan)
         period_history.append({
             "available_ts": (ts + pd.Timedelta(days=int(fundamental_lag_days))).isoformat(),
             "period_verified": verified, "period_branch": branch,
-            "unavailable_reason": reason, "quarter_count": len(prefix) if verified else 0,
+            "unavailable_reason": reason, "quarter_count": len(periods) if verified else 0,
         })
-    period_verified = bool(verified_rows and verified_rows[-1])
+    period_verified = bool(period_history and period_history[-1]["period_verified"])
     period_branch = period_history[-1]["period_branch"] if period_history else "empty"
     period_reason = period_history[-1]["unavailable_reason"] if period_history else "empty_series"
-    rev_yoy_pts = _compute_rev_yoy_series(rev_q, True)
-    rev_yoy_pts.loc[~np.asarray(verified_rows, dtype=bool), "value"] = np.nan
-    rev_fq_pts = rev_q.copy()
-    rev_fq_pts.loc[~np.asarray(verified_rows, dtype=bool), "value"] = np.nan
+    rev_yoy_pts = pd.DataFrame({"point_ts_utc": rev_q["point_ts_utc"], "value": yoy_values})
+    rev_fq_pts = pd.DataFrame({"point_ts_utc": rev_q["point_ts_utc"], "value": fq_values})
 
     # Align raw fundamental inputs strictly backward (allow_exact_matches=False)
     rev_yoy_arr = _strict_asof_join(
@@ -482,8 +493,8 @@ def prepare_raw_fundamental_features(
 
     avail_quarters = [
         (ts + pd.Timedelta(days=int(fundamental_lag_days))).isoformat()
-        for ts in rev_q["point_ts_utc"]
-    ] if period_verified and not rev_q.empty else []
+        for ts in periods["point_ts_utc"]
+    ] if period_verified and not periods.empty else []
 
     missingness = {
         c: float(out_df[c].isna().mean()) if n > 0 else 1.0
