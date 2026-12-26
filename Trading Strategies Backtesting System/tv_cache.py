@@ -3716,6 +3716,7 @@ class MarketDataCache:
         return frame
 
     def _read_aux_pointer(self, path: Path, expected: dict[str, Any] | None = None) -> tuple[dict[str, Any], pd.DataFrame]:
+        path = self._ensure_safe_file(path)
         try:
             meta = json.loads(path.read_text(encoding="utf-8"))
         except (ValueError, OSError) as exc:

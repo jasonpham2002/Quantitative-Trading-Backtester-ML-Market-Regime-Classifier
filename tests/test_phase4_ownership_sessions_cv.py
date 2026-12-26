@@ -80,6 +80,9 @@ class TestPhase4OwnershipSessionsCv(unittest.TestCase):
                         self.assertEqual(before, self.fingerprints(c.cache_root))
                         self.assertTrue(original_snapshot.exists() and canary.exists())
             pointer.write_bytes(original)
+            valid = c.prune_unreferenced_snapshots(ref_provider=prior.EmptyReferences(), max_age_days=0, keep_latest_per_key=0, dry_run=False)
+            self.assertEqual(valid["status"], "ok", valid)
+            self.assertFalse(canary.exists())
 
     def test_calendar_misbound_year_country_importance_and_counts_fail_closed(self):
         df, _, cal = prior.TestAstraPhase4().inputs()
@@ -213,14 +216,18 @@ class TestPhase4OwnershipSessionsCv(unittest.TestCase):
         p2 = prior.TestAstraPhase4().pipeline(df, mutated, cal); X2, *_ = p2.train_test_split_scale()
         np.testing.assert_array_equal(X, X2)
         self.assertEqual(p.fitted_transform_state["fundamental_eligibility"], p2.fitted_transform_state["fundamental_eligibility"])
-        unverified = {k: v.drop(columns=["fiscal_period_id", "raw_index"]) for k, v in dense.items()}
-        p3 = prior.TestAstraPhase4().pipeline(df, unverified, cal); p3.train_test_split_scale()
-        self.assertEqual(p3.effective_feature_set, "macro")
-        six_only = copy.deepcopy(dense)
-        six_only["net_margin"] = six_only["net_margin"].drop(columns="fiscal_period_id")
-        six_only["net_margin"]["raw_index"] = np.arange(len(six_only["net_margin"]))
-        p4 = prior.TestAstraPhase4().pipeline(df, six_only, cal); p4.train_test_split_scale()
+        # Actual normalized provider columns have daily raw indices, not invented fiscal markers.
+        provider = {k: v.drop(columns="fiscal_period_id").assign(raw_index=np.arange(len(v))) for k, v in dense.items()}
+        p3 = prior.TestAstraPhase4().pipeline(df, provider, cal); X3, *_ = p3.train_test_split_scale()
+        self.assertEqual(p3.effective_feature_set, "full_quant")
+        np.testing.assert_array_equal(X, X3)
+        noisy = copy.deepcopy(provider)
+        noisy["net_margin"]["value"] = np.arange(len(noisy["net_margin"]), dtype=float)
+        p4 = prior.TestAstraPhase4().pipeline(df, noisy, cal); p4.train_test_split_scale()
         self.assertEqual(p4.effective_feature_set, "macro")
+        flat = {k: v.assign(value=v.value.iloc[0]) for k, v in provider.items()}
+        p5 = prior.TestAstraPhase4().pipeline(df, flat, cal); p5.train_test_split_scale()
+        self.assertEqual(p5.effective_feature_set, "macro")
 
     def test_cv_hpo_diagnostics_manifest_and_offline_replay_record_actual_fold_states(self):
         df, funds, cal = prior.TestAstraPhase4().inputs(start="2020-01-02", fund_start="2020-03-31", quarters=20)

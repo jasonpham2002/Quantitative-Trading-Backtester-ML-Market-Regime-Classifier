@@ -199,24 +199,34 @@ def reconstruct_quarterly_periods(
 
 
 def _joint_period_transitions(series: dict[str, pd.DataFrame], cutoff: pd.Timestamp) -> list[pd.Timestamp]:
-    """Corroborates period-marker transitions across all seven metrics using only the current prefix."""
-    shared = None
+    """Corroborates seven-metric period transitions using only the current prefix."""
+    shared, marked, values = None, True, []
     for fid in REQUIRED_FUND_IDS:
         frame = series[fid]
         frame = frame[frame["point_ts_utc"] <= cutoff]
         if frame.empty:
             return []
-        markers = next((c for c in ("fiscal_period_id", "point_index", "raw_index") if c in frame and frame[c].notna().all()), None)
-        if markers is None:
-            return []
-        changed = frame[markers].ne(frame[markers].shift())
-        dates = set(frame.loc[changed, "point_ts_utc"])
+        values.append(frame.set_index("point_ts_utc")["value"].rename(fid))
+        marker = next((c for c in ("fiscal_period_id", "point_index", "raw_index") if c in frame and frame[c].notna().all()), None)
+        if marker is None:
+            marked = False
+            continue
+        dates = set(frame.loc[frame[marker].ne(frame[marker].shift()), "point_ts_utc"])
         if len(dates) > 1:
             gaps = np.diff(pd.DatetimeIndex(sorted(dates)).as_unit("ns").asi8) / (86400.0 * 1e9)
-            if not ((gaps >= 70) & (gaps <= 115)).all():
-                return []
+            marked &= bool(((gaps >= 70) & (gaps <= 115)).all())
         shared = dates if shared is None else shared.intersection(dates)
-    return sorted(shared or [])
+    if marked and shared and len(shared) >= 2:
+        return sorted(shared)
+    # Provider daily row indices are not fiscal markers; use corroborated joint study transitions.
+    joint = pd.concat(values, axis=1, join="inner").sort_index()
+    if joint.empty or joint.isna().any().any():
+        return []
+    changed = joint.ne(joint.shift()).sum(axis=1)
+    transitions = changed[changed > 0]
+    if (transitions < 2).any():
+        return []
+    return list(transitions.index)
 
 
 def _compute_rev_yoy_series(rev_quarters: pd.DataFrame, verified: bool, *, last_only: bool = False) -> pd.DataFrame:
