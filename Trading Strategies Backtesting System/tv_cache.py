@@ -4275,6 +4275,90 @@ class MarketDataCache:
             "warnings": all_warnings,
         }
 
+    def _validate_input_manifest_graph(self, body: dict[str, Any], extra_refs: Sequence[dict[str, Any]] | None = None) -> None:
+        """Binds every consumed role, immutable owner and reference to one primary input graph."""
+        def require(ok: bool, message: str) -> None:
+            if not ok:
+                raise SnapshotIdentityMismatchError(f"Inconsistent input manifest graph: {message}")
+
+        primary = body.get("primary_ohlcv")
+        require(isinstance(primary, dict), "missing primary")
+        symbol = primary.get("canonical_symbol")
+        require(isinstance(symbol, str) and ":" in symbol, "invalid primary symbol")
+        expected: list[dict[str, Any]] = []
+        for kind, entry in (("ohlcv", primary), ("ohlcv_splits", body.get("split_adjusted_ohlcv"))):
+            if not entry:
+                continue
+            require(isinstance(entry, dict), "invalid OHLCV role")
+            require(entry.get("kind", kind) == kind and entry.get("role", kind) == kind, "OHLCV role mismatch")
+            require(entry.get("canonical_symbol") == symbol, "secondary OHLCV issuer mismatch")
+            require(entry.get("interval") == primary.get("interval") and entry.get("session_type") == primary.get("session_type"), "secondary OHLCV window settings mismatch")
+            if kind == "ohlcv_splits":
+                require(entry.get("adjustment") == "splits", "split role adjustment mismatch")
+            require(_is_sha64(entry.get("snapshot_sha256")) and _is_sha64(entry.get("replay_manifest_id")), "invalid OHLCV snapshot binding")
+            acquisition = self._read_and_validate_manifest(entry["replay_manifest_id"])
+            key = acquisition["logical_key"]
+            require(acquisition["content_sha256"] == entry["snapshot_sha256"], "OHLCV content binding mismatch")
+            require(key["canonical_symbol"] == symbol and key["interval"] == entry["interval"] and key["session_type"] == entry["session_type"], "OHLCV acquisition identity mismatch")
+            if entry.get("dataset_version") is not None:
+                require(entry["dataset_version"] == acquisition["dataset_version"], "OHLCV dataset version mismatch")
+            if kind == "ohlcv_splits":
+                require(key["adjustment"] == "splits", "split acquisition adjustment mismatch")
+            expected.append({"kind": kind, "role": kind, "snapshot_sha256": entry["snapshot_sha256"],
+                             "replay_manifest_id": entry["replay_manifest_id"], "canonical_symbol": symbol, "interval": entry["interval"]})
+
+        funds = body.get("fundamentals") or {}
+        require(isinstance(funds, dict) and all(isinstance(key, str) for key in funds), "invalid fundamentals map")
+        fund_shas = []
+        lag = body.get("fundamental_lag_days", 45)
+        require(_is_int(lag) and lag >= 0, "invalid fundamental lag")
+        for key, entry in sorted(funds.items()):
+            require(isinstance(entry, dict), "invalid fundamental entry")
+            fid, period = entry.get("fund_id"), entry.get("period")
+            require(isinstance(fid, str) and fid in VERIFIED_FUNDAMENTAL_SPECS and period == VERIFIED_FUNDAMENTAL_SPECS[fid], "unknown fundamental metric/period role")
+            role = f"fundamentals:{fid}:{period}"
+            require(key == f"{fid}:{period}" and entry.get("role", role) == role and entry.get("kind", "fundamentals") == "fundamentals", "fundamental role mismatch")
+            require(entry.get("canonical_symbol") == symbol and _is_int(entry.get("fundamental_lag_days", lag)) and entry.get("fundamental_lag_days", lag) == lag, "fundamental issuer/lag mismatch")
+            identity = self._fundamental_logical_key(symbol, fid, period, lag)
+            require(entry.get("logical_key", identity) == identity, "fundamental logical key mismatch")
+            sha = entry.get("snapshot_sha256")
+            if sha is None:
+                continue
+            frame = self._read_and_validate_aux_snapshot(identity, sha)
+            require(entry.get("statement_currency") == frame.attrs.get("statement_currency"), "fundamental statement currency mismatch")
+            fund_shas.append((key, sha))
+            expected.append({"kind": "fundamentals", "role": role, "snapshot_sha256": sha, "replay_manifest_id": None,
+                             "canonical_symbol": symbol, "interval": period})
+        composite = hashlib.sha256(json.dumps(fund_shas, sort_keys=True).encode("utf-8")).hexdigest() if fund_shas else None
+        require(body.get("fundamentals_snapshot_sha256") == composite, "fundamental composite mismatch")
+
+        parts = body.get("calendar") or []
+        require(isinstance(parts, list), "invalid calendar partitions")
+        partition_keys = set()
+        for part in parts:
+            require(isinstance(part, dict), "invalid calendar entry")
+            countries, year, importance = part.get("countries"), part.get("year"), part.get("min_importance")
+            require(isinstance(countries, list) and bool(countries) and all(isinstance(c, str) and bool(c.strip()) for c in countries) and countries == sorted(set(countries)) and _is_int(year), "invalid calendar partition identity")
+            role = f"calendar:{'-'.join(countries)}:{year}"
+            require(part.get("role", role) == role and part.get("kind", "calendar") == "calendar", "calendar role mismatch")
+            require(year not in partition_keys, "duplicate calendar partition")
+            partition_keys.add(year)
+            require(countries == parts[0]["countries"] and importance == parts[0]["min_importance"], "mixed calendar identities")
+            self._read_and_validate_aux_snapshot(self._calendar_identity(countries, year, importance), part.get("snapshot_sha256"))
+            expected.append({"kind": "calendar", "role": role, "snapshot_sha256": part["snapshot_sha256"],
+                             "replay_manifest_id": None, "canonical_symbol": "-".join(countries), "interval": str(year)})
+        composite = _sha256_json({"countries": parts[0]["countries"], "min_importance": parts[0]["min_importance"],
+            "partitions": [(p["year"], p["snapshot_sha256"]) for p in sorted(parts, key=lambda p: p["year"])]}) if parts else None
+        require(body.get("calendar_snapshot_sha256") == composite, "calendar composite mismatch")
+
+        def reference_keys(refs: Any) -> list[str]:
+            require(isinstance(refs, (list, tuple)) and all(isinstance(ref, dict) for ref in refs), "invalid reference list")
+            fields = ("kind", "role", "snapshot_sha256", "replay_manifest_id", "canonical_symbol", "interval")
+            return sorted(json.dumps({key: ref.get(key) for key in fields}, sort_keys=True) for ref in refs)
+        require(reference_keys(body.get("snapshot_refs", [])) == reference_keys(expected), "snapshot reference list mismatch")
+        if extra_refs is not None:
+            require(reference_keys(extra_refs) == reference_keys(expected), "persisted reference list mismatch")
+
     def write_input_manifest(self, manifest_body: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         """Writes an immutable self-hashed multi-input composite replay manifest."""
         self._ensure_safe_dir(self.input_manifests_dir, create=True)
@@ -4288,6 +4372,7 @@ class MarketDataCache:
         fp = self._ensure_safe_file(self.input_manifests_dir / f"{manifest_id}.json")
         gc_fh = self._open_gc_lock(fcntl.LOCK_SH)
         try:
+            self._validate_input_manifest_graph(body)
             self._atomic_write_bytes(fp, _canonical_json_bytes(envelope), write_once=True)
         finally:
             fcntl.flock(gc_fh.fileno(), fcntl.LOCK_UN)
@@ -4309,6 +4394,7 @@ class MarketDataCache:
             body = env.get("body")
             if not isinstance(body, dict) or _sha256_json(body) != input_manifest_id:
                 raise CacheCorruptionError(f"Input manifest digest mismatch for {input_manifest_id}")
+            self._validate_input_manifest_graph(body)
             return body
         finally:
             fcntl.flock(gc_fh.fileno(), fcntl.LOCK_UN)
@@ -4575,6 +4661,9 @@ class MarketDataCache:
                 im_body = env.get("body")
                 if not isinstance(im_body, dict) or _sha256_json(im_body) != mid:
                     raise CacheCorruptionError(f"Input manifest digest mismatch for {mid}")
+                self._validate_input_manifest_graph(im_body, extra_refs if mid == input_manifest_id else None)
+                if mid == input_manifest_id and (im_body["primary_ohlcv"]["snapshot_sha256"] != snapshot_sha256 or im_body["primary_ohlcv"]["replay_manifest_id"] != replay_manifest_id):
+                    raise SnapshotIdentityMismatchError("Input manifest primary contradicts persisted snapshot")
                 if mid == input_manifest_id and fitted_transforms_summary is not None and im_body.get("fitted_transforms_summary") != fitted_transforms_summary:
                     raise SnapshotIdentityMismatchError("Input manifest fitted transforms contradict the result being persisted")
                 touch_paths.append(im_fp)
@@ -4772,6 +4861,7 @@ class MarketDataCache:
                             "deleted_manifests": [],
                             "manifest_file": im_fp.name,
                         }
+                    self._validate_input_manifest_graph(im_body)
                     for key_name in ("primary_ohlcv", "split_adjusted_ohlcv"):
                         sec = im_body.get(key_name) or {}
                         if _is_sha64(sec.get("snapshot_sha256")):

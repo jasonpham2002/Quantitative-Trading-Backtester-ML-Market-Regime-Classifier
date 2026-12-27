@@ -209,6 +209,11 @@ def get_shared_cache(
         return inst
 
 
+def macro_calendar_window(start: Any, end: Any) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """Calendar acquisition context shared by prefetch and causal macro backtests."""
+    return pd.to_datetime(start, utc=True) - pd.Timedelta(days=60), pd.to_datetime(end, utc=True) + pd.Timedelta(days=45)
+
+
 def to_daily_session_df(df: pd.DataFrame, *, calendar_id: str | None = None) -> pd.DataFrame:
     """Converts a UTC-indexed OHLCV DataFrame from MarketDataCache into tz-naive logical session dates.
 

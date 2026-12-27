@@ -21,6 +21,7 @@ from pathlib import Path
 import re
 import sys
 from typing import Any
+import pandas as pd
 
 
 @dataclass
@@ -52,6 +53,7 @@ from pipeline import (  # noqa: E402
     normalize_phase2_session,
     normalize_supported_interval,
     to_interval_frame,
+    macro_calendar_window,
 )
 from tv_cache import MarketDataCache  # noqa: E402
 from tv_provider import (  # noqa: E402
@@ -207,11 +209,14 @@ def fetch_batch(
             if non_eq:
                 fundamentals_out[canon_sym] = {"status": "skipped_non_equity", "reason": reason, "metrics": {}}
                 continue
-            f_series, f_meta = tv_cache.get_or_fetch_fundamental_bundle(
-                canon_sym,
-                fundamental_lag_days=int(fundamental_lag_days),
-                refresh=force_refresh,
-            )
+            try:
+                f_series, f_meta = tv_cache.get_or_fetch_fundamental_bundle(
+                    canon_sym, fundamental_lag_days=int(fundamental_lag_days), refresh=force_refresh,
+                )
+            except Exception as exc:
+                failed[f"fundamentals:{canon_sym}"] = f"{type(exc).__name__}: {exc}"
+                fundamentals_out[canon_sym] = {"status": "error", "metrics": {}, "exports": {}, "error": failed[f"fundamentals:{canon_sym}"]}
+                continue
             exported_funds: dict[str, str] = {}
             if out_dir is not None:
                 f_dir = assert_safe_export_path(out_dir.resolve() / "fundamentals", allowed_root=out_dir.resolve())
@@ -226,8 +231,11 @@ def fetch_batch(
                         else:
                             fdf.to_csv(fp, index=False)
                         exported_funds[fid] = str(fp)
+            errors = {key: meta["error"] for key, meta in f_meta.items() if meta.get("error")}
+            if errors:
+                failed[f"fundamentals:{canon_sym}"] = "; ".join(f"{key}: {error}" for key, error in errors.items())
             fundamentals_out[canon_sym] = {
-                "status": "ok",
+                "status": ("partial" if f_series else "error") if errors else "ok",
                 "fundamental_lag_days": int(fundamental_lag_days),
                 "metrics": f_meta,
                 "exports": exported_funds,
@@ -235,13 +243,22 @@ def fetch_batch(
 
     # Phase 4: --with-calendar (adaptive chunked UTC economic calendar)
     if with_calendar:
-        c_df, c_meta = tv_cache.get_or_fetch_economic_calendar(
-            countries=calendar_countries,
-            start_utc=f"{start[:10]}T00:00:00Z",
-            end_utc=f"{end[:10]}T23:59:59Z",
-            min_importance=calendar_min_importance,
-            refresh=force_refresh,
-        )
+        requested_start = pd.to_datetime(start, utc=True)
+        requested_end = pd.to_datetime(end, utc=True)
+        if len(end.strip()) == 10:
+            requested_end += pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
+        context_start, context_end = macro_calendar_window(requested_start, requested_end)
+        try:
+            c_df, c_meta = tv_cache.get_or_fetch_economic_calendar(
+                countries=calendar_countries, start_utc=context_start, end_utc=context_end,
+                min_importance=calendar_min_importance, refresh=force_refresh,
+            )
+        except Exception as exc:
+            failed["calendar"] = f"{type(exc).__name__}: {exc}"
+            return HistoricalBatch(succeeded=succeeded, failed=failed, fundamentals=fundamentals_out,
+                                   calendar={"status": "error", "error": failed["calendar"]})
+        acquired_count = len(c_df)
+        c_df = c_df.loc[pd.to_datetime(c_df["event_ts_utc"], utc=True).between(requested_start, requested_end)].copy()
         cal_export = None
         if out_dir is not None:
             c_dir = assert_safe_export_path(out_dir.resolve() / "calendar", allowed_root=out_dir.resolve())
@@ -254,7 +271,8 @@ def fetch_batch(
             else:
                 c_df.to_csv(cp, index=False)
             cal_export = str(cp)
-        calendar_out = {**c_meta, "export_path": cal_export}
+        calendar_out = {**c_meta, "status": "ok", "event_count": len(c_df), "acquisition_event_count": acquired_count,
+                        "acquisition_start_utc": context_start.isoformat(), "acquisition_end_utc": context_end.isoformat(), "export_path": cal_export}
 
     return HistoricalBatch(succeeded=succeeded, failed=failed, fundamentals=fundamentals_out, calendar=calendar_out)
 

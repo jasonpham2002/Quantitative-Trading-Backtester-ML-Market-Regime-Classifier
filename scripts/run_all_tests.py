@@ -78,6 +78,7 @@ PHASE4_OFFLINE_TESTS: tuple[str, ...] = (
     "test_phase4_raw_times_and_derived_gc.py",
     "test_phase4_decay_containers_horizon.py",
     "test_phase4_release_time_ownership.py",
+    "test_phase4_graph_cli_contracts.py",
 )
 LIVE_TESTS: tuple[str, ...] = ("test_live_tv_integration.py",)
 STANDALONE_HARNESSES: tuple[str, ...] = (

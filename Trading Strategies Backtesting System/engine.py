@@ -40,6 +40,7 @@ from pipeline import (
     normalize_supported_interval,
     public_adjustment_label,
     prediction_horizon_details,
+    macro_calendar_window,
     resolve_and_validate_phase4_options,
     sync_phase4_options_into_config,
     to_daily_session_df,
@@ -1915,8 +1916,7 @@ def _prepare_phase4_ml_inputs(
         win_end = pd.Timestamp(window_df.index.max())
         win_start_bound = _format_manifest_bound(win_start, interval=interval)
         win_end_bound = _format_manifest_bound(win_end, interval=interval)
-        s_utc = (win_start.tz_localize("UTC") if win_start.tzinfo is None else win_start.tz_convert("UTC")) - pd.Timedelta(days=60)
-        e_utc = (win_end.tz_localize("UTC") if win_end.tzinfo is None else win_end.tz_convert("UTC")) + pd.Timedelta(days=45)
+        s_utc, e_utc = macro_calendar_window(win_start, win_end)
         try:
             cal_df, cal_meta = tv_cache.get_or_fetch_economic_calendar(
                 countries=("US",),

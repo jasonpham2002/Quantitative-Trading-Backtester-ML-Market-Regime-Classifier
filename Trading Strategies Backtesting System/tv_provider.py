@@ -1103,6 +1103,14 @@ def normalize_fundamental_series(
         if not isinstance(pdf, pd.DataFrame):
             raise ProviderError("Malformed fundamental DataFrame response")
         if isinstance(pdf, pd.DataFrame) and not pdf.empty:
+            if not {"timestamp", "value"} <= set(pdf.columns):
+                raise ProviderError("Fundamental DataFrame requires timestamp and value columns")
+            row_identity = {**expected_fields}
+            if identity is not None:
+                row_identity["canonical_symbol"] = identity.canonical_symbol
+            for field, expected in row_identity.items():
+                if field in pdf and not pdf[field].map(lambda value: str(value) == expected).all():
+                    raise ProviderError(f"Fundamental DataFrame {field} contradicts requested identity")
             for pos, (r_idx, rec) in enumerate(pdf.iterrows()):
                 ts_raw = pdf["timestamp"].iloc[pos] if "timestamp" in pdf else None
                 val_raw = rec.get("value")
@@ -1192,8 +1200,8 @@ def _event_to_record(ev: Any) -> dict[str, Any]:
         return float(v)
 
     ts_int = _raw_timestamp_seconds(ts_val, "calendar date")
-    if not ev_id:
-        ev_id = f"{country}|{indicator}|{ticker}|{ts_int}|{title}"
+    if not ev_id or not country or not indicator:
+        raise ProviderError("Calendar id, country and indicator must be nonempty strings")
     return {
         "event_id": ev_id,
         "timestamp": ts_int,
@@ -2221,6 +2229,8 @@ class TradingViewProvider:
         norm_imp = normalize_economic_importance(min_importance)
         chunk_days = max(1, min(60, int(max_chunk_days)))
         ov_sec = max(0, int(overlap_days)) * 86400
+        if ov_sec >= chunk_days * 86400:
+            raise ValueError("overlap_days must be smaller than the effective calendar chunk span")
         min_chunk_sec = max(1, int(min_chunk_days)) * 86400
         thresh = max(10, int(subdivide_threshold))
 

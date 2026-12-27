@@ -245,6 +245,8 @@ def _compute_rev_yoy_series(rev_quarters: pd.DataFrame, verified: bool, *, last_
     target_ns = int(365 * 86400 * 1e9)
 
     for i in range(len(rev_quarters) - 1 if last_only else 0, len(rev_quarters)):
+        if i < 4:
+            continue
         cur_v = vals[i]
         if not np.isfinite(cur_v):
             continue
