@@ -3,13 +3,43 @@
 - **Branch:** `codex/tradingview-rs-migration`
 - **Starting commit (Phase 4 base):** `d210f4cf3e3a6196582a1c27598925f35949a1bb` (approved Phase 3 code `07be8d3ef32ae0ccd4a349724afb0000c26293f8`)
 - **Prior Phase 4 submissions:** `4945d506bb71c54d39ba1dc3daafa36f3782974a` (parent source `755273add56b200754c779e1063ceff2d3f4fb76`), `0fb6f0bffd85b83825d9eb0debe00e4f6f827240` (parent code `28622784000b7a9c34d632ba814d64fcedfd2829`)
-- **Candidate code commit (this pass):** `d8d58897d2588c88c544a299d005e8004756afbe`
+- **Candidate code commit (this pass):** `0e4fcdeb5e01fddf1960ab03716eadb2d710d9cc`
 - **Frozen `v3`:** `5bd22a699ab1e949c88b849160f8eb82bbf6f612` (unchanged)
 - **Upstream `tradingview-rs`:** `/Users/jasonpham/tradingview-rs/tradingview-rs` at `5794fe4a6f0cfc94383d588f59a389b2ab193389` (binding `0.4.7`, read-only, clean)
 - **Evidence JSON:** [phase-4-evidence.json](phase-4-evidence.json)
-- **Status:** The three Astra blockers on `990d828` are corrected and verified on the exact source commit below; awaiting fresh isolated review. Phase 5+ not implemented; nothing pushed.
+- **Status:** All six Astra findings on `1fb52eb` are corrected and verified on the exact source commit below; awaiting fresh isolated review. Phase 5+ not implemented; nothing pushed.
 
-## Astra Remediation of `990d828`
+## Astra Remediation of `1fb52eb`
+
+1. **Composite graphs:** Shared validation binds primary/split acquisition identity, fundamental role/issuer/lag/logical keys, immutable auxiliary ownership, calendar partition identities, composite digests and exact reference lists. Creation, reads/replay, atomic persistence and reference GC use it. Invalid creation preserves payload bytes, persistence invokes no callback, and retained malformed graphs abort GC before deletion.
+2. **CLI calendar context:** Engine and CLI share the prior 60-day/forward 45-day acquisition bounds. CLI caches the adjacent partitions needed by offline backtests while preserving requested export dates/instants. The 2023 fixture exports 18 events; offline and online consume 20 events with equal metrics and no input warning.
+3. **Raw response schema:** Blank economic-event IDs are rejected. Raw point objects require a value attribute, including explicit null. Nonempty fundamental DataFrames require timestamp/value fields and consistent supplied symbol/exchange/canonical-symbol/metric/period columns. Genuine nullable observations and empty controls remain valid; initial and refresh faults preserve healthy bytes.
+4. **Five observed quarters:** Revenue YoY remains unknown until each causal prefix contains at least five distinct reconstructed quarters, even if a prior-year timestamp match already exists. Missing flags remain set and the frozen Train median is used until the fifth observation is available.
+5. **CLI failure reporting:** Partial/total fundamental failures populate accurate statuses and failed entries with nonzero exit. Successful OHLCV and individual fundamental exports survive. Calendar acquisition failure also retains successful OHLCV exports and returns structured failure.
+6. **Bounded chunking:** Overlap must be smaller than the effective capped calendar chunk span before dispatch. Equal/greater overlap makes zero requests; a valid one-day chunk with zero overlap dispatches exactly twice for a one-day-plus-five-second request.
+
+All eight new methods fail against the exact `1fb52eb` archive (16 assertion failures including subtests, zero errors) and pass on this candidate. The preceding 90 methods remain green. Actual archived v1/v2 18F and v3 24F backtest, sweep, WFA and saved inference results reproduce exactly, with original manifest bytes/IDs unchanged. Frozen fixtures, assertions and tolerances are unchanged. The adjacent missing point-value attribute also failed on 238f781 and now passes; explicit null values remain supported. Two draft test setup mistakes (reading Parquet as CSV and omitting positive-control fundamental data) were corrected before the exact-file fail-before proof and committed gates.
+
+## Historical Astra Remediation of `f0e7d7c`
+
+1. **Release-time session decay:** New `train_only_zscore_winsor_v3` keeps release timestamps separately from bar eligibility. Only truly simultaneous events average. The signal decays between releases and from the last release to the decision cutoff by actual exchange sessions, excluding weekends and holidays. Monday/Friday and opposite-sign weekly releases, separate intraday releases, Good Friday pre-window zeros, exact-cutoff exclusion and fitted/inference parity are checked. Strict `< cutoff` and Train-only sigma fitting remain intact.
+2. **Calendar window ownership:** Every raw normalized record must belong to its actual dispatched chunk before subdivision, deduplication, final filtering or publication. Wrong-year and in-year/wrong-chunk faults preserve existing cache bytes. Inclusive overlap bounds, legitimate duplicate events across adjacent chunks and genuine empty responses pass.
+3. **Native fundamental identity:** Symbol, exchange, metric and period are checked before normalization or empty publication, using the pinned Rust client's request-echo contract. Initial/refresh and empty/nonempty mismatches preserve healthy bytes. All five native `FinancialPeriod` representations and existing metadata-free point/DataFrame fallback controls are handled; existing metric/period restrictions remain intact.
+4. **Configured errors:** Backtest HTTP 422 and sweep/WFA insufficient-data errors describe the configured horizon and its mode-specific units, plus lookback mode. Horizon 60 is verified in all three modes; the static five-day horizon and fifty-day warmup claims are removed from these paths.
+
+All six new methods fail against the exact `f0e7d7c` archive (11 assertions including subtests, zero errors) and pass under this candidate. All preceding 84 Phase 4 methods remain green. Genuine archived `b0d365c` v1 and `f0e7d7c` v2 runs match exactly across backtest, sweep, WFA, original manifest bytes/IDs and all 851 × 18 saved inference values. Historical computations remain explicit and disclosed; latest fitting uses v3. Frozen fixtures, baseline assertions and tolerances are unchanged.
+
+## Historical Astra Remediation of `b0d365c`
+
+This records the earlier v2 pass. Subsequent review found its weekly grouping and holiday-counting defects; v3 corrects those as recorded above. The earlier ordinary-session tests and v1 replay results remain historical evidence.
+
+1. **Elapsed-session decay and versioning:** Current v2 transforms apply elapsed-session decay once, then add the release impulse. Zero releases preserve the same five-session half-life as no releases. The pre-window path uses the same rule; same-session intraday updates do not add time decay, and simultaneous mapped events retain averaging. Train-only scale fitting and strict release cutoffs remain intact. Latest fits record `train_only_zscore_winsor_v2`; saved v1 fitted states and pinned v1 manifests explicitly retain their historical computation for exact replay, with a PIT disclosure. Unknown transform versions fail explicitly. A run and complete Train matrix generated by the actual archived `b0d365c` code replay bit-for-bit under this candidate, including metrics, equity, manifest ID and original bytes.
+2. **NaT and malformed containers:** The raw timestamp guard rejects pandas NaT explicitly, including a genuine installed-binding event carrying `-(2**63)`. Fundamental responses require supported point collections or a DataFrame fallback, and calendar responses require event collections; `None` and other malformed response containers cannot become empty published snapshots. Initial/refresh fault matrices preserve healthy bytes. Genuine native typed empty points/events and nullable observations remain supported.
+3. **Mode-specific horizon semantics:** The existing field name `prediction_horizon_bars` remains compatible. API metadata and diagnostics add mode units, duration descriptions and duration seconds where meaningful. Sidebar, diagnostics, sweep/WFA forms and results display bars with nominal duration, trading sessions with variable calendar duration, or calendar days with minimum UTC duration and next-observed-bar resolution. Hourly target-reference tests demonstrate different bar spans for the same configured H. A new browser scenario switches all three modes across forms and submits them, checking posted-result metadata and visible descriptions. Numeric controls expose the duration text through accessible descriptions.
+
+All five new methods pass. Against the exact prior `b0d365c` archive, four methods fail through five assertions; the new compatibility-API test errors because that source lacks the explicit legacy-version constant. The separate genuine archived-run probe establishes old-version parity directly. All 79 prior Phase 4 methods remain green. Frozen Baseline B uses an empty macro calendar, so its strict existing parity remains unchanged; nonempty-calendar v2 correctness is established by the new mathematical tests, not by that frozen baseline. No fixture, parity assertion or tolerance was changed. The first draft browser locator used an exact tab label and was corrected to the existing matching convention before committed gates.
+
+## Historical Astra Remediation of `990d828`
 
 1. **Raw fundamental time coordinates:** Point and DataFrame fallback paths require integer nonboolean Unix seconds within the nanosecond timestamp representation. Missing, Boolean, nonintegral, string/container, nonfinite and out-of-range values raise before conversion or deduplication/publication. DataFrame validation reads the original typed column so iterrows upcasts cannot reject valid integer data. Both initial-fetch and refresh matrices leave cache payloads unchanged; real binding inputs, nullable observations, future timestamps and genuine empty results remain supported.
 2. **Raw calendar coordinates and importance:** Dates use the shared timestamp guard. Importance accepts genuine pinned-binding enums, integer -1/0/1 and existing named levels, while malformed/missing/Boolean/nonintegral/out-of-domain inputs raise instead of becoming medium. Every returned row validates before chunk subdivision, deduplication and window filtering. A malformed date therefore cannot silently replace a healthy year with an empty partition. True empty calendar results remain publishable and readable offline.
@@ -110,6 +140,11 @@ All seven new regression methods fail on a disposable archive of `0b1fc7fa7125b2
 | `0f7fa2cf6030588e47a0d5b2946a3b6c3d2172e6` | phase4: inherit replay settings and protect retained job inputs |
 | `990d82896ac26430737261d7965c786919775fee` | docs(phase4): record replay settings and retained job verification |
 | `d8d58897d2588c88c544a299d005e8004756afbe` | phase4: reject raw coordinate faults and retain source manifests |
+| `b0d365c3b0a0516abdb1425c30364c9bf4490421` | docs(phase4): record raw coordinate and source lifetime verification |
+| `f0e7d7cc0311694095138c39f79e314fa2b5b77c` | phase4: version elapsed macro decay and clarify horizon semantics |
+| `1fb52ebeed5ef6a1c5bb515f46823d57b5b5180a` | phase4: preserve release-time decay and validate raw ownership |
+| `238f78196da83f05b79ea314d7751d4a4cd2a2ab` | phase4: validate composite graphs and complete auxiliary CLI contracts |
+| `0e4fcdeb5e01fddf1960ab03716eadb2d710d9cc` | phase4: distinguish missing fundamental values from explicit nulls |
 
 *(Followed by the latest report/evidence docs commit.)*
 
@@ -148,9 +183,9 @@ All seven new regression methods fail on a disposable archive of `0b1fc7fa7125b2
 - Quarterly fiscal-period reconstruction (`Q2 == Q3` preservation), strict backward `merge_asof(..., allow_exact_matches=False)` with `fundamental_lag_days`, split-only `Close` denominator for `fund_earnings_yield`, currency mismatch & `total_equity <= 0` guards, `tradingview-rs 0.4.7` string-keyed maps, TTM rejection on unsupported IDs, adaptive `<= 60d` calendar chunking.
 - CLI flags in `scripts/fetch_data.py` (`--with-fundamentals`, `--with-calendar`, `--fundamental-lag-days`, `--calendar-countries`, `--calendar-min-importance`), `TradingNotebook.ipynb` explicit `legacy_v1` + offline-safe Phase 4 Appendix.
 
-## Verification Results (Executed Directly on `d8d58897d2588c88c544a299d005e8004756afbe`)
+## Verification Results (Executed Directly on `0e4fcdeb5e01fddf1960ab03716eadb2d710d9cc`)
 
-Counts are per gate; overlapping gates are not summed. Every application/test import used disposable `QUANT_RUNS_DB_PATH`, `QUANT_TV_CACHE_ROOT`, and `MPLCONFIGDIR`. Main execution used `.venv-tv-migration/bin/python`; the separately named legacy baseline check also ran in `.venv`. Full commands and timestamps are recorded in `phase-4-evidence.json`; raw logs are at `/private/tmp/quant-phase4-round8`.
+Counts are per gate; overlapping gates are not summed. Every application/test import used disposable `QUANT_RUNS_DB_PATH`, `QUANT_TV_CACHE_ROOT`, and `MPLCONFIGDIR`. Main execution used `.venv-tv-migration/bin/python`; the separately named legacy baseline check also ran in `.venv`. Full commands and timestamps are recorded in `phase-4-evidence.json`; raw logs are at `/private/tmp/quant-phase4-round12`.
 
 | Gate | Result |
 | :--- | :--- |
@@ -158,24 +193,24 @@ Counts are per gate; overlapping gates are not summed. Every application/test im
 | Phase 1 offline | PASS — 47/47 |
 | Phase 2 offline | PASS — 53/53 |
 | Phase 3 intraday/calendar | PASS — 10/10 |
-| Phase 4 offline, including CLI flags and frozen Baseline B parity | PASS — 79/79 (40 original + 34 prior Astra + 5 current regressions), zero failures/errors/skips |
+| Phase 4 offline, including CLI flags and frozen Baseline B parity | PASS — 98/98 (40 original + 50 prior Astra + 8 current regressions), zero failures/errors/skips |
 | Baseline A, migration and legacy environments | PASS — 313/313 checks each, zero mismatches |
 | Phase 4 Baseline B no-write safety guard | PASS — expected exit 2; fixture SHA-256 unchanged |
-| Candidate regression, WS-A and WS-B | 226/226 unit/API and 89/89 E2E in each; M1, M4 and stress pass; only known M2/M3 failures remain |
+| Candidate regression, WS-A and WS-B | 245/245 unit/API and 89/89 E2E in each; M1, M3, M4 and stress pass; only the known M2 syntax failure remains |
 | Regression delta | No new regressions, changed signatures or reduced discovery |
 | Frontend `npm run build` (`tsc && vite build`) | PASS; existing bundle-size warning retained |
 | Phase 2 browser regression | PASS — 21 scenarios; zero unexpected console/page errors |
 | Phase 3 browser regression | PASS — 9 scenarios; zero unexpected console/page errors |
-| Phase 4 browser | PASS — 14 scenarios; zero unexpected console/page errors; actual edited and derived POST configs retained in JSON evidence |
+| Phase 4 browser | PASS — 15 scenarios; zero unexpected console/page errors; actual edited and derived POST configs retained in JSON evidence |
 | Protected files | PASS — 14/14 reference hashes and sizes match, including three untracked backup files |
 | Frozen fixtures and refs | All 5 fixture hashes unchanged; `v3` `5bd22a699ab1e949c88b849160f8eb82bbf6f612` and clean upstream `5794fe4a6f0cfc94383d588f59a389b2ab193389` unchanged |
 
-Current gates were run after the local implementation commit with no pending source modifications. The prior pass results remain labeled by their original SHA in JSON evidence, and live results remain historical. Earlier passes corrected non-session synthetic inputs and insufficient valid-session warmup; this pass preserves those generators, assertions, tolerances and frozen fixtures.
+Current gates were run after the local implementation commit with no pending source modifications. The prior f0e7d7c and 1fb52eb results were recovered and retained as historical evidence. Every gate in this table was rerun on the new source commit, including all three archived-version replay probes. The prior pass results remain labeled by their original SHA in JSON evidence, and live results remain historical. Earlier passes corrected non-session synthetic inputs and insufficient valid-session warmup; this pass preserves those generators, assertions, tolerances and frozen fixtures.
 
 ## Known Pre-Existing Failures (Kept Strictly Separate)
 
 1. `tests/challenge_m2_harness.py:383`: `SyntaxError: invalid decimal literal` (`workspace_{A,B}:tests/challenge_m2_harness.py:line383_SyntaxError`, untouched).
-2. `tests/challenge_m3_harness.py:445`: `GRU ROC-AUC 0.8482743164500225 < 0.85` (`workspace_{A,B}:tests/challenge_m3_harness.py:GRU_ROC_AUC_LT_0.85`, untouched since prior Phase 4 `legacy_v1` opt-in).
+2. Historical `tests/challenge_m3_harness.py:445`: `GRU ROC-AUC 0.8482743164500225 < 0.85` (`workspace_{A,B}:tests/challenge_m3_harness.py:GRU_ROC_AUC_LT_0.85`, untouched since prior Phase 4 `legacy_v1` opt-in).
 
 ## Explicit PIT, Data & UI Limitations
 
@@ -207,3 +242,11 @@ Current gates were run after the local implementation commit with no pending sou
 - **Derived provenance:** Explicit preprocessing changes and cross-mode refits can produce a new input-manifest ID. Omitted Phase 4 settings inherit the source manifest. Completed retained jobs are GC roots until expiry; History retention remains independent.
 
 - **Source-config lifetime:** Source and result input manifests are independent GC roots while referenced by retained configs/results. History deletion and job expiry release their own roots; existing configs are never silently rewritten.
+
+- **Macro transform versions:** Exact v1/v2 replay intentionally retains historical computations. Fresh v3 fitting preserves release timestamps and correct session counts; historical metrics must not be relabeled as v3.
+- **Horizon durations:** Native-bar duration is nominal; session gaps and partial bars vary. Session-mode calendar duration varies, and calendar-time targets resolve to the next observed bar at/after the configured UTC duration.
+
+- **Current M3 outcome:** Prior passes observed GRU ROC-AUC 0.8482743164500225 < 0.85. Assertions/harness unchanged; M3 passed in both current workspaces.
+
+- **Manifest consistency:** A matching self-hash cannot make a contradictory role graph valid; invalid graphs fail at creation, replay, persistence and reference GC.
+- **CLI acquisition versus export:** The cache stores the macro context needed by offline runs. Calendar exports retain requested bounds, and partial auxiliary failures leave successful exports available.
