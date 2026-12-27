@@ -735,7 +735,8 @@ def resolve_and_validate_phase4_options(
         pg = _p4_strict_int(cfg["purge_gap"], "purge_gap", min_v=0, max_v=60)
         if prediction_horizon_bars is not None and pg < prediction_horizon_bars:
             raise ValueError(
-                f"ML Walk-Forward purge_gap ({pg} bars) must be >= prediction_horizon_bars ({prediction_horizon_bars} bars)."
+                f"ML Walk-Forward purge_gap ({pg} bars) must be >= the configured prediction horizon "
+                f"({prediction_horizon_details(lookback_mode or 'bar_native', prediction_horizon_bars, cfg.get('interval') or '1D')['prediction_horizon_description']})."
             )
 
     return {

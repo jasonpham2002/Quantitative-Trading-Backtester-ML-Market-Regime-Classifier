@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_phase4_durable_replay_diagnostics as prior
 import test_phase4_close_schema_inference as close_support
 from macro_features import prepare_macro_raw_features, transform_macro_surprise_ewm
-from preprocessing_pipeline import Pipeline
+from preprocessing_pipeline import Pipeline, TRANSFORM_VERSION
 from tv_provider import TradingViewProvider, ProviderConfig, ProviderError
 import engine
 import sweep
@@ -97,7 +97,7 @@ class TestReleaseTimeOwnership(unittest.TestCase):
                 inferred, rows, _ = Pipeline(data, feature_set="macro", calendar_df=calendar).prepare_inference_features(fitted_state=state)
                 np.testing.assert_array_equal(train, inferred[rows.index.get_indexer(p.train_df.index)])
             latest = engine.run_backtest(self.helper.cfg, cache=cache)
-            self.assertEqual(latest.ml_diagnostics["transform_version"], "train_only_zscore_winsor_v3")
+            self.assertEqual(latest.ml_diagnostics["transform_version"], TRANSFORM_VERSION)
 
     @staticmethod
     def payloads(root):

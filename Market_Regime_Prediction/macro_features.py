@@ -60,8 +60,8 @@ CAP_DAYS: float = 30.0
 SURPRISE_CLIP: float = 5.0
 DEFAULT_HALF_LIFE_SESSIONS: float = 5.0
 LEGACY_TRANSFORM_VERSION = "train_only_zscore_winsor_v1"
-TRANSFORM_VERSION = "train_only_zscore_winsor_v3"
-SUPPORTED_TRANSFORM_VERSIONS = (LEGACY_TRANSFORM_VERSION, "train_only_zscore_winsor_v2", TRANSFORM_VERSION)
+TRANSFORM_VERSION = "train_only_zscore_winsor_v4"
+SUPPORTED_TRANSFORM_VERSIONS = (LEGACY_TRANSFORM_VERSION, "train_only_zscore_winsor_v2", "train_only_zscore_winsor_v3", TRANSFORM_VERSION)
 
 _INTRADAY_BAR_SECONDS: dict[str, int] = {
     "1m": 60,
@@ -486,7 +486,7 @@ def transform_macro_surprise_ewm(
 ) -> np.ndarray:
     """Causally computes clipped standardized macro surprise EWM across bars.
 
-    V3 preserves release timestamps and averages only truly simultaneous events.
+    V3/V4 preserve release timestamps and average only truly simultaneous events.
     Pass ``release_events`` and ``decision_cutoffs`` from Stage 1 for release-time decay;
     bare three-field events describe only per-bar aggregates.
     V1/V2 retain historical bar grouping and session counting for exact saved replay.
@@ -497,6 +497,7 @@ def transform_macro_surprise_ewm(
     if transform_version not in SUPPORTED_TRANSFORM_VERSIONS:
         raise ValueError("Unsupported macro transform version")
     legacy = transform_version == LEGACY_TRANSFORM_VERSION
+    legacy_sessions = transform_version in (LEGACY_TRANSFORM_VERSION, "train_only_zscore_winsor_v2")
     n_total = len(aligned_events)
     if indices is None:
         pos_list = list(range(n_total))
@@ -529,7 +530,7 @@ def transform_macro_surprise_ewm(
     ewm_val = 0.0
     prev_date: str | None = None
 
-    if transform_version == TRANSFORM_VERSION and release_events is not None:
+    if not legacy_sessions and release_events is not None:
         if exchange_dates is None or decision_cutoffs is None:
             raise ValueError("Release-time macro decay requires exchange dates and decision cutoffs")
         by_time: dict[pd.Timestamp, list[tuple[str, str, float]]] = {}
@@ -565,14 +566,14 @@ def transform_macro_surprise_ewm(
             if ev_d >= first_bar_date:
                 continue
             if prev_date is not None and ev_d != prev_date:
-                step = _elapsed_sessions(prev_date, ev_d, cal_obj, sess_cache, historical=transform_version != TRANSFORM_VERSION)
+                step = _elapsed_sessions(prev_date, ev_d, cal_obj, sess_cache, historical=legacy_sessions)
                 ewm_val *= decay ** step
             bz = _bar_z(by_date[ev_d])
             if bz is not None:
                 ewm_val += (1.0 - decay) * (bz - ewm_val if legacy else bz)
             prev_date = ev_d
         if prev_date is not None and first_bar_date > prev_date:
-            step = _elapsed_sessions(prev_date, first_bar_date, cal_obj, sess_cache, historical=transform_version != TRANSFORM_VERSION)
+            step = _elapsed_sessions(prev_date, first_bar_date, cal_obj, sess_cache, historical=legacy_sessions)
             ewm_val *= decay ** step
         prev_date = first_bar_date
 
@@ -582,7 +583,7 @@ def transform_macro_surprise_ewm(
             if cur_date is None or prev_date is None:
                 ewm_val *= decay
             elif cur_date != prev_date:
-                step = _elapsed_sessions(prev_date, cur_date, cal_obj, sess_cache, historical=transform_version != TRANSFORM_VERSION)
+                step = _elapsed_sessions(prev_date, cur_date, cal_obj, sess_cache, historical=legacy_sessions)
                 ewm_val *= decay ** step
         prev_date = cur_date
 

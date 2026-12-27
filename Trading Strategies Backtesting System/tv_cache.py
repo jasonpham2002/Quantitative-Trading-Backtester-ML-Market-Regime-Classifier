@@ -3639,7 +3639,9 @@ class MarketDataCache:
         table = pa.Table.from_pandas(df, preserve_index=False)
         if identity is not None:
             table = table.replace_schema_metadata({**(table.schema.metadata or {}), b"quant_aux_identity": _canonical_json_bytes(identity),
-                b"quant_statement_currency": _canonical_json_bytes(df.attrs.get("statement_currency"))})
+                b"quant_statement_currency": _canonical_json_bytes(df.attrs.get("statement_currency")),
+                b"quant_aux_cache_schema_version": _canonical_json_bytes(df.attrs.get("cache_schema_version", 1)),
+                b"quant_acquisition_metadata": _canonical_json_bytes(df.attrs.get("aux_acquisition_metadata", {}))})
         pq.write_table(table, sink, compression="zstd")
         return sink.getvalue().to_pybytes()
 
@@ -3673,6 +3675,8 @@ class MarketDataCache:
         try:
             bound = json.loads(metadata[b"quant_aux_identity"])
             frame.attrs["statement_currency"] = json.loads(metadata.get(b"quant_statement_currency", b"null"))
+            frame.attrs["cache_schema_version"] = json.loads(metadata.get(b"quant_aux_cache_schema_version", b"1"))
+            frame.attrs["aux_acquisition_metadata"] = json.loads(metadata.get(b"quant_acquisition_metadata", b"{}"))
         except (KeyError, ValueError, TypeError) as exc:
             raise SnapshotIdentityMismatchError(f"Auxiliary snapshot {sha} has no verifiable immutable ownership; legacy file was left unchanged.") from exc
         if bound != identity:
@@ -3688,6 +3692,19 @@ class MarketDataCache:
         if expected_count is not None and (not _is_int(expected_count) or expected_count != len(frame)):
             raise CacheCorruptionError(f"Auxiliary snapshot {sha} row count does not match its pointer")
         try:
+            version = frame.attrs.get("cache_schema_version", 1)
+            if version not in (1, 2):
+                raise ValueError("unsupported auxiliary cache schema version")
+            if version == 2:
+                if family == "fundamentals":
+                    if not {"point_index", "fiscal_period_id"} <= set(frame) or str(frame["point_index"].dtype) != "int32":
+                        raise ValueError("invalid fundamental v2 schema")
+                    if not np.array_equal(frame["point_index"], frame["raw_index"]):
+                        raise ValueError("fundamental point index aliases conflict")
+                    if not frame["fiscal_period_id"].map(lambda value: pd.isna(value) or isinstance(value, str) and bool(value.strip())).all():
+                        raise ValueError("invalid fiscal period identifier")
+                elif "scheduled_release_ts_utc" not in frame or str(frame["importance"].dtype) != "int8" or not pd.to_datetime(frame["scheduled_release_ts_utc"], utc=True).equals(pd.to_datetime(frame["event_ts_utc"], utc=True)):
+                    raise ValueError("invalid calendar v2 schema or release aliases")
             if family == "fundamentals":
                 required = {"point_ts_utc", "value", "fund_id", "period", "fundamental_lag_days", "assumed_available_ts_utc"}
                 if not required <= set(frame):
@@ -3804,6 +3821,12 @@ class MarketDataCache:
                 if historical_path.exists():
                     self._read_and_validate_aux_snapshot(identity, historical_sha)
             frame = self._read_and_validate_aux_snapshot(identity, meta["snapshot_sha256"], expected_count=count)
+            if meta.get("cache_schema_version") is not None:
+                if meta["cache_schema_version"] != 2 or meta.get("active_snapshot_sha256") != meta["snapshot_sha256"] or meta.get("logical_key") != identity:
+                    raise ValueError("auxiliary v2 pointer identity mismatch")
+                acquisition = frame.attrs.get("aux_acquisition_metadata", {})
+                if not acquisition or any(meta.get(key) != value for key, value in acquisition.items()):
+                    raise ValueError("auxiliary v2 acquisition metadata mismatch")
             if identity["kind"] == "fundamentals" and meta.get("statement_currency") != frame.attrs.get("statement_currency"):
                 raise ValueError("statement currency does not match immutable acquisition metadata")
             return frame
@@ -3966,6 +3989,25 @@ class MarketDataCache:
                     df["assumed_available_ts_utc"] = pd.Series(dtype="datetime64[ns, UTC]")
                     df["fundamental_lag_days"] = pd.Series(dtype="int64")
 
+                if "raw_index" not in df:
+                    raise SnapshotIdentityMismatchError("Fundamental provider result has no point index")
+                if not df["raw_index"].map(lambda value: isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_)) and -(2**31) <= value < 2**31).all():
+                    raise SnapshotIdentityMismatchError("Fundamental point index is outside int32")
+                df["point_index"] = df["raw_index"].astype("int32")
+                if "fiscal_period_id" not in df:
+                    df["fiscal_period_id"] = pd.Series(pd.NA, index=df.index, dtype="string")
+                else:
+                    df["fiscal_period_id"] = df["fiscal_period_id"].astype("string")
+                spacing = df["point_ts_utc"].diff().dropna().dt.total_seconds() / 86400
+                acquisition = {
+                    "cache_schema_version": 2, "logical_key": lkey, "statement_currency": res.statement_currency,
+                    "instrument_currency": getattr(res.identity, "quote_currency", None), "n_bars_requested": int(n_bars),
+                    "output_density": "dense_step" if res.series_structure == "dense_step" else "sparse",
+                    "period_reconstruction_status": "verified_sparse" if res.series_structure == "sparse_periodic" and len(spacing) and spacing.between(70, 115).all() else "degraded_unverified",
+                    "availability_lag_days": lag, "pit_disclaimer": "Availability uses an explicit lag heuristic, not SEC filing timestamps or unrevised point-in-time vintages.",
+                    "fetched_at_utc": res.fetched_at_utc,
+                }
+                df.attrs.update(cache_schema_version=2, aux_acquisition_metadata=acquisition)
                 self._validate_aux_frame(lkey, df, "incoming", expected_count=res.point_count)
                 df.attrs["statement_currency"] = res.statement_currency
                 pq_bytes = self._df_to_parquet_bytes(df, identity=lkey)
@@ -3977,6 +4019,7 @@ class MarketDataCache:
                     self._atomic_write_bytes(snap_fp, pq_bytes, write_once=True)
                     prev_list = self._merge_previous_snapshots(existing_meta, sha)
                     meta_doc: dict[str, Any] = {
+                        **acquisition,
                         "kind": "fundamentals",
                         "role": f"fundamentals:{fid}:{norm_period}",
                         "logical_key": lkey,
@@ -3985,6 +4028,7 @@ class MarketDataCache:
                         "period": norm_period,
                         "fundamental_lag_days": lag,
                         "snapshot_sha256": sha,
+                        "active_snapshot_sha256": sha,
                         "previous_snapshots": prev_list,
                         "point_count": len(df),
                         "spacing_median_days": res.spacing_median_days,
@@ -4206,6 +4250,12 @@ class MarketDataCache:
                     self._validate_aux_frame(self._calendar_identity(c_list, yr, imp_norm), df_y, "incoming", expected_count=res.deduplicated_count)
                     if not df_y.empty:
                         df_y["event_ts_utc"] = pd.to_datetime(df_y["event_ts_utc"], utc=True).dt.as_unit("ns")
+                    df_y["scheduled_release_ts_utc"] = df_y["event_ts_utc"].copy()
+                    df_y["importance"] = df_y["importance"].astype("int8")
+                    acquisition = {"cache_schema_version": 2, "logical_key": self._calendar_identity(c_list, yr, imp_norm),
+                        "fetched_at_utc": res.fetched_at_utc, "revision_caveat": "Latest revised actuals and schedules; original first-release vintages are unavailable."}
+                    df_y.attrs.update(cache_schema_version=2, aux_acquisition_metadata=acquisition)
+                    self._validate_aux_frame(self._calendar_identity(c_list, yr, imp_norm), df_y, "incoming", expected_count=res.deduplicated_count)
                     pq_bytes = self._df_to_parquet_bytes(df_y, identity=self._calendar_identity(c_list, yr, imp_norm))
                     sha = hashlib.sha256(pq_bytes).hexdigest()
                     snap_fp = self.calendar_snapshots_dir / f"{sha}.parquet"
@@ -4215,12 +4265,14 @@ class MarketDataCache:
                         self._atomic_write_bytes(snap_fp, pq_bytes, write_once=True)
                         prev_list = self._merge_previous_snapshots(existing_meta, sha)
                         meta_doc = {
+                            **acquisition,
                             "kind": "calendar",
                             "role": f"calendar:{'-'.join(c_list)}:{yr}",
                             "countries": list(c_list),
                             "year": yr,
                             "min_importance": imp_norm,
                             "snapshot_sha256": sha,
+                            "active_snapshot_sha256": sha,
                             "previous_snapshots": prev_list,
                             "event_count": len(df_y),
                             "chunk_count": res.chunk_count,
@@ -4285,6 +4337,21 @@ class MarketDataCache:
         require(isinstance(primary, dict), "missing primary")
         symbol = primary.get("canonical_symbol")
         require(isinstance(symbol, str) and ":" in symbol, "invalid primary symbol")
+        def bounds(entry: dict[str, Any], start: str, end: str) -> tuple[pd.Timestamp, pd.Timestamp]:
+            try:
+                first, last = pd.to_datetime(entry[start], utc=True), pd.to_datetime(entry[end], utc=True)
+                if isinstance(entry[end], str) and len(entry[end]) == 10:
+                    last += pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1)
+                require(not pd.isna(first) and not pd.isna(last) and first <= last, "invalid or reversed window")
+                return first, last
+            except (KeyError, TypeError, ValueError) as exc:
+                raise SnapshotIdentityMismatchError("Input manifest has invalid window bounds") from exc
+        primary_start, primary_end = bounds(primary, "start_date", "end_date")
+        if body.get("calendar_window_start_utc") is not None or body.get("calendar_window_end_utc") is not None:
+            cal_start, cal_end = bounds(body, "calendar_window_start_utc", "calendar_window_end_utc")
+            require(cal_start <= primary_start and cal_end >= primary_end, "calendar window does not cover primary")
+        else:
+            cal_start, cal_end = primary_start - pd.Timedelta(days=60), primary_end + pd.Timedelta(days=45)
         expected: list[dict[str, Any]] = []
         for kind, entry in (("ohlcv", primary), ("ohlcv_splits", body.get("split_adjusted_ohlcv"))):
             if not entry:
@@ -4304,6 +4371,16 @@ class MarketDataCache:
                 require(entry["dataset_version"] == acquisition["dataset_version"], "OHLCV dataset version mismatch")
             if kind == "ohlcv_splits":
                 require(key["adjustment"] == "splits", "split acquisition adjustment mismatch")
+                split_start, split_end = bounds(entry, "start_date", "end_date")
+                require(split_start <= primary_start and split_end >= primary_end, "split window does not cover primary")
+            else:
+                requested = normalize_adjustment(acquisition["requested_adjustment"])
+                effective = normalize_adjustment(acquisition["effective_adjustment"])
+                require(normalize_adjustment(entry["adjustment"]) in {requested, effective}, "primary adjustment contradicts acquisition")
+                if entry.get("requested_adjustment") is not None:
+                    require(normalize_adjustment(entry["requested_adjustment"]) == requested, "requested adjustment contradicts acquisition")
+                if entry.get("effective_adjustment") is not None:
+                    require(normalize_adjustment(entry["effective_adjustment"]) == effective, "effective adjustment contradicts acquisition")
             expected.append({"kind": kind, "role": kind, "snapshot_sha256": entry["snapshot_sha256"],
                              "replay_manifest_id": entry["replay_manifest_id"], "canonical_symbol": symbol, "interval": entry["interval"]})
 
@@ -4350,6 +4427,8 @@ class MarketDataCache:
         composite = _sha256_json({"countries": parts[0]["countries"], "min_importance": parts[0]["min_importance"],
             "partitions": [(p["year"], p["snapshot_sha256"]) for p in sorted(parts, key=lambda p: p["year"])]}) if parts else None
         require(body.get("calendar_snapshot_sha256") == composite, "calendar composite mismatch")
+        if parts:
+            require(set(range(cal_start.year, cal_end.year + 1)) <= partition_keys, "calendar partitions do not cover recorded window")
 
         def reference_keys(refs: Any) -> list[str]:
             require(isinstance(refs, (list, tuple)) and all(isinstance(ref, dict) for ref in refs), "invalid reference list")
@@ -4442,9 +4521,10 @@ class MarketDataCache:
                 )
         if expected_adjustment is not None and str(expected_adjustment).strip():
             req_adj = normalize_adjustment(expected_adjustment)
+            acquisition = self._read_and_validate_manifest(p_info["replay_manifest_id"])
             allowed_adjs = {
                 normalize_adjustment(x)
-                for x in (p_info.get("adjustment"), p_info.get("requested_adjustment"))
+                for x in (acquisition.get("effective_adjustment"), acquisition.get("requested_adjustment"))
                 if x
             }
             if allowed_adjs and req_adj not in allowed_adjs:
@@ -4592,6 +4672,7 @@ class MarketDataCache:
         input_manifest_id: str | None = None,
         fitted_transforms_summary: dict[str, Any] | None = None,
         source_input_manifest_id: str | None = None,
+        expected_composites: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Atomically validates and registers a durable snapshot+manifest reference against GC races.
 
@@ -4662,8 +4743,12 @@ class MarketDataCache:
                 if not isinstance(im_body, dict) or _sha256_json(im_body) != mid:
                     raise CacheCorruptionError(f"Input manifest digest mismatch for {mid}")
                 self._validate_input_manifest_graph(im_body, extra_refs if mid == input_manifest_id else None)
-                if mid == input_manifest_id and (im_body["primary_ohlcv"]["snapshot_sha256"] != snapshot_sha256 or im_body["primary_ohlcv"]["replay_manifest_id"] != replay_manifest_id):
+                if im_body["primary_ohlcv"]["snapshot_sha256"] != snapshot_sha256 or im_body["primary_ohlcv"]["replay_manifest_id"] != replay_manifest_id:
                     raise SnapshotIdentityMismatchError("Input manifest primary contradicts persisted snapshot")
+                if mid == input_manifest_id and expected_composites is not None:
+                    for field, value in expected_composites.items():
+                        if im_body.get(field) != value:
+                            raise SnapshotIdentityMismatchError(f"Persisted {field} contradicts input manifest")
                 if mid == input_manifest_id and fitted_transforms_summary is not None and im_body.get("fitted_transforms_summary") != fitted_transforms_summary:
                     raise SnapshotIdentityMismatchError("Input manifest fitted transforms contradict the result being persisted")
                 touch_paths.append(im_fp)

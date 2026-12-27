@@ -34,7 +34,7 @@ import logging
 import os
 import random
 import re
-from numbers import Real
+from numbers import Integral, Real
 import threading
 import time
 from typing import Any, Callable, Coroutine, Sequence, TypeVar
@@ -1067,7 +1067,7 @@ def normalize_fundamental_series(
     expected_fields = {"fund_id": fund_id, "period": period}
     if identity is not None:
         symbol, exchange = split_canonical_symbol(identity.canonical_symbol)
-        expected_fields.update(symbol=symbol, exchange=exchange)
+        expected_fields.update(symbol=symbol, exchange=exchange, canonical_symbol=identity.canonical_symbol)
     for field, expected in expected_fields.items():
         if hasattr(series, field) and str(getattr(series, field)) != expected:
             raise ProviderError(f"Fundamental response {field} does not match requested identity")
@@ -1078,13 +1078,18 @@ def normalize_fundamental_series(
         if not isinstance(pts, (list, tuple)):
             raise ProviderError("Malformed fundamental points collection")
         for p in pts:
+            for field, expected in expected_fields.items():
+                if hasattr(p, field) and str(getattr(p, field)) != expected:
+                    raise ProviderError(f"Fundamental point {field} contradicts requested identity")
             if not hasattr(p, "value"):
                 raise ProviderError("Fundamental point requires a value field; explicit null is allowed")
             ts_raw = getattr(p, "timestamp", None)
             val_raw = getattr(p, "value", None)
-            if val_raw is not None and val_raw is not pd.NA and (not isinstance(val_raw, Real) or isinstance(val_raw, (bool, np.bool_))):
+            if val_raw is not None and val_raw is not pd.NA and (not isinstance(val_raw, Real) or isinstance(val_raw, (bool, np.bool_)) or np.isinf(val_raw)):
                 raise ProviderError("Invalid fundamental numeric value")
             idx_raw = getattr(p, "index", 0)
+            if idx_raw is not None and (not isinstance(idx_raw, Integral) or isinstance(idx_raw, (bool, np.bool_)) or not -(2**31) <= idx_raw < 2**31):
+                raise ProviderError("Invalid fundamental int32 point index")
             ts_i = _raw_timestamp_seconds(ts_raw, "fundamental timestamp")
             try:
                 val_f = float(val_raw) if val_raw is not None and val_raw is not pd.NA else float("nan")
@@ -1104,6 +1109,8 @@ def normalize_fundamental_series(
         pdf = series.to_pandas()
         if not isinstance(pdf, pd.DataFrame):
             raise ProviderError("Malformed fundamental DataFrame response")
+        if (len(pdf.columns) or len(pdf)) and not {"timestamp", "value"} <= set(pdf.columns):
+            raise ProviderError("Fundamental DataFrame requires timestamp and value columns")
         if isinstance(pdf, pd.DataFrame) and not pdf.empty:
             if not {"timestamp", "value"} <= set(pdf.columns):
                 raise ProviderError("Fundamental DataFrame requires timestamp and value columns")
@@ -1116,9 +1123,11 @@ def normalize_fundamental_series(
             for pos, (r_idx, rec) in enumerate(pdf.iterrows()):
                 ts_raw = pdf["timestamp"].iloc[pos] if "timestamp" in pdf else None
                 val_raw = rec.get("value")
-                if val_raw is not None and val_raw is not pd.NA and (not isinstance(val_raw, Real) or isinstance(val_raw, (bool, np.bool_))):
+                if val_raw is not None and val_raw is not pd.NA and (not isinstance(val_raw, Real) or isinstance(val_raw, (bool, np.bool_)) or np.isinf(val_raw)):
                     raise ProviderError("Invalid fundamental numeric value")
-                idx_raw = rec.get("index", r_idx)
+                idx_raw = pdf["index"].iloc[pos] if "index" in pdf else r_idx
+                if idx_raw is not None and (not isinstance(idx_raw, Integral) or isinstance(idx_raw, (bool, np.bool_)) or not -(2**31) <= idx_raw < 2**31):
+                    raise ProviderError("Invalid fundamental int32 point index")
                 rows.append(
                     {
                         "timestamp": _raw_timestamp_seconds(ts_raw, "fundamental timestamp"),

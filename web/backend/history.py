@@ -1605,6 +1605,7 @@ class RunHistoryStore:
                 extra_refs=prov.get("snapshot_refs") or (),
                 input_manifest_id=prov.get("input_manifest_id"),
                 fitted_transforms_summary=prov.get("fitted_transforms_summary"),
+                expected_composites={key: prov.get(key) for key in ("calendar_snapshot_sha256", "fundamentals_snapshot_sha256")},
                 source_input_manifest_id=config.get("input_manifest_id") or (config.get("params") or {}).get("input_manifest_id"),
                 register_with_meta_fn=_reg_cb,
             )
@@ -1790,10 +1791,15 @@ class RunHistoryStore:
                 raise PersistenceInvariantError("Persisting a TradingView job requires a cache to validate durable replay inputs")
             if prov.get("requested_feature_set") in {"macro", "full_quant"} and not _is_sha64(prov.get("input_manifest_id")):
                 raise PersistenceInvariantError("Persisting a multi-input job requires a durable input_manifest_id")
+            _check_tv_identity_consistency(
+                [(record.get("config") or {}).get("dataset_id"), prov.get("requested_symbol"), prov.get("dataset_id")],
+                str(prov.get("canonical_symbol") or ""), cache,
+            )
             cache.register_snapshot_reference(
                 snapshot_sha256=prov.get("snapshot_sha256"), replay_manifest_id=prov.get("replay_manifest_id"),
                 expected_dataset_version=prov.get("dataset_version"), extra_refs=prov.get("snapshot_refs") or (),
                 input_manifest_id=prov.get("input_manifest_id"), fitted_transforms_summary=prov.get("fitted_transforms_summary"),
+                expected_composites={key: prov.get(key) for key in ("calendar_snapshot_sha256", "fundamentals_snapshot_sha256")},
                 source_input_manifest_id=(record.get("config") or {}).get("input_manifest_id") or ((record.get("config") or {}).get("params") or {}).get("input_manifest_id"),
                 register_fn=lambda *_: self._upsert_job_record(**record),
             )

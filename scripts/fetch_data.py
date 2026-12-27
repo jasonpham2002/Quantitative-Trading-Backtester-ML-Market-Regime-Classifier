@@ -153,6 +153,7 @@ def fetch_batch(
                 save_clean_dataset(frame_df, res.provenance.canonical_symbol, iv, out_dir, fmt)
             )
         split_snap_sha = None
+        split_error = None
         if with_fundamentals and canon_adj != "splits":
             try:
                 sp_res = tv_cache.get_ohlcv(
@@ -167,8 +168,8 @@ def fetch_batch(
                     force_refresh=force_refresh,
                 )
                 split_snap_sha = sp_res.provenance.snapshot_sha256
-            except Exception:
-                split_snap_sha = None
+            except Exception as exc:
+                split_error = f"{type(exc).__name__}: {exc}"
         key = f"{sym}@{iv}"
         return key, {
             "requested_symbol": sym,
@@ -177,6 +178,7 @@ def fetch_batch(
             "rows": int(len(frame_df)),
             "snapshot_sha256": res.provenance.snapshot_sha256,
             "split_snapshot_sha256": split_snap_sha,
+            "split_acquisition_error": split_error,
             "replay_manifest_id": res.provenance.replay_manifest_id,
             "served_from": res.provenance.served_from,
             "cache_status": res.provenance.cache_status,
@@ -190,6 +192,8 @@ def fetch_batch(
             try:
                 k, info = fut.result()
                 succeeded[k] = info
+                if info.get("split_acquisition_error"):
+                    failed[f"splits:{k}"] = info["split_acquisition_error"]
             except Exception as exc:
                 failed[task_key] = f"{type(exc).__name__}: {exc}"
 
@@ -235,7 +239,7 @@ def fetch_batch(
             if errors:
                 failed[f"fundamentals:{canon_sym}"] = "; ".join(f"{key}: {error}" for key, error in errors.items())
             fundamentals_out[canon_sym] = {
-                "status": ("partial" if f_series else "error") if errors else "ok",
+                "status": ("partial" if f_series else "error") if errors else ("partial" if any(i.get("split_acquisition_error") for i in succeeded.values() if i["canonical_symbol"] == canon_sym) else "ok"),
                 "fundamental_lag_days": int(fundamental_lag_days),
                 "metrics": f_meta,
                 "exports": exported_funds,

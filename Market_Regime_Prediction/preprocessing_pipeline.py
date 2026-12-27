@@ -594,9 +594,11 @@ class Pipeline:
 
         if self.feature_set in {"macro", "full_quant"}:
             if self.transform_version == LEGACY_TRANSFORM_VERSION:
-                self.pit_disclosures.append("Legacy v1 macro decay retains historical event-day damping for exact replay; Re-run on Latest uses release-time session decay (v3).")
-            elif self.transform_version != TRANSFORM_VERSION:
-                self.pit_disclosures.append("Legacy v2 macro decay retains historical bar grouping and holiday counting for exact replay; Re-run on Latest uses release-time session decay (v3).")
+                self.pit_disclosures.append("Legacy v1 macro decay retains historical event-day damping for exact replay; Re-run on Latest uses release-time session decay.")
+            elif self.transform_version == "train_only_zscore_winsor_v2":
+                self.pit_disclosures.append("Legacy v2 macro decay retains historical bar grouping and holiday counting for exact replay; Re-run on Latest uses release-time session decay.")
+            if self.transform_version != TRANSFORM_VERSION:
+                self.pit_disclosures.append("Historical v1-v3 fundamental transforms retain prior-year matching before five observed quarters for exact replay; new v4 fits require five observed quarters.")
             m_idx = pd.DatetimeIndex(self.df.index)
             macro_df, m_state = prepare_macro_raw_features(
                 m_idx,
@@ -625,6 +627,7 @@ class Pipeline:
                 trading_currency=self.trading_currency,
                 statement_currency=self.statement_currency,
                 strict_currency_match=self.strict_currency_match,
+                require_five_quarters=self.transform_version == TRANSFORM_VERSION,
             )
             for col in fund_df.columns:
                 self.df[col] = fund_df[col].to_numpy()
@@ -1715,6 +1718,7 @@ class Pipeline:
                 trading_currency=self.trading_currency,
                 statement_currency=self.statement_currency,
                 strict_currency_match=self.strict_currency_match,
+                require_five_quarters=state["transform_version"] == TRANSFORM_VERSION,
             )
             for col in f_df.columns:
                 feat_df[col] = f_df[col].to_numpy()

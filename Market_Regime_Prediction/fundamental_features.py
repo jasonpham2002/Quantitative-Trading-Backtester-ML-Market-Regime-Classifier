@@ -229,7 +229,7 @@ def _joint_period_transitions(series: dict[str, pd.DataFrame], cutoff: pd.Timest
     return list(transitions.index)
 
 
-def _compute_rev_yoy_series(rev_quarters: pd.DataFrame, verified: bool, *, last_only: bool = False) -> pd.DataFrame:
+def _compute_rev_yoy_series(rev_quarters: pd.DataFrame, verified: bool, *, last_only: bool = False, require_five_quarters: bool = True) -> pd.DataFrame:
     if rev_quarters.empty or not verified:
         return pd.DataFrame(
             {
@@ -245,7 +245,7 @@ def _compute_rev_yoy_series(rev_quarters: pd.DataFrame, verified: bool, *, last_
     target_ns = int(365 * 86400 * 1e9)
 
     for i in range(len(rev_quarters) - 1 if last_only else 0, len(rev_quarters)):
-        if i < 4:
+        if require_five_quarters and i < 4:
             continue
         cur_v = vals[i]
         if not np.isfinite(cur_v):
@@ -322,7 +322,7 @@ def build_pit_disclosures(
     notes = [
         f"Fixed-lag PIT caveat: fundamentals assume availability at fiscal_period_end + {int(fundamental_lag_days)}d "
         "(TradingView Python API omits SEC filing timestamps; Phase 0 Probe 5A observed AAPL 52/53-week fiscal "
-        "quarter-end stamps offset -2 to -4d vs actual SEC 10-Q/10-K filing dates).",
+        "fiscal/calendar quarter-end offset of 2–4 days; the separate observed SEC filing lag was 34–38 days).",
     ]
     raw_sym = str(ticker or "").upper().split(":", 1)[-1]
     if raw_sym in _FINANCIAL_SECTOR_HINT_SYMBOLS:
@@ -363,6 +363,7 @@ def prepare_raw_fundamental_features(
     trading_currency: str | None = None,
     statement_currency: str | None = None,
     strict_currency_match: bool = True,
+    require_five_quarters: bool = True,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Builds raw (unwinsorized, unimputed) PIT fundamental columns aligned to price bar timestamps."""
     idx = pd.DatetimeIndex(index)
@@ -410,7 +411,7 @@ def prepare_raw_fundamental_features(
             periods, verified, branch, reason = reconstruct_quarterly_periods(
                 prefix, joint_transition_dates=_joint_period_transitions(norm_map, ts)
             )
-        yoy = _compute_rev_yoy_series(periods, verified, last_only=True)
+        yoy = _compute_rev_yoy_series(periods, verified, last_only=True, require_five_quarters=require_five_quarters)
         yoy_values.append(yoy["value"].iloc[-1] if not yoy.empty else np.nan)
         fq_values.append(float(periods["value"].iloc[-1]) if verified else np.nan)
         period_history.append({
