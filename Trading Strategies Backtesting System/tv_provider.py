@@ -269,6 +269,13 @@ def normalize_adjustment(raw: str | None) -> str:
     return _ADJUSTMENT_CANON[key]
 
 
+def resolve_effective_adjustment(identity: InstrumentIdentity, requested: str) -> tuple[str, str | None]:
+    req = normalize_adjustment(requested)
+    if is_crypto_identity(identity) and req == "dividends":
+        return "none", "crypto_unadjusted"
+    return req, None
+
+
 def normalize_session(raw: str | None) -> str:
     if raw is None:
         return "regular"
@@ -1033,8 +1040,8 @@ def _empty_fundamental_df() -> pd.DataFrame:
             "point_ts_utc": pd.Series(dtype="datetime64[ns, UTC]"),
             "value": pd.Series(dtype="float64"),
             "raw_index": pd.Series(dtype="int64"),
-            "fund_id": pd.Series(dtype="object"),
-            "period": pd.Series(dtype="object"),
+            "fund_id": pd.Series(dtype="string"),
+            "period": pd.Series(dtype="string"),
         }
     )
 
@@ -1042,13 +1049,13 @@ def _empty_fundamental_df() -> pd.DataFrame:
 def _empty_economic_calendar_df() -> pd.DataFrame:
     return pd.DataFrame(
         {
-            "event_id": pd.Series(dtype="object"),
+            "event_id": pd.Series(dtype="string"),
             "event_ts_utc": pd.Series(dtype="datetime64[ns, UTC]"),
             "timestamp": pd.Series(dtype="int64"),
-            "country": pd.Series(dtype="object"),
-            "indicator": pd.Series(dtype="object"),
-            "ticker": pd.Series(dtype="object"),
-            "title": pd.Series(dtype="object"),
+            "country": pd.Series(dtype="string"),
+            "indicator": pd.Series(dtype="string"),
+            "ticker": pd.Series(dtype="string"),
+            "title": pd.Series(dtype="string"),
             "importance": pd.Series(dtype="int64"),
             "actual": pd.Series(dtype="float64"),
             "forecast": pd.Series(dtype="float64"),
@@ -1118,7 +1125,7 @@ def normalize_fundamental_series(
             if identity is not None:
                 row_identity["canonical_symbol"] = identity.canonical_symbol
             for field, expected in row_identity.items():
-                if field in pdf and not pdf[field].map(lambda value: str(value) == expected).all():
+                if field in pdf and not all(str(value) == expected for value in pdf[field]):
                     raise ProviderError(f"Fundamental DataFrame {field} contradicts requested identity")
             for pos, (r_idx, rec) in enumerate(pdf.iterrows()):
                 ts_raw = pdf["timestamp"].iloc[pos] if "timestamp" in pdf else None
@@ -1567,10 +1574,7 @@ class TradingViewProvider:
         identity: InstrumentIdentity,
         requested: str,
     ) -> tuple[str, str | None]:
-        req = normalize_adjustment(requested)
-        if is_crypto_identity(identity) and req == "dividends":
-            return "none", "crypto_unadjusted"
-        return req, None
+        return resolve_effective_adjustment(identity, requested)
 
     def _validate_supported_interval(self, interval: str) -> str:
         norm = normalize_interval(interval)

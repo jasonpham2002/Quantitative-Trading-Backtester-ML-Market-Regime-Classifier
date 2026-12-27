@@ -932,7 +932,7 @@ class TestH08ConcurrentGCAndPublication(unittest.TestCase):
             # Pinned manifest protects its underlying content_sha256 Parquet!
             class _PinManifestOnly:
                 def get_referenced_snapshot_shas(self, kind: str = "ohlcv") -> set[str]:
-                    return {pub_info["mid"]}
+                    return {pub_info["mid"]} if kind == "ohlcv" else set()
             res_pin = cache.prune_unreferenced_snapshots(_PinManifestOnly(), keep_latest_per_key=0, max_age_days=0)
             self.assertEqual(res_pin["status"], "ok")
             self.assertTrue((Path(td) / "snapshots" / "ohlcv" / f"{pub_info['sha']}.parquet").is_file())
@@ -1658,7 +1658,7 @@ class _MpFileRef:
         self._reg_p = Path(reg_file)
 
     def get_referenced_snapshot_shas(self, kind: str = "ohlcv") -> set[str]:
-        return _read_file_registry(self._reg_p)
+        return _read_file_registry(self._reg_p) if kind == "ohlcv" else set()
 
 
 def _mp_c04_gc(td: str, reg_file: str, barrier: Any, out_q: Any) -> None:
@@ -1716,7 +1716,7 @@ class TestC04GCContainmentAndRefCoordination(unittest.TestCase):
             # 1. Content-only pin on shared SHA retains BOTH SPY v1 manifest AND QQQ manifest conservatively!
             class _ContentOnlyPin:
                 def get_referenced_snapshot_shas(self, kind: str = "ohlcv") -> set[str]:
-                    return {str(r1.provenance.snapshot_sha256)}
+                    return {str(r1.provenance.snapshot_sha256)} if kind == "ohlcv" else set()
             res_cp = cache.prune_unreferenced_snapshots(_ContentOnlyPin(), keep_latest_per_key=0, max_age_days=0)
             self.assertEqual(res_cp["status"], "ok")
             self.assertTrue(v1_snap.is_file())
@@ -2222,7 +2222,7 @@ class TestR03GCAndInstrumentSafety(unittest.TestCase):
             def __init__(self, val: Any) -> None:
                 self._val = val
             def get_referenced_snapshot_shas(self, kind: str = "ohlcv") -> Any:
-                return self._val
+                return self._val if kind == "ohlcv" else set()
 
         class _IterBoom:
             def __iter__(self) -> Any:
@@ -2799,7 +2799,7 @@ class TestR03AStrictSHA256AndDestructiveGCSafety(unittest.TestCase):
             def __init__(self, val: Any) -> None:
                 self._val = val
             def get_referenced_snapshot_shas(self, kind: str = "ohlcv") -> Any:
-                return self._val
+                return self._val if kind == "ohlcv" else set()
 
         with tempfile.TemporaryDirectory(prefix="qb_r03a_gc_") as td:
             cache, fx = self._build_fixture(td)

@@ -62,6 +62,7 @@ from tv_provider import (
     VALID_PAGINATION_STOPS,
     VERIFIED_FUNDAMENTAL_SPECS,
     normalize_adjustment,
+    resolve_effective_adjustment,
     normalize_economic_importance,
     normalize_fundamental_period,
     normalize_interval,
@@ -71,7 +72,6 @@ from tv_provider import (
 from tv_symbols import (
     InstrumentIdentity,
     SymbolResolver,
-    is_crypto_identity,
     validate_instrument_identity_dict,
     validate_symbol_input,
 )
@@ -2532,8 +2532,8 @@ class MarketDataCache:
         adj_reason: str | None = None
         if self.provider is not None:
             eff_adj, adj_reason = self.provider._resolve_effective_adjustment(ident, req_adj)
-        elif is_crypto_identity(ident) and req_adj == "dividends":
-            eff_adj, adj_reason = "none", "crypto_unadjusted"
+        else:
+            eff_adj, adj_reason = resolve_effective_adjustment(ident, req_adj)
 
         logical_key = self._build_logical_key(ident.canonical_symbol, norm_iv, eff_adj, req_sess)
         cal = get_market_calendar(ident.calendar_id, clock_fn=lambda: now) if ident.calendar_id else None
@@ -3729,7 +3729,7 @@ class MarketDataCache:
                 if not required <= set(frame):
                     raise ValueError("missing calendar columns")
                 for column in ("event_id", "country", "indicator", "ticker", "title"):
-                    if not frame[column].map(lambda v: isinstance(v, str) and (bool(v.strip()) or column in {"ticker", "title"})).all():
+                    if not all(isinstance(value, str) and (bool(value.strip()) or column in {"ticker", "title"}) for value in frame[column]):
                         raise ValueError(f"invalid calendar {column} string")
                 for column in ("actual", "forecast", "previous"):
                     if not frame[column].map(lambda v: v is None or v is pd.NA or (isinstance(v, Real) and not isinstance(v, (bool, np.bool_)))).all():
@@ -3821,8 +3821,11 @@ class MarketDataCache:
                 if historical_path.exists():
                     self._read_and_validate_aux_snapshot(identity, historical_sha)
             frame = self._read_and_validate_aux_snapshot(identity, meta["snapshot_sha256"], expected_count=count)
-            if meta.get("cache_schema_version") is not None:
-                if meta["cache_schema_version"] != 2 or meta.get("active_snapshot_sha256") != meta["snapshot_sha256"] or meta.get("logical_key") != identity:
+            version = frame.attrs["cache_schema_version"]
+            if meta.get("cache_schema_version", 1) != version:
+                raise ValueError("auxiliary pointer/snapshot schema versions disagree")
+            if version == 2:
+                if meta.get("active_snapshot_sha256") != meta["snapshot_sha256"] or meta.get("logical_key") != identity:
                     raise ValueError("auxiliary v2 pointer identity mismatch")
                 acquisition = frame.attrs.get("aux_acquisition_metadata", {})
                 if not acquisition or any(meta.get(key) != value for key, value in acquisition.items()):
@@ -3994,6 +3997,8 @@ class MarketDataCache:
                 if not df["raw_index"].map(lambda value: isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_)) and -(2**31) <= value < 2**31).all():
                     raise SnapshotIdentityMismatchError("Fundamental point index is outside int32")
                 df["point_index"] = df["raw_index"].astype("int32")
+                for column in ("fund_id", "period"):
+                    df[column] = df[column].astype("string")
                 if "fiscal_period_id" not in df:
                     df["fiscal_period_id"] = pd.Series(pd.NA, index=df.index, dtype="string")
                 else:
@@ -4248,6 +4253,8 @@ class MarketDataCache:
                     self._validate_calendar_counts(vars(res), res.deduplicated_count)
                     df_y = res.df.copy()
                     self._validate_aux_frame(self._calendar_identity(c_list, yr, imp_norm), df_y, "incoming", expected_count=res.deduplicated_count)
+                    for column in ("event_id", "country", "indicator", "ticker", "title"):
+                        df_y[column] = df_y[column].astype("string")
                     if not df_y.empty:
                         df_y["event_ts_utc"] = pd.to_datetime(df_y["event_ts_utc"], utc=True).dt.as_unit("ns")
                     df_y["scheduled_release_ts_utc"] = df_y["event_ts_utc"].copy()
@@ -4374,11 +4381,11 @@ class MarketDataCache:
                 split_start, split_end = bounds(entry, "start_date", "end_date")
                 require(split_start <= primary_start and split_end >= primary_end, "split window does not cover primary")
             else:
-                requested = normalize_adjustment(acquisition["requested_adjustment"])
                 effective = normalize_adjustment(acquisition["effective_adjustment"])
-                require(normalize_adjustment(entry["adjustment"]) in {requested, effective}, "primary adjustment contradicts acquisition")
+                identity = InstrumentIdentity.from_dict(acquisition["instrument"])
+                require(resolve_effective_adjustment(identity, entry["adjustment"])[0] == effective, "primary adjustment contradicts acquisition")
                 if entry.get("requested_adjustment") is not None:
-                    require(normalize_adjustment(entry["requested_adjustment"]) == requested, "requested adjustment contradicts acquisition")
+                    require(resolve_effective_adjustment(identity, entry["requested_adjustment"])[0] == effective, "requested adjustment contradicts acquisition")
                 if entry.get("effective_adjustment") is not None:
                     require(normalize_adjustment(entry["effective_adjustment"]) == effective, "effective adjustment contradicts acquisition")
             expected.append({"kind": kind, "role": kind, "snapshot_sha256": entry["snapshot_sha256"],
@@ -4522,14 +4529,10 @@ class MarketDataCache:
         if expected_adjustment is not None and str(expected_adjustment).strip():
             req_adj = normalize_adjustment(expected_adjustment)
             acquisition = self._read_and_validate_manifest(p_info["replay_manifest_id"])
-            allowed_adjs = {
-                normalize_adjustment(x)
-                for x in (acquisition.get("effective_adjustment"), acquisition.get("requested_adjustment"))
-                if x
-            }
-            if allowed_adjs and req_adj not in allowed_adjs:
+            effective = normalize_adjustment(acquisition["effective_adjustment"])
+            if resolve_effective_adjustment(InstrumentIdentity.from_dict(acquisition["instrument"]), req_adj)[0] != effective:
                 raise SnapshotIdentityMismatchError(
-                    f"Input manifest {input_manifest_id} binds adjustment {sorted(allowed_adjs)!r}, not {req_adj!r}."
+                    f"Input manifest {input_manifest_id} binds effective adjustment {effective!r}, not {req_adj!r}."
                 )
         if expected_session_type is not None and str(expected_session_type).strip():
             req_sess = normalize_session(expected_session_type)
@@ -4729,6 +4732,7 @@ class MarketDataCache:
                 self.manifests_dir / f"{replay_manifest_id}.json",
             ]
             # Phase 4 (P1-1): validate ALL secondary snapshots & input_manifest under LOCK_SH before SQLite commit!
+            input_bodies = {}
             for mid in dict.fromkeys(m for m in (input_manifest_id, source_input_manifest_id) if m is not None):
                 if not _is_sha64(mid):
                     raise CacheCorruptionError(f"Invalid input_manifest_id: {mid!r}")
@@ -4743,6 +4747,7 @@ class MarketDataCache:
                 if not isinstance(im_body, dict) or _sha256_json(im_body) != mid:
                     raise CacheCorruptionError(f"Input manifest digest mismatch for {mid}")
                 self._validate_input_manifest_graph(im_body, extra_refs if mid == input_manifest_id else None)
+                input_bodies[mid] = im_body
                 if im_body["primary_ohlcv"]["snapshot_sha256"] != snapshot_sha256 or im_body["primary_ohlcv"]["replay_manifest_id"] != replay_manifest_id:
                     raise SnapshotIdentityMismatchError("Input manifest primary contradicts persisted snapshot")
                 if mid == input_manifest_id and expected_composites is not None:
@@ -4752,6 +4757,13 @@ class MarketDataCache:
                 if mid == input_manifest_id and fitted_transforms_summary is not None and im_body.get("fitted_transforms_summary") != fitted_transforms_summary:
                     raise SnapshotIdentityMismatchError("Input manifest fitted transforms contradict the result being persisted")
                 touch_paths.append(im_fp)
+
+            if input_manifest_id and source_input_manifest_id:
+                source_refs = {(ref["kind"], ref["role"]): ref for ref in input_bodies[source_input_manifest_id]["snapshot_refs"]}
+                for ref in input_bodies[input_manifest_id]["snapshot_refs"]:
+                    source_ref = source_refs.get((ref["kind"], ref["role"]))
+                    if source_ref is None or any(ref.get(field) != source_ref.get(field) for field in ("snapshot_sha256", "replay_manifest_id")):
+                        raise SnapshotIdentityMismatchError("Result input dependency contradicts the source input manifest")
 
             for er in (extra_refs or ()):
                 if not isinstance(er, dict):
@@ -4934,12 +4946,13 @@ class MarketDataCache:
             # Defensively close protected input_manifests -> all referenced primary/secondary SHAs
             for mid in list(protected_input_manifests):
                 im_fp = self.input_manifests_dir / f"{mid}.json"
-                if im_fp.is_symlink() or not im_fp.is_file():
-                    continue
                 try:
+                    self._ensure_safe_file(im_fp)
+                    if not im_fp.is_file():
+                        raise SnapshotNotFoundError(f"Protected input manifest missing: {mid}")
                     env = json.loads(im_fp.read_text(encoding="utf-8"))
                     im_body = env.get("body") if isinstance(env, dict) else None
-                    if not isinstance(im_body, dict) or _sha256_json(im_body) != mid:
+                    if not isinstance(im_body, dict) or env.get("input_manifest_id") != mid or _sha256_json(im_body) != mid:
                         return {
                             "status": "aborted_unreadable_manifest",
                             "deleted": [],

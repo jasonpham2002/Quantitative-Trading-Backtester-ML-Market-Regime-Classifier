@@ -138,7 +138,8 @@ def run_walk_forward_analysis(
         _validate_ml_strategy_params(strategy_id, params)
         if purge_gap < target_horizon:
             raise ValueError(
-                f"ML Walk-Forward purge_gap ({purge_gap} bars) must be >= target horizon ({target_horizon} bars) "
+                f"ML Walk-Forward purge_gap ({purge_gap} bars) must be >= target horizon "
+                f"({prediction_horizon_details(phase4_cfg['lookback_mode'], target_horizon, canon_interval)['prediction_horizon_description']}) "
                 "to prevent forward-label overlap between IS and OOS."
             )
     if mode not in {"rolling", "expanding"}:
@@ -173,6 +174,7 @@ def run_walk_forward_analysis(
         end_date=end_date,
         progress_cb=progress_cb,
         loader_fn=load_dataset,
+        execution_mode=execution_mode,
         interval=canon_interval,
         adjustment=adjustment,
         session_type=canon_sess,

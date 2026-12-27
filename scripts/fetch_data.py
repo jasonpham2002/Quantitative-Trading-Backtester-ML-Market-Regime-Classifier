@@ -127,6 +127,11 @@ def fetch_batch(
     canon_adj = normalize_phase2_adjustment(adjustment)
     canon_sess = normalize_phase2_session(session)
     bounded_workers = max(1, min(4, int(max_concurrency)))
+    if with_fundamentals:
+        ml_dir = REPO_ROOT / "Market_Regime_Prediction"
+        if str(ml_dir) not in sys.path:
+            sys.path.insert(0, str(ml_dir))
+        from fundamental_features import is_non_equity_asset
 
     tasks = [(t, iv) for t in tickers for iv in canon_intervals]
     succeeded: dict[str, dict[str, Any]] = {}
@@ -154,7 +159,7 @@ def fetch_batch(
             )
         split_snap_sha = None
         split_error = None
-        if with_fundamentals and canon_adj != "splits":
+        if with_fundamentals and canon_adj != "splits" and not is_non_equity_asset(ticker=res.provenance.canonical_symbol)[0]:
             try:
                 sp_res = tv_cache.get_ohlcv(
                     sym,
@@ -199,10 +204,6 @@ def fetch_batch(
 
     # Phase 4: --with-fundamentals (per unique canonical symbol)
     if with_fundamentals:
-        ML_DIR = REPO_ROOT / "Market_Regime_Prediction"
-        if str(ML_DIR) not in sys.path:
-            sys.path.insert(0, str(ML_DIR))
-        from fundamental_features import is_non_equity_asset
         seen_syms: set[str] = set()
         for info in succeeded.values():
             canon_sym = info["canonical_symbol"]

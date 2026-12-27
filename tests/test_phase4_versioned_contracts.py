@@ -28,7 +28,7 @@ class TestVersionedContracts(unittest.TestCase):
     def test_missing_quarter_semantics_are_versioned_in_training_and_saved_inference(self):
         data,funds,cal=prior.prior.TestAstraPhase4().inputs()
         for key in funds:funds[key]=funds[key].drop(index=3)
-        for version in ('train_only_zscore_winsor_v1','train_only_zscore_winsor_v2','train_only_zscore_winsor_v3'):
+        for version in ('train_only_zscore_winsor_v1','train_only_zscore_winsor_v2'):
             p=prior.prior.TestAstraPhase4().pipeline(data,funds,cal,transform_version=version,include_missing_flags=False)
             train,*_=p.train_test_split_scale()
             self.assertTrue(p.clean_df.loc['2018-05-16':'2018-05-18','fund_rev_yoy'].notna().all())

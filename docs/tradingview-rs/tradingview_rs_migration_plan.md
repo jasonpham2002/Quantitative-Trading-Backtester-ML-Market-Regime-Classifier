@@ -432,6 +432,7 @@ sequenceDiagram
    - Global `FiniteFloat = Annotated[float, Field(allow_inf_nan=False)]` on ALL numeric request fields (`starting_capital`, `commission_pct`, `slippage_bps`, sweep min/max, `train_ratio`, `custom_weights`, `trade_returns`, `daily_returns`, `actual_equity`, `max_bps`, paper-trading capital/friction) — rejecting `NaN`, `inf`, `-inf` with `422`!
    - `PortfolioBuildRequest`: `@field_validator("run_ids")` rejects duplicate IDs (`len(set(v)) != len(v)` -> `422`).
 4. **Full `DataProvenance` Block on All Backtest/Sweep/WFA/SavedRun Payloads:** Includes `provider`, `data_server`, `dataset_id`, `canonical_symbol`, `interval`, `adjustment`, `effective_adjustment`, `session_type`, `dataset_version`, `snapshot_sha256`, `fundamentals_snapshot_sha256`, `calendar_snapshot_sha256`, `feature_schema_version`, `split_policy`, `execution_mode`, `calendar_id`, `annualization_factor`, `annualization_basis`, `feed_delay_sec`, `coverage_report`, `pit_disclosures`.
+   `adjustment` and `session_type` describe the normalized requested settings, alongside the explicit requested aliases. `execution_mode` is the actual simulator mode. They do not assert upstream session verification; `effective_session_type` and `session_verification_status` retain that separate uncertainty.
 
 ### 6.4 SQLite Schema Extensions (`data/runs.db`, WAL Mode) `[PROPOSED]`
 
@@ -668,6 +669,7 @@ The migration is organized into **8 independently verifiable phases (Phases 0–
 7. **Backward compatibility requirements:**
    - `basic` (4F) and `extended` (14F) on `1D` preserve exact feature formulas.
    - Legacy tests (`tests/e2e/test_tier3..4`, `test_v2_features.py:L81` `+5` check, `challenge_m1..4_harness.py`) pass with **zero loosened tolerances** by explicitly selecting `LEGACY:SPY_5Y` + `split_policy="legacy_v1"`; default `split_policy="purged_v2"` is never silently disabled for new runs.
+   - Fresh fits use `train_only_zscore_winsor_v4` and require five observed quarters for revenue YoY. V1/v2 replay and saved inference retain their original semantics. Two historical implementations shared v3 without a persisted discriminator: v3 `full_quant` replay/inference is supported only when both computations agree on the supplied raw feature rows; differing results raise an explicit ambiguity error. Macro-only v3 is unaffected. No producer is inferred from dates, fitted statistics or cache schema, and historical artifacts are not rewritten. Re-run on Latest creates a new explicit v4 fit instead of claiming exact reproduction of an ambiguous artifact.
 8. **Automated tests (`tests/test_ml_leakage_and_quant_features.py`):**
    - Partition-specific perturbation invariance tests (`Val`, `Tune`, `Sealed Test`) across all 7 split/eval mechanisms matching §9.4's exact table!
    - Exact exclusion counts: `purged_v2` 4-way HPO excludes `15` rows (`3 × 5`), while `legacy_v1` reproduces exact `5` rows (`test_v2_features.py:L81`).

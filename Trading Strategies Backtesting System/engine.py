@@ -54,10 +54,10 @@ from market_calendar import (
     is_datetime_bound,
     is_intraday_interval,
 )
-from tv_provider import ALLOWED_INTERVALS
+from tv_provider import ALLOWED_INTERVALS, resolve_effective_adjustment
 if TYPE_CHECKING:
     from tv_cache import MarketDataCache
-from tv_symbols import InvalidSymbolError, validate_symbol_input
+from tv_symbols import InstrumentIdentity, InvalidSymbolError, validate_symbol_input
 from strategy import MACrossover, RSIMeanReversion, MLHybridStrategy, PureMLStrategy
 from backtester import Backtest
 from regimes import compute_regime_breakdown
@@ -786,6 +786,7 @@ def load_dataset_with_provenance(
     interval: str = "1D",
     adjustment: str = "dividends",
     session_type: str = "regular",
+    execution_mode: str = "same_bar_close_legacy",
     drop_incomplete_last_bar: bool = True,
     allow_partial_history: bool = False,
     force_refresh: bool = False,
@@ -819,6 +820,7 @@ def load_dataset_with_provenance(
             expected_dataset_version=expected_dataset_version,
             cache=cache,
         )
+        prov.update(adjustment=normalize_phase2_adjustment(adjustment), session_type=normalize_phase2_session(session_type), execution_mode=execution_mode)
         _PROVENANCE_CTX.last = prov
         return ticker, df, prov
 
@@ -841,6 +843,9 @@ def load_dataset_with_provenance(
         "requested_adjustment": normalize_phase2_adjustment(adjustment),
         "effective_adjustment": normalize_phase2_adjustment(adjustment),
         "requested_session_type": normalize_phase2_session(session_type),
+        "adjustment": normalize_phase2_adjustment(adjustment),
+        "session_type": normalize_phase2_session(session_type),
+        "execution_mode": execution_mode,
         "effective_session_type": None,
         "session_verification_status": "mocked_loader",
         "effective_first_utc": first_d,
@@ -1679,14 +1684,11 @@ def _resolve_input_manifest_pins(
                 )
         if raw_adj is not None and str(raw_adj).strip():
             req_adj = normalize_phase2_adjustment(str(raw_adj))
-            allowed_adjs = {
-                normalize_phase2_adjustment(x)
-                for x in (_p_info.get("adjustment"), _p_info.get("requested_adjustment"))
-                if x
-            }
-            if allowed_adjs and req_adj not in allowed_adjs:
+            acquisition = _im_cache._read_and_validate_manifest(_p_info["replay_manifest_id"])
+            effective = normalize_phase2_adjustment(acquisition["effective_adjustment"])
+            if resolve_effective_adjustment(InstrumentIdentity.from_dict(acquisition["instrument"]), req_adj)[0] != effective:
                 raise SnapshotIdentityMismatchError(
-                    f"Input manifest {input_manifest_id} binds adjustment {sorted(allowed_adjs)!r}, not {req_adj!r}."
+                    f"Input manifest {input_manifest_id} binds effective adjustment {effective!r}, not {req_adj!r}."
                 )
         if raw_sess is not None and str(raw_sess).strip():
             req_sess = normalize_phase2_session(str(raw_sess))
@@ -3499,6 +3501,7 @@ def run_backtest(
         end_date=end_date,
         progress_cb=progress_cb,
         loader_fn=load_dataset,
+        execution_mode=execution_mode,
         interval=canon_interval,
         adjustment=adjustment,
         session_type=canon_sess,

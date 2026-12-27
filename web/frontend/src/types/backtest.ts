@@ -24,6 +24,9 @@ export interface DataProvenance {
   requested_symbol?: string | null;
   effective_symbol?: string | null;
   interval?: string | null;
+  adjustment?: string | null;
+  session_type?: string | null;
+  execution_mode?: ExecutionMode | string | null;
   requested_adjustment?: string | null;
   effective_adjustment?: string | null;
   requested_adjustment_public?: string | null;

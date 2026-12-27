@@ -321,7 +321,7 @@ def build_pit_disclosures(
 ) -> list[str]:
     notes = [
         f"Fixed-lag PIT caveat: fundamentals assume availability at fiscal_period_end + {int(fundamental_lag_days)}d "
-        "(TradingView Python API omits SEC filing timestamps; Phase 0 Probe 5A observed AAPL 52/53-week fiscal "
+        "(TradingView Python API omits SEC filing timestamps; Phase 0 Probe 5A observed AAPL 52/53-week "
         "fiscal/calendar quarter-end offset of 2–4 days; the separate observed SEC filing lag was 34–38 days).",
     ]
     raw_sym = str(ticker or "").upper().split(":", 1)[-1]

@@ -193,6 +193,7 @@ def run_parameter_sweep(
         end_date=end_date,
         progress_cb=progress_cb,
         loader_fn=load_dataset,
+        execution_mode=execution_mode,
         interval=canon_interval,
         adjustment=adjustment,
         session_type=canon_sess,

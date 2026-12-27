@@ -71,6 +71,23 @@ except ImportError:
 
 FEATURE_SCHEMA_VERSION = "phase4_quant_v1"
 
+
+def _prepare_versioned_fundamentals(index, series, *, transform_version, **kwargs):
+    raw, meta = prepare_raw_fundamental_features(
+        index, series, require_five_quarters=transform_version == TRANSFORM_VERSION, **kwargs
+    )
+    # Two historical producers used v3; only data on which they agree can be reproduced.
+    if transform_version == "train_only_zscore_winsor_v3":
+        strict, _ = prepare_raw_fundamental_features(index, series, require_five_quarters=True, **kwargs)
+        if not raw.equals(strict):
+            raise ValueError(
+                "Ambiguous historical v3 fundamental semantics: two incompatible implementations used "
+                "the same version and fitted-state format, and produce different features for these inputs. "
+                "Exact replay or saved inference cannot be established. Re-run on Latest to fit explicit v4 semantics."
+            )
+    return raw, meta
+
+
 BASIC_FEATURES: list[str] = ["ret_5d", "vol_20d", "rsi_14", "sma50_ratio"]
 EXTENDED_FEATURES: list[str] = [
     "candle_body",
@@ -597,8 +614,10 @@ class Pipeline:
                 self.pit_disclosures.append("Legacy v1 macro decay retains historical event-day damping for exact replay; Re-run on Latest uses release-time session decay.")
             elif self.transform_version == "train_only_zscore_winsor_v2":
                 self.pit_disclosures.append("Legacy v2 macro decay retains historical bar grouping and holiday counting for exact replay; Re-run on Latest uses release-time session decay.")
-            if self.transform_version != TRANSFORM_VERSION:
-                self.pit_disclosures.append("Historical v1-v3 fundamental transforms retain prior-year matching before five observed quarters for exact replay; new v4 fits require five observed quarters.")
+            if self.transform_version in {LEGACY_TRANSFORM_VERSION, "train_only_zscore_winsor_v2"}:
+                self.pit_disclosures.append("Historical v1-v2 fundamental transforms retain prior-year matching before five observed quarters for exact replay; new v4 fits require five observed quarters.")
+            elif self.transform_version == "train_only_zscore_winsor_v3":
+                self.pit_disclosures.append("Historical v3 has two incompatible fundamental implementations; replay and saved inference reject inputs on which they differ. New v4 fits require five observed quarters.")
             m_idx = pd.DatetimeIndex(self.df.index)
             macro_df, m_state = prepare_macro_raw_features(
                 m_idx,
@@ -617,7 +636,7 @@ class Pipeline:
 
         if self.feature_set == "full_quant":
             f_idx = pd.DatetimeIndex(self.df.index)
-            fund_df, f_meta = prepare_raw_fundamental_features(
+            fund_df, f_meta = _prepare_versioned_fundamentals(
                 f_idx,
                 self.fundamental_series,
                 split_adjusted_close=self.split_adjusted_close,
@@ -627,7 +646,7 @@ class Pipeline:
                 trading_currency=self.trading_currency,
                 statement_currency=self.statement_currency,
                 strict_currency_match=self.strict_currency_match,
-                require_five_quarters=self.transform_version == TRANSFORM_VERSION,
+                transform_version=self.transform_version,
             )
             for col in fund_df.columns:
                 self.df[col] = fund_df[col].to_numpy()
@@ -1708,7 +1727,7 @@ class Pipeline:
             inf_pre_events = list(m_state.get("pre_window_events") or [])
 
         if self.feature_set == "full_quant":
-            f_df, _ = prepare_raw_fundamental_features(
+            f_df, _ = _prepare_versioned_fundamentals(
                 pd.DatetimeIndex(feat_df.index),
                 self.fundamental_series,
                 split_adjusted_close=self.split_adjusted_close,
@@ -1718,7 +1737,7 @@ class Pipeline:
                 trading_currency=self.trading_currency,
                 statement_currency=self.statement_currency,
                 strict_currency_match=self.strict_currency_match,
-                require_five_quarters=state["transform_version"] == TRANSFORM_VERSION,
+                transform_version=state["transform_version"],
             )
             for col in f_df.columns:
                 feat_df[col] = f_df[col].to_numpy()

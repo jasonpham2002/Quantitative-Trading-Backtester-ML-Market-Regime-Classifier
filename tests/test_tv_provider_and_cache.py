@@ -935,7 +935,7 @@ class TestCacheIntegrityCorporateActionsAndGC(unittest.TestCase):
 
             class _RefProv:
                 def get_referenced_snapshot_shas(self, kind: str = "ohlcv") -> set[str]:
-                    return {outs[0][1]}
+                    return {outs[0][1]} if kind == "ohlcv" else set()
 
             res_gc = cache.prune_unreferenced_snapshots(_RefProv(), max_age_days=30)
             self.assertEqual(res_gc["status"], "ok")

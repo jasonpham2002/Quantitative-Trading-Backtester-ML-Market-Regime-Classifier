@@ -733,10 +733,10 @@ def resolve_and_validate_phase4_options(
     strategy_id = str(cfg.get("strategy", "MACrossover"))
     if is_wfa and strategy_id in _PHASE4_ML_STRATEGIES and "purge_gap" in cfg and cfg["purge_gap"] is not None:
         pg = _p4_strict_int(cfg["purge_gap"], "purge_gap", min_v=0, max_v=60)
-        if prediction_horizon_bars is not None and pg < prediction_horizon_bars:
+        if lookback_mode is not None and prediction_horizon_bars is not None and pg < prediction_horizon_bars:
             raise ValueError(
                 f"ML Walk-Forward purge_gap ({pg} bars) must be >= the configured prediction horizon "
-                f"({prediction_horizon_details(lookback_mode or 'bar_native', prediction_horizon_bars, cfg.get('interval') or '1D')['prediction_horizon_description']})."
+                f"({prediction_horizon_details(lookback_mode, prediction_horizon_bars, cfg.get('interval') or '1D')['prediction_horizon_description']})."
             )
 
     return {
