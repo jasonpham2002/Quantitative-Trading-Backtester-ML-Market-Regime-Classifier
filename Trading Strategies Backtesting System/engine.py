@@ -1728,7 +1728,7 @@ def _resolve_input_manifest_pins(
 
         dataset_id = _p_info.get("canonical_symbol") or (str(raw_ds) if raw_ds else "SPY")
         canon_interval = normalize_supported_interval(_p_info.get("interval") or raw_iv or "1D")
-        adjustment = str(raw_adj or _p_info.get("adjustment") or "dividends")
+        adjustment = str(raw_adj or _p_info.get("requested_adjustment") or _p_info.get("adjustment") or "dividends")
         session_type = normalize_phase2_session(raw_sess or _p_info.get("session_type") or "regular")
         if not start_date and _p_info.get("start_date"):
             start_date = _p_info["start_date"]
@@ -1858,6 +1858,7 @@ def _prepare_phase4_ml_inputs(
             expected_replay_manifest_id=phase4_cfg.get("replay_manifest_id"),
             expected_dataset_version=phase4_cfg.get("expected_dataset_version"),
             expected_fundamental_lag_days=phase4_cfg.get("fundamental_lag_days"),
+            calendar_window=macro_calendar_window(window_df.index.min(), window_df.index.max()),
         )
         m_body = replayed["manifest"]
         p_info_rep = m_body.get("primary_ohlcv") or {}
@@ -1902,6 +1903,7 @@ def _prepare_phase4_ml_inputs(
         data_provenance["input_manifest_id"] = str(pin_mid)
         data_provenance["transform_version"] = m_body.get("transform_version", LEGACY_TRANSFORM_VERSION)
         data_provenance["input_manifest"] = {**m_body, "primary_ohlcv": {**p_info_rep,
+            "requested_adjustment": data_provenance["requested_adjustment"],
             "start_date": _format_manifest_bound(window_df.index.min(), interval=interval),
             "end_date": _format_manifest_bound(window_df.index.max(), interval=interval),
             "observed_window_bar_count": int(len(window_df))}}

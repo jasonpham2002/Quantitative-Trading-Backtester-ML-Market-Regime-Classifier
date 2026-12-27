@@ -159,7 +159,8 @@ def fetch_batch(
             )
         split_snap_sha = None
         split_error = None
-        if with_fundamentals and canon_adj != "splits" and not is_non_equity_asset(ticker=res.provenance.canonical_symbol)[0]:
+        asset_class = res.provenance.instrument.get("asset_class")
+        if with_fundamentals and canon_adj != "splits" and not is_non_equity_asset(ticker=res.provenance.canonical_symbol, asset_class=asset_class)[0]:
             try:
                 sp_res = tv_cache.get_ohlcv(
                     sym,
@@ -179,6 +180,7 @@ def fetch_batch(
         return key, {
             "requested_symbol": sym,
             "canonical_symbol": res.provenance.canonical_symbol,
+            "asset_class": asset_class,
             "interval": iv,
             "rows": int(len(frame_df)),
             "snapshot_sha256": res.provenance.snapshot_sha256,
@@ -210,7 +212,7 @@ def fetch_batch(
             if canon_sym in seen_syms:
                 continue
             seen_syms.add(canon_sym)
-            non_eq, reason = is_non_equity_asset(ticker=canon_sym)
+            non_eq, reason = is_non_equity_asset(ticker=canon_sym, asset_class=info.get("asset_class"))
             if non_eq:
                 fundamentals_out[canon_sym] = {"status": "skipped_non_equity", "reason": reason, "metrics": {}}
                 continue

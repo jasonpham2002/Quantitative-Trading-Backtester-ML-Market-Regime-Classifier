@@ -105,6 +105,30 @@ def _canon_tv_sess(raw: Any) -> str:
 _ALLOWED_RUN_PROVIDERS = frozenset({"tradingview", "legacy_csv", "legacy_csv_local"})
 
 
+def _validate_persisted_phase4_settings(config: dict[str, Any], provenance: dict[str, Any], cache: Any, *, kind: str = "backtest") -> None:
+    if not provenance.get("input_manifest_id") or cache is None:
+        return
+    from engine import _resolve_input_manifest_pins
+    from pipeline import resolve_and_validate_phase4_options, sync_phase4_options_into_config
+
+    try:
+        options = resolve_and_validate_phase4_options(config, is_sweep=kind == "sweep", is_wfa=kind == "wfa")
+        pins = _resolve_input_manifest_pins(config=config, phase4_opts=options, cache=cache)
+        options["fundamental_lag_days"] = pins["fundamental_lag_days"]
+        effective = sync_phase4_options_into_config(config, options, is_sweep=kind == "sweep")
+        resolve_and_validate_phase4_options(effective, is_sweep=kind == "sweep", is_wfa=kind == "wfa")
+        if options["feature_set"] is None:
+            strategy = config.get("strategy", "MACrossover")
+            model = str((config.get("params") or {}).get("model_type", "xgboost" if strategy == "PureMLStrategy" else "logistic_regression")).lower()
+            options["feature_set"] = "basic" if model == "logistic_regression" else "extended"
+        body = cache.read_input_manifest(provenance["input_manifest_id"])
+        for key in ("feature_set", "split_policy", "lookback_mode", "prediction_horizon_bars", "fundamental_lag_days", "include_missing_flags", "non_equity_fallback"):
+            if options[key] != body.get("requested_feature_set" if key == "feature_set" else key):
+                raise PersistenceInvariantError(f"Effective saved config {key} contradicts its result input manifest")
+    except ValueError as exc:
+        raise PersistenceInvariantError(str(exc)) from exc
+
+
 def _classify_dataset_source(raw: Any) -> tuple[str, str]:
     """Maps a requested dataset id to (expected provider kind, normalized id)."""
     if not isinstance(raw, str) or not raw.strip():
@@ -1375,16 +1399,8 @@ class RunHistoryStore:
         metrics = result_dict.get("metrics") or {}
         ml_diag = result_dict.get("ml_diagnostics")
         prov = meta.get("data_provenance") if isinstance(meta.get("data_provenance"), dict) else None
-        if prov and prov.get("input_manifest_id") and cache is not None:
-            body = cache.read_input_manifest(prov["input_manifest_id"])
-            for key in ("feature_set", "split_policy", "lookback_mode", "prediction_horizon_bars", "fundamental_lag_days", "include_missing_flags", "non_equity_fallback"):
-                value = config.get(key)
-                if value is None:
-                    value = (config.get("params") or {}).get(key)
-                if key == "prediction_horizon_bars" and value is None:
-                    value = config.get("target_horizon") or (config.get("params") or {}).get("target_horizon")
-                if value is not None and value != body.get("requested_feature_set" if key == "feature_set" else key):
-                    raise PersistenceInvariantError(f"Saved config {key} contradicts its input manifest")
+        if prov:
+            _validate_persisted_phase4_settings(config, prov, cache)
 
         ml_summary = None
         if ml_diag:
@@ -1795,13 +1811,17 @@ class RunHistoryStore:
                 [(record.get("config") or {}).get("dataset_id"), prov.get("requested_symbol"), prov.get("dataset_id")],
                 str(prov.get("canonical_symbol") or ""), cache,
             )
+            def persist_verified(*_):
+                _validate_persisted_phase4_settings(record.get("config") or {}, prov, cache, kind=record.get("kind", "backtest"))
+                self._upsert_job_record(**record)
+
             cache.register_snapshot_reference(
                 snapshot_sha256=prov.get("snapshot_sha256"), replay_manifest_id=prov.get("replay_manifest_id"),
                 expected_dataset_version=prov.get("dataset_version"), extra_refs=prov.get("snapshot_refs") or (),
                 input_manifest_id=prov.get("input_manifest_id"), fitted_transforms_summary=prov.get("fitted_transforms_summary"),
                 expected_composites={key: prov.get(key) for key in ("calendar_snapshot_sha256", "fundamentals_snapshot_sha256")},
                 source_input_manifest_id=(record.get("config") or {}).get("input_manifest_id") or ((record.get("config") or {}).get("params") or {}).get("input_manifest_id"),
-                register_fn=lambda *_: self._upsert_job_record(**record),
+                register_fn=persist_verified,
             )
         else:
             self._upsert_job_record(**record)

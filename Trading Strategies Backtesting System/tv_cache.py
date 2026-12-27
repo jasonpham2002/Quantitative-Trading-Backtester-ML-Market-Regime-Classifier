@@ -2576,7 +2576,7 @@ class MarketDataCache:
                 requested_symbol=symbol,
                 requested_adjustment=req_adj,
                 effective_adjustment=m_body["effective_adjustment"],
-                adjustment_fallback_reason=m_body.get("adjustment_fallback_reason"),
+                adjustment_fallback_reason=resolve_effective_adjustment(orig_ident, req_adj)[1],
                 requested_session=req_sess,
                 sent_session=m_body.get("sent_session_type", req_sess),
                 effective_session=m_body.get("effective_session_type"),
@@ -2701,7 +2701,7 @@ class MarketDataCache:
                             prov = self._build_provenance(
                                 identity=t_ident, requested_symbol=symbol, requested_adjustment=req_adj,
                                 effective_adjustment=trunc_manifest["effective_adjustment"],
-                                adjustment_fallback_reason=trunc_manifest.get("adjustment_fallback_reason"),
+                                adjustment_fallback_reason=resolve_effective_adjustment(t_ident, req_adj)[1],
                                 requested_session=req_sess,
                                 sent_session=trunc_manifest.get("sent_session_type", req_sess),
                                 effective_session=trunc_manifest.get("effective_session_type"),
@@ -2829,7 +2829,7 @@ class MarketDataCache:
                         prov = self._build_provenance(
                             identity=eval_ident, requested_symbol=symbol, requested_adjustment=req_adj,
                             effective_adjustment=eval_manifest["effective_adjustment"],
-                            adjustment_fallback_reason=eval_manifest.get("adjustment_fallback_reason"),
+                            adjustment_fallback_reason=resolve_effective_adjustment(eval_ident, req_adj)[1],
                             requested_session=req_sess,
                             sent_session=eval_manifest.get("sent_session_type", req_sess),
                             effective_session=eval_manifest.get("effective_session_type"),
@@ -4498,9 +4498,16 @@ class MarketDataCache:
         expected_replay_manifest_id: str | None = None,
         expected_dataset_version: int | None = None,
         expected_fundamental_lag_days: int | None = None,
+        calendar_window: tuple[Any, Any] | None = None,
     ) -> dict[str, Any]:
         """Strictly offline deterministic replay of ALL roles in an immutable input_manifest."""
         body = self.read_input_manifest(input_manifest_id)
+        if calendar_window is not None and body.get("calendar"):
+            start, end = (pd.to_datetime(value, utc=True) for value in calendar_window)
+            years = {int(part["year"]) for part in body["calendar"]}
+            if not set(range(start.year, end.year + 1)) <= years:
+                raise SnapshotIdentityMismatchError("Pinned calendar partitions do not cover the requested derived context; no live substitution is permitted")
+            body = {**body, "calendar_window_start_utc": start.isoformat(), "calendar_window_end_utc": end.isoformat()}
         p_info = body.get("primary_ohlcv") or {}
         if p_info.get("provisional_bar_included") is True:
             raise SnapshotIdentityMismatchError(
@@ -4760,7 +4767,19 @@ class MarketDataCache:
 
             if input_manifest_id and source_input_manifest_id:
                 source_refs = {(ref["kind"], ref["role"]): ref for ref in input_bodies[source_input_manifest_id]["snapshot_refs"]}
-                for ref in input_bodies[input_manifest_id]["snapshot_refs"]:
+                result_body = input_bodies[input_manifest_id]
+                result_refs = {(ref["kind"], ref["role"]): ref for ref in result_body["snapshot_refs"]}
+                feature_set = result_body.get("requested_feature_set")
+                if feature_set in {"macro", "full_quant"}:
+                    primary = result_body["primary_ohlcv"]
+                    start = pd.Timestamp(result_body["calendar_window_start_utc"]) if result_body.get("calendar_window_start_utc") else pd.Timestamp(primary["start_date"]) - pd.Timedelta(days=60)
+                    end = pd.Timestamp(result_body["calendar_window_end_utc"]) if result_body.get("calendar_window_end_utc") else pd.Timestamp(primary["end_date"]) + pd.Timedelta(days=45)
+                    for key, ref in source_refs.items():
+                        required = (ref["kind"] == "calendar" and start.year <= int(ref["interval"]) <= end.year
+                                    or feature_set == "full_quant" and ref["kind"] in {"fundamentals", "ohlcv_splits"})
+                        if required and key not in result_refs:
+                            raise SnapshotIdentityMismatchError("Result omits a required dependency from its source input manifest")
+                for ref in result_refs.values():
                     source_ref = source_refs.get((ref["kind"], ref["role"]))
                     if source_ref is None or any(ref.get(field) != source_ref.get(field) for field in ("snapshot_sha256", "replay_manifest_id")):
                         raise SnapshotIdentityMismatchError("Result input dependency contradicts the source input manifest")
