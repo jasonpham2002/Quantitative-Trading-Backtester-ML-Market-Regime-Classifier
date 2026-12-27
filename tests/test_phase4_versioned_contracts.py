@@ -126,6 +126,12 @@ class TestVersionedContracts(unittest.TestCase):
             raw=c._df_to_parquet_bytes(legacy,identity=m['logical_key']);sha=__import__('hashlib').sha256(raw).hexdigest();path=c.fundamentals_snapshots_dir/(sha+'.parquet');path.write_bytes(raw)
             old,_=c.get_or_fetch_fundamental('NASDAQ:AAPL','total_equity',period='FQ',cache_only=True,pinned_snapshot_sha256=sha)
             self.assertEqual(len(old),len(f));self.assertEqual(path.read_bytes(),raw)
+            from dataclasses import replace
+            response=c.provider.get_fundamental('NASDAQ:AAPL','total_equity',period='FQ')
+            empty=replace(response,df=response.df.iloc[:0].copy(),point_count=0)
+            with patch.object(c.provider,'get_fundamental',return_value=empty):
+                frame,meta=c.get_or_fetch_fundamental('NASDAQ:AAPL','total_equity',period='FQ',refresh=True)
+                self.assertTrue(frame.empty);self.assertEqual(meta['cache_schema_version'],2)
 
     def test_fiscal_offset_disclosure_distinguishes_filing_lag(self):
         data,funds,cal=prior.prior.TestAstraPhase4().inputs();p=prior.prior.TestAstraPhase4().pipeline(data,funds,cal);p.clean_and_prepare()

@@ -3701,7 +3701,7 @@ class MarketDataCache:
                         raise ValueError("invalid fundamental v2 schema")
                     if not np.array_equal(frame["point_index"], frame["raw_index"]):
                         raise ValueError("fundamental point index aliases conflict")
-                    if not frame["fiscal_period_id"].map(lambda value: pd.isna(value) or isinstance(value, str) and bool(value.strip())).all():
+                    if not all(pd.isna(value) or isinstance(value, str) and bool(value.strip()) for value in frame["fiscal_period_id"]):
                         raise ValueError("invalid fiscal period identifier")
                 elif "scheduled_release_ts_utc" not in frame or str(frame["importance"].dtype) != "int8" or not pd.to_datetime(frame["scheduled_release_ts_utc"], utc=True).equals(pd.to_datetime(frame["event_ts_utc"], utc=True)):
                     raise ValueError("invalid calendar v2 schema or release aliases")
