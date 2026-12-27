@@ -1078,6 +1078,8 @@ def normalize_fundamental_series(
         if not isinstance(pts, (list, tuple)):
             raise ProviderError("Malformed fundamental points collection")
         for p in pts:
+            if not hasattr(p, "value"):
+                raise ProviderError("Fundamental point requires a value field; explicit null is allowed")
             ts_raw = getattr(p, "timestamp", None)
             val_raw = getattr(p, "value", None)
             if val_raw is not None and val_raw is not pd.NA and (not isinstance(val_raw, Real) or isinstance(val_raw, (bool, np.bool_))):

@@ -116,7 +116,7 @@ class TestGraphCliContracts(unittest.TestCase):
     def test_dataframe_fundamentals_reject_conflicts_and_missing_value_but_allow_nulls(self):
         current=[None]
         class Client:
-            async def get_fundamental(self,*a,**kw):return SimpleNamespace(to_pandas=lambda:current[0])
+            async def get_fundamental(self,*a,**kw):return SimpleNamespace(to_pandas=lambda:current[0]) if isinstance(current[0],pd.DataFrame) else current[0]
         provider=TradingViewProvider(config=ProviderConfig(max_req_per_sec=300.,burst_capacity=300.),client_factory=lambda **kw:Client())
         for refresh in (False,True):
             with tempfile.TemporaryDirectory() as td:
@@ -132,6 +132,10 @@ class TestGraphCliContracts(unittest.TestCase):
                     with patch.object(provider.resolver,'async_resolve',new=AsyncMock(return_value=identity)),patch.object(cache.provider,'get_fundamental',side_effect=provider.get_fundamental):
                         with self.assertRaises(ProviderError):call(refresh=refresh)
                     self.assertEqual(before,self.payloads(root))
+                current[0]=SimpleNamespace(points=[SimpleNamespace(timestamp=1516704990)])
+                with patch.object(provider.resolver,'async_resolve',new=AsyncMock(return_value=identity)),patch.object(cache.provider,'get_fundamental',side_effect=provider.get_fundamental):
+                    with self.assertRaises(ProviderError):call(refresh=refresh)
+                self.assertEqual(before,self.payloads(root))
                 current[0]=pd.DataFrame({'timestamp':[1516704990],'value':[None],'symbol':['AAPL'],'exchange':['NASDAQ'],'fund_id':['total_equity'],'period':['FQ']})
                 with patch.object(provider.resolver,'async_resolve',new=AsyncMock(return_value=identity)),patch.object(cache.provider,'get_fundamental',side_effect=provider.get_fundamental):
                     self.assertTrue(pd.isna(call(refresh=refresh)[0].value.iloc[0]))
