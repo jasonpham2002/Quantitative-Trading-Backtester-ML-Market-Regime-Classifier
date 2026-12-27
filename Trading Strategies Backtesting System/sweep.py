@@ -296,7 +296,8 @@ def run_parameter_sweep(
         ml_pipe.generate_target(horizon=horizon_bars)
         clean_df = ml_pipe.clean_and_prepare()
         if len(clean_df) < (80 if uses_val else 50):
-            raise ValueError(f"Insufficient rows in date window for {strategy_id} sweep.")
+            horizon_desc = prediction_horizon_details(phase4_cfg["lookback_mode"], horizon_bars, canon_interval)["prediction_horizon_description"]
+            raise ValueError(f"Insufficient rows after indicator warmup ({phase4_cfg['lookback_mode']}) and {horizon_desc} target trimming for {strategy_id} sweep.")
 
         eval_thr = float(check_params.get("entry_threshold", 0.45)) if strategy_id == "PureMLStrategy" else float(check_params.get("threshold", 0.22))
         if sweep_eval_split == "val_tune":

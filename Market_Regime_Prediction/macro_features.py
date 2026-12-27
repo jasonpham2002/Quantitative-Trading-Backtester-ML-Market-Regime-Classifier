@@ -14,7 +14,7 @@ Strict anti-leakage guarantees:
     dumping undiluted into bar 0.
   - Two-stage surprise scaling: ``fit_macro_surprise_scales`` fits per-``(country, indicator)``
     ``sigma_train`` strictly on the Train partition; Val/Tune/Test never influence scales.
-  - Simultaneous events mapped to the same bar are averaged.
+  - Only events with the same release timestamp are averaged.
   - Events missing ``actual`` or ``forecast`` are excluded (neutral 0.0 prior).
   - Honest PIT disclosures cover retrospective calendar schedules and revised historical actuals.
 """
@@ -60,7 +60,8 @@ CAP_DAYS: float = 30.0
 SURPRISE_CLIP: float = 5.0
 DEFAULT_HALF_LIFE_SESSIONS: float = 5.0
 LEGACY_TRANSFORM_VERSION = "train_only_zscore_winsor_v1"
-TRANSFORM_VERSION = "train_only_zscore_winsor_v2"
+TRANSFORM_VERSION = "train_only_zscore_winsor_v3"
+SUPPORTED_TRANSFORM_VERSIONS = (LEGACY_TRANSFORM_VERSION, "train_only_zscore_winsor_v2", TRANSFORM_VERSION)
 
 _INTRADAY_BAR_SECONDS: dict[str, int] = {
     "1m": 60,
@@ -302,6 +303,7 @@ def prepare_macro_raw_features(
     surprise_avail = np.zeros(n, dtype="float64")
     aligned_events: list[list[tuple[str, str, float]]] = [[] for _ in range(n)]
     pre_window_events: list[tuple[str, str, str, float]] = []
+    release_events: list[tuple[pd.Timestamp, str, str, float]] = []
 
     excluded_missing_af = 0
     high_count = 0
@@ -357,6 +359,7 @@ def prepare_macro_raw_features(
             if not (np.isfinite(a) and np.isfinite(f)):
                 excluded_missing_af += 1
                 continue
+            release_events.append((cal["event_ts_utc"].iloc[j], countries[j], indicators[j], float(a - f)))
             # First bar i with cutoff_ns[i] > ev_ns[j]  <=>  ev_ns[j] < cutoff_ns[i]
             bar_i = int(np.searchsorted(cutoff_ns, ev_ns[j], side="right"))
             if bar_i == 0 and ev_dates[j] < bar0_start_date:
@@ -380,6 +383,7 @@ def prepare_macro_raw_features(
     state = {
         "aligned_events": aligned_events,
         "pre_window_events": pre_window_events,
+        "release_events": release_events,
         "exchange_dates": ex_dates,
         "week_start_dates": span_starts,
         "decision_cutoffs": cutoffs,
@@ -436,7 +440,7 @@ def fit_macro_surprise_scales(
     }
 
 
-def _elapsed_sessions(d1_str: str, d2_str: str, cal_obj: Any, cache_map: dict[tuple[str, str], int]) -> int:
+def _elapsed_sessions(d1_str: str, d2_str: str, cal_obj: Any, cache_map: dict[tuple[str, str], int], *, historical: bool = False) -> int:
     if d2_str <= d1_str:
         return 0
     key = (d1_str, d2_str)
@@ -445,6 +449,13 @@ def _elapsed_sessions(d1_str: str, d2_str: str, cal_obj: Any, cache_map: dict[tu
         return hit
     d1 = dt.date.fromisoformat(d1_str)
     d2 = dt.date.fromisoformat(d2_str)
+    if not historical:
+        if cal_obj is not None:
+            val = cal_obj.count_expected_sessions(d1_str, d2_str) - int(cal_obj.is_session(d1_str))
+        else:
+            val = int(np.busday_count(d1 + dt.timedelta(days=1), d2 + dt.timedelta(days=1)))
+        cache_map[key] = val
+        return val
     if (d2 - d1).days == 1:
         cache_map[key] = 1
         return 1
@@ -470,15 +481,20 @@ def transform_macro_surprise_ewm(
     pre_window_events: Sequence[tuple[str, str, str, float]] | None = None,
     calendar_id: str | None = None,
     transform_version: str = TRANSFORM_VERSION,
+    release_events: Sequence[tuple[pd.Timestamp, str, str, float]] | None = None,
+    decision_cutoffs: pd.DatetimeIndex | None = None,
 ) -> np.ndarray:
     """Causally computes clipped standardized macro surprise EWM across bars.
 
-    Simultaneous events mapped to the same bar are averaged.
+    V3 preserves release timestamps and averages only truly simultaneous events.
+    Pass ``release_events`` and ``decision_cutoffs`` from Stage 1 for release-time decay;
+    bare three-field events describe only per-bar aggregates.
+    V1/V2 retain historical bar grouping and session counting for exact saved replay.
     Decay uses exact elapsed trading sessions via ``MarketCalendar`` so intraday bars within
     a session preserve the 5-session half-life, weekly bars decay across ~5 sessions, and
     pre-window events decay cleanly by elapsed sessions prior to bar 0.
     """
-    if transform_version not in {TRANSFORM_VERSION, LEGACY_TRANSFORM_VERSION}:
+    if transform_version not in SUPPORTED_TRANSFORM_VERSIONS:
         raise ValueError("Unsupported macro transform version")
     legacy = transform_version == LEGACY_TRANSFORM_VERSION
     n_total = len(aligned_events)
@@ -513,6 +529,33 @@ def transform_macro_surprise_ewm(
     ewm_val = 0.0
     prev_date: str | None = None
 
+    if transform_version == TRANSFORM_VERSION and release_events is not None:
+        if exchange_dates is None or decision_cutoffs is None:
+            raise ValueError("Release-time macro decay requires exchange dates and decision cutoffs")
+        by_time: dict[pd.Timestamp, list[tuple[str, str, float]]] = {}
+        for stamp, ctry, ind, raw_s in release_events:
+            by_time.setdefault(stamp, []).append((ctry, ind, raw_s))
+        releases = sorted(by_time.items())
+        release_i = 0
+        for k, orig_i in enumerate(pos_list):
+            cutoff = decision_cutoffs[orig_i]
+            while release_i < len(releases) and releases[release_i][0] < cutoff:
+                stamp, evs = releases[release_i]
+                release_date = cal_obj.utc_to_session_date(stamp.to_pydatetime())
+                if prev_date is not None:
+                    ewm_val *= decay ** _elapsed_sessions(prev_date, release_date, cal_obj, sess_cache)
+                bz = _bar_z(evs)
+                if bz is not None:
+                    ewm_val += (1.0 - decay) * bz
+                prev_date = release_date
+                release_i += 1
+            cur_date = exchange_dates[orig_i]
+            if prev_date is not None:
+                ewm_val *= decay ** _elapsed_sessions(prev_date, cur_date, cal_obj, sess_cache)
+            prev_date = cur_date
+            out[k] = ewm_val
+        return out
+
     if pre_window_events and exchange_dates is not None and pos_list[0] < len(exchange_dates):
         by_date: dict[str, list[tuple[str, str, float]]] = {}
         for ev_d, ctry, ind, raw_s in pre_window_events:
@@ -522,14 +565,14 @@ def transform_macro_surprise_ewm(
             if ev_d >= first_bar_date:
                 continue
             if prev_date is not None and ev_d != prev_date:
-                step = _elapsed_sessions(prev_date, ev_d, cal_obj, sess_cache)
+                step = _elapsed_sessions(prev_date, ev_d, cal_obj, sess_cache, historical=transform_version != TRANSFORM_VERSION)
                 ewm_val *= decay ** step
             bz = _bar_z(by_date[ev_d])
             if bz is not None:
                 ewm_val += (1.0 - decay) * (bz - ewm_val if legacy else bz)
             prev_date = ev_d
         if prev_date is not None and first_bar_date > prev_date:
-            step = _elapsed_sessions(prev_date, first_bar_date, cal_obj, sess_cache)
+            step = _elapsed_sessions(prev_date, first_bar_date, cal_obj, sess_cache, historical=transform_version != TRANSFORM_VERSION)
             ewm_val *= decay ** step
         prev_date = first_bar_date
 
@@ -539,7 +582,7 @@ def transform_macro_surprise_ewm(
             if cur_date is None or prev_date is None:
                 ewm_val *= decay
             elif cur_date != prev_date:
-                step = _elapsed_sessions(prev_date, cur_date, cal_obj, sess_cache)
+                step = _elapsed_sessions(prev_date, cur_date, cal_obj, sess_cache, historical=transform_version != TRANSFORM_VERSION)
                 ewm_val *= decay ** step
         prev_date = cur_date
 

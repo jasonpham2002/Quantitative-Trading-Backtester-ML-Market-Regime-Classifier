@@ -70,6 +70,7 @@ from preprocessing_pipeline import (
     Pipeline,
     TRANSFORM_VERSION,
     LEGACY_TRANSFORM_VERSION,
+    SUPPORTED_TRANSFORM_VERSIONS,
 )
 from fundamental_features import is_non_equity_asset
 from LogisticRegression import LogisticRegression
@@ -1642,7 +1643,7 @@ def _resolve_input_manifest_pins(
         if _im_cache is None:
             raise ValueError(f"Cannot resolve input_manifest_id={input_manifest_id!r} without an available cache.")
         m_body = _im_cache.read_input_manifest(str(input_manifest_id))
-        if m_body.get("transform_version", LEGACY_TRANSFORM_VERSION) not in {TRANSFORM_VERSION, LEGACY_TRANSFORM_VERSION}:
+        if m_body.get("transform_version", LEGACY_TRANSFORM_VERSION) not in SUPPORTED_TRANSFORM_VERSIONS:
             from tv_cache import SnapshotIdentityMismatchError
             raise SnapshotIdentityMismatchError("Unsupported pinned transform version")
         for key, default in {"feature_set": None, "split_policy": "purged_v2", "lookback_mode": "bar_native",
@@ -3627,7 +3628,9 @@ def run_backtest(
         min_rows = 120 if enable_hpo else (80 if uses_val else 50)
         if len(clean_df) < min_rows:
             raise ValueError(
-                f"After 50-day indicator warmup and 5-day horizon trimming, only {len(clean_df)} rows remain "
+                f"After indicator warmup ({phase4_cfg['lookback_mode']}) and "
+                f"{prediction_horizon_details(phase4_cfg['lookback_mode'], horizon_bars, canon_interval)['prediction_horizon_description']} "
+                f"target trimming, only {len(clean_df)} rows remain "
                 f"(minimum {min_rows} required for this configuration). Widen your date range."
             )
 

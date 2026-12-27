@@ -372,7 +372,8 @@ def run_walk_forward_analysis(
         ml_pipe.generate_target(horizon=target_horizon)
         clean_df = ml_pipe.clean_and_prepare()
         if len(clean_df) < 80:
-            raise ValueError(f"Only {len(clean_df)} clean rows remain after feature warmup; widen date range.")
+            horizon_desc = prediction_horizon_details(phase4_cfg["lookback_mode"], target_horizon, canon_interval)["prediction_horizon_description"]
+            raise ValueError(f"Only {len(clean_df)} clean rows remain after indicator warmup ({phase4_cfg['lookback_mode']}) and {horizon_desc} target trimming; widen date range.")
 
         folds = ml_pipe.generate_walk_forward_splits(
             n_folds=n_folds,

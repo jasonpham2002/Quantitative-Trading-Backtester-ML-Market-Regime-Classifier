@@ -42,6 +42,7 @@ try:
         MACRO_MISSING_FLAG_COLS,
         TRANSFORM_VERSION,
         LEGACY_TRANSFORM_VERSION,
+        SUPPORTED_TRANSFORM_VERSIONS,
         compute_decision_cutoffs,
         fit_macro_surprise_scales,
         prepare_macro_raw_features,
@@ -61,6 +62,7 @@ except ImportError:
         MACRO_MISSING_FLAG_COLS,
         TRANSFORM_VERSION,
         LEGACY_TRANSFORM_VERSION,
+        SUPPORTED_TRANSFORM_VERSIONS,
         compute_decision_cutoffs,
         fit_macro_surprise_scales,
         prepare_macro_raw_features,
@@ -247,7 +249,7 @@ class Pipeline:
         if not isinstance(fundamental_lag_days, int) or isinstance(fundamental_lag_days, bool) or fundamental_lag_days < 0:
             raise ValueError(f"fundamental_lag_days must be int >= 0, got {fundamental_lag_days!r}")
 
-        if transform_version not in {TRANSFORM_VERSION, LEGACY_TRANSFORM_VERSION}:
+        if transform_version not in SUPPORTED_TRANSFORM_VERSIONS:
             raise ValueError("Unsupported transform version")
         self.transform_version = transform_version
         self.raw_data = dataset.copy()
@@ -592,7 +594,9 @@ class Pipeline:
 
         if self.feature_set in {"macro", "full_quant"}:
             if self.transform_version == LEGACY_TRANSFORM_VERSION:
-                self.pit_disclosures.append("Legacy v1 macro decay retains historical event-day damping for exact replay; Re-run on Latest uses corrected elapsed-session decay (v2).")
+                self.pit_disclosures.append("Legacy v1 macro decay retains historical event-day damping for exact replay; Re-run on Latest uses release-time session decay (v3).")
+            elif self.transform_version != TRANSFORM_VERSION:
+                self.pit_disclosures.append("Legacy v2 macro decay retains historical bar grouping and holiday counting for exact replay; Re-run on Latest uses release-time session decay (v3).")
             m_idx = pd.DatetimeIndex(self.df.index)
             macro_df, m_state = prepare_macro_raw_features(
                 m_idx,
@@ -918,6 +922,8 @@ class Pipeline:
                 events, state["macro_scale_state"], indices=range(max(positions) + 1) if len(positions) else [],
                 exchange_dates=dates, pre_window_events=pre, calendar_id=self.calendar_id,
                 transform_version=state["transform_version"],
+                release_events=self._macro_state["release_events"] if self._macro_state is not None else None,
+                decision_cutoffs=self._macro_state["decision_cutoffs"] if self._macro_state is not None else None,
             )
             work["macro_surprise_ewm"] = ewm[positions]
 
@@ -1593,7 +1599,7 @@ class Pipeline:
             raise ValueError("Expected one fitted transform state; select a fold before inference")
         state = dict(supplied)
         version = state.get("schema_version", state.get("feature_schema_version"))
-        if version != FEATURE_SCHEMA_VERSION or state.get("transform_version") not in {TRANSFORM_VERSION, LEGACY_TRANSFORM_VERSION}:
+        if version != FEATURE_SCHEMA_VERSION or state.get("transform_version") not in SUPPORTED_TRANSFORM_VERSIONS:
             raise ValueError("Unsupported fitted transform/schema version")
         if "feature_schema_version" in state and state["feature_schema_version"] != version:
             raise ValueError("Conflicting fitted schema versions")
@@ -1725,6 +1731,7 @@ class Pipeline:
                 macro_events, state["macro_scale_state"], indices=range(len(feat_df)),
                 exchange_dates=ex_dates, pre_window_events=inf_pre_events, calendar_id=self.calendar_id,
                 transform_version=state["transform_version"],
+                release_events=m_state["release_events"], decision_cutoffs=m_state["decision_cutoffs"],
             )
             valid_df["macro_surprise_ewm"] = ewm[valid_pos]
         X_scaled, infer_df = self._apply_transform_state(valid_df, range(len(valid_df)), state)

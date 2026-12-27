@@ -1064,6 +1064,13 @@ def normalize_fundamental_series(
     period: str,
 ) -> tuple[pd.DataFrame, float | None, str, list[str]]:
     """Normalizes a FundamentalSeries into ascending UTC rows without collapsing equal values."""
+    expected_fields = {"fund_id": fund_id, "period": period}
+    if identity is not None:
+        symbol, exchange = split_canonical_symbol(identity.canonical_symbol)
+        expected_fields.update(symbol=symbol, exchange=exchange)
+    for field, expected in expected_fields.items():
+        if hasattr(series, field) and str(getattr(series, field)) != expected:
+            raise ProviderError(f"Fundamental response {field} does not match requested identity")
     rows: list[dict[str, Any]] = []
     warnings: list[str] = []
     pts = getattr(series, "points", None)
@@ -2250,6 +2257,8 @@ class TradingViewProvider:
                 c_list, c_start, c_end, imp_enum, mod, cancel_event=cancel_event
             )
             events = [_event_to_record(ev) for ev in events]
+            if any(not c_start <= rec["timestamp"] <= c_end for rec in events):
+                raise ProviderError("Economic calendar response contains events outside the requested chunk window")
             chunk_count += 1
             n_ev = len(events)
             if n_ev >= thresh and (c_end - c_start) > min_chunk_sec:
