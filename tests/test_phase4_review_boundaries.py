@@ -57,6 +57,8 @@ class TestReviewBoundaries(unittest.TestCase):
             result = prior.engine.run_backtest(cfg, cache=c)
             body = c.read_input_manifest(result.metadata['data_provenance']['input_manifest_id'])
             body['transform_version'] = 'train_only_zscore_winsor_v3'
+            if isinstance(body.get('fitted_transforms_summary'), dict):
+                body['fitted_transforms_summary']['transform_version'] = 'train_only_zscore_winsor_v3'
             mid, _ = c.write_input_manifest(body)
             for run, mode_cfg in self.h.modes():
                 with self.subTest(mode=run.__name__), self.assertRaisesRegex(ValueError, '(?i)ambiguous.*v3'):

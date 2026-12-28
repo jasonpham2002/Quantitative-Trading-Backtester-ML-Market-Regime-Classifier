@@ -4417,6 +4417,13 @@ class MarketDataCache:
                 f"invalid non_equity_fallback {nef!r}",
             )
         def _validate_fitted_state(st: Any, label: str) -> None:
+            import sys as _sys
+
+            _mrp_dir = str(Path(__file__).resolve().parent.parent / "Market_Regime_Prediction")
+            if _mrp_dir not in _sys.path:
+                _sys.path.insert(0, _mrp_dir)
+            from preprocessing_pipeline import FUNDAMENTAL_FEATURE_COLS, feature_names_for_set
+
             require(isinstance(st, dict) and bool(st), f"{label} must be a non-empty JSON object")
             require("folds" not in st, f"nested folds not allowed in {label}")
             fsv_s = st.get("feature_schema_version", st.get("schema_version"))
@@ -4424,6 +4431,11 @@ class MarketDataCache:
                 isinstance(fsv_s, str) and fsv_s in SUPPORTED_FEATURE_SCHEMA_VERSIONS,
                 f"invalid feature_schema_version in {label}: {fsv_s!r}",
             )
+            if "feature_schema_version" in st and "schema_version" in st:
+                require(
+                    st["feature_schema_version"] == st["schema_version"],
+                    f"conflicting schema versions in {label}",
+                )
             tv_s = st.get("transform_version")
             require(
                 isinstance(tv_s, str) and tv_s in SUPPORTED_INPUT_MANIFEST_TRANSFORM_VERSIONS,
@@ -4444,6 +4456,31 @@ class MarketDataCache:
                 fbr_s is None or (isinstance(fbr_s, str) and bool(fbr_s.strip())),
                 f"invalid feature_fallback_reason in {label}: {fbr_s!r}",
             )
+            if "include_missing_flags" in st:
+                require(isinstance(st["include_missing_flags"], bool), f"invalid include_missing_flags in {label}")
+            if "non_equity_fallback" in st:
+                require(
+                    isinstance(st["non_equity_fallback"], str) and st["non_equity_fallback"] in SUPPORTED_INPUT_MANIFEST_FALLBACKS,
+                    f"invalid non_equity_fallback in {label}",
+                )
+            if fbr_s is None:
+                require(
+                    efs_s == rfs_s,
+                    f"effective_feature_set {efs_s!r} differs from requested {rfs_s!r} without feature_fallback_reason in {label}",
+                )
+            else:
+                require(
+                    rfs_s == "full_quant",
+                    f"unexpected feature_fallback_reason for requested_feature_set={rfs_s!r} in {label}",
+                )
+                eff_nef = st.get("non_equity_fallback", body.get("non_equity_fallback"))
+                if eff_nef == "macro":
+                    require(efs_s == "macro", f"fallback policy 'macro' requires effective_feature_set='macro' in {label}")
+                elif eff_nef == "fixed_width_imputed":
+                    require(efs_s == "full_quant", f"fallback policy 'fixed_width_imputed' requires effective_feature_set='full_quant' in {label}")
+                elif eff_nef == "error":
+                    require(False, f"feature_fallback_reason present under non_equity_fallback='error' in {label}")
+
             fnames = st.get("feature_names")
             require(
                 isinstance(fnames, list)
@@ -4451,7 +4488,16 @@ class MarketDataCache:
                 and all(isinstance(x, str) and bool(x.strip()) for x in fnames),
                 f"invalid feature_names in {label}",
             )
-            for stat_key in ("mean", "std"):
+            flags_s = (
+                st["include_missing_flags"]
+                if "include_missing_flags" in st
+                else (fnames == feature_names_for_set(efs_s, include_missing_flags=True))
+            )
+            require(
+                isinstance(flags_s, bool) and fnames == feature_names_for_set(efs_s, include_missing_flags=flags_s),
+                f"invalid feature_names/order or include_missing_flags in {label}",
+            )
+            for runtime_k, stat_key in (("mean_", "mean"), ("std_", "std")):
                 stat_vals = st.get(stat_key)
                 require(
                     isinstance(stat_vals, list)
@@ -4464,13 +4510,75 @@ class MarketDataCache:
                     ),
                     f"invalid {stat_key} in {label}",
                 )
-            if "include_missing_flags" in st:
-                require(isinstance(st["include_missing_flags"], bool), f"invalid include_missing_flags in {label}")
-            if "non_equity_fallback" in st:
+                if stat_key == "std":
+                    require(all(float(x) > 0.0 for x in stat_vals), f"non-positive std in {label}")
+                if runtime_k in st:
+                    rt_vals = st[runtime_k]
+                    require(
+                        isinstance(rt_vals, list)
+                        and len(rt_vals) == len(fnames)
+                        and all(
+                            not isinstance(x, bool)
+                            and isinstance(x, (int, float))
+                            and math.isfinite(float(x))
+                            for x in rt_vals
+                        ),
+                        f"invalid {runtime_k} in {label}",
+                    )
+                    if stat_key == "std":
+                        require(all(float(x) > 0.0 for x in rt_vals), f"non-positive {runtime_k} in {label}")
+                    require(
+                        [float(a) for a in rt_vals] == [float(b) for b in stat_vals],
+                        f"conflicting {runtime_k}/{stat_key} aliases in {label}",
+                    )
+            if efs_s in {"macro", "full_quant"}:
+                macro_s = st.get("macro_scale_state")
                 require(
-                    isinstance(st["non_equity_fallback"], str) and st["non_equity_fallback"] in SUPPORTED_INPUT_MANIFEST_FALLBACKS,
-                    f"invalid non_equity_fallback in {label}",
+                    isinstance(macro_s, dict) and isinstance(macro_s.get("per_indicator_sigma"), dict),
+                    f"missing or invalid macro_scale_state in {label}",
                 )
+                m_vals = [macro_s.get("global_sigma"), *macro_s["per_indicator_sigma"].values()]
+                require(
+                    all(
+                        not isinstance(v, bool)
+                        and isinstance(v, (int, float))
+                        and math.isfinite(float(v))
+                        and float(v) > 0.0
+                        for v in m_vals
+                    ),
+                    f"invalid macro_scale_state sigma in {label}",
+                )
+                m_cnt = macro_s.get("train_surprise_count")
+                require(_is_int(m_cnt) and m_cnt >= 0, f"invalid macro_scale_state train_surprise_count in {label}")
+            if efs_s == "full_quant":
+                fund_s = st.get("fund_transform_state")
+                require(
+                    isinstance(fund_s, dict)
+                    and isinstance(fund_s.get("winsor_bounds"), dict)
+                    and isinstance(fund_s.get("medians"), dict),
+                    f"missing or invalid fund_transform_state in {label}",
+                )
+                for col in FUNDAMENTAL_FEATURE_COLS:
+                    wb = fund_s["winsor_bounds"].get(col)
+                    require(
+                        isinstance(wb, list)
+                        and len(wb) == 2
+                        and all(
+                            not isinstance(x, bool)
+                            and isinstance(x, (int, float))
+                            and math.isfinite(float(x))
+                            for x in wb
+                        )
+                        and float(wb[0]) <= float(wb[1]),
+                        f"invalid fundamental winsor_bounds[{col!r}] in {label}",
+                    )
+                    med = fund_s["medians"].get(col)
+                    require(
+                        not isinstance(med, bool)
+                        and isinstance(med, (int, float))
+                        and math.isfinite(float(med)),
+                        f"invalid fundamental median[{col!r}] in {label}",
+                    )
             if "split_policy" in st:
                 require(
                     isinstance(st["split_policy"], str) and st["split_policy"] in SUPPORTED_INPUT_MANIFEST_SPLIT_POLICIES,
@@ -4487,6 +4595,26 @@ class MarketDataCache:
             if "fundamental_lag_days" in st:
                 lag_s = st["fundamental_lag_days"]
                 require(_is_int(lag_s) and 0 <= lag_s <= 180, f"invalid fundamental_lag_days in {label}")
+
+            if "feature_schema_version" in body:
+                require(fsv_s == body["feature_schema_version"], f"{label}.feature_schema_version contradicts manifest")
+            if "transform_version" in body:
+                require(tv_s == body["transform_version"], f"{label}.transform_version contradicts manifest")
+            if "requested_feature_set" in body:
+                require(rfs_s == body["requested_feature_set"], f"{label}.requested_feature_set contradicts manifest")
+            for opt_k in (
+                "include_missing_flags",
+                "non_equity_fallback",
+                "split_policy",
+                "lookback_mode",
+                "prediction_horizon_bars",
+                "fundamental_lag_days",
+            ):
+                if opt_k in body and opt_k in st:
+                    require(
+                        type(st[opt_k]) is type(body[opt_k]) and st[opt_k] == body[opt_k],
+                        f"{label}.{opt_k} contradicts manifest",
+                    )
 
         if "feature_fallback_reason" in body and body["feature_fallback_reason"] is not None:
             fbr = body["feature_fallback_reason"]
@@ -4517,7 +4645,7 @@ class MarketDataCache:
             require(isinstance(fts, dict) and bool(fts), "fitted_transforms_summary must be a non-empty JSON object")
             if "folds" in fts:
                 require(
-                    set(fts.keys()).issubset({"folds", "cross_validation"}),
+                    set(fts.keys()) == {"folds"},
                     "unexpected keys in multi-fold fitted_transforms_summary",
                 )
                 require(isinstance(fts["folds"], list) and bool(fts["folds"]), "invalid fitted_transforms_summary.folds")
@@ -4553,18 +4681,79 @@ class MarketDataCache:
                     isinstance(cv_fts, dict) and bool(cv_fts),
                     "fitted_transforms_summary.cross_validation must be a non-empty JSON object",
                 )
-                if "folds" in cv_fts:
+                cv_mode = cv_fts.get("mode")
+                require(
+                    isinstance(cv_mode, str) and cv_mode.strip().lower() in {"expanding", "rolling"},
+                    "invalid fitted_transforms_summary.cross_validation.mode",
+                )
+                cv_folds = cv_fts.get("folds")
+                require(
+                    isinstance(cv_folds, list) and bool(cv_folds),
+                    "missing or invalid fitted_transforms_summary.cross_validation.folds",
+                )
+                cv_n = cv_fts.get("n_folds")
+                require(
+                    _is_int(cv_n) and 2 <= cv_n <= 10 and cv_n == len(cv_folds),
+                    "invalid fitted_transforms_summary.cross_validation.n_folds",
+                )
+                cv_pg = cv_fts.get("purge_gap")
+                require(
+                    _is_int(cv_pg) and cv_pg >= 0,
+                    "invalid fitted_transforms_summary.cross_validation.purge_gap",
+                )
+                if "min_purge_gap" in cv_fts:
                     require(
-                        isinstance(cv_fts["folds"], list) and bool(cv_fts["folds"]),
-                        "invalid fitted_transforms_summary.cross_validation.folds",
+                        _is_int(cv_fts["min_purge_gap"]) and cv_fts["min_purge_gap"] >= 0,
+                        "invalid fitted_transforms_summary.cross_validation.min_purge_gap",
                     )
-                    for ci, cf in enumerate(cv_fts["folds"]):
-                        require(isinstance(cf, dict), f"invalid fitted_transforms_summary.cross_validation.folds[{ci}]")
-                        if "fitted_transforms_summary" in cf:
-                            _validate_fitted_state(
-                                cf["fitted_transforms_summary"],
-                                f"fitted_transforms_summary.cross_validation.folds[{ci}].fitted_transforms_summary",
+                    require(
+                        cv_pg >= cv_fts["min_purge_gap"],
+                        "fitted_transforms_summary.cross_validation.purge_gap below min_purge_gap",
+                    )
+                if "requested_purge_gap" in cv_fts:
+                    require(
+                        _is_int(cv_fts["requested_purge_gap"]) and cv_fts["requested_purge_gap"] >= 0,
+                        "invalid fitted_transforms_summary.cross_validation.requested_purge_gap",
+                    )
+                fold_gaps: list[int] = []
+                for ci, cf in enumerate(cv_folds):
+                    require(isinstance(cf, dict) and bool(cf), f"invalid fitted_transforms_summary.cross_validation.folds[{ci}]")
+                    require(
+                        _is_int(cf.get("fold")) and cf["fold"] == ci + 1,
+                        f"invalid fold index on fitted_transforms_summary.cross_validation.folds[{ci}]",
+                    )
+                    require(
+                        "fitted_transforms_summary" in cf,
+                        f"missing fitted_transforms_summary on fitted_transforms_summary.cross_validation.folds[{ci}]",
+                    )
+                    _validate_fitted_state(
+                        cf["fitted_transforms_summary"],
+                        f"fitted_transforms_summary.cross_validation.folds[{ci}].fitted_transforms_summary",
+                    )
+                    cf_st = cf["fitted_transforms_summary"]
+                    for fk in ("requested_feature_set", "effective_feature_set", "feature_fallback_reason"):
+                        if fk in cf:
+                            require(
+                                cf[fk] == cf_st.get(fk),
+                                f"cross_validation.folds[{ci}].{fk} contradicts fitted_transforms_summary",
                             )
+                    if "purge_gap" in cf:
+                        require(
+                            _is_int(cf["purge_gap"]) and cf["purge_gap"] >= 0,
+                            f"invalid purge_gap on cross_validation.folds[{ci}]",
+                        )
+                        fold_gaps.append(cf["purge_gap"])
+                if fold_gaps:
+                    if "min_purge_gap" in cv_fts:
+                        require(
+                            cv_pg == max([cv_fts["min_purge_gap"]] + fold_gaps),
+                            "cross_validation.purge_gap contradicts fold max",
+                        )
+                    else:
+                        require(
+                            cv_pg >= max(fold_gaps),
+                            "cross_validation.purge_gap below fold max",
+                        )
 
         primary = body.get("primary_ohlcv")
         require(isinstance(primary, dict), "missing primary")
@@ -5092,6 +5281,7 @@ class MarketDataCache:
                 "logical_key": dict(body["logical_key"]),
                 "effective_adjustment": body.get("effective_adjustment"),
                 "effective_session_type": body.get("effective_session_type"),
+                "session_verification_status": body.get("session_verification_status"),
             }
             if register_with_meta_fn is not None:
                 reg_result = register_with_meta_fn(snapshot_sha256, replay_manifest_id, verified_meta)

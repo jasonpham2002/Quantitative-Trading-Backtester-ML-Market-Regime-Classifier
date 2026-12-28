@@ -2690,7 +2690,10 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
                 lsf["best_params"]["trees"] = 250
                 with self.assertRaises(PersistenceInvariantError):
                     store.upsert_job(job_id="bad_r25_leg_shift", kind="wfa", label="bad", status="completed", created_at=5, config=leg_wfa_cfg, result=leg_bad_shift, cache=c)
-                store.upsert_job(job_id="ok_r25_leg_wfa", kind="wfa", label="ok", status="completed", created_at=6, config=leg_wfa_cfg, result=leg_wfa_res, cache=c)
+                with self.assertRaises(PersistenceInvariantError):
+                    store.upsert_job(job_id="bad_r25_leg_absent", kind="wfa", label="bad", status="completed", created_at=6, config=leg_wfa_cfg, result=leg_wfa_res, cache=c)
+                with patch.object(engine, "DATA_DIR", leg_dir):
+                    store.upsert_job(job_id="ok_r25_leg_wfa", kind="wfa", label="ok", status="completed", created_at=6, config=leg_wfa_cfg, result=leg_wfa_res, cache=c)
 
                 # 2. Invalid job status & completed-job downgrade protection preserve GC reference
                 macro_res = json.loads(json.dumps(engine.run_backtest(self.h.cfg, cache=c).to_dict()))
@@ -2799,7 +2802,11 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
                         sf["best_params"]["max_depth"] = 4
                         sf["best_params"]["trees"] = 250
                         with self.subTest(leg_shift=(mode, lb_mode)):
-                            store.upsert_job(job_id=f"ok_r26_{seq}", kind="wfa", label="ok", status="completed", created_at=seq, config=cfg, result=res, cache=c)
+                            with self.assertRaises(PersistenceInvariantError):
+                                store.upsert_job(job_id=f"bad_r26_absent_{seq}", kind="wfa", label="bad", status="completed", created_at=seq, config=cfg, result=res, cache=c)
+                            seq += 1
+                            with patch.object(engine, "DATA_DIR", leg_dir):
+                                store.upsert_job(job_id=f"ok_r26_{seq}", kind="wfa", label="ok", status="completed", created_at=seq, config=cfg, result=res, cache=c)
                             seq += 1
                             with self.assertRaises(PersistenceInvariantError):
                                 store.upsert_job(job_id=f"bad_r26_fb_{seq}", kind="wfa", label="bad", status="completed", created_at=seq, config=cfg, result=shifted, cache=c)
@@ -2982,6 +2989,203 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
                                 replay_manifest_id=prov_obj["replay_manifest_id"],
                                 input_manifest_id=bad_mid,
                                 extra_refs=bad_body["snapshot_refs"],
+                                register_fn=lambda *a: self.fail("should not invoke register_fn"),
+                            )
+            finally:
+                store.close()
+
+    def test_r27_fail_closed_legacy_wfa_interior_curve_session_status_and_manifest_cv_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c = self.h.cache(root / "cache")
+            store = RunHistoryStore(root / "runs.db")
+            leg_dir = root / "legacy_data"
+            leg_dir.mkdir()
+            idx = pd.date_range("2019-01-02", periods=650, freq="B")
+            closes = np.linspace(100.0, 140.0, len(idx)) + np.sin(np.arange(len(idx)) / 7.0) * 4.0
+            long_df = pd.DataFrame(
+                {"Date": idx.strftime("%Y-%m-%d"), "Open": closes, "High": closes + 1.0, "Low": closes - 1.0, "Close": closes, "Volume": 1_000_000}
+            )
+            long_df.to_csv(leg_dir / "LONG.csv", index=False)
+            short_df = long_df.iloc[:350].copy()
+            short_df.to_csv(leg_dir / "SHORT.csv", index=False)
+            nan_leg_df = long_df.copy()
+            nan_leg_df.loc[410:414, "Volume"] = np.nan
+            nan_leg_df.to_csv(leg_dir / "NANVOL.csv", index=False)
+            try:
+                seq = 1
+                # 1. Legacy WFA (HPO & non-HPO) fails closed on absent CSV, bad SHA, forged provenance, NaT bounds, and non-HPO truncation
+                for enable_hpo in (True, False):
+                    cfg_l = {
+                        "dataset_id": "LEGACY_CSV:LONG",
+                        "strategy": "PureMLStrategy",
+                        "mode": "expanding",
+                        "n_folds": 3,
+                        "train_ratio": 0.5,
+                        "purge_gap": 5,
+                        "params": {"feature_set": "basic", "model_type": "xgboost", "enable_hpo": enable_hpo, "tree_max_depth": 4, "tree_n_estimators": 250},
+                    }
+                    cfg_s = {**cfg_l, "dataset_id": "LEGACY_CSV:SHORT"}
+                    with patch.object(engine, "DATA_DIR", leg_dir):
+                        res_l = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(cfg_l, cache=c)))
+                        res_s = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(cfg_s, cache=c)))
+                        store.upsert_job(job_id=f"ok_r27_leg_{seq}", kind="wfa", label="ok", status="completed", created_at=seq, config=cfg_l, result=res_l, cache=c)
+                        seq += 1
+                    # Absent CSV fails closed
+                    with self.subTest(hpo=enable_hpo, case="absent"), self.assertRaises(PersistenceInvariantError):
+                        store.upsert_job(job_id=f"bad_r27_abs_{seq}", kind="wfa", label="bad", status="completed", created_at=seq, config=cfg_l, result=res_l, cache=c)
+                    seq += 1
+                    # Missing/fake SHA, forged row_count/bounds, NaT/nan bounds, and coordinated truncation fail closed even with CSV on disk
+                    bad_cases = [
+                        ("fake_sha", lambda r: r["metadata"]["data_provenance"].__setitem__("snapshot_sha256", "0" * 64)),
+                        ("none_sha", lambda r: r["metadata"]["data_provenance"].__setitem__("snapshot_sha256", None)),
+                        ("forged_row_count", lambda r: r["metadata"]["data_provenance"].__setitem__("row_count", 350)),
+                        ("forged_first", lambda r: r["metadata"]["data_provenance"].__setitem__("effective_first_utc", "2020-01-02")),
+                        ("forged_last", lambda r: r["metadata"]["data_provenance"].__setitem__("effective_last_utc", "2020-12-31")),
+                        ("nat_bound", lambda r: r["metadata"]["data_provenance"].__setitem__("effective_last_utc", "NaT")),
+                        ("nan_bound", lambda r: r["metadata"]["data_provenance"].__setitem__("effective_first_utc", float("nan"))),
+                    ]
+                    for label, mut in bad_cases:
+                        bad_r = json.loads(json.dumps(res_l))
+                        mut(bad_r)
+                        with self.subTest(hpo=enable_hpo, case=label), patch.object(engine, "DATA_DIR", leg_dir), self.assertRaises(PersistenceInvariantError):
+                            store.upsert_job(job_id=f"bad_r27_{seq}", kind="wfa", label=label, status="completed", created_at=seq, config=cfg_l, result=bad_r, cache=c)
+                        seq += 1
+                    # Coordinated truncation using genuine 350-row result under original 650-row provenance
+                    trunc = json.loads(json.dumps(res_s))
+                    trunc["metadata"]["dataset_id"] = "LEGACY_CSV:LONG"
+                    trunc["metadata"]["data_provenance"] = json.loads(json.dumps(res_l["metadata"]["data_provenance"]))
+                    with self.subTest(hpo=enable_hpo, case="coord_trunc"), patch.object(engine, "DATA_DIR", leg_dir), self.assertRaises(PersistenceInvariantError):
+                        store.upsert_job(job_id=f"bad_r27_tr_{seq}", kind="wfa", label="tr", status="completed", created_at=seq, config=cfg_l, result=trunc, cache=c)
+                    seq += 1
+
+                    # Interior stitched_curve date forgery (Fri -> Sat with matching formatted timestamp)
+                    from market_calendar import format_series_timestamp
+                    from walk_forward import _safe_calendar
+
+                    leg_cal = _safe_calendar("XNYS")
+                    sat_fmt = format_series_timestamp(pd.Timestamp("2020-05-09"), interval="1D", calendar=leg_cal)
+                    bad_int = json.loads(json.dumps(res_l))
+                    bad_int["stitched_curve"][1]["date"] = sat_fmt["date"]
+                    bad_int["stitched_curve"][1]["timestamp"] = sat_fmt["timestamp"]
+                    with self.subTest(hpo=enable_hpo, case="leg_interior"), patch.object(engine, "DATA_DIR", leg_dir), self.assertRaises(PersistenceInvariantError):
+                        store.upsert_job(job_id=f"bad_r27_li_{seq}", kind="wfa", label="li", status="completed", created_at=seq, config=cfg_l, result=bad_int, cache=c)
+                    seq += 1
+
+                # 2. Genuine legacy CSV with interior Volume=NaN rows persists with verified CSV on disk, fails closed when absent
+                for mode in ("rolling", "expanding"):
+                    for pol in ("purged_v2", "legacy_v1"):
+                        cfg_nv = {
+                            "dataset_id": "LEGACY_CSV:NANVOL",
+                            "strategy": "PureMLStrategy",
+                            "mode": mode,
+                            "split_policy": pol,
+                            "n_folds": 3,
+                            "train_ratio": 0.5,
+                            "purge_gap": 5,
+                            "params": {"feature_set": "extended", "model_type": "xgboost", "enable_hpo": True, "split_policy": pol},
+                        }
+                        with patch.object(engine, "DATA_DIR", leg_dir):
+                            res_nv = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(cfg_nv, cache=c)))
+                            store.upsert_job(job_id=f"ok_r27_nv_{seq}", kind="wfa", label="ok", status="completed", created_at=seq, config=cfg_nv, result=res_nv, cache=c)
+                            seq += 1
+                        with self.subTest(nanvol=(mode, pol)), self.assertRaises(PersistenceInvariantError):
+                            store.upsert_job(job_id=f"bad_r27_nv_abs_{seq}", kind="wfa", label="bad", status="completed", created_at=seq, config=cfg_nv, result=res_nv, cache=c)
+                        seq += 1
+
+                # 3. Pinned TradingView interior stitched_curve date forgery rejected across 1D & 1h, legacy_v1 & purged_v2
+                bars_1h = close_schema_mod.TestCloseSchemaInference().bars("2022-01-03", "2022-10-31")
+                c_1h = prior.prior.support.make_stub_cache(root / "cache_1h", {"NASDAQ:AAPL": bars_1h})
+                for iv, target_cache in (("1D", c), ("1h", c_1h)):
+                    warm = target_cache.get_ohlcv("NASDAQ:AAPL", interval=iv, adjustment="splits")
+                    for pol in ("legacy_v1", "purged_v2"):
+                        tv_cfg = {
+                            "dataset_id": "NASDAQ:AAPL",
+                            "strategy": "PureMLStrategy",
+                            "interval": iv,
+                            "adjustment": "splits",
+                            "split_policy": pol,
+                            "mode": "expanding",
+                            "n_folds": 3,
+                            "train_ratio": 0.5,
+                            "cache_only": True,
+                            "snapshot_sha256": warm.provenance.snapshot_sha256,
+                            "replay_manifest_id": warm.provenance.replay_manifest_id,
+                            "params": {"feature_set": "basic", "model_type": "xgboost", "enable_hpo": True, "split_policy": pol},
+                        }
+                        tv_res = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(tv_cfg, cache=target_cache)))
+                        store.upsert_job(job_id=f"ok_r27_tv_{seq}", kind="wfa", label="ok", status="completed", created_at=seq, config=tv_cfg, result=tv_res, cache=target_cache)
+                        seq += 1
+                        tv_bad_int = json.loads(json.dumps(tv_res))
+                        tv_bad_int["stitched_curve"][1]["date"] = "2099-12-31"
+                        with self.subTest(tv_interior=(iv, pol)), self.assertRaises(PersistenceInvariantError):
+                            store.upsert_job(job_id=f"bad_r27_tvi_{seq}", kind="wfa", label="bad", status="completed", created_at=seq, config=tv_cfg, result=tv_bad_int, cache=target_cache)
+                        seq += 1
+
+                # 4. TradingView session_verification_status spoofing rejected on both save_run and upsert_job
+                tech_cfg = {"dataset_id": "NASDAQ:AAPL", "strategy": "MACrossover", "adjustment": "splits", "params": {"short_window": 5, "long_window": 15}}
+                tech_res = json.loads(json.dumps(engine.run_backtest(tech_cfg, cache=c).to_dict()))
+                self.assertEqual(tech_res["metadata"]["data_provenance"]["session_verification_status"], "unverified_upstream_request_only")
+                spoof_sess = json.loads(json.dumps(tech_res))
+                spoof_sess["metadata"]["data_provenance"]["session_verification_status"] = "verified"
+                with self.assertRaises(PersistenceInvariantError):
+                    store.save_run("bad_r27_sess_sr", tech_cfg, spoof_sess, cache=c)
+                with self.assertRaises(PersistenceInvariantError):
+                    store.upsert_job(job_id="bad_r27_sess_jb", kind="backtest", label="bad", status="completed", created_at=seq, config=tech_cfg, result=spoof_sess, cache=c)
+                seq += 1
+
+                # 5. Manifest graph validation rejects malformed CV, std<=0, aliases, feature_names, and body contradictions across all 4 boundaries
+                cv_cfg = {**self.h.cfg, "params": {**self.h.cfg["params"], "model_type": "logistic_regression", "n_epochs": 5, "enable_cv": True, "cv_folds": 3, "feature_set": "macro"}}
+                cv_res = json.loads(json.dumps(engine.run_backtest(cv_cfg, cache=c).to_dict()))
+                cv_prov = cv_res["metadata"]["data_provenance"]
+                cv_body = c.read_input_manifest(cv_prov["input_manifest_id"])
+
+                fq_cfg = {**self.h.cfg, "params": {**self.h.cfg["params"], "feature_set": "full_quant", "n_epochs": 5}}
+                fq_res = json.loads(json.dumps(engine.run_backtest(fq_cfg, cache=c).to_dict()))
+                fq_prov = fq_res["metadata"]["data_provenance"]
+                fq_body = c.read_input_manifest(fq_prov["input_manifest_id"])
+
+                def _cv_mut(fn):
+                    return lambda b: fn(b["fitted_transforms_summary"]["cross_validation"])
+
+                mf_cases: list[tuple[str, dict[str, Any], dict[str, Any], Any]] = [
+                    ("cv_junk", cv_body, cv_prov, lambda b: b["fitted_transforms_summary"].__setitem__("cross_validation", {"junk": 1})),
+                    ("cv_missing_folds", cv_body, cv_prov, _cv_mut(lambda cv: cv.pop("folds"))),
+                    ("cv_wrong_n", cv_body, cv_prov, _cv_mut(lambda cv: cv.__setitem__("n_folds", 4))),
+                    ("cv_bad_mode", cv_body, cv_prov, _cv_mut(lambda cv: cv.__setitem__("mode", "bogus"))),
+                    ("cv_missing_state", cv_body, cv_prov, _cv_mut(lambda cv: cv["folds"][0].pop("fitted_transforms_summary"))),
+                    ("cv_dup_fold", cv_body, cv_prov, _cv_mut(lambda cv: cv["folds"][1].__setitem__("fold", 1))),
+                    ("cv_wrong_name", cv_body, cv_prov, _cv_mut(lambda cv: cv["folds"][0]["fitted_transforms_summary"]["feature_names"].__setitem__(0, "forged"))),
+                    ("cv_std_zero", cv_body, cv_prov, _cv_mut(lambda cv: cv["folds"][0]["fitted_transforms_summary"]["std"].__setitem__(0, 0.0))),
+                    ("cv_std_neg", cv_body, cv_prov, _cv_mut(lambda cv: cv["folds"][0]["fitted_transforms_summary"]["std"].__setitem__(0, -1.0))),
+                    ("cv_std_alias", cv_body, cv_prov, _cv_mut(lambda cv: cv["folds"][0]["fitted_transforms_summary"].__setitem__("std_", [x + 1.0 for x in cv["folds"][0]["fitted_transforms_summary"]["std"]]))),
+                    ("cv_state_horizon", cv_body, cv_prov, _cv_mut(lambda cv: cv["folds"][0]["fitted_transforms_summary"].__setitem__("prediction_horizon_bars", 9))),
+                    ("cv_feature_set", cv_body, cv_prov, _cv_mut(lambda cv: cv["folds"][0].__setitem__("effective_feature_set", "basic"))),
+                    ("fts_std_zero", cv_body, cv_prov, lambda b: b["fitted_transforms_summary"]["std"].__setitem__(0, 0.0)),
+                    ("fts_std_neg", cv_body, cv_prov, lambda b: b["fitted_transforms_summary"]["std"].__setitem__(0, -1.0)),
+                    ("fts_rfs_mismatch", cv_body, cv_prov, lambda b: b["fitted_transforms_summary"].__setitem__("requested_feature_set", "basic")),
+                    ("fts_tv_mismatch", cv_body, cv_prov, lambda b: b["fitted_transforms_summary"].__setitem__("transform_version", "train_only_zscore_winsor_v3")),
+                    ("fts_efs_differs_no_fbr", fq_body, fq_prov, lambda b: (b["fitted_transforms_summary"].__setitem__("effective_feature_set", "macro"), b["fitted_transforms_summary"].__setitem__("feature_fallback_reason", None), b.__setitem__("effective_feature_set", "macro"))),
+                    ("fts_bad_macro_state", cv_body, cv_prov, lambda b: b["fitted_transforms_summary"].__setitem__("macro_scale_state", None)),
+                    ("fts_bad_fund_state", fq_body, fq_prov, lambda b: b["fitted_transforms_summary"].__setitem__("fund_transform_state", None)),
+                ]
+                for label, base_b, prov_obj, mut in mf_cases:
+                    bad_b = copy.deepcopy(base_b)
+                    mut(bad_b)
+                    with self.subTest(manifest_cv=label):
+                        with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                            c.write_input_manifest(bad_b)
+                        bad_mid = _write_raw_manifest(c, bad_b)
+                        with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                            c.read_input_manifest(bad_mid)
+                        with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                            c.replay_input_manifest(bad_mid)
+                        with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                            c.register_snapshot_reference(
+                                snapshot_sha256=prov_obj["snapshot_sha256"],
+                                replay_manifest_id=prov_obj["replay_manifest_id"],
+                                input_manifest_id=bad_mid,
+                                extra_refs=bad_b["snapshot_refs"],
                                 register_fn=lambda *a: self.fail("should not invoke register_fn"),
                             )
             finally:
