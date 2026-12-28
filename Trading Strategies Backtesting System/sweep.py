@@ -28,6 +28,7 @@ from engine import (
     _validate_ml_strategy_params,
     load_dataset,
     load_dataset_with_provenance,
+    resolve_effective_ml_params,
 )
 from market_calendar import format_series_timestamp, get_annualization_factor, is_intraday_interval
 from pipeline import (
@@ -87,21 +88,82 @@ def get_sweep_schemas() -> list[dict[str, Any]]:
     ]
 
 
-def _build_axis_values(spec: dict[str, Any], axis_label: str) -> list[int | float]:
-    vmin = float(spec["min"])
-    vmax = float(spec["max"])
-    steps = int(spec["steps"])
+STRICT_INTEGER_SWEEP_AXES = frozenset({"short_window", "long_window", "time_window", "smooth_window"})
+STRICT_NUMBER_SWEEP_AXES = frozenset({"threshold", "entry_threshold", "exit_threshold"})
+DEFAULT_SWEEP_AXIS_TYPES: dict[str, str] = {
+    "short_window": "integer",
+    "long_window": "integer",
+    "time_window": "integer",
+    "smooth_window": "integer",
+    "oversold": "integer",
+    "overbought": "integer",
+    "threshold": "number",
+    "entry_threshold": "number",
+    "exit_threshold": "number",
+}
+
+
+def resolve_sweep_axis_type(name: str, declared_type: Any = None) -> str:
+    """Resolves and validates a sweep axis's numeric type against parameter semantics."""
+    default = DEFAULT_SWEEP_AXIS_TYPES.get(name)
+    if default is None:
+        raise ValueError(f"Unsupported sweep axis '{name}'.")
+    if declared_type is None:
+        return default
+    if declared_type not in {"integer", "number"}:
+        raise ValueError(f"Invalid sweep axis type {declared_type!r} for '{name}'. Use 'integer' or 'number'.")
+    if name in STRICT_INTEGER_SWEEP_AXES and declared_type != "integer":
+        raise ValueError(f"Sweep axis '{name}' requires type 'integer' (got {declared_type!r}).")
+    if name in STRICT_NUMBER_SWEEP_AXES and declared_type != "number":
+        raise ValueError(f"Sweep axis '{name}' requires type 'number' (got {declared_type!r}).")
+    return declared_type
+
+
+def _build_axis_values(
+    spec: dict[str, Any],
+    axis_label: str,
+    *,
+    resolved_type: str | None = None,
+) -> list[int | float]:
+    raw_min = spec.get("min")
+    raw_max = spec.get("max")
+    raw_steps = spec.get("steps")
+    for bound_name, raw_bound in (("min", raw_min), ("max", raw_max)):
+        if isinstance(raw_bound, bool) or not isinstance(raw_bound, (int, float)):
+            raise ValueError(f"Axis {axis_label} {bound_name} must be a finite number (got {raw_bound!r}).")
+    vmin = float(raw_min)
+    vmax = float(raw_max)
+    if not (np.isfinite(vmin) and np.isfinite(vmax)):
+        raise ValueError(f"Axis {axis_label} min/max must be finite numbers (got min={raw_min!r}, max={raw_max!r}).")
+    if isinstance(raw_steps, bool) or not isinstance(raw_steps, int):
+        raise ValueError(f"Axis {axis_label} steps must be an integer (got {raw_steps!r}).")
+    steps = int(raw_steps)
     if steps < 2 or steps > 12:
         raise ValueError(f"Axis {axis_label} steps must be between 2 and 12 (got {steps}).")
     if vmin >= vmax:
         raise ValueError(f"Axis {axis_label} min ({vmin}) must be strictly less than max ({vmax}).")
+    if resolved_type is not None:
+        axis_type = resolved_type
+    elif spec.get("name") in DEFAULT_SWEEP_AXIS_TYPES:
+        axis_type = resolve_sweep_axis_type(spec["name"], spec.get("type"))
+    else:
+        axis_type = spec.get("type") or "number"
+        if axis_type not in {"integer", "number"}:
+            raise ValueError(f"Invalid Axis {axis_label} type {axis_type!r}. Use 'integer' or 'number'.")
     raw = np.linspace(vmin, vmax, steps)
-    if spec.get("type", "number") == "integer":
+    if axis_type == "integer":
+        if not (vmin.is_integer() and vmax.is_integer()):
+            raise ValueError(
+                f"Axis {axis_label} integer range bounds must be whole numbers (got min={raw_min}, max={raw_max})."
+            )
         vals = sorted({int(round(v)) for v in raw})
         if len(vals) < 2:
             raise ValueError(f"Axis {axis_label} integer range produces fewer than 2 distinct values.")
         return vals
-    return [round(float(v), 4) for v in raw]
+    vals = [round(float(v), 4) for v in raw]
+    if len(set(vals)) < 2:
+        raise ValueError(f"Axis {axis_label} numeric range produces fewer than 2 distinct values.")
+    return vals
 
 
 def get_allowed_sweep_axis_names(strategy_id: str, params: dict[str, Any] | None = None) -> frozenset[str]:
@@ -151,10 +213,12 @@ def validate_sweep_axes(
     y_axis: dict[str, Any],
     params: dict[str, Any] | None = None,
 ) -> tuple[list[int | float], list[int | float]]:
-    """Validates sweep axis names, distinctness, bounds, and grid size before fitting."""
-    validate_sweep_axis_names(strategy_id, x_axis, y_axis, params)
-    x_vals = _build_axis_values(x_axis, "X")
-    y_vals = _build_axis_values(y_axis, "Y")
+    """Validates sweep axis names, types, distinctness, bounds, and grid size before fitting."""
+    x_name, y_name = validate_sweep_axis_names(strategy_id, x_axis, y_axis, params)
+    x_type = resolve_sweep_axis_type(x_name, x_axis.get("type"))
+    y_type = resolve_sweep_axis_type(y_name, y_axis.get("type"))
+    x_vals = _build_axis_values(x_axis, "X", resolved_type=x_type)
+    y_vals = _build_axis_values(y_axis, "Y", resolved_type=y_type)
     total_cells = len(x_vals) * len(y_vals)
     if total_cells > 144:
         raise ValueError(f"Grid size ({total_cells} cells) exceeds maximum 144.")
@@ -574,6 +638,30 @@ def run_parameter_sweep(
 
     s_fmt = format_series_timestamp(sim_df.index.min(), interval=canon_interval, calendar=cal)
     e_fmt = format_series_timestamp(sim_df.index.max(), interval=canon_interval, calendar=cal)
+    swept_names = (x_axis["name"], y_axis["name"])
+    if strategy_id in {"MLHybridStrategy", "PureMLStrategy"}:
+        resolved_base_params = {
+            **base_params,
+            **resolve_effective_ml_params(
+                strategy_id,
+                base_params,
+                kind="sweep",
+                sweep_eval_split=sweep_eval_split,
+                swept_axes=swept_names,
+            ),
+        }
+    elif strategy_id == "MACrossover":
+        resolved_base_params = dict(base_params)
+        for k, d in (("short_window", 20), ("long_window", 50)):
+            if k not in swept_names:
+                resolved_base_params[k] = int(resolved_base_params.get(k, d))
+    elif strategy_id == "RSIMeanReversion":
+        resolved_base_params = dict(base_params)
+        for k, d in (("time_window", 14), ("oversold", 30.0), ("overbought", 70.0)):
+            if k not in swept_names:
+                resolved_base_params[k] = int(resolved_base_params.get(k, d)) if k == "time_window" else float(resolved_base_params.get(k, d))
+    else:
+        resolved_base_params = dict(base_params)
 
     return _sanitize_value({
         "metadata": {
@@ -586,6 +674,9 @@ def run_parameter_sweep(
             "annualization_factor": float(ann_factor),
             "annualization_basis": ann_basis,
             "execution_mode": execution_mode,
+            "starting_capital": starting_capital,
+            "commission_pct": commission_pct,
+            "slippage_bps": slippage_bps,
             "start_date": s_fmt["date"],
             "end_date": e_fmt["date"],
             "simulated_days": int(len(sim_df)),
@@ -594,7 +685,7 @@ def run_parameter_sweep(
             "total_cells": total_cells,
             "valid_cells": len(valid_cells),
             "runtime_ms": runtime_ms,
-            "base_params": base_params,
+            "base_params": resolved_base_params,
             "data_provenance": data_provenance,
             "warnings": sweep_warnings,
             "selection_bias_warning": selection_bias_warning,

@@ -134,16 +134,38 @@ def _validate_persisted_phase4_settings(
     summary = provenance.get("fitted_transforms_summary") or {}
     if provenance.get("provider") != "tradingview" or cache is None:
         return
-    from engine import HPO_CAPABLE_MODELS, VAL_SPLIT_MODELS, _resolve_input_manifest_pins
+    from engine import HPO_CAPABLE_MODELS, VAL_SPLIT_MODELS, _resolve_input_manifest_pins, resolve_effective_ml_params
     from pipeline import (
         normalize_supported_interval,
         resolve_and_validate_phase4_options,
         sync_phase4_options_into_config,
     )
-    from preprocessing_pipeline import FEATURE_SCHEMA_VERSION
-    from sweep import _build_axis_values
+    from preprocessing_pipeline import FEATURE_SCHEMA_VERSION, SUPPORTED_TRANSFORM_VERSIONS
+    from sweep import validate_sweep_axes
     from tv_cache import SUPPORTED_FEATURE_SCHEMA_VERSIONS, SUPPORTED_INPUT_MANIFEST_SCHEMA_VERSIONS
     import pandas as pd
+
+    def _assert_param_match(expected: Any, actual: Any, label: str) -> None:
+        if isinstance(expected, bool):
+            if not isinstance(actual, bool) or expected != actual:
+                raise PersistenceInvariantError(f"Effective saved {label} contradicts its result")
+        elif isinstance(expected, int):
+            if _strict_int(actual, label) != expected:
+                raise PersistenceInvariantError(f"Effective saved {label} contradicts its result")
+        elif isinstance(expected, float):
+            if not math.isclose(expected, _strict_float(actual, label), rel_tol=0.0, abs_tol=1e-9):
+                raise PersistenceInvariantError(f"Effective saved {label} contradicts its result")
+        elif isinstance(expected, list):
+            if not isinstance(actual, list) or expected != actual:
+                raise PersistenceInvariantError(f"Effective saved {label} contradicts its result")
+        elif expected != actual:
+            raise PersistenceInvariantError(f"Effective saved {label} contradicts its result")
+
+    def _validate_param_dict(expected_map: dict[str, Any], recorded: dict[str, Any], prefix: str) -> None:
+        for k, exp_val in expected_map.items():
+            if k not in recorded or recorded[k] is None:
+                continue
+            _assert_param_match(exp_val, recorded[k], f"{prefix}.{k}")
 
     try:
         options = resolve_and_validate_phase4_options(config, is_sweep=kind == "sweep", is_wfa=kind == "wfa")
@@ -208,53 +230,71 @@ def _validate_persisted_phase4_settings(
             eff_opt = str(config.get("optimize_metric", "sharpe_ratio")).lower()
             if meta.get("optimize_metric") is not None and eff_opt != str(meta["optimize_metric"]).lower():
                 raise PersistenceInvariantError("Effective saved WFA optimize_metric contradicts its result")
-            if is_ml and isinstance(meta.get("base_params"), dict):
-                bp = meta["base_params"]
-                eff_model = str(prm.get("model_type", "xgboost" if eff_strategy == "PureMLStrategy" else "logistic_regression")).lower()
-                if bp.get("model_type") is not None and eff_model != str(bp["model_type"]).lower():
-                    raise PersistenceInvariantError("Effective saved WFA model_type contradicts its result")
-                if "enable_hpo" in bp:
-                    eff_hpo = bool(prm.get("enable_hpo", False)) and eff_model in HPO_CAPABLE_MODELS
-                    if eff_hpo != bool(bp["enable_hpo"]):
-                        raise PersistenceInvariantError("Effective saved WFA enable_hpo contradicts its result")
+            if is_ml:
+                eff_ml = resolve_effective_ml_params(eff_strategy, prm, kind="wfa")
+                if isinstance(meta.get("base_params"), dict):
+                    _validate_param_dict(eff_ml, meta["base_params"], "base_params")
+                folds = result.get("folds")
+                if isinstance(folds, list) and folds and isinstance(folds[0], dict):
+                    f0_bp = folds[0].get("best_params") or {}
+                    if f0_bp.get("model_type") is not None and eff_ml["model_type"] != str(f0_bp["model_type"]).lower():
+                        raise PersistenceInvariantError("Effective saved WFA model_type contradicts result folds")
 
         elif kind == "sweep":
             if is_ml and options["sweep_eval_split"] != meta.get("sweep_eval_split"):
                 raise PersistenceInvariantError("Saved sweep selection split contradicts its result")
-            for axis_key, label in (("x_axis", "X"), ("y_axis", "Y")):
-                if config.get(axis_key) is not None and isinstance(result.get(axis_key), dict):
-                    cfg_ax = config[axis_key]
-                    res_ax = result[axis_key]
-                    if cfg_ax.get("name") != res_ax.get("name") or _build_axis_values(cfg_ax, label) != res_ax.get("values"):
-                        raise PersistenceInvariantError(f"Effective saved sweep {axis_key} contradicts its result")
-            if is_ml and isinstance(meta.get("base_params"), dict):
+            has_x = config.get("x_axis") is not None
+            has_y = config.get("y_axis") is not None
+            if has_x != has_y:
+                raise PersistenceInvariantError("Sweep persistence requires both x_axis and y_axis or neither")
+            if has_x and has_y:
+                cfg_x, cfg_y = config["x_axis"], config["y_axis"]
+                x_vals, y_vals = validate_sweep_axes(eff_strategy, cfg_x, cfg_y, prm)
+                for axis_key, cfg_ax, exp_vals in (("x_axis", cfg_x, x_vals), ("y_axis", cfg_y, y_vals)):
+                    if isinstance(result.get(axis_key), dict):
+                        res_ax = result[axis_key]
+                        if cfg_ax.get("name") != res_ax.get("name") or exp_vals != res_ax.get("values"):
+                            raise PersistenceInvariantError(f"Effective saved sweep {axis_key} contradicts its result")
+                swept_axes = (cfg_x["name"], cfg_y["name"])
+            else:
+                swept_axes = tuple(
+                    ax["name"] for ax in (result.get("x_axis"), result.get("y_axis"))
+                    if isinstance(ax, dict) and isinstance(ax.get("name"), str)
+                )
+            if isinstance(meta.get("base_params"), dict):
                 bp = meta["base_params"]
-                eff_model = str(prm.get("model_type", "xgboost" if eff_strategy == "PureMLStrategy" else "logistic_regression")).lower()
-                if bp.get("model_type") is not None and eff_model != str(bp["model_type"]).lower():
-                    raise PersistenceInvariantError("Effective saved sweep model_type contradicts its result")
-                if options["sweep_eval_split"] == "test":
-                    uses_val = eff_model in VAL_SPLIT_MODELS
-                    tr = _strict_float(prm.get("train_ratio", 0.65 if uses_val else 0.80), "train_ratio")
-                    vr = _strict_float(prm.get("val_ratio", 0.15), "val_ratio")
-                    if uses_val and (tr + vr >= 0.95):
-                        tr = 0.65
-                    if bp.get("train_ratio") is not None and not math.isclose(tr, _strict_float(bp["train_ratio"], "base_params.train_ratio"), rel_tol=0.0, abs_tol=1e-9):
-                        raise PersistenceInvariantError("Effective saved sweep train_ratio contradicts its result")
-                    if uses_val and bp.get("val_ratio") is not None and not math.isclose(vr, _strict_float(bp["val_ratio"], "base_params.val_ratio"), rel_tol=0.0, abs_tol=1e-9):
-                        raise PersistenceInvariantError("Effective saved sweep val_ratio contradicts its result")
+                if is_ml:
+                    eff_ml = resolve_effective_ml_params(
+                        eff_strategy,
+                        prm,
+                        kind="sweep",
+                        sweep_eval_split=options["sweep_eval_split"],
+                        swept_axes=swept_axes,
+                    )
+                    _validate_param_dict(eff_ml, bp, "base_params")
+                elif eff_strategy == "MACrossover":
+                    exp_tech = {
+                        k: _strict_int(prm.get(k, d), k)
+                        for k, d in (("short_window", 20), ("long_window", 50))
+                        if k not in swept_axes
+                    }
+                    _validate_param_dict(exp_tech, bp, "base_params")
+                elif eff_strategy == "RSIMeanReversion":
+                    exp_tech = {}
+                    for k, d in (("time_window", 14), ("oversold", 30.0), ("overbought", 70.0)):
+                        if k not in swept_axes:
+                            exp_tech[k] = _strict_int(prm.get(k, d), k) if k == "time_window" else _strict_float(prm.get(k, d), k)
+                    _validate_param_dict(exp_tech, bp, "base_params")
 
         elif kind == "backtest" and is_ml:
             res_params = meta.get("params") or {}
             ml_diag = result.get("ml_diagnostics") or {}
-            eff_model = str(prm.get("model_type", "xgboost" if eff_strategy == "PureMLStrategy" else "logistic_regression")).lower()
-            if res_params.get("model_type") is not None and eff_model != str(res_params["model_type"]).lower():
-                raise PersistenceInvariantError("Effective saved model_type contradicts its result")
+            eff_ml = resolve_effective_ml_params(eff_strategy, prm, kind="backtest")
+            _validate_param_dict(eff_ml, res_params, "params")
+            eff_model = eff_ml["model_type"]
+            eff_hpo = eff_ml["enable_hpo"]
             if ml_diag.get("model_type") is not None and eff_model != str(ml_diag["model_type"]).lower():
                 raise PersistenceInvariantError("Effective saved model_type contradicts ml_diagnostics")
-            uses_val = eff_model in VAL_SPLIT_MODELS
-            eff_hpo = bool(prm.get("enable_hpo", False)) and eff_model in HPO_CAPABLE_MODELS
-            if "enable_hpo" in res_params and eff_hpo != bool(res_params["enable_hpo"]):
-                raise PersistenceInvariantError("Effective saved enable_hpo contradicts its result")
             if ml_diag and eff_hpo != bool((ml_diag.get("hpo") or {}).get("enabled", False)):
                 raise PersistenceInvariantError("Effective saved enable_hpo contradicts ml_diagnostics")
             if eff_hpo and isinstance(ml_diag.get("hpo"), dict):
@@ -263,20 +303,6 @@ def _validate_persisted_phase4_settings(
                     raise PersistenceInvariantError("Effective saved hpo_budget contradicts ml_diagnostics")
                 if hpo_obj.get("metric") is not None and str(prm.get("hpo_metric", "roc_auc")).lower() != str(hpo_obj["metric"]).lower():
                     raise PersistenceInvariantError("Effective saved hpo_metric contradicts ml_diagnostics")
-            default_train = 0.65 if uses_val else 0.80
-            tr = _strict_float(prm.get("train_ratio", default_train), "train_ratio")
-            vr = _strict_float(prm.get("val_ratio", 0.15), "val_ratio")
-            if uses_val and not eff_hpo and (tr + vr >= 0.95):
-                if "train_ratio" not in prm or tr >= 0.80:
-                    tr = 0.65
-                else:
-                    raise PersistenceInvariantError("Invalid train_ratio + val_ratio >= 0.95")
-            eff_tr = 0.55 if eff_hpo else tr
-            eff_vr = (0.12 if eff_hpo else vr) if (uses_val or eff_hpo) else None
-            if res_params.get("train_ratio") is not None and not math.isclose(eff_tr, _strict_float(res_params["train_ratio"], "params.train_ratio"), rel_tol=0.0, abs_tol=1e-9):
-                raise PersistenceInvariantError("Effective saved train_ratio contradicts its result")
-            if eff_vr is not None and res_params.get("val_ratio") is not None and not math.isclose(eff_vr, _strict_float(res_params["val_ratio"], "params.val_ratio"), rel_tol=0.0, abs_tol=1e-9):
-                raise PersistenceInvariantError("Effective saved val_ratio contradicts its result")
             eff_cv = bool(prm.get("enable_cv", False))
             if "enable_cv" in res_params and eff_cv != bool(res_params["enable_cv"]):
                 raise PersistenceInvariantError("Effective saved enable_cv contradicts its result")
@@ -289,6 +315,7 @@ def _validate_persisted_phase4_settings(
                 eff_cv_folds = _strict_int(prm.get("cv_folds", 4), "cv_folds")
                 raw_cv_purge = _strict_int(prm.get("cv_purge_gap", 5), "cv_purge_gap")
                 eff_policy = options.get("split_policy") or "purged_v2"
+                eff_lookback = str(options.get("lookback_mode") or "bar_native").lower()
                 eff_horizon = int(options["prediction_horizon_bars"]) if options.get("prediction_horizon_bars") is not None else 5
                 eff_cv_purge = raw_cv_purge if eff_policy == "legacy_v1" else max(raw_cv_purge, eff_horizon)
                 cv_obj = ml_diag.get("cross_validation") or summary.get("cross_validation") or {}
@@ -300,21 +327,75 @@ def _validate_persisted_phase4_settings(
                     raise PersistenceInvariantError("Effective saved cv_folds contradicts its result")
                 if cv_obj.get("n_folds") is not None and eff_cv_folds != cv_obj["n_folds"]:
                     raise PersistenceInvariantError("Effective saved cv_folds contradicts cross_validation")
-                if res_params.get("cv_purge_gap") is not None and eff_cv_purge != res_params["cv_purge_gap"]:
-                    raise PersistenceInvariantError("Effective saved cv_purge_gap contradicts its result")
-                if cv_obj.get("purge_gap") is not None and eff_cv_purge != cv_obj["purge_gap"]:
-                    raise PersistenceInvariantError("Effective saved cv_purge_gap contradicts cross_validation")
-            if res_params.get("smooth_window") is not None and _strict_int(prm.get("smooth_window", 3), "smooth_window") != res_params["smooth_window"]:
-                raise PersistenceInvariantError("Effective saved smooth_window contradicts its result")
-            if eff_strategy == "PureMLStrategy":
-                for k, d in (("entry_threshold", 0.45), ("exit_threshold", 0.35)):
-                    if res_params.get(k) is not None and not math.isclose(_strict_float(prm.get(k, d), k), _strict_float(res_params[k], f"params.{k}"), rel_tol=0.0, abs_tol=1e-9):
-                        raise PersistenceInvariantError(f"Effective saved {k} contradicts its result")
-            else:
-                if res_params.get("base_strategy") is not None and str(prm.get("base_strategy", "MACrossover")) != str(res_params["base_strategy"]):
-                    raise PersistenceInvariantError("Effective saved base_strategy contradicts its result")
-                if res_params.get("threshold") is not None and not math.isclose(_strict_float(prm.get("threshold", 0.22), "threshold"), _strict_float(res_params["threshold"], "params.threshold"), rel_tol=0.0, abs_tol=1e-9):
-                    raise PersistenceInvariantError("Effective saved threshold contradicts its result")
+                if res_params.get("cv_requested_purge_gap") is not None:
+                    if _strict_int(res_params["cv_requested_purge_gap"], "params.cv_requested_purge_gap") != eff_cv_purge:
+                        raise PersistenceInvariantError("Effective saved cv_requested_purge_gap contradicts its result")
+                if cv_obj.get("requested_purge_gap") is not None:
+                    if _strict_int(cv_obj["requested_purge_gap"], "cross_validation.requested_purge_gap") != eff_cv_purge:
+                        raise PersistenceInvariantError("Effective saved cv_purge_gap contradicts cross_validation requested_purge_gap")
+                has_req = (
+                    res_params.get("cv_requested_purge_gap") is not None
+                    or cv_obj.get("requested_purge_gap") is not None
+                )
+                allow_ge = has_req or (eff_policy != "legacy_v1" and eff_lookback != "bar_native")
+                if res_params.get("cv_purge_gap") is not None:
+                    rec_purge = _strict_int(res_params["cv_purge_gap"], "params.cv_purge_gap")
+                    if (rec_purge < eff_cv_purge) if allow_ge else (rec_purge != eff_cv_purge):
+                        raise PersistenceInvariantError("Effective saved cv_purge_gap contradicts its result")
+                if cv_obj.get("purge_gap") is not None:
+                    rec_cv_purge = _strict_int(cv_obj["purge_gap"], "cross_validation.purge_gap")
+                    if (rec_cv_purge < eff_cv_purge) if allow_ge else (rec_cv_purge != eff_cv_purge):
+                        raise PersistenceInvariantError("Effective saved cv_purge_gap contradicts cross_validation")
+
+        elif kind == "backtest" and "params" in config and isinstance(meta.get("params"), dict):
+            res_params = meta["params"]
+            if eff_strategy == "MACrossover":
+                exp_tech = {
+                    k: _strict_int(prm.get(k, d), k)
+                    for k, d in (("short_window", 20), ("long_window", 50))
+                }
+                _validate_param_dict(exp_tech, res_params, "params")
+            elif eff_strategy == "RSIMeanReversion":
+                exp_tech = {
+                    "time_window": _strict_int(prm.get("time_window", 14), "time_window"),
+                    "oversold": _strict_float(prm.get("oversold", 30.0), "oversold"),
+                    "overbought": _strict_float(prm.get("overbought", 70.0), "overbought"),
+                }
+                _validate_param_dict(exp_tech, res_params, "params")
+
+        ml_diag_ver = result.get("ml_diagnostics") or {}
+        prov_fsv = provenance.get("feature_schema_version")
+        prov_tv = provenance.get("transform_version")
+        if "feature_schema_version" in provenance and prov_fsv is not None and prov_fsv not in SUPPORTED_FEATURE_SCHEMA_VERSIONS:
+            raise PersistenceInvariantError("Unsupported result feature_schema_version")
+        if "transform_version" in provenance and prov_tv is not None and prov_tv not in SUPPORTED_TRANSFORM_VERSIONS:
+            raise PersistenceInvariantError("Unsupported result transform_version")
+        if ml_diag_ver.get("feature_schema_version") is not None:
+            d_fsv = ml_diag_ver["feature_schema_version"]
+            if d_fsv not in SUPPORTED_FEATURE_SCHEMA_VERSIONS:
+                raise PersistenceInvariantError("Unsupported ml_diagnostics feature_schema_version")
+            if prov_fsv is not None and d_fsv != prov_fsv:
+                raise PersistenceInvariantError("Result provenance and ml_diagnostics feature_schema_version contradict")
+        if ml_diag_ver.get("transform_version") is not None:
+            d_tv = ml_diag_ver["transform_version"]
+            if d_tv not in SUPPORTED_TRANSFORM_VERSIONS:
+                raise PersistenceInvariantError("Unsupported ml_diagnostics transform_version")
+            if prov_tv is not None and d_tv != prov_tv:
+                raise PersistenceInvariantError("Result provenance and ml_diagnostics transform_version contradict")
+        if summary:
+            for state in summary.get("folds", [summary]):
+                state_fsv = state.get("feature_schema_version", state.get("schema_version"))
+                if state_fsv is not None:
+                    if state_fsv not in SUPPORTED_FEATURE_SCHEMA_VERSIONS:
+                        raise PersistenceInvariantError("Unsupported fitted feature_schema_version")
+                    if prov_fsv is not None and state_fsv != prov_fsv:
+                        raise PersistenceInvariantError("Result provenance and fitted feature_schema_version contradict")
+                state_tv = state.get("transform_version")
+                if state_tv is not None:
+                    if state_tv not in SUPPORTED_TRANSFORM_VERSIONS:
+                        raise PersistenceInvariantError("Unsupported fitted transform_version")
+                    if prov_tv is not None and state_tv != prov_tv:
+                        raise PersistenceInvariantError("Result provenance and fitted transform_version contradict")
 
         if not (provenance.get("input_manifest_id") or summary) and not (is_ml and (options["input_manifest_id"] or options["feature_set"] in {"macro", "full_quant"})):
             return
@@ -344,6 +425,8 @@ def _validate_persisted_phase4_settings(
             if req_adj is not None and _canon_tv_adj(req_adj) != _canon_tv_adj(pins["adjustment"]):
                 raise PersistenceInvariantError("Effective saved requested adjustment contradicts its result input manifest")
             version = body.get("transform_version", "train_only_zscore_winsor_v1")
+            if version not in SUPPORTED_TRANSFORM_VERSIONS:
+                raise PersistenceInvariantError("Unsupported result manifest transform_version")
             if version != provenance.get("transform_version") or any(state.get("transform_version") != version for state in summary.get("folds", [summary])):
                 raise PersistenceInvariantError("Result manifest, provenance and fitted transform versions contradict")
         if options["feature_set"] in {"macro", "full_quant"} and not provenance.get("input_manifest_id"):

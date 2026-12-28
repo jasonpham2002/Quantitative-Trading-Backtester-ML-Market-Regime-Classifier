@@ -47,7 +47,7 @@ from schemas import (  # noqa: E402
     UpdateRunLabelRequest,
     WalkForwardRequest,
 )
-from sweep import get_sweep_schemas, validate_sweep_axis_names  # noqa: E402
+from sweep import get_sweep_schemas, validate_sweep_axes  # noqa: E402
 from tv_cache import (  # noqa: E402
     AmbiguousSnapshotError,
     CacheCorruptionError,
@@ -271,7 +271,7 @@ def _configure_app_routes(
         if request.x_axis.min >= request.x_axis.max or request.y_axis.min >= request.y_axis.max:
             raise HTTPException(status_code=422, detail="Axis min must be strictly less than max.")
         try:
-            validate_sweep_axis_names(request.strategy, request.x_axis.model_dump(), request.y_axis.model_dump(), request.params)
+            validate_sweep_axes(request.strategy, request.x_axis.model_dump(), request.y_axis.model_dump(), request.params)
             run_id = get_jm().submit(request.model_dump(), kind="sweep")
         except (SnapshotNotFoundError, CacheMissError) as exc:
             raise HTTPException(status_code=404, detail=redact_secrets(str(exc))) from exc

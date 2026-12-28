@@ -28,6 +28,7 @@ from engine import (
     _validate_ml_strategy_params,
     load_dataset,
     load_dataset_with_provenance,
+    resolve_effective_ml_params,
 )
 from market_calendar import annualize_return, format_series_timestamp, get_annualization_factor, is_intraday_interval
 from pipeline import (
@@ -608,12 +609,17 @@ def run_walk_forward_analysis(
     runtime_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     _emit(progress_cb, {"stage": "complete", "percent": 100, "message": f"Walk-Forward completed ({n_folds} folds) in {runtime_ms:.0f} ms"})
 
+    resolved_base_params = (
+        {**params, **resolve_effective_ml_params(strategy_id, params, kind="wfa")}
+        if is_ml
+        else dict(params)
+    )
     return _sanitize_value({
         "metadata": {
             "dataset_id": dataset_id,
             "ticker": ticker,
             "strategy": strategy_id,
-            "base_params": params,
+            "base_params": resolved_base_params,
             "interval": canon_interval,
             "session_type": canon_sess,
             "calendar_id": calendar_id,

@@ -259,7 +259,7 @@ class BacktestConfigRequest(_DailyDataOptionsMixin):
 class SweepAxisSpec(BaseModel):
     name: str
     label: str | None = None
-    type: Literal["integer", "number"] = "integer"
+    type: Literal["integer", "number"] | None = None
     min: FiniteFloat
     max: FiniteFloat
     steps: int = Field(default=6, ge=2, le=12)
@@ -295,9 +295,13 @@ class ParameterSweepRequest(_DailyDataOptionsMixin):
     @model_validator(mode="after")
     def validate_unified_phase4_options(self) -> "ParameterSweepRequest":
         self._apply_unified_phase4(is_sweep=True, is_wfa=False)
-        from sweep import validate_sweep_axis_names
+        from sweep import resolve_sweep_axis_type, validate_sweep_axes
 
-        validate_sweep_axis_names(self.strategy, self.x_axis.model_dump(), self.y_axis.model_dump(), self.params)
+        validate_sweep_axes(self.strategy, self.x_axis.model_dump(), self.y_axis.model_dump(), self.params)
+        if self.x_axis.type is None:
+            self.x_axis.type = resolve_sweep_axis_type(self.x_axis.name, None)
+        if self.y_axis.type is None:
+            self.y_axis.type = resolve_sweep_axis_type(self.y_axis.name, None)
         return self
 
 

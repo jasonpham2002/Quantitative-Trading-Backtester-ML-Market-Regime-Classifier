@@ -2198,6 +2198,151 @@ VAL_SPLIT_MODELS = TORCH_MODELS | {"xgboost", "lightgbm"} | ENSEMBLE_MODELS
 HPO_CAPABLE_MODELS = TORCH_MODELS | TREE_MODELS
 
 
+def _strict_param_float(val: Any, label: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"Invalid numeric setting for {label}: {val!r}")
+    out = float(val)
+    if not math.isfinite(out):
+        raise ValueError(f"Non-finite numeric setting for {label}: {val!r}")
+    return out
+
+
+def _strict_param_int(val: Any, label: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"Invalid integer setting for {label}: {val!r}")
+    return val
+
+
+def resolve_effective_ml_params(
+    strategy_id: str,
+    params: dict[str, Any] | None,
+    *,
+    kind: str = "backtest",
+    sweep_eval_split: str = "val_tune",
+    swept_axes: tuple[str, ...] | list[str] | set[str] | frozenset[str] = (),
+) -> dict[str, Any]:
+    """Computes canonical effective ML parameters matching backtest, sweep, and WFA execution."""
+    prm = dict(params or {})
+    swept = frozenset(swept_axes)
+    default_model = "xgboost" if strategy_id == "PureMLStrategy" else "logistic_regression"
+    model_type = str(prm.get("model_type", default_model)).lower()
+    if model_type not in ALL_ML_MODEL_TYPES:
+        raise ValueError(f"Unsupported regime classifier '{model_type}'.")
+
+    uses_val = model_type in VAL_SPLIT_MODELS
+    run_hpo = kind in {"backtest", "wfa"} and bool(prm.get("enable_hpo", False)) and model_type in HPO_CAPABLE_MODELS
+    out: dict[str, Any] = {
+        "model_type": model_type,
+        "enable_hpo": run_hpo,
+    }
+
+    if kind == "backtest":
+        default_train = 0.65 if uses_val else 0.80
+        tr = _strict_param_float(prm.get("train_ratio", default_train), "train_ratio")
+        vr = _strict_param_float(prm.get("val_ratio", 0.15), "val_ratio")
+        if uses_val and not run_hpo and (tr + vr >= 0.95):
+            if "train_ratio" not in prm or tr >= 0.80:
+                tr = 0.65
+            else:
+                raise ValueError(
+                    f"Train ({tr:.2f}) + Validation ({vr:.2f}) split must be < 0.95 to leave test rows."
+                )
+        out["train_ratio"] = 0.55 if run_hpo else tr
+        if uses_val or run_hpo:
+            out["val_ratio"] = 0.12 if run_hpo else vr
+    elif kind == "sweep":
+        if sweep_eval_split == "test":
+            default_train = 0.65 if uses_val else 0.80
+            tr = _strict_param_float(prm.get("train_ratio", default_train), "train_ratio")
+            vr = _strict_param_float(prm.get("val_ratio", 0.15), "val_ratio")
+            if uses_val and (tr + vr >= 0.95):
+                tr = 0.65
+            out["train_ratio"] = tr
+            if uses_val:
+                out["val_ratio"] = vr
+        else:
+            out["train_ratio"] = 0.55
+            out["val_ratio"] = 0.12
+
+    if "smooth_window" not in swept:
+        out["smooth_window"] = _strict_param_int(prm.get("smooth_window", 3), "smooth_window")
+
+    if strategy_id == "PureMLStrategy":
+        et = _strict_param_float(prm.get("entry_threshold", 0.45), "entry_threshold")
+        xt = _strict_param_float(prm.get("exit_threshold", 0.35), "exit_threshold")
+        if kind == "sweep" and xt > et:
+            et, xt = 0.45, 0.35
+        if "entry_threshold" not in swept:
+            out["entry_threshold"] = et
+        if "exit_threshold" not in swept:
+            out["exit_threshold"] = xt
+    elif strategy_id == "MLHybridStrategy":
+        base_name = str(prm.get("base_strategy", "MACrossover"))
+        out["base_strategy"] = base_name
+        if "threshold" not in swept:
+            out["threshold"] = _strict_param_float(prm.get("threshold", 0.22), "threshold")
+        if base_name == "MACrossover":
+            if "short_window" not in swept:
+                out["short_window"] = _strict_param_int(prm.get("short_window", 20), "short_window")
+            if "long_window" not in swept:
+                out["long_window"] = _strict_param_int(prm.get("long_window", 50), "long_window")
+        elif base_name == "RSIMeanReversion":
+            if "time_window" not in swept:
+                out["time_window"] = _strict_param_int(prm.get("time_window", 14), "time_window")
+            if "oversold" not in swept:
+                out["oversold"] = _strict_param_float(prm.get("oversold", 30), "oversold")
+            if "overbought" not in swept:
+                out["overbought"] = _strict_param_float(prm.get("overbought", 70), "overbought")
+
+    if run_hpo:
+        if model_type in TREE_MODELS:
+            out["tree_patience"] = _strict_param_int(prm.get("tree_patience", 20), "tree_patience")
+        elif model_type in TORCH_MODELS:
+            out["torch_epochs"] = _strict_param_int(
+                prm.get("torch_epochs", 50 if kind == "wfa" else 60), "torch_epochs"
+            )
+            out["patience"] = _strict_param_int(
+                prm.get("patience", 8 if kind == "wfa" else 12), "patience"
+            )
+    elif model_type == "logistic_regression":
+        out["learning_rate"] = _strict_param_float(prm.get("learning_rate", 0.05), "learning_rate")
+        default_epochs = 3000 if (kind == "backtest" or (kind == "sweep" and sweep_eval_split == "test")) else 2000
+        out["n_epochs"] = _strict_param_int(prm.get("n_epochs", default_epochs), "n_epochs")
+    elif model_type in TREE_MODELS:
+        default_depth = 6 if model_type == "random_forest" else 4
+        out["tree_n_estimators"] = _strict_param_int(prm.get("tree_n_estimators", 200), "tree_n_estimators")
+        out["tree_max_depth"] = _strict_param_int(prm.get("tree_max_depth", default_depth), "tree_max_depth")
+        out["tree_lr"] = _strict_param_float(prm.get("tree_lr", 0.05), "tree_lr")
+        out["tree_subsample"] = _strict_param_float(prm.get("tree_subsample", 0.85), "tree_subsample")
+        out["tree_colsample"] = _strict_param_float(prm.get("tree_colsample", 0.85), "tree_colsample")
+        out["tree_patience"] = _strict_param_int(prm.get("tree_patience", 20), "tree_patience")
+        out["lgb_num_leaves"] = _strict_param_int(prm.get("lgb_num_leaves", 15), "lgb_num_leaves")
+        out["rf_min_samples_leaf"] = _strict_param_int(prm.get("rf_min_samples_leaf", 5), "rf_min_samples_leaf")
+    elif model_type in ENSEMBLE_MODELS:
+        raw_members = list(prm.get("ensemble_members") or ["xgboost", "lightgbm", "logistic_regression"])
+        out["ensemble_members"] = list(dict.fromkeys(str(x).lower() for x in raw_members))
+        out["ensemble_weighting"] = str(prm.get("ensemble_weighting", "val_auc")).lower()
+    elif model_type in TORCH_MODELS:
+        out["torch_epochs"] = _strict_param_int(
+            prm.get("torch_epochs", 60 if kind == "wfa" else 80), "torch_epochs"
+        )
+        raw_tlr = prm.get("torch_lr", prm.get("learning_rate", 0.001)) if kind == "wfa" else prm.get("torch_lr", 0.001)
+        out["torch_lr"] = _strict_param_float(raw_tlr, "torch_lr")
+        out["hidden_dim"] = _strict_param_int(prm.get("hidden_dim", 32), "hidden_dim")
+        default_layers = 1 if model_type in {"lstm", "gru", "transformer"} else 2
+        out["num_layers"] = _strict_param_int(prm.get("num_layers", default_layers), "num_layers")
+        out["dropout"] = _strict_param_float(prm.get("dropout", 0.2), "dropout")
+        out["patience"] = _strict_param_int(
+            prm.get("patience", 12 if kind == "wfa" else 15), "patience"
+        )
+        out["filters"] = _strict_param_int(prm.get("filters", 32), "filters")
+        if model_type in SEQUENTIAL_MODELS:
+            raw_sl = prm.get("seq_len")
+            out["seq_len"] = _strict_param_int(20 if raw_sl is None else raw_sl, "seq_len")
+
+    return out
+
+
 def _validate_ml_strategy_params(strategy_id: str, params: dict[str, Any]) -> None:
     """Validates MLHybridStrategy and PureMLStrategy settings up front."""
     model_type = str(params.get("model_type", "logistic_regression")).lower()
@@ -2819,6 +2964,7 @@ def _fit_regime_model_split(
                 "tree_lr": clf.learning_rate,
                 "tree_subsample": clf.subsample,
                 "tree_colsample": clf.colsample_bytree,
+                "tree_patience": tree_patience,
             }
         else:
             hpo_epochs = int(params.get("torch_epochs", 60))
@@ -2922,6 +3068,9 @@ def _fit_regime_model_split(
                 "tree_lr": clf.learning_rate,
                 "tree_subsample": clf.subsample,
                 "tree_colsample": clf.colsample_bytree,
+                "tree_patience": clf.patience,
+                "lgb_num_leaves": clf.num_leaves,
+                "rf_min_samples_leaf": clf.min_samples_leaf,
             }
 
         elif m in ENSEMBLE_MODELS:
@@ -3051,6 +3200,9 @@ def _fit_regime_model_split(
                 "torch_epochs": torch_epochs,
                 "torch_lr": torch_lr,
                 "hidden_dim": hidden_dim,
+                "num_layers": int(params.get("num_layers", 1 if m in {"lstm", "gru", "transformer"} else 2)),
+                "dropout": float(params.get("dropout", 0.2)),
+                "filters": int(params.get("filters", 32)),
                 "seq_len": seq_len if is_seq else None,
                 "patience": patience,
             }
@@ -3109,6 +3261,11 @@ def _fit_regime_model_split(
             resolved_extra = {
                 "tree_n_estimators": clf.n_estimators,
                 "tree_max_depth": clf.max_depth,
+                "tree_lr": clf.learning_rate,
+                "tree_subsample": clf.subsample,
+                "tree_colsample": clf.colsample_bytree,
+                "tree_patience": clf.patience,
+                "lgb_num_leaves": clf.num_leaves,
                 "rf_min_samples_leaf": clf.min_samples_leaf,
             }
 
@@ -3416,6 +3573,7 @@ def _run_walk_forward_cv(
         "mode": cv_mode,
         "n_folds": len(fold_rows),
         "purge_gap": eff_top_purge,
+        "requested_purge_gap": int(cv_purge_gap),
         "folds": fold_rows,
         "summary": {
             "accuracy": _agg("accuracy"),
@@ -3709,6 +3867,7 @@ def run_backtest(
                 "cv_mode": cv_mode,
                 "cv_folds": cv_folds,
                 "cv_purge_gap": ml_diagnostics["cross_validation"]["purge_gap"],
+                "cv_requested_purge_gap": int(cv_purge_gap),
             })
 
         _record_phase4_fitted_transforms(
