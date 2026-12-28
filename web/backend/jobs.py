@@ -15,7 +15,7 @@ BACKTEST_DIR = REPO_ROOT / "Trading Strategies Backtesting System"
 if str(BACKTEST_DIR) not in sys.path:
     sys.path.insert(0, str(BACKTEST_DIR))
 
-from engine import JobCancelledError, _resolve_input_manifest_pins, run_backtest
+from engine import JobCancelledError, _resolve_input_manifest_pins, run_backtest, validate_strategy_params
 from pipeline import resolve_and_validate_phase4_options, sync_phase4_options_into_config
 from portfolio import run_portfolio_simulation
 from stress import run_friction_stress, run_monte_carlo
@@ -115,16 +115,19 @@ class BacktestJobManager:
     def submit(self, config: dict[str, Any], kind: str = "backtest") -> str:
         eff_config = dict(config)
         if kind in {"backtest", "sweep", "wfa"}:
+            raw_params = eff_config.get("params")
+            if raw_params is not None and not isinstance(raw_params, dict):
+                raise ValueError("Config params must be a dictionary.")
             if kind == "sweep":
                 validate_sweep_axes(
                     str(eff_config.get("strategy", "MACrossover")),
                     eff_config.get("x_axis"),
                     eff_config.get("y_axis"),
-                    eff_config.get("params") or {},
+                    raw_params or {},
                 )
             resolved = resolve_and_validate_phase4_options(
                 eff_config,
-                eff_config.get("params") or {},
+                raw_params or {},
                 is_sweep=(kind == "sweep"),
                 is_wfa=(kind == "wfa"),
             )
@@ -152,6 +155,13 @@ class BacktestJobManager:
                 if eff_config.get("strategy") in {"MLHybridStrategy", "PureMLStrategy"}:
                     eff_config["params"]["fundamental_lag_days"] = pin_info["fundamental_lag_days"]
             resolve_and_validate_phase4_options(eff_config, eff_config.get("params") or {}, is_sweep=(kind == "sweep"), is_wfa=(kind == "wfa"))
+            validate_strategy_params(
+                str(eff_config.get("strategy", "MACrossover")),
+                eff_config.get("params"),
+                kind=kind,
+                swept_axes=((eff_config["x_axis"]["name"], eff_config["y_axis"]["name"]) if kind == "sweep" else ()),
+                sweep_eval_split=resolved.get("sweep_eval_split", "val_tune"),
+            )
         run_id = uuid.uuid4().hex[:12]
         label = _build_job_label(kind, eff_config)
         job = BacktestJob(

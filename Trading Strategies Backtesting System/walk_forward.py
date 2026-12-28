@@ -29,6 +29,7 @@ from engine import (
     load_dataset,
     load_dataset_with_provenance,
     resolve_effective_ml_params,
+    validate_strategy_params,
 )
 from market_calendar import annualize_return, format_series_timestamp, get_annualization_factor, is_intraday_interval
 from pipeline import (
@@ -125,7 +126,10 @@ def run_walk_forward_analysis(
     train_ratio = float(config.get("train_ratio", 0.55))
     purge_gap = int(config.get("purge_gap", 5))
     optimize_metric = str(config.get("optimize_metric", "sharpe_ratio")).lower()
-    params = dict(config.get("params") or {})
+    raw_params = config.get("params")
+    if raw_params is not None and not isinstance(raw_params, dict):
+        raise ValueError(f"Walk-Forward params must be a JSON object (got {type(raw_params).__name__}).")
+    params = dict(raw_params or {})
     is_ml = strategy_id in {"MLHybridStrategy", "PureMLStrategy"}
     phase4_cfg = resolve_and_validate_phase4_options(config, params, is_wfa=True)
     pin_info = _resolve_input_manifest_pins(config=config, phase4_opts=phase4_cfg, cache=cache)
@@ -135,8 +139,8 @@ def run_walk_forward_analysis(
 
     if strategy_id not in {"MACrossover", "RSIMeanReversion", "MLHybridStrategy", "PureMLStrategy"}:
         raise ValueError(f"Unsupported Walk-Forward strategy '{strategy_id}'.")
+    validate_strategy_params(strategy_id, params, kind="wfa")
     if is_ml:
-        _validate_ml_strategy_params(strategy_id, params)
         if purge_gap < target_horizon:
             raise ValueError(
                 f"ML Walk-Forward purge_gap ({purge_gap} bars) must be >= target horizon "

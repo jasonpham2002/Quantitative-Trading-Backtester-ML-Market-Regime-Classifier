@@ -1337,6 +1337,520 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_legacy_save_run_rejects_tv_pins_and_protects_gc(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c = self.h.cache(root / "cache")
+            store = RunHistoryStore(root / "runs.db")
+            try:
+                base_cfg = {"dataset_id": "LEGACY:SPY_5Y", "strategy": "MACrossover"}
+                base_res = {
+                    "metadata": {
+                        "dataset_id": "LEGACY:SPY_5Y",
+                        "strategy": "MACrossover",
+                        "data_provenance": {
+                            "provider": "legacy_csv",
+                            "dataset_id": "LEGACY:SPY_5Y",
+                            "snapshot_sha256": "c" * 64,
+                        },
+                    }
+                }
+                bad_cases = [
+                    ("top_input_manifest", {**base_cfg, "input_manifest_id": "a" * 64}, base_res),
+                    ("prm_input_manifest", {**base_cfg, "params": {"input_manifest_id": "a" * 64}}, base_res),
+                    ("prm_snap_sha", {**base_cfg, "params": {"snapshot_sha256": "a" * 64}}, base_res),
+                    ("prm_replay_mid", {**base_cfg, "params": {"replay_manifest_id": "a" * 64}}, base_res),
+                    ("prm_exp_ver", {**base_cfg, "params": {"expected_dataset_version": 1}}, base_res),
+                    (
+                        "prov_input_manifest",
+                        base_cfg,
+                        {"metadata": {**base_res["metadata"], "data_provenance": {**base_res["metadata"]["data_provenance"], "input_manifest_id": "a" * 64}}},
+                    ),
+                    (
+                        "prov_replay_mid",
+                        base_cfg,
+                        {"metadata": {**base_res["metadata"], "data_provenance": {**base_res["metadata"]["data_provenance"], "replay_manifest_id": "a" * 64}}},
+                    ),
+                    (
+                        "prov_ds_ver",
+                        base_cfg,
+                        {"metadata": {**base_res["metadata"], "data_provenance": {**base_res["metadata"]["data_provenance"], "dataset_version": 1}}},
+                    ),
+                    (
+                        "prov_cal_sha",
+                        base_cfg,
+                        {"metadata": {**base_res["metadata"], "data_provenance": {**base_res["metadata"]["data_provenance"], "calendar_snapshot_sha256": "a" * 64}}},
+                    ),
+                    (
+                        "prov_fund_sha",
+                        base_cfg,
+                        {"metadata": {**base_res["metadata"], "data_provenance": {**base_res["metadata"]["data_provenance"], "fundamentals_snapshot_sha256": "a" * 64}}},
+                    ),
+                    (
+                        "prov_snap_refs",
+                        base_cfg,
+                        {"metadata": {**base_res["metadata"], "data_provenance": {**base_res["metadata"]["data_provenance"], "snapshot_refs": [{"kind": "calendar", "snapshot_sha256": "a" * 64}]}}},
+                    ),
+                    (
+                        "meta_input_manifest",
+                        base_cfg,
+                        {"metadata": {**base_res["metadata"], "input_manifest_id": "a" * 64}},
+                    ),
+                    (
+                        "ml_diag_input_manifest",
+                        base_cfg,
+                        {**base_res, "ml_diagnostics": {"input_manifest_id": "a" * 64}},
+                    ),
+                ]
+                for label, cfg_b, res_b in bad_cases:
+                    before = tuple(store._conn.iterdump())
+                    with self.subTest(case=label):
+                        with self.assertRaises(PersistenceInvariantError):
+                            store.save_run(f"leg_{label}", cfg_b, json.loads(json.dumps(res_b)), cache=c)
+                        with self.assertRaises(PersistenceInvariantError):
+                            store.upsert_job(
+                                job_id=f"leg_{label}",
+                                kind="backtest",
+                                label=label,
+                                status="completed",
+                                created_at=1,
+                                config=cfg_b,
+                                result=json.loads(json.dumps(res_b)),
+                                cache=c,
+                            )
+                    self.assertEqual(before, tuple(store._conn.iterdump()))
+
+                # Positive control: genuine legacy CSV provenance (including local file snapshot_sha256) persists and GC stays ok
+                store.save_run("leg_ok", base_cfg, json.loads(json.dumps(base_res)), cache=c)
+                store.upsert_job(
+                    job_id="leg_job_ok", kind="backtest", label="leg_ok", status="completed",
+                    created_at=2, config=base_cfg, result=json.loads(json.dumps(base_res)), cache=c,
+                )
+                self.assertEqual(c.prune_unreferenced_snapshots(store, dry_run=True)["status"], "ok")
+            finally:
+                store.close()
+
+    def test_upsert_job_verifies_logical_key_version_and_effective_symbol(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c = self.h.cache(root / "cache")
+            store = RunHistoryStore(root / "runs.db")
+            try:
+                bt_cfg = {
+                    "dataset_id": "AAPL",
+                    "strategy": "MACrossover",
+                    "adjustment": "splits",
+                    "params": {"short_window": 10, "long_window": 30},
+                }
+                bt_res = json.loads(json.dumps(engine.run_backtest(bt_cfg, cache=c).to_dict()))
+                mutations = [
+                    ("canonical_nyse", lambda r: r["metadata"]["data_provenance"].__setitem__("canonical_symbol", "NYSE:AAPL")),
+                    ("effective_symbol_nyse", lambda r: r["metadata"]["data_provenance"].__setitem__("effective_symbol", "NYSE:AAPL")),
+                    ("instrument_canonical_nyse", lambda r: r["metadata"]["data_provenance"].__setitem__("instrument", {"canonical_symbol": "NYSE:AAPL"})),
+                    ("effective_adjustment_none", lambda r: r["metadata"]["data_provenance"].__setitem__("effective_adjustment", "none")),
+                    ("effective_session_extended", lambda r: r["metadata"]["data_provenance"].__setitem__("effective_session_type", "extended")),
+                    ("dataset_version_none", lambda r: r["metadata"]["data_provenance"].__setitem__("dataset_version", None)),
+                ]
+                for label, mutate in mutations:
+                    tampered = json.loads(json.dumps(bt_res))
+                    mutate(tampered)
+                    before = tuple(store._conn.iterdump())
+                    with self.subTest(case=label):
+                        with self.assertRaises((PersistenceInvariantError, tv_cache.SnapshotIdentityMismatchError)):
+                            store.save_run(f"bad_{label}", bt_cfg, tampered, cache=c)
+                        with self.assertRaises((PersistenceInvariantError, tv_cache.SnapshotIdentityMismatchError)):
+                            store.upsert_job(
+                                job_id=f"bad_{label}", kind="backtest", label=label, status="completed",
+                                created_at=1, config=bt_cfg, result=tampered, cache=c,
+                            )
+                    self.assertEqual(before, tuple(store._conn.iterdump()))
+
+                store.save_run("ok_lk", bt_cfg, bt_res, cache=c)
+                store.upsert_job(
+                    job_id="ok_lk", kind="backtest", label="ok", status="completed",
+                    created_at=2, config=bt_cfg, result=bt_res, cache=c,
+                )
+            finally:
+                store.close()
+
+    def test_stripped_summary_fake_fallback_and_cross_container_reconciliation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c = self.h.cache(root / "cache")
+            store = RunHistoryStore(root / "runs.db")
+            try:
+                def _reject_both(label: str, cfg: dict, res: dict) -> None:
+                    before = tuple(store._conn.iterdump())
+                    with self.subTest(case=label):
+                        with self.assertRaises(PersistenceInvariantError):
+                            store.save_run(f"bad_{label}", cfg, res, cache=c)
+                        with self.assertRaises(PersistenceInvariantError):
+                            store.upsert_job(
+                                job_id=f"bad_{label}", kind="backtest", label=label, status="completed",
+                                created_at=1, config=cfg, result=res, cache=c,
+                            )
+                    self.assertEqual(before, tuple(store._conn.iterdump()))
+
+                # 1. Stripped fitted_transforms_summary on basic/extended ML runs
+                for fs in ("basic", "extended"):
+                    cfg = {
+                        "dataset_id": "NASDAQ:AAPL",
+                        "strategy": "PureMLStrategy",
+                        "adjustment": "splits",
+                        "params": {"feature_set": fs, "model_type": "logistic_regression", "n_epochs": 5},
+                    }
+                    res = json.loads(json.dumps(engine.run_backtest(cfg, cache=c).to_dict()))
+                    stripped = json.loads(json.dumps(res))
+                    stripped["metadata"]["data_provenance"].pop("fitted_transforms_summary", None)
+                    stripped["metadata"]["params"]["prediction_horizon_bars"] = 11
+                    stripped["ml_diagnostics"]["lookback_mode"] = "calendar_time_scaled"
+                    stripped["ml_diagnostics"]["input_manifest_id"] = "b" * 64
+                    _reject_both(f"stripped_summary_{fs}", cfg, stripped)
+
+                    # 2. Fake feature_fallback_reason on basic/extended run
+                    fake_fb = json.loads(json.dumps(res))
+                    other_fs = "extended" if fs == "basic" else "basic"
+                    fake_fb["ml_diagnostics"]["feature_set"] = other_fs
+                    fake_fb["ml_diagnostics"]["effective_feature_set"] = other_fs
+                    fake_fb["ml_diagnostics"]["feature_fallback_reason"] = "fake_reason"
+                    _reject_both(f"fake_fallback_{fs}", cfg, fake_fb)
+
+                    # 3. Unhashable version fields must raise PersistenceInvariantError (never TypeError)
+                    for target, field, val in (
+                        ("prov_schema_list", "schema_version", ["phase4_quant_v1"]),
+                        ("prov_fsv_list", "feature_schema_version", ["phase4_quant_v1"]),
+                        ("diag_tv_dict", "transform_version", {"v": 1}),
+                    ):
+                        bad_ver = json.loads(json.dumps(res))
+                        if target.startswith("prov_"):
+                            bad_ver["metadata"]["data_provenance"][field] = val
+                        else:
+                            bad_ver["ml_diagnostics"][field] = val
+                        _reject_both(f"unhashable_{fs}_{target}", cfg, bad_ver)
+
+                # 4. Macro cross-container reference & Phase 4 setting reconciliation
+                m_res = json.loads(json.dumps(engine.run_backtest(self.h.cfg, cache=c).to_dict()))
+                macro_mutations = [
+                    ("params_input_manifest", lambda r: r["metadata"]["params"].__setitem__("input_manifest_id", "b" * 64)),
+                    ("params_cal_sha", lambda r: r["metadata"]["params"].__setitem__("calendar_snapshot_sha256", "b" * 64)),
+                    ("params_eff_fs_basic", lambda r: r["metadata"]["params"].__setitem__("effective_feature_set", "basic")),
+                    ("prov_fund_lag_999", lambda r: r["metadata"]["data_provenance"].__setitem__("fundamental_lag_days", 999)),
+                    ("diag_snap_sha", lambda r: r["ml_diagnostics"].__setitem__("snapshot_sha256", "b" * 64)),
+                ]
+                for label, mutate in macro_mutations:
+                    bad_m = json.loads(json.dumps(m_res))
+                    mutate(bad_m)
+                    _reject_both(label, self.h.cfg, bad_m)
+
+                # 5. Positive control: SPY ETF full_quant -> macro fallback persists cleanly
+                df, funds, cal = prior.prior.TestAstraPhase4().inputs()
+                spy_cache = prior.prior.support.make_stub_cache(
+                    root / "spy_cache", {"AMEX:SPY": df}, calendar_df=cal, fundamentals={"AMEX:SPY": funds}
+                )
+                spy_cfg = {
+                    "dataset_id": "AMEX:SPY",
+                    "strategy": "PureMLStrategy",
+                    "adjustment": "splits",
+                    "params": {"feature_set": "full_quant", "model_type": "logistic_regression", "n_epochs": 5},
+                }
+                spy_res = json.loads(json.dumps(engine.run_backtest(spy_cfg, cache=spy_cache).to_dict()))
+                self.assertEqual(spy_res["ml_diagnostics"]["effective_feature_set"], "macro")
+                self.assertIsNotNone(spy_res["ml_diagnostics"]["feature_fallback_reason"])
+                store.save_run("ok_spy_fb_r22", spy_cfg, spy_res, cache=spy_cache)
+                store.upsert_job(
+                    job_id="ok_spy_fb_r22", kind="backtest", label="ok", status="completed",
+                    created_at=2, config=spy_cfg, result=spy_res, cache=spy_cache,
+                )
+            finally:
+                store.close()
+
+    def test_cv_missing_folds_missing_ml_diag_and_fabricated_purge_rejected(self) -> None:
+        bars = close_schema_mod.TestCloseSchemaInference().bars("2022-01-03", "2022-10-31")
+        cal = prior.prior.support._make_calendar_df("2022-01-03", 24)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c = prior.prior.support.make_stub_cache(root / "cache", {"NASDAQ:AAPL": bars}, calendar_df=cal)
+            store = RunHistoryStore(root / "runs.db")
+            try:
+                for mode in ("bar_native", "trading_day_scaled", "calendar_time_scaled"):
+                    cfg = {
+                        "dataset_id": "NASDAQ:AAPL",
+                        "interval": "1h",
+                        "strategy": "PureMLStrategy",
+                        "adjustment": "splits",
+                        "params": {
+                            "feature_set": "basic",
+                            "model_type": "logistic_regression",
+                            "n_epochs": 5,
+                            "enable_cv": True,
+                            "cv_folds": 3,
+                            "cv_purge_gap": 2,
+                            "prediction_horizon_bars": 5,
+                            "lookback_mode": mode,
+                        },
+                    }
+                    base = json.loads(json.dumps(engine.run_backtest(cfg, cache=c).to_dict()))
+                    store.save_run(f"ok_cv_r22_{mode}", cfg, base, cache=c)
+                    store.upsert_job(
+                        job_id=f"ok_cv_r22_{mode}", kind="backtest", label=mode, status="completed",
+                        created_at=1, config=cfg, result=base, cache=c,
+                    )
+
+                    def _fab_none_999(r: dict) -> None:
+                        r["ml_diagnostics"]["cross_validation"]["folds"] = None
+                        r["metadata"]["data_provenance"]["fitted_transforms_summary"]["cross_validation"]["folds"] = None
+                        r["ml_diagnostics"]["cross_validation"]["purge_gap"] = 999
+                        r["metadata"]["data_provenance"]["fitted_transforms_summary"]["cross_validation"]["purge_gap"] = 999
+                        r["metadata"]["params"]["cv_purge_gap"] = 999
+
+                    mutations = [
+                        ("folds_none_fab_999", _fab_none_999),
+                        ("ml_folds_popped", lambda r: r["ml_diagnostics"]["cross_validation"].pop("folds", None)),
+                        ("both_folds_popped", lambda r: (r["ml_diagnostics"]["cross_validation"].pop("folds", None), r["metadata"]["data_provenance"]["fitted_transforms_summary"]["cross_validation"].pop("folds", None))),
+                        ("ml_diag_popped", lambda r: r.pop("ml_diagnostics", None)),
+                        ("strip_req_gap", lambda r: (r["metadata"]["params"].pop("cv_requested_purge_gap", None), r["ml_diagnostics"]["cross_validation"].pop("requested_purge_gap", None), r["metadata"]["data_provenance"]["fitted_transforms_summary"]["cross_validation"].pop("requested_purge_gap", None))),
+                        ("strip_min_gap", lambda r: (r["metadata"]["params"].pop("cv_min_purge_gap", None), r["ml_diagnostics"]["cross_validation"].pop("min_purge_gap", None), r["metadata"]["data_provenance"]["fitted_transforms_summary"]["cross_validation"].pop("min_purge_gap", None))),
+                    ]
+                    if mode == "bar_native":
+                        def _fab_bn_999(r: dict) -> None:
+                            for cv_obj in (r["ml_diagnostics"]["cross_validation"], r["metadata"]["data_provenance"]["fitted_transforms_summary"]["cross_validation"]):
+                                cv_obj["purge_gap"] = 999
+                                for f_obj in cv_obj["folds"]:
+                                    f_obj["purge_gap"] = 999
+                            r["metadata"]["params"]["cv_purge_gap"] = 999
+                        mutations.append(("bar_native_all_folds_999", _fab_bn_999))
+                    else:
+                        def _diff_seq(r: dict) -> None:
+                            ml_f = r["ml_diagnostics"]["cross_validation"]["folds"]
+                            ml_f[0]["purge_gap"], ml_f[1]["purge_gap"] = ml_f[1]["purge_gap"], ml_f[0]["purge_gap"]
+                            if ml_f[0]["purge_gap"] == ml_f[1]["purge_gap"]:
+                                ml_f[0]["purge_gap"] += 1
+                                r["metadata"]["data_provenance"]["fitted_transforms_summary"]["cross_validation"]["folds"][2]["purge_gap"] = ml_f[0]["purge_gap"]
+                                top = max(f["purge_gap"] for f in ml_f)
+                                r["ml_diagnostics"]["cross_validation"]["purge_gap"] = top
+                                r["metadata"]["data_provenance"]["fitted_transforms_summary"]["cross_validation"]["purge_gap"] = top
+                                r["metadata"]["params"]["cv_purge_gap"] = top
+                        mutations.append(("diff_scaled_seq", _diff_seq))
+
+                    for label, mutate in mutations:
+                        bad_r = json.loads(json.dumps(base))
+                        mutate(bad_r)
+                        before = tuple(store._conn.iterdump())
+                        with self.subTest(mode=mode, case=label):
+                            with self.assertRaises(PersistenceInvariantError):
+                                store.save_run(f"bad_{mode}_{label}", cfg, bad_r, cache=c)
+                            with self.assertRaises(PersistenceInvariantError):
+                                store.upsert_job(
+                                    job_id=f"bad_{mode}_{label}", kind="backtest", label=label, status="completed",
+                                    created_at=2, config=cfg, result=bad_r, cache=c,
+                                )
+                        self.assertEqual(before, tuple(store._conn.iterdump()))
+            finally:
+                store.close()
+
+    def test_wfa_model_specific_fold_params_and_metadata_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c = self.h.cache(root / "cache")
+            store = RunHistoryStore(root / "runs.db")
+            try:
+                def _reject_wfa(label: str, cfg: dict, res: dict) -> None:
+                    before = tuple(store._conn.iterdump())
+                    with self.subTest(case=label), self.assertRaises(PersistenceInvariantError):
+                        store.upsert_job(
+                            job_id=f"bad_{label}", kind="wfa", label=label, status="completed",
+                            created_at=1, config=cfg, result=res, cache=c,
+                        )
+                    self.assertEqual(before, tuple(store._conn.iterdump()))
+
+                # 1. XGBoost WFA HPO OFF
+                xgb_cfg = {
+                    "dataset_id": "NASDAQ:AAPL",
+                    "strategy": "PureMLStrategy",
+                    "adjustment": "splits",
+                    "n_folds": 3,
+                    "train_ratio": 0.5,
+                    "params": {"feature_set": "basic", "model_type": "xgboost", "tree_max_depth": 3, "tree_n_estimators": 10},
+                }
+                xgb_res = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(xgb_cfg, cache=c)))
+                for label, fn in (
+                    ("drop_md", lambda r: r["folds"][1]["best_params"].pop("max_depth")),
+                    ("drop_trees", lambda r: r["folds"][1]["best_params"].pop("trees")),
+                    ("md_999", lambda r: r["folds"][1]["best_params"].__setitem__("max_depth", 999)),
+                    ("trees_999", lambda r: r["folds"][1]["best_params"].__setitem__("trees", 999)),
+                    ("purge_alias", lambda r: r["metadata"].__setitem__("purge_gap_bars", 99)),
+                    ("horizon_alias", lambda r: r["metadata"].__setitem__("target_horizon_bars", 99)),
+                ):
+                    bad = json.loads(json.dumps(xgb_res))
+                    fn(bad)
+                    _reject_wfa(f"xgb_{label}", xgb_cfg, bad)
+                store.upsert_job(job_id="ok_xgb_wfa", kind="wfa", label="ok", status="completed", created_at=2, config=xgb_cfg, result=xgb_res, cache=c)
+
+                # 2. XGBoost WFA HPO ON
+                hpo_cfg = {
+                    **xgb_cfg,
+                    "params": {"feature_set": "basic", "model_type": "xgboost", "enable_hpo": True},
+                }
+                hpo_res = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(hpo_cfg, cache=c)))
+                for label, fn in (
+                    ("hpo_drop_md", lambda r: r["folds"][1]["best_params"].pop("max_depth")),
+                    ("hpo_drop_trees", lambda r: r["folds"][1]["best_params"].pop("trees")),
+                    ("hpo_null_lr", lambda r: r["folds"][1]["best_params"].__setitem__("tree_lr", None)),
+                ):
+                    bad = json.loads(json.dumps(hpo_res))
+                    fn(bad)
+                    _reject_wfa(label, hpo_cfg, bad)
+                store.upsert_job(job_id="ok_hpo_wfa", kind="wfa", label="ok", status="completed", created_at=3, config=hpo_cfg, result=hpo_res, cache=c)
+
+                # 3. Voting ensemble WFA
+                ens_cfg = {
+                    **xgb_cfg,
+                    "params": {
+                        "feature_set": "basic",
+                        "model_type": "voting_ensemble",
+                        "ensemble_members": ["logistic_regression", "xgboost"],
+                        "n_epochs": 5,
+                        "tree_n_estimators": 10,
+                    },
+                }
+                ens_res = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(ens_cfg, cache=c)))
+                for label, fn in (
+                    ("ens_members", lambda r: r["folds"][1]["best_params"].__setitem__("members", "logistic_regression+random_forest")),
+                    ("ens_weight", lambda r: r["folds"][1]["best_params"].__setitem__("weighting", "equal")),
+                ):
+                    bad = json.loads(json.dumps(ens_res))
+                    fn(bad)
+                    _reject_wfa(label, ens_cfg, bad)
+                store.upsert_job(job_id="ok_ens_wfa", kind="wfa", label="ok", status="completed", created_at=4, config=ens_cfg, result=ens_res, cache=c)
+
+                # 4. PyTorch MLP WFA HPO OFF
+                mlp_cfg = {
+                    **xgb_cfg,
+                    "params": {"feature_set": "basic", "model_type": "mlp", "torch_epochs": 2, "hidden_dim": 16},
+                }
+                mlp_res = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(mlp_cfg, cache=c)))
+                for label, fn in (
+                    ("mlp_drop_hd", lambda r: r["folds"][1]["best_params"].pop("hidden_dim")),
+                    ("mlp_hd_99", lambda r: r["folds"][1]["best_params"].__setitem__("hidden_dim", 99)),
+                    ("mlp_bad_sl", lambda r: r["folds"][1]["best_params"].__setitem__("seq_len", 10)),
+                ):
+                    bad = json.loads(json.dumps(mlp_res))
+                    fn(bad)
+                    _reject_wfa(label, mlp_cfg, bad)
+                store.upsert_job(job_id="ok_mlp_wfa", kind="wfa", label="ok", status="completed", created_at=5, config=mlp_cfg, result=mlp_res, cache=c)
+            finally:
+                store.close()
+
+    def test_strict_fixed_params_and_malformed_sweep_axes_across_entrypoints(self) -> None:
+        from fastapi.testclient import TestClient
+        from app import create_app
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c = self.h.cache(root / "cache")
+            store = RunHistoryStore(root / "runs.db")
+            jm = BacktestJobManager(history_store=store, cache=c)
+            app = create_app(db_path=root / "api.db", cache=c)
+            try:
+                rsi_axes = {
+                    "x_axis": {"name": "oversold", "type": "integer", "min": 20, "max": 30, "steps": 2},
+                    "y_axis": {"name": "overbought", "type": "integer", "min": 65, "max": 75, "steps": 2},
+                }
+                valid_rsi_cfg = {
+                    "dataset_id": "NASDAQ:AAPL",
+                    "strategy": "RSIMeanReversion",
+                    "adjustment": "splits",
+                    "params": {"time_window": 14},
+                    **rsi_axes,
+                }
+                valid_rsi_res = json.loads(json.dumps(sweep.run_parameter_sweep(valid_rsi_cfg, cache=c)))
+
+                with TestClient(app) as client:
+                    # 1. Invalid fixed time_window ("14", 14.5, True) rejected across API, jobs, sweep, and persistence
+                    for bad_tw in ("14", 14.5, True):
+                        bad_cfg = {**valid_rsi_cfg, "params": {"time_window": bad_tw}}
+                        with self.subTest(bad_tw=bad_tw):
+                            resp = client.post("/api/sweeps", json=bad_cfg)
+                            self.assertEqual(resp.status_code, 422, resp.text)
+                            with self.assertRaises(ValueError):
+                                jm.submit(bad_cfg, kind="sweep")
+                            with self.assertRaises(ValueError):
+                                sweep.run_parameter_sweep(bad_cfg, cache=c)
+                            with self.assertRaises(PersistenceInvariantError):
+                                store.upsert_job(
+                                    job_id=f"bad_tw_{type(bad_tw).__name__}",
+                                    kind="sweep",
+                                    label="bad",
+                                    status="completed",
+                                    created_at=1,
+                                    config=bad_cfg,
+                                    result=valid_rsi_res,
+                                    cache=c,
+                                )
+                    self.assertEqual(app.state.history_store.list_jobs(), [])
+
+                # 2. Non-dict params (int & pair-list) rejected cleanly without AttributeError/TypeError
+                hyb_axes = {
+                    "x_axis": {"name": "threshold", "type": "number", "min": 0.2, "max": 0.4, "steps": 2},
+                    "y_axis": {"name": "smooth_window", "type": "integer", "min": 1, "max": 3, "steps": 2},
+                }
+                for label, bad_prm in (("int", 123), ("pairs", [["base_strategy", "MACrossover"]])):
+                    with self.subTest(bad_params=label):
+                        with self.assertRaises(ValueError):
+                            jm.submit({"dataset_id": "NASDAQ:AAPL", "strategy": "MLHybridStrategy", "adjustment": "splits", "params": bad_prm, **hyb_axes}, kind="sweep")
+                        with self.assertRaises(ValueError):
+                            engine.run_backtest({"dataset_id": "NASDAQ:AAPL", "strategy": "MLHybridStrategy", "adjustment": "splits", "params": bad_prm}, cache=c)
+                        with self.assertRaises(ValueError):
+                            sweep.run_parameter_sweep({"dataset_id": "NASDAQ:AAPL", "strategy": "MLHybridStrategy", "adjustment": "splits", "params": bad_prm, **hyb_axes}, cache=c)
+                        with self.assertRaises(ValueError):
+                            walk_forward.run_walk_forward_analysis({"dataset_id": "NASDAQ:AAPL", "strategy": "MLHybridStrategy", "adjustment": "splits", "n_folds": 3, "train_ratio": 0.5, "params": bad_prm}, cache=c)
+                        with self.assertRaises(PersistenceInvariantError):
+                            store.save_run(f"bad_prm_{label}", {"dataset_id": "NASDAQ:AAPL", "strategy": "MLHybridStrategy", "params": bad_prm}, valid_rsi_res, cache=c)
+                        with self.assertRaises(PersistenceInvariantError):
+                            store.upsert_job(job_id=f"bad_prm_{label}", kind="sweep", label="bad", status="completed", created_at=1, config={"dataset_id": "NASDAQ:AAPL", "strategy": "MLHybridStrategy", "params": bad_prm, **hyb_axes}, result=valid_rsi_res, cache=c)
+
+                # 3. Unhashable axis type=[] raises ValueError (never TypeError)
+                bad_type_cfg = {
+                    **valid_rsi_cfg,
+                    "x_axis": {"name": "oversold", "type": [], "min": 20, "max": 30, "steps": 2},
+                }
+                with self.assertRaises(ValueError):
+                    sweep.run_parameter_sweep(bad_type_cfg, cache=c)
+                with self.assertRaises(ValueError):
+                    jm.submit(bad_type_cfg, kind="sweep")
+
+                # 4. Persistence rejects result.x_axis=[] and explicit None axes, preserves omitted axes
+                bad_res_ax = json.loads(json.dumps(valid_rsi_res))
+                bad_res_ax["x_axis"] = []
+                with self.assertRaises(PersistenceInvariantError):
+                    store.upsert_job(job_id="bad_res_ax", kind="sweep", label="bad", status="completed", created_at=1, config=valid_rsi_cfg, result=bad_res_ax, cache=c)
+                explicit_none_cfg = {
+                    "dataset_id": "NASDAQ:AAPL",
+                    "strategy": "RSIMeanReversion",
+                    "adjustment": "splits",
+                    "params": {"time_window": 14},
+                    "x_axis": None,
+                    "y_axis": None,
+                }
+                with self.assertRaises(PersistenceInvariantError):
+                    store.upsert_job(job_id="bad_none_ax", kind="sweep", label="bad", status="completed", created_at=1, config=explicit_none_cfg, result=valid_rsi_res, cache=c)
+                omitted_ax_cfg = {
+                    "dataset_id": "NASDAQ:AAPL",
+                    "strategy": "RSIMeanReversion",
+                    "adjustment": "splits",
+                    "params": {"time_window": 14},
+                }
+                store.upsert_job(job_id="ok_omitted_ax", kind="sweep", label="ok", status="completed", created_at=2, config=omitted_ax_cfg, result=valid_rsi_res, cache=c)
+                self.assertEqual(store.get_job_record("ok_omitted_ax")["status"], "completed")
+                self.assertEqual([j["job_id"] for j in store.list_jobs()], ["ok_omitted_ax"])
+            finally:
+                if app.state.job_manager is not None:
+                    app.state.job_manager.shutdown(wait=True)
+                if app.state.history_store is not None:
+                    app.state.history_store.close()
+                jm.shutdown(wait=True)
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

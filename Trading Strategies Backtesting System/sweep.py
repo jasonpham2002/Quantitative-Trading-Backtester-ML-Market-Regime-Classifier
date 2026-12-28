@@ -25,10 +25,13 @@ from engine import (
     _safe_calendar,
     _sanitize_value,
     _slice_window_df,
+    _strict_param_float,
+    _strict_param_int,
     _validate_ml_strategy_params,
     load_dataset,
     load_dataset_with_provenance,
     resolve_effective_ml_params,
+    validate_strategy_params,
 )
 from market_calendar import format_series_timestamp, get_annualization_factor, is_intraday_interval
 from pipeline import (
@@ -103,14 +106,16 @@ DEFAULT_SWEEP_AXIS_TYPES: dict[str, str] = {
 }
 
 
-def resolve_sweep_axis_type(name: str, declared_type: Any = None) -> str:
+def resolve_sweep_axis_type(name: Any, declared_type: Any = None) -> str:
     """Resolves and validates a sweep axis's numeric type against parameter semantics."""
+    if not isinstance(name, str):
+        raise ValueError(f"Unsupported sweep axis {name!r}.")
     default = DEFAULT_SWEEP_AXIS_TYPES.get(name)
     if default is None:
         raise ValueError(f"Unsupported sweep axis '{name}'.")
     if declared_type is None:
         return default
-    if declared_type not in {"integer", "number"}:
+    if not isinstance(declared_type, str) or declared_type not in {"integer", "number"}:
         raise ValueError(f"Invalid sweep axis type {declared_type!r} for '{name}'. Use 'integer' or 'number'.")
     if name in STRICT_INTEGER_SWEEP_AXES and declared_type != "integer":
         raise ValueError(f"Sweep axis '{name}' requires type 'integer' (got {declared_type!r}).")
@@ -144,13 +149,15 @@ def _build_axis_values(
         raise ValueError(f"Axis {axis_label} steps must be between 2 and 12 (got {steps}).")
     if vmin >= vmax:
         raise ValueError(f"Axis {axis_label} min ({vmin}) must be strictly less than max ({vmax}).")
+    axis_name = spec.get("name")
     if resolved_type is not None:
         axis_type = resolved_type
-    elif spec.get("name") in DEFAULT_SWEEP_AXIS_TYPES:
-        axis_type = resolve_sweep_axis_type(spec["name"], spec.get("type"))
+    elif isinstance(axis_name, str) and axis_name in DEFAULT_SWEEP_AXIS_TYPES:
+        axis_type = resolve_sweep_axis_type(axis_name, spec.get("type"))
     else:
-        axis_type = spec.get("type") or "number"
-        if axis_type not in {"integer", "number"}:
+        raw_type = spec.get("type")
+        axis_type = "number" if raw_type is None else raw_type
+        if not isinstance(axis_type, str) or axis_type not in {"integer", "number"}:
             raise ValueError(f"Invalid Axis {axis_label} type {axis_type!r}. Use 'integer' or 'number'.")
     raw = np.linspace(vmin, vmax, steps)
     if axis_type == "integer":
@@ -173,6 +180,8 @@ def _build_axis_values(
 
 def get_allowed_sweep_axis_names(strategy_id: str, params: dict[str, Any] | None = None) -> frozenset[str]:
     """Returns parameter names genuinely swept post-fit for a strategy configuration."""
+    if params is not None and not isinstance(params, dict):
+        raise ValueError("Sweep params must be a JSON object.")
     if strategy_id == "MACrossover":
         return frozenset({"short_window", "long_window"})
     if strategy_id == "RSIMeanReversion":
@@ -180,7 +189,10 @@ def get_allowed_sweep_axis_names(strategy_id: str, params: dict[str, Any] | None
     if strategy_id == "PureMLStrategy":
         return frozenset({"entry_threshold", "exit_threshold", "smooth_window"})
     if strategy_id == "MLHybridStrategy":
-        base = str((params or {}).get("base_strategy", "MACrossover"))
+        raw_base = (params or {})["base_strategy"] if (params and "base_strategy" in params) else "MACrossover"
+        if not isinstance(raw_base, str):
+            raise ValueError(f"Unsupported base_strategy {raw_base!r}.")
+        base = raw_base
         if base == "MACrossover":
             return frozenset({"threshold", "smooth_window", "short_window", "long_window"})
         if base == "RSIMeanReversion":
@@ -234,16 +246,16 @@ def validate_sweep_axes(
 
 def _is_valid_cell(strategy_id: str, params: dict[str, Any]) -> bool:
     if strategy_id == "PureMLStrategy":
-        entry_t = float(params.get("entry_threshold", 0.45))
-        exit_t = float(params.get("exit_threshold", 0.35))
-        return 0.0 < exit_t <= entry_t < 1.0 and int(params.get("smooth_window", 3)) >= 1
+        entry_t = _strict_param_float(params.get("entry_threshold", 0.45), "entry_threshold")
+        exit_t = _strict_param_float(params.get("exit_threshold", 0.35), "exit_threshold")
+        return 0.0 < exit_t <= entry_t < 1.0 and _strict_param_int(params.get("smooth_window", 3), "smooth_window") >= 1
     base = str(params.get("base_strategy", "MACrossover")) if strategy_id == "MLHybridStrategy" else strategy_id
     if base == "MACrossover":
-        return int(params.get("short_window", 20)) < int(params.get("long_window", 50))
+        return _strict_param_int(params.get("short_window", 20), "short_window") < _strict_param_int(params.get("long_window", 50), "long_window")
     if base == "RSIMeanReversion":
-        os_val = float(params.get("oversold", 30))
-        ob_val = float(params.get("overbought", 70))
-        return 0 < os_val < ob_val < 100 and int(params.get("time_window", 14)) >= 2
+        os_val = _strict_param_float(params.get("oversold", 30), "oversold")
+        ob_val = _strict_param_float(params.get("overbought", 70), "overbought")
+        return 0 < os_val < ob_val < 100 and _strict_param_int(params.get("time_window", 14), "time_window") >= 2
     return True
 
 
@@ -294,6 +306,13 @@ def run_parameter_sweep(
 
     # Unified strict validation & conflict rejection BEFORE any manifest read / cache / provider access!
     phase4_opts = resolve_and_validate_phase4_options(config, base_params, is_sweep=True)
+    validate_strategy_params(
+        strategy_id,
+        base_params,
+        kind="sweep",
+        swept_axes=(x_axis["name"], y_axis["name"]),
+        sweep_eval_split=phase4_opts["sweep_eval_split"],
+    )
     pin_info = _resolve_input_manifest_pins(config=config, phase4_opts=phase4_opts, cache=cache)
     dataset_id = pin_info["dataset_id"]
     canon_interval = pin_info["interval"]
@@ -356,14 +375,7 @@ def run_parameter_sweep(
         model_type = str(base_params.get("model_type", "xgboost" if strategy_id == "PureMLStrategy" else "logistic_regression")).lower()
         if model_type not in ALL_ML_MODEL_TYPES:
             raise ValueError(f"Unsupported sweep model_type '{model_type}'.")
-        # Skip threshold ordering check here when grid itself varies entry/exit thresholds
         check_params = dict(base_params)
-        if strategy_id == "PureMLStrategy":
-            check_params.setdefault("entry_threshold", 0.45)
-            check_params.setdefault("exit_threshold", 0.35)
-            if check_params["exit_threshold"] > check_params["entry_threshold"]:
-                check_params["entry_threshold"], check_params["exit_threshold"] = 0.45, 0.35
-        _validate_ml_strategy_params(strategy_id, check_params)
 
         default_feat = "basic" if model_type == "logistic_regression" else "extended"
         feature_set = phase4_opts["feature_set"] or default_feat
@@ -666,12 +678,16 @@ def run_parameter_sweep(
         resolved_base_params = dict(base_params)
         for k, d in (("short_window", 20), ("long_window", 50)):
             if k not in swept_names:
-                resolved_base_params[k] = int(resolved_base_params.get(k, d))
+                resolved_base_params[k] = _strict_param_int(resolved_base_params.get(k, d), k)
     elif strategy_id == "RSIMeanReversion":
         resolved_base_params = dict(base_params)
         for k, d in (("time_window", 14), ("oversold", 30.0), ("overbought", 70.0)):
             if k not in swept_names:
-                resolved_base_params[k] = int(resolved_base_params.get(k, d)) if k == "time_window" else float(resolved_base_params.get(k, d))
+                resolved_base_params[k] = (
+                    _strict_param_int(resolved_base_params.get(k, d), k)
+                    if k == "time_window"
+                    else _strict_param_float(resolved_base_params.get(k, d), k)
+                )
     else:
         resolved_base_params = dict(base_params)
 

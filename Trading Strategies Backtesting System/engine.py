@@ -2213,6 +2213,12 @@ def _strict_param_int(val: Any, label: str) -> int:
     return val
 
 
+def _strict_param_bool(val: Any, label: str) -> bool:
+    if not isinstance(val, bool):
+        raise ValueError(f"Invalid boolean setting for {label}: {val!r}")
+    return val
+
+
 def _resolve_ensemble_member_params(
     members: list[str],
     prm: dict[str, Any],
@@ -2220,10 +2226,15 @@ def _resolve_ensemble_member_params(
     kind: str,
 ) -> dict[str, Any]:
     """Resolves canonical ensemble config and member-specific consumed hyperparameters."""
-    deduped = list(dict.fromkeys(str(x).lower() for x in members))
+    if not isinstance(members, (list, tuple)) or any(not isinstance(x, str) or not x.strip() for x in members):
+        raise ValueError("ensemble_members must be a list of non-empty model name strings.")
+    deduped = list(dict.fromkeys(x.lower() for x in members))
+    raw_weighting = prm.get("ensemble_weighting", "val_auc")
+    if not isinstance(raw_weighting, str):
+        raise ValueError(f"Invalid ensemble_weighting: {raw_weighting!r}")
     out: dict[str, Any] = {
         "ensemble_members": deduped,
-        "ensemble_weighting": str(prm.get("ensemble_weighting", "val_auc")).lower(),
+        "ensemble_weighting": raw_weighting.lower(),
     }
     if "logistic_regression" in deduped:
         out["learning_rate"] = _strict_param_float(prm.get("learning_rate", 0.05), "learning_rate")
@@ -2280,15 +2291,24 @@ def resolve_effective_ml_params(
     swept_axes: tuple[str, ...] | list[str] | set[str] | frozenset[str] = (),
 ) -> dict[str, Any]:
     """Computes canonical effective ML parameters matching backtest, sweep, and WFA execution."""
+    if params is not None and not isinstance(params, dict):
+        raise ValueError("Strategy params must be a JSON object.")
     prm = dict(params or {})
     swept = frozenset(swept_axes)
     default_model = "xgboost" if strategy_id == "PureMLStrategy" else "logistic_regression"
-    model_type = str(prm.get("model_type", default_model)).lower()
+    raw_model = prm["model_type"] if "model_type" in prm else default_model
+    if not isinstance(raw_model, str):
+        raise ValueError(f"Unsupported regime classifier {raw_model!r}.")
+    model_type = raw_model.lower()
     if model_type not in ALL_ML_MODEL_TYPES:
         raise ValueError(f"Unsupported regime classifier '{model_type}'.")
 
     uses_val = model_type in VAL_SPLIT_MODELS
-    run_hpo = kind in {"backtest", "wfa"} and bool(prm.get("enable_hpo", False)) and model_type in HPO_CAPABLE_MODELS
+    if "enable_hpo" in prm and prm["enable_hpo"] is not None:
+        hpo_flag = _strict_param_bool(prm["enable_hpo"], "enable_hpo")
+    else:
+        hpo_flag = False
+    run_hpo = kind in {"backtest", "wfa"} and hpo_flag and model_type in HPO_CAPABLE_MODELS
     out: dict[str, Any] = {
         "model_type": model_type,
         "enable_hpo": run_hpo,
@@ -2333,7 +2353,10 @@ def resolve_effective_ml_params(
         if "exit_threshold" not in swept:
             out["exit_threshold"] = xt
     elif strategy_id == "MLHybridStrategy":
-        base_name = str(prm.get("base_strategy", "MACrossover"))
+        raw_base = prm["base_strategy"] if "base_strategy" in prm else "MACrossover"
+        if not isinstance(raw_base, str):
+            raise ValueError(f"Unsupported base_strategy {raw_base!r}.")
+        base_name = raw_base
         out["base_strategy"] = base_name
         if "threshold" not in swept:
             out["threshold"] = _strict_param_float(prm.get("threshold", 0.22), "threshold")
@@ -2388,8 +2411,12 @@ def resolve_effective_ml_params(
         out["rf_min_samples_leaf"] = _strict_param_int(prm.get("rf_min_samples_leaf", 5), "rf_min_samples_leaf")
         out["random_state"] = _strict_param_int(prm.get("random_state", 42), "random_state")
     elif model_type in ENSEMBLE_MODELS:
-        raw_members = list(prm.get("ensemble_members") or ["xgboost", "lightgbm", "logistic_regression"])
-        out.update(_resolve_ensemble_member_params(raw_members, prm, kind=kind))
+        raw_members = prm.get("ensemble_members")
+        if raw_members is None:
+            raw_members = ["xgboost", "lightgbm", "logistic_regression"]
+        elif not isinstance(raw_members, (list, tuple)):
+            raise ValueError("ensemble_members must be a list of model names.")
+        out.update(_resolve_ensemble_member_params(list(raw_members), prm, kind=kind))
     elif model_type in TORCH_MODELS:
         out["torch_epochs"] = _strict_param_int(
             prm.get("torch_epochs", 60 if kind == "wfa" else 80), "torch_epochs"
@@ -2411,37 +2438,136 @@ def resolve_effective_ml_params(
     return out
 
 
-def _validate_ml_strategy_params(strategy_id: str, params: dict[str, Any]) -> None:
-    """Validates MLHybridStrategy and PureMLStrategy settings up front."""
-    model_type = str(params.get("model_type", "logistic_regression")).lower()
+def _validate_ml_strategy_params(
+    strategy_id: str,
+    params: dict[str, Any],
+    *,
+    swept: frozenset[str] = frozenset(),
+    kind: str = "backtest",
+    sweep_eval_split: str = "val_tune",
+) -> None:
+    """Validates MLHybridStrategy and PureMLStrategy settings strictly up front."""
+    if not isinstance(params, dict):
+        raise ValueError("Strategy params must be a JSON object.")
+    default_model = "xgboost" if strategy_id == "PureMLStrategy" else "logistic_regression"
+    raw_model = params["model_type"] if "model_type" in params else default_model
+    if not isinstance(raw_model, str):
+        raise ValueError(f"Unsupported regime classifier {raw_model!r}.")
+    model_type = raw_model.lower()
     if model_type not in ALL_ML_MODEL_TYPES:
         raise ValueError(f"Unsupported regime classifier '{model_type}'.")
 
     if model_type in ENSEMBLE_MODELS:
-        raw_members = list(params.get("ensemble_members") or ["xgboost", "lightgbm", "logistic_regression"])
-        deduped = list(dict.fromkeys(str(m).lower() for m in raw_members))
+        raw_members = params.get("ensemble_members")
+        if raw_members is None:
+            raw_members = ["xgboost", "lightgbm", "logistic_regression"]
+        elif not isinstance(raw_members, (list, tuple)) or any(not isinstance(m, str) or not m.strip() for m in raw_members):
+            raise ValueError("ensemble_members must be a list of non-empty model name strings.")
+        deduped = list(dict.fromkeys(m.lower() for m in raw_members))
         if len(deduped) < 2:
             raise ValueError("Soft-Voting Meta-Ensemble requires at least 2 distinct member models.")
         bad = [m for m in deduped if m not in ALL_INDIVIDUAL_MODELS]
         if bad:
             raise ValueError(f"Unsupported ensemble member model(s): {bad}")
+        if "ensemble_weighting" in params and params["ensemble_weighting"] is not None:
+            if not isinstance(params["ensemble_weighting"], str) or params["ensemble_weighting"].lower() not in {"val_auc", "equal"}:
+                raise ValueError(f"Unsupported ensemble_weighting {params['ensemble_weighting']!r}.")
 
-    smooth_w = int(params.get("smooth_window", 3))
-    if smooth_w < 1:
-        raise ValueError("Probability smoothing window must be at least 1 day.")
+    if "smooth_window" not in swept or "smooth_window" in params:
+        smooth_w = _strict_param_int(params["smooth_window"] if "smooth_window" in params else 3, "smooth_window")
+        if smooth_w < 1:
+            raise ValueError("Probability smoothing window must be at least 1 day.")
 
     if strategy_id == "PureMLStrategy":
-        entry_t = float(params.get("entry_threshold", 0.45))
-        exit_t = float(params.get("exit_threshold", 0.35))
-        if not (0.0 < exit_t <= entry_t < 1.0):
-            raise ValueError(
-                f"PureMLStrategy thresholds must satisfy 0 < exit_threshold ({exit_t}) <= entry_threshold ({entry_t}) < 1."
-            )
+        entry_t = None
+        exit_t = None
+        if "entry_threshold" not in swept or "entry_threshold" in params:
+            entry_t = _strict_param_float(params["entry_threshold"] if "entry_threshold" in params else 0.45, "entry_threshold")
+            if not (0.0 < entry_t < 1.0):
+                raise ValueError(f"PureMLStrategy entry_threshold must satisfy 0 < entry_threshold ({entry_t}) < 1.")
+        if "exit_threshold" not in swept or "exit_threshold" in params:
+            exit_t = _strict_param_float(params["exit_threshold"] if "exit_threshold" in params else 0.35, "exit_threshold")
+            if not (0.0 < exit_t < 1.0):
+                raise ValueError(f"PureMLStrategy exit_threshold must satisfy 0 < exit_threshold ({exit_t}) < 1.")
+        if "entry_threshold" not in swept and "exit_threshold" not in swept and entry_t is not None and exit_t is not None:
+            if not (exit_t <= entry_t):
+                raise ValueError(
+                    f"PureMLStrategy thresholds must satisfy 0 < exit_threshold ({exit_t}) <= entry_threshold ({entry_t}) < 1."
+                )
     elif strategy_id == "MLHybridStrategy":
-        base_name = str(params.get("base_strategy", "MACrossover"))
-        if base_name not in {"MACrossover", "RSIMeanReversion"}:
-            raise ValueError(f"Unsupported base_strategy '{base_name}'.")
-        _validate_technical_params(base_name, params)
+        raw_base = params["base_strategy"] if "base_strategy" in params else "MACrossover"
+        if not isinstance(raw_base, str) or raw_base not in {"MACrossover", "RSIMeanReversion"}:
+            raise ValueError(f"Unsupported base_strategy {raw_base!r}.")
+        if "threshold" not in swept or "threshold" in params:
+            thr = _strict_param_float(params["threshold"] if "threshold" in params else 0.22, "threshold")
+            if not (0.0 <= thr <= 1.0):
+                raise ValueError(f"MLHybridStrategy threshold must be in [0, 1] (got {thr}).")
+        _validate_technical_params(raw_base, params, swept=swept, check_ordering=True, only_present=False)
+
+    enable_hpo = False
+    if "enable_hpo" in params and params["enable_hpo"] is not None:
+        enable_hpo = _strict_param_bool(params["enable_hpo"], "enable_hpo")
+    enable_cv = False
+    if "enable_cv" in params and params["enable_cv"] is not None:
+        enable_cv = _strict_param_bool(params["enable_cv"], "enable_cv")
+    if enable_hpo and kind in {"backtest", "wfa"}:
+        if "hpo_budget" in params and params["hpo_budget"] is not None:
+            if not isinstance(params["hpo_budget"], str) or params["hpo_budget"].lower() not in {"quick", "thorough"}:
+                raise ValueError(f"Unsupported hpo_budget {params['hpo_budget']!r}.")
+        if "hpo_metric" in params and params["hpo_metric"] is not None:
+            if not isinstance(params["hpo_metric"], str) or params["hpo_metric"].lower() not in {"roc_auc", "f1_score", "log_loss"}:
+                raise ValueError(f"Unsupported hpo_metric {params['hpo_metric']!r}.")
+    if kind == "backtest" and enable_cv:
+        if "cv_mode" in params and params["cv_mode"] is not None:
+            if not isinstance(params["cv_mode"], str) or params["cv_mode"].lower() not in {"expanding", "rolling"}:
+                raise ValueError(f"Unsupported cv_mode {params['cv_mode']!r}.")
+        cv_folds = _strict_param_int(params["cv_folds"] if "cv_folds" in params else 4, "cv_folds")
+        if not (2 <= cv_folds <= 10):
+            raise ValueError(f"cv_folds must be between 2 and 10 (got {cv_folds}).")
+        cv_pg = _strict_param_int(params["cv_purge_gap"] if "cv_purge_gap" in params else 5, "cv_purge_gap")
+        if cv_pg < 0:
+            raise ValueError(f"cv_purge_gap must be >= 0 (got {cv_pg}).")
+
+    resolve_effective_ml_params(
+        strategy_id,
+        params,
+        kind=kind,
+        sweep_eval_split=sweep_eval_split,
+        swept_axes=swept,
+    )
+
+
+def validate_strategy_params(
+    strategy_id: str,
+    params: Any,
+    *,
+    kind: str = "backtest",
+    swept_axes: tuple[str, ...] | list[str] | set[str] | frozenset[str] = (),
+    sweep_eval_split: str = "val_tune",
+) -> None:
+    """Canonical strict validator for strategy parameters across API, jobs, engine, sweep, and WFA."""
+    if params is not None and not isinstance(params, dict):
+        raise ValueError(f"Strategy params must be a JSON object (got {type(params).__name__}).")
+    if strategy_id not in {"MACrossover", "RSIMeanReversion", "MLHybridStrategy", "PureMLStrategy"}:
+        raise ValueError(f"Unsupported strategy '{strategy_id}'.")
+    prm = params or {}
+    swept = frozenset(swept_axes)
+    if strategy_id in {"MACrossover", "RSIMeanReversion"}:
+        _validate_technical_params(
+            strategy_id,
+            prm,
+            swept=swept,
+            check_ordering=(kind != "wfa"),
+            only_present=(kind == "wfa"),
+        )
+    else:
+        _validate_ml_strategy_params(
+            strategy_id,
+            prm,
+            swept=swept,
+            kind=kind,
+            sweep_eval_split=sweep_eval_split,
+        )
 
 
 def _build_ml_strategy(
@@ -3659,26 +3785,50 @@ def _run_walk_forward_cv(
     }
 
 
-def _validate_technical_params(strategy_name: str, params: dict[str, Any]) -> None:
+def _validate_technical_params(
+    strategy_name: str,
+    params: dict[str, Any],
+    *,
+    swept: frozenset[str] = frozenset(),
+    check_ordering: bool = True,
+    only_present: bool = False,
+) -> None:
     if strategy_name == "MACrossover":
-        short_w = int(params.get("short_window", 20))
-        long_w = int(params.get("long_window", 50))
-        if short_w < 1 or long_w < 2:
-            raise ValueError("Moving average windows must be positive integers.")
-        if short_w >= long_w:
-            raise ValueError(
-                f"Short SMA window ({short_w}) must be strictly smaller than Long SMA window ({long_w})."
-            )
+        short_w: int | None = None
+        long_w: int | None = None
+        if ("short_window" in params) or (not only_present and "short_window" not in swept):
+            short_w = _strict_param_int(params["short_window"] if "short_window" in params else 20, "short_window")
+            if short_w < 1:
+                raise ValueError("Moving average windows must be positive integers.")
+        if ("long_window" in params) or (not only_present and "long_window" not in swept):
+            long_w = _strict_param_int(params["long_window"] if "long_window" in params else 50, "long_window")
+            if long_w < 2:
+                raise ValueError("Moving average windows must be positive integers.")
+        if check_ordering and "short_window" not in swept and "long_window" not in swept and short_w is not None and long_w is not None:
+            if short_w >= long_w:
+                raise ValueError(
+                    f"Short SMA window ({short_w}) must be strictly smaller than Long SMA window ({long_w})."
+                )
     elif strategy_name == "RSIMeanReversion":
-        win = int(params.get("time_window", 14))
-        oversold = float(params.get("oversold", 30))
-        overbought = float(params.get("overbought", 70))
-        if win < 2:
-            raise ValueError("RSI lookback window must be at least 2 days.")
-        if not (0 < oversold < overbought < 100):
-            raise ValueError(
-                f"RSI thresholds must satisfy 0 < oversold ({oversold}) < overbought ({overbought}) < 100."
-            )
+        oversold: float | None = None
+        overbought: float | None = None
+        if ("time_window" in params) or (not only_present and "time_window" not in swept):
+            win = _strict_param_int(params["time_window"] if "time_window" in params else 14, "time_window")
+            if win < 2:
+                raise ValueError("RSI lookback window must be at least 2 days.")
+        if ("oversold" in params) or (not only_present and "oversold" not in swept):
+            oversold = _strict_param_float(params["oversold"] if "oversold" in params else 30, "oversold")
+            if not (0.0 < oversold < 100.0):
+                raise ValueError(f"RSI oversold threshold must satisfy 0 < oversold ({oversold}) < 100.")
+        if ("overbought" in params) or (not only_present and "overbought" not in swept):
+            overbought = _strict_param_float(params["overbought"] if "overbought" in params else 70, "overbought")
+            if not (0.0 < overbought < 100.0):
+                raise ValueError(f"RSI overbought threshold must satisfy 0 < overbought ({overbought}) < 100.")
+        if check_ordering and "oversold" not in swept and "overbought" not in swept and oversold is not None and overbought is not None:
+            if not (oversold < overbought):
+                raise ValueError(
+                    f"RSI thresholds must satisfy 0 < oversold ({oversold}) < overbought ({overbought}) < 100."
+                )
 
 
 def run_backtest(
@@ -3701,7 +3851,10 @@ def run_backtest(
     starting_capital = float(config.get("starting_capital", 100_000.0))
     commission_pct = float(config.get("commission_pct", 0.0))
     slippage_bps = float(config.get("slippage_bps", 0.0))
-    params = dict(config.get("params") or {})
+    raw_params = config.get("params")
+    if raw_params is not None and not isinstance(raw_params, dict):
+        raise ValueError(f"Strategy params must be a JSON object (got {type(raw_params).__name__}).")
+    params = dict(raw_params or {})
 
     interval = str(config.get("interval") or "1D")
     canon_interval = normalize_supported_interval(interval)
@@ -3724,6 +3877,7 @@ def run_backtest(
         raise ValueError(f"Unsupported strategy '{strategy_id}'.")
 
     # Unified strict validation & conflict rejection BEFORE any manifest read / cache / provider access!
+    validate_strategy_params(strategy_id, params, kind="backtest")
     phase4_opts = resolve_and_validate_phase4_options(config, params)
     pin_info = _resolve_input_manifest_pins(config=config, phase4_opts=phase4_opts, cache=cache)
     dataset_id = pin_info["dataset_id"]

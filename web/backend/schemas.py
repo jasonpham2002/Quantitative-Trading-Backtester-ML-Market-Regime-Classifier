@@ -252,7 +252,10 @@ class BacktestConfigRequest(_DailyDataOptionsMixin):
 
     @model_validator(mode="after")
     def validate_unified_phase4_options(self) -> "BacktestConfigRequest":
+        from engine import validate_strategy_params
+
         self._apply_unified_phase4(is_sweep=False, is_wfa=False)
+        validate_strategy_params(self.strategy, self.params, kind="backtest")
         return self
 
 
@@ -308,14 +311,22 @@ class ParameterSweepRequest(_DailyDataOptionsMixin):
 
     @model_validator(mode="after")
     def validate_unified_phase4_options(self) -> "ParameterSweepRequest":
-        self._apply_unified_phase4(is_sweep=True, is_wfa=False)
+        from engine import validate_strategy_params
         from sweep import resolve_sweep_axis_type, validate_sweep_axes
 
+        self._apply_unified_phase4(is_sweep=True, is_wfa=False)
         validate_sweep_axes(self.strategy, self.x_axis.model_dump(), self.y_axis.model_dump(), self.params)
         if self.x_axis.type is None:
             self.x_axis.type = resolve_sweep_axis_type(self.x_axis.name, None)
         if self.y_axis.type is None:
             self.y_axis.type = resolve_sweep_axis_type(self.y_axis.name, None)
+        validate_strategy_params(
+            self.strategy,
+            self.params,
+            kind="sweep",
+            swept_axes=(self.x_axis.name, self.y_axis.name),
+            sweep_eval_split=self.sweep_eval_split,
+        )
         return self
 
 
@@ -365,7 +376,10 @@ class WalkForwardRequest(_DailyDataOptionsMixin):
 
     @model_validator(mode="after")
     def validate_ml_purge_gap(self) -> "WalkForwardRequest":
+        from engine import validate_strategy_params
+
         self._apply_unified_phase4(is_sweep=False, is_wfa=True)
+        validate_strategy_params(self.strategy, self.params, kind="wfa")
         return self
 
 
