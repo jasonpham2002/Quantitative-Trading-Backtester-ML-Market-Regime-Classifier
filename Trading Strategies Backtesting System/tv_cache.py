@@ -4502,12 +4502,19 @@ class MarketDataCache:
     ) -> dict[str, Any]:
         """Strictly offline deterministic replay of ALL roles in an immutable input_manifest."""
         body = self.read_input_manifest(input_manifest_id)
+        calendar_context = None
         if calendar_window is not None and body.get("calendar"):
             start, end = (pd.to_datetime(value, utc=True) for value in calendar_window)
             years = {int(part["year"]) for part in body["calendar"]}
             if not set(range(start.year, end.year + 1)) <= years:
                 raise SnapshotIdentityMismatchError("Pinned calendar partitions do not cover the requested derived context; no live substitution is permitted")
-            body = {**body, "calendar_window_start_utc": start.isoformat(), "calendar_window_end_utc": end.isoformat()}
+            parts = [part for part in body["calendar"] if start.year <= int(part["year"]) <= end.year]
+            roles = {part.get("role") or f"calendar:{'-'.join(part['countries'])}:{part['year']}" for part in parts}
+            calendar_context = {"calendar_window_start_utc": start.isoformat(), "calendar_window_end_utc": end.isoformat(),
+                                "calendar": parts,
+                                "snapshot_refs": [ref for ref in body["snapshot_refs"] if ref["kind"] != "calendar" or ref["role"] in roles],
+                                "calendar_snapshot_sha256": _sha256_json({"countries": parts[0]["countries"], "min_importance": parts[0]["min_importance"],
+                                    "partitions": [(part["year"], part["snapshot_sha256"]) for part in sorted(parts, key=lambda part: part["year"]) ]})}
         p_info = body.get("primary_ohlcv") or {}
         if p_info.get("provisional_bar_included") is True:
             raise SnapshotIdentityMismatchError(
@@ -4573,6 +4580,7 @@ class MarketDataCache:
         out: dict[str, Any] = {
             "input_manifest_id": input_manifest_id,
             "manifest": body,
+            "calendar_context": calendar_context,
             "primary_result": None,
             "split_adjusted_close": None,
             "fundamental_series": {},
@@ -4582,7 +4590,7 @@ class MarketDataCache:
             out["primary_result"] = self.get_ohlcv(
                 p_info["canonical_symbol"],
                 interval=p_info.get("interval", "1D"),
-                adjustment=p_info.get("adjustment", "dividends"),
+                adjustment=expected_adjustment or p_info.get("requested_adjustment") or p_info.get("adjustment", "dividends"),
                 session_type=p_info.get("session_type", "regular"),
                 start_date=p_info.get("start_date"),
                 end_date=p_info.get("end_date"),
@@ -4623,7 +4631,7 @@ class MarketDataCache:
                 raise SnapshotIdentityMismatchError("Input manifest statement currency differs from immutable snapshot metadata")
             out["fundamental_series"][finfo["fund_id"]] = df_f
 
-        cal_parts = body.get("calendar") or []
+        cal_parts = (calendar_context or body).get("calendar") or []
         if cal_parts:
             c_dfs: list[pd.DataFrame] = []
             for cinfo in cal_parts:
@@ -4644,8 +4652,8 @@ class MarketDataCache:
                 comb["event_ts_utc"] = pd.to_datetime(comb["event_ts_utc"], utc=True).dt.as_unit("ns")
                 comb = comb.sort_values(["timestamp", "event_id"], kind="mergesort").drop_duplicates(subset=["event_id"], keep="last")
                 # Slice strictly to the recorded calendar window so replay matches initial run event_count bit-for-bit!
-                cw_s = body.get("calendar_window_start_utc")
-                cw_e = body.get("calendar_window_end_utc")
+                cw_s = (calendar_context or body).get("calendar_window_start_utc")
+                cw_e = (calendar_context or body).get("calendar_window_end_utc")
                 if not cw_s and p_info.get("start_date"):
                     ts_s = pd.Timestamp(p_info["start_date"])
                     cw_s = ((ts_s.tz_localize("UTC") if ts_s.tzinfo is None else ts_s.tz_convert("UTC")) - pd.Timedelta(days=60)).isoformat()

@@ -150,6 +150,8 @@ class _StubProvider:
             return self.identities[up]
         if up in CURATED_SYMBOLS:
             return CURATED_SYMBOLS[up]
+        if up == "AMEX:SPY":
+            return CURATED_SYMBOLS["SPY"]
         if ":" in up:
             exch, sym = up.split(":", 1)
             ac = "crypto" if exch in {"COINBASE", "BINANCE"} else ("fx" if exch in {"FX_IDC", "OANDA"} else "equity")

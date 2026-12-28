@@ -12,6 +12,22 @@ from tv_symbols import SymbolResolver
 import fetch_data
 
 class TestDerivedContext(unittest.TestCase):
+    def test_narrowing_selects_partitions_before_duplicate_resolution_and_preserves_source_identity(self):
+        h=prior.TestDurableReplayDiagnostics()
+        with tempfile.TemporaryDirectory() as td:
+            c=h.cache(Path(td));cal=c.provider.calendar_df
+            events=[prior.prior.support._make_calendar_df(date,1) for date in ('2020-11-17','2021-01-04')]
+            for event in events:event['event_id']='rescheduled-release'
+            c.provider.calendar_df=pd.concat([cal[cal.event_ts_utc<pd.Timestamp('2020-10-01',tz='UTC')],*events],ignore_index=True)
+            source=prior.engine.run_backtest(h.cfg,cache=c);mid=source.metadata['data_provenance']['input_manifest_id']
+            direct=c.replay_input_manifest(mid,calendar_window=('2017-11-03','2020-12-28'))
+            self.assertEqual(prior.tv_cache._sha256_json(direct['manifest']),direct['input_manifest_id'])
+            self.assertIn('rescheduled-release',set(direct['calendar_df'].event_id))
+            cfg={**h.cfg,'end_date':'2020-11-13'}
+            a=prior.engine.run_backtest({**cfg,'input_manifest_id':mid},cache=c)
+            b=prior.engine.run_backtest({**cfg,'cache_only':True},cache=c)
+            self.assertEqual(a.to_dict()['equity_curve'],b.to_dict()['equity_curve'])
+            self.assertEqual(a.metadata['data_provenance']['calendar_snapshot_sha256'],b.metadata['data_provenance']['calendar_snapshot_sha256'])
     def test_derived_calendar_context_expands_offline_or_rejects_missing_partitions(self):
         h=prior.TestDurableReplayDiagnostics()
         with tempfile.TemporaryDirectory() as td:
@@ -65,6 +81,9 @@ class TestDerivedContext(unittest.TestCase):
                     cfg={**h.cfg,'dataset_id':symbol,'adjustment':adj};r=prior.engine.run_backtest(cfg,cache=c);p=r.metadata['data_provenance']
                     for prov in (p,prior.engine.run_backtest({'strategy':cfg['strategy'],'params':cfg['params'],'input_manifest_id':p['input_manifest_id']},cache=c).metadata['data_provenance']):
                         self.assertEqual(prov['requested_adjustment'],adj);self.assertEqual(prov['adjustment_fallback_reason'],'crypto_unadjusted' if adj=='dividends' else None)
+                    raw=c.replay_input_manifest(p['input_manifest_id'])['primary_result'].provenance
+                    self.assertEqual(raw.requested_adjustment,adj)
+                    self.assertEqual(raw.adjustment_fallback_reason,'crypto_unadjusted' if adj=='dividends' else None)
                     store.save_run(adj,cfg,r.to_dict(),cache=c)
                     saved=store.get_run(adj);self.assertEqual(saved['data_provenance']['requested_adjustment'],adj)
                     other='none' if adj=='dividends' else 'dividends'

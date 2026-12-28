@@ -1860,7 +1860,7 @@ def _prepare_phase4_ml_inputs(
             expected_fundamental_lag_days=phase4_cfg.get("fundamental_lag_days"),
             calendar_window=macro_calendar_window(window_df.index.min(), window_df.index.max()),
         )
-        m_body = replayed["manifest"]
+        m_body = {**replayed["manifest"], **(replayed.get("calendar_context") or {})}
         p_info_rep = m_body.get("primary_ohlcv") or {}
         if p_info_rep.get("incomplete_bar_policy") == "include_incomplete_last_bar_explicit":
             obs_n = p_info_rep.get("observed_window_bar_count")

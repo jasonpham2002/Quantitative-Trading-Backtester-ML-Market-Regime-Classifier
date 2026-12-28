@@ -105,14 +105,20 @@ def _canon_tv_sess(raw: Any) -> str:
 _ALLOWED_RUN_PROVIDERS = frozenset({"tradingview", "legacy_csv", "legacy_csv_local"})
 
 
-def _validate_persisted_phase4_settings(config: dict[str, Any], provenance: dict[str, Any], cache: Any, *, kind: str = "backtest") -> None:
-    if not provenance.get("input_manifest_id") or cache is None:
+def _validate_persisted_phase4_settings(config: dict[str, Any], provenance: dict[str, Any], cache: Any, *, kind: str = "backtest", result: dict[str, Any] | None = None) -> None:
+    result = result or {}
+    meta = result.get("metadata") or {}
+    summary = provenance.get("fitted_transforms_summary") or {}
+    if provenance.get("provider") != "tradingview" or cache is None:
         return
     from engine import _resolve_input_manifest_pins
     from pipeline import resolve_and_validate_phase4_options, sync_phase4_options_into_config
+    import pandas as pd
 
     try:
         options = resolve_and_validate_phase4_options(config, is_sweep=kind == "sweep", is_wfa=kind == "wfa")
+        if not (provenance.get("input_manifest_id") or summary) and not (config.get("strategy") in {"PureMLStrategy", "MLHybridStrategy"} and (options["input_manifest_id"] or options["feature_set"] in {"macro", "full_quant"})):
+            return
         pins = _resolve_input_manifest_pins(config=config, phase4_opts=options, cache=cache)
         options["fundamental_lag_days"] = pins["fundamental_lag_days"]
         effective = sync_phase4_options_into_config(config, options, is_sweep=kind == "sweep")
@@ -121,10 +127,33 @@ def _validate_persisted_phase4_settings(config: dict[str, Any], provenance: dict
             strategy = config.get("strategy", "MACrossover")
             model = str((config.get("params") or {}).get("model_type", "xgboost" if strategy == "PureMLStrategy" else "logistic_regression")).lower()
             options["feature_set"] = "basic" if model == "logistic_regression" else "extended"
-        body = cache.read_input_manifest(provenance["input_manifest_id"])
+        body = cache.read_input_manifest(provenance["input_manifest_id"]) if provenance.get("input_manifest_id") else {**meta, **(result.get("ml_diagnostics") or {}), **summary}
+        if provenance.get("input_manifest_id"):
+            version = body.get("transform_version", "train_only_zscore_winsor_v1")
+            if version != provenance.get("transform_version") or any(state.get("transform_version") != version for state in summary.get("folds", [summary])):
+                raise PersistenceInvariantError("Result manifest, provenance and fitted transform versions contradict")
+        if options["feature_set"] in {"macro", "full_quant"} and not provenance.get("input_manifest_id"):
+            raise PersistenceInvariantError("Effective rich feature requirements require a result input manifest")
         for key in ("feature_set", "split_policy", "lookback_mode", "prediction_horizon_bars", "fundamental_lag_days", "include_missing_flags", "non_equity_fallback"):
-            if options[key] != body.get("requested_feature_set" if key == "feature_set" else key):
+            recorded = body.get("requested_feature_set" if key == "feature_set" else key)
+            if (provenance.get("input_manifest_id") and recorded is None) or (recorded is not None and options[key] != recorded):
                 raise PersistenceInvariantError(f"Effective saved config {key} contradicts its result input manifest")
+        source = pins.get("manifest_body")
+        if source and source.get("transform_version", "train_only_zscore_winsor_v1") != provenance.get("transform_version"):
+            raise PersistenceInvariantError("Source and result transform versions contradict")
+        if kind == "sweep" and options["sweep_eval_split"] != meta.get("sweep_eval_split"):
+            raise PersistenceInvariantError("Saved sweep selection split contradicts its result")
+        for key, field in (("snapshot_sha256", "snapshot_sha256"), ("replay_manifest_id", "replay_manifest_id"), ("expected_dataset_version", "dataset_version")):
+            if pins[key] is not None and pins[key] != provenance.get(field):
+                raise PersistenceInvariantError("Effective saved primary pin contradicts its result")
+        observed = cache.get_ohlcv(pins["dataset_id"], interval=pins["interval"], adjustment=pins["adjustment"],
+                                  session_type=pins["session_type"], start_date=pins["start_date"], end_date=pins["end_date"],
+                                  snapshot_sha256=provenance["snapshot_sha256"], replay_manifest_id=provenance["replay_manifest_id"],
+                                  cache_only=True, allow_partial_history=bool(config.get("allow_partial_history", False)),
+                                  drop_incomplete_last_bar=bool(config.get("drop_incomplete_last_bar", True))).df
+        for actual, field in ((observed.index.min(), "effective_first_utc"), (observed.index.max(), "effective_last_utc")):
+            if observed.empty or provenance.get(field) is None or pd.to_datetime(actual, utc=True) != pd.to_datetime(provenance[field], utc=True):
+                raise PersistenceInvariantError("Effective saved date window contradicts observed result bounds")
     except ValueError as exc:
         raise PersistenceInvariantError(str(exc)) from exc
 
@@ -1400,7 +1429,7 @@ class RunHistoryStore:
         ml_diag = result_dict.get("ml_diagnostics")
         prov = meta.get("data_provenance") if isinstance(meta.get("data_provenance"), dict) else None
         if prov:
-            _validate_persisted_phase4_settings(config, prov, cache)
+            _validate_persisted_phase4_settings(config, prov, cache, result=result_dict)
 
         ml_summary = None
         if ml_diag:
@@ -1812,7 +1841,7 @@ class RunHistoryStore:
                 str(prov.get("canonical_symbol") or ""), cache,
             )
             def persist_verified(*_):
-                _validate_persisted_phase4_settings(record.get("config") or {}, prov, cache, kind=record.get("kind", "backtest"))
+                _validate_persisted_phase4_settings(record.get("config") or {}, prov, cache, kind=record.get("kind", "backtest"), result=result)
                 self._upsert_job_record(**record)
 
             cache.register_snapshot_reference(
