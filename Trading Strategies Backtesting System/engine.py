@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
+import io
 import math
 import os
 import re
@@ -301,6 +302,20 @@ class BacktestResult:
         }
 
 
+def _normalize_parquet_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Normalizes DatetimeIndex and forward-fills prices (preserving Volume) for Parquet frames."""
+    if "Date" in df.columns:
+        df["Date"] = pd.to_datetime(df["Date"])
+        df = df.set_index("Date")
+    elif "date" in df.columns:
+        df["date"] = pd.to_datetime(df["date"])
+        df = df.set_index("date")
+    elif not isinstance(df.index, pd.DatetimeIndex):
+        df.index = pd.to_datetime(df.index)
+
+    return _ffill_prices_preserve_volume(df.sort_index())
+
+
 def _read_parquet_df(file_path: Path) -> pd.DataFrame:
     """Reads a Parquet file via pandas or duckdb fallback, normalizing DatetimeIndex."""
     try:
@@ -311,17 +326,7 @@ def _read_parquet_df(file_path: Path) -> pd.DataFrame:
         escaped = str(file_path).replace("'", "''")
         df = duckdb.sql(f"SELECT * FROM read_parquet('{escaped}')").df()
 
-    if "Date" in df.columns:
-        df["Date"] = pd.to_datetime(df["Date"])
-        df = df.set_index("Date")
-    elif "date" in df.columns:
-        df["date"] = pd.to_datetime(df["date"])
-        df = df.set_index("date")
-    elif not isinstance(df.index, pd.DatetimeIndex):
-        df.index = pd.to_datetime(df.index)
-
-    df = _ffill_prices_preserve_volume(df.sort_index())
-    return df
+    return _normalize_parquet_df(df)
 
 
 def _discover_legacy_csv_datasets() -> dict[str, tuple[str, Path, str, str]]:
@@ -456,6 +461,27 @@ def _load_df_from_path(ticker: str, path: Path, fmt: str) -> pd.DataFrame:
     required = {"Close"}
     if not required.issubset(set(df.columns)):
         raise ValueError(f"Dataset '{path.name}' is missing required 'Close' column.")
+    return df
+
+
+def _load_legacy_df_from_bytes(
+    ticker: str,
+    raw_bytes: bytes,
+    fmt: str,
+    *,
+    source_name: str = "<bytes>",
+) -> pd.DataFrame:
+    buf = io.BytesIO(raw_bytes)
+    if fmt == "parquet":
+        df = _normalize_parquet_df(pd.read_parquet(buf))
+    else:
+        dp = DataPipeline(start_date=None, end_date=None, ticker=ticker)
+        df = dp.fetch_data(buf)
+        if not isinstance(df.index, pd.DatetimeIndex):
+            df.index = pd.to_datetime(df.index)
+        df = df.sort_index()
+    if "Close" not in df.columns:
+        raise ValueError(f"Dataset '{source_name}' is missing required 'Close' column.")
     return df
 
 
@@ -671,8 +697,8 @@ def _load_dataset_impl(
             provider_name=provider_name,
             path=path,
             df=df,
-            requested_start=start_date,
-            requested_end=end_date,
+            requested_start=req_start,
+            requested_end=req_end,
         )
         return ticker, df, prov
 

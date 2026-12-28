@@ -4416,7 +4416,7 @@ class MarketDataCache:
                 isinstance(nef, str) and nef in SUPPORTED_INPUT_MANIFEST_FALLBACKS,
                 f"invalid non_equity_fallback {nef!r}",
             )
-        def _validate_fitted_state(st: Any, label: str) -> None:
+        def _validate_fitted_state(st: Any, label: str) -> dict[str, Any]:
             import sys as _sys
 
             _mrp_dir = str(Path(__file__).resolve().parent.parent / "Market_Regime_Prediction")
@@ -4490,15 +4490,28 @@ class MarketDataCache:
                 and all(isinstance(x, str) and bool(x.strip()) for x in fnames),
                 f"invalid feature_names in {label}",
             )
-            flags_s = (
-                st["include_missing_flags"]
-                if "include_missing_flags" in st
-                else (fnames == feature_names_for_set(efs_s, include_missing_flags=True))
-            )
-            require(
-                isinstance(flags_s, bool) and fnames == feature_names_for_set(efs_s, include_missing_flags=flags_s),
-                f"invalid feature_names/order or include_missing_flags in {label}",
-            )
+            names_false = feature_names_for_set(efs_s, include_missing_flags=False)
+            names_true = feature_names_for_set(efs_s, include_missing_flags=True)
+            if "include_missing_flags" in st:
+                flags_s = st["include_missing_flags"]
+                require(
+                    isinstance(flags_s, bool) and fnames == (names_true if flags_s else names_false),
+                    f"invalid feature_names/order or include_missing_flags in {label}",
+                )
+                known_flags: bool | None = flags_s
+            elif names_true != names_false:
+                if fnames == names_true:
+                    known_flags = True
+                elif fnames == names_false:
+                    known_flags = False
+                else:
+                    require(False, f"invalid feature_names/order or include_missing_flags in {label}")
+            else:
+                require(
+                    fnames == names_false,
+                    f"invalid feature_names/order or include_missing_flags in {label}",
+                )
+                known_flags = None
             for runtime_k, stat_key in (("mean_", "mean"), ("std_", "std")):
                 stat_vals = st.get(stat_key)
                 require(
@@ -4604,9 +4617,9 @@ class MarketDataCache:
                 require(tv_s == body["transform_version"], f"{label}.transform_version contradicts manifest")
             if "requested_feature_set" in body:
                 require(rfs_s == body["requested_feature_set"], f"{label}.requested_feature_set contradicts manifest")
-            if "include_missing_flags" in body:
+            if "include_missing_flags" in body and known_flags is not None:
                 require(
-                    type(flags_s) is bool and flags_s == body["include_missing_flags"],
+                    type(known_flags) is bool and known_flags == body["include_missing_flags"],
                     f"{label}.include_missing_flags contradicts manifest",
                 )
             for opt_k in (
@@ -4622,6 +4635,63 @@ class MarketDataCache:
                         type(st[opt_k]) is type(body[opt_k]) and st[opt_k] == body[opt_k],
                         f"{label}.{opt_k} contradicts manifest",
                     )
+            return {
+                "feature_schema_version": fsv_s,
+                "transform_version": tv_s,
+                "requested_feature_set": rfs_s,
+                "include_missing_flags": known_flags,
+                "non_equity_fallback": st.get("non_equity_fallback"),
+                "split_policy": st.get("split_policy"),
+                "lookback_mode": st.get("lookback_mode"),
+                "prediction_horizon_bars": st.get("prediction_horizon_bars"),
+                "fundamental_lag_days": st.get("fundamental_lag_days"),
+            }
+
+        def _reconcile_manifest_states(
+            states_with_labels: list[tuple[str, dict[str, Any], dict[str, Any]]],
+        ) -> dict[str, Any]:
+            resolved: dict[str, Any] = {}
+            for field in (
+                "feature_schema_version",
+                "transform_version",
+                "requested_feature_set",
+                "include_missing_flags",
+                "non_equity_fallback",
+                "split_policy",
+                "lookback_mode",
+                "prediction_horizon_bars",
+                "fundamental_lag_days",
+            ):
+                anchor_label: str | None = None
+                anchor_val: Any = None
+                if field in body and body[field] is not None:
+                    anchor_label = "manifest"
+                    anchor_val = body[field]
+                for label, _st, info in states_with_labels:
+                    val = info.get(field)
+                    if val is None:
+                        continue
+                    if anchor_val is None:
+                        anchor_label = label
+                        anchor_val = val
+                    else:
+                        require(
+                            type(val) is type(anchor_val) and val == anchor_val,
+                            f"{label}.{field} contradicts {anchor_label}",
+                        )
+                resolved[field] = anchor_val
+            eff_nef = resolved.get("non_equity_fallback")
+            if eff_nef is not None:
+                for label, st, _info in states_with_labels:
+                    if st.get("feature_fallback_reason") is not None:
+                        efs_s = st.get("effective_feature_set")
+                        if eff_nef == "macro":
+                            require(efs_s == "macro", f"fallback policy 'macro' requires effective_feature_set='macro' in {label}")
+                        elif eff_nef == "fixed_width_imputed":
+                            require(efs_s == "full_quant", f"fallback policy 'fixed_width_imputed' requires effective_feature_set='full_quant' in {label}")
+                        elif eff_nef == "error":
+                            require(False, f"feature_fallback_reason present under non_equity_fallback='error' in {label}")
+            return resolved
 
         if "feature_fallback_reason" in body and body["feature_fallback_reason"] is not None:
             fbr = body["feature_fallback_reason"]
@@ -4656,8 +4726,15 @@ class MarketDataCache:
                     "unexpected keys in multi-fold fitted_transforms_summary",
                 )
                 require(isinstance(fts["folds"], list) and bool(fts["folds"]), "invalid fitted_transforms_summary.folds")
-                for fi, sf in enumerate(fts["folds"]):
-                    _validate_fitted_state(sf, f"fitted_transforms_summary.folds[{fi}]")
+                fold_state_tuples = [
+                    (
+                        f"fitted_transforms_summary.folds[{fi}]",
+                        sf,
+                        _validate_fitted_state(sf, f"fitted_transforms_summary.folds[{fi}]"),
+                    )
+                    for fi, sf in enumerate(fts["folds"])
+                ]
+                _reconcile_manifest_states(fold_state_tuples)
                 fold_effs = [sf["effective_feature_set"] for sf in fts["folds"]]
                 fold_fbrs = [sf.get("feature_fallback_reason") for sf in fts["folds"]]
                 if "effective_feature_set" in body:
@@ -4671,7 +4748,7 @@ class MarketDataCache:
                         "feature_fallback_reason must match fitted_transforms_summary.folds",
                     )
             else:
-                _validate_fitted_state(fts, "fitted_transforms_summary")
+                primary_info = _validate_fitted_state(fts, "fitted_transforms_summary")
                 if "effective_feature_set" in body:
                     require(
                         body["effective_feature_set"] == fts["effective_feature_set"],
@@ -4703,9 +4780,31 @@ class MarketDataCache:
                     _is_int(cv_n) and 2 <= cv_n <= 10 and cv_n == len(cv_folds),
                     "invalid fitted_transforms_summary.cross_validation.n_folds",
                 )
-                cv_policy = body.get("split_policy", fts.get("split_policy"))
-                cv_lookback = body.get("lookback_mode", fts.get("lookback_mode"))
-                cv_horizon = body.get("prediction_horizon_bars", fts.get("prediction_horizon_bars"))
+                cv_state_tuples: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+                for ci, cf in enumerate(cv_folds):
+                    require(isinstance(cf, dict) and bool(cf), f"invalid fitted_transforms_summary.cross_validation.folds[{ci}]")
+                    require(
+                        _is_int(cf.get("fold")) and cf["fold"] == ci + 1,
+                        f"invalid fold index on fitted_transforms_summary.cross_validation.folds[{ci}]",
+                    )
+                    require(
+                        "fitted_transforms_summary" in cf,
+                        f"missing fitted_transforms_summary on fitted_transforms_summary.cross_validation.folds[{ci}]",
+                    )
+                    cf_label = f"fitted_transforms_summary.cross_validation.folds[{ci}].fitted_transforms_summary"
+                    cf_st = cf["fitted_transforms_summary"]
+                    cf_info = _validate_fitted_state(cf_st, cf_label)
+                    for fk in ("requested_feature_set", "effective_feature_set", "feature_fallback_reason"):
+                        if fk in cf:
+                            require(
+                                cf[fk] == cf_st.get(fk),
+                                f"cross_validation.folds[{ci}].{fk} contradicts fitted_transforms_summary",
+                            )
+                    cv_state_tuples.append((cf_label, cf_st, cf_info))
+                resolved_cfg = _reconcile_manifest_states([("fitted_transforms_summary", fts, primary_info), *cv_state_tuples])
+                cv_policy = resolved_cfg["split_policy"]
+                cv_lookback = resolved_cfg["lookback_mode"]
+                cv_horizon = resolved_cfg["prediction_horizon_bars"]
                 cv_pg = cv_fts.get("purge_gap")
                 require(
                     _is_int(cv_pg) and cv_pg >= 0,
@@ -4749,58 +4848,55 @@ class MarketDataCache:
                         "cross_validation.min_purge_gap below prediction_horizon_bars",
                     )
                 if min_pg is not None:
-                    eff_cv_min: int | None = min_pg
+                    known_min: int | None = min_pg
+                    exact_known = True
                 elif req_pg is not None:
-                    eff_cv_min = (
-                        req_pg
-                        if cv_policy == "legacy_v1"
-                        else (max(req_pg, cv_horizon) if (cv_policy == "purged_v2" and cv_horizon is not None) else req_pg)
-                    )
+                    if cv_policy == "legacy_v1":
+                        known_min = req_pg
+                        exact_known = True
+                    elif cv_policy == "purged_v2" and cv_horizon is not None:
+                        known_min = max(req_pg, cv_horizon)
+                        exact_known = True
+                    else:
+                        known_min = req_pg
+                        exact_known = False
                 elif cv_policy == "purged_v2" and cv_horizon is not None:
-                    eff_cv_min = int(cv_horizon)
+                    known_min = int(cv_horizon)
+                    exact_known = False
                 else:
-                    eff_cv_min = None
-                allow_scaled_ge = cv_policy != "legacy_v1" and str(cv_lookback or "").lower() != "bar_native"
+                    known_min = None
+                    exact_known = False
+                is_legacy_cv = cv_policy == "legacy_v1"
+                is_bar_native_cv = str(cv_lookback or "").lower() == "bar_native"
+                must_be_uniform = is_legacy_cv or is_bar_native_cv
+                allow_scaled_ge = (not is_legacy_cv) and (not is_bar_native_cv)
                 fold_gaps: list[int] = []
                 for ci, cf in enumerate(cv_folds):
-                    require(isinstance(cf, dict) and bool(cf), f"invalid fitted_transforms_summary.cross_validation.folds[{ci}]")
-                    require(
-                        _is_int(cf.get("fold")) and cf["fold"] == ci + 1,
-                        f"invalid fold index on fitted_transforms_summary.cross_validation.folds[{ci}]",
-                    )
-                    require(
-                        "fitted_transforms_summary" in cf,
-                        f"missing fitted_transforms_summary on fitted_transforms_summary.cross_validation.folds[{ci}]",
-                    )
-                    _validate_fitted_state(
-                        cf["fitted_transforms_summary"],
-                        f"fitted_transforms_summary.cross_validation.folds[{ci}].fitted_transforms_summary",
-                    )
-                    cf_st = cf["fitted_transforms_summary"]
-                    for fk in ("requested_feature_set", "effective_feature_set", "feature_fallback_reason"):
-                        if fk in cf:
-                            require(
-                                cf[fk] == cf_st.get(fk),
-                                f"cross_validation.folds[{ci}].{fk} contradicts fitted_transforms_summary",
-                            )
                     cfg_fg = cf.get("purge_gap")
                     require(_is_int(cfg_fg) and cfg_fg >= 0, f"invalid purge_gap on cross_validation.folds[{ci}]")
-                    if eff_cv_min is not None:
-                        if allow_scaled_ge:
+                    if known_min is not None:
+                        if exact_known and not allow_scaled_ge:
                             require(
-                                cfg_fg >= eff_cv_min,
-                                f"cross_validation.folds[{ci}].purge_gap below minimum {eff_cv_min}",
+                                cfg_fg == known_min,
+                                f"cross_validation.folds[{ci}].purge_gap contradicts expected {known_min}",
                             )
                         else:
                             require(
-                                cfg_fg == eff_cv_min,
-                                f"cross_validation.folds[{ci}].purge_gap contradicts expected {eff_cv_min}",
+                                cfg_fg >= known_min,
+                                f"cross_validation.folds[{ci}].purge_gap below minimum {known_min}",
                             )
                     fold_gaps.append(int(cfg_fg))
+                if must_be_uniform:
+                    require(
+                        len(set(fold_gaps)) == 1,
+                        "cross_validation fold purge_gap values must be uniform under legacy_v1 or bar_native",
+                    )
                 require(
-                    cv_pg == max(([eff_cv_min] if eff_cv_min is not None else []) + fold_gaps),
+                    cv_pg == max(([known_min] if known_min is not None else []) + fold_gaps),
                     "cross_validation.purge_gap contradicts fold max",
                 )
+            elif "folds" not in fts:
+                _reconcile_manifest_states([("fitted_transforms_summary", fts, primary_info)])
 
         primary = body.get("primary_ohlcv")
         require(isinstance(primary, dict), "missing primary")

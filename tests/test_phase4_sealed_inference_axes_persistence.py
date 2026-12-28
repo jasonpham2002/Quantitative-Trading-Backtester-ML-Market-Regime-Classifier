@@ -3394,6 +3394,267 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_r29_parquet_parity_empty_dates_basic_flags_and_cv_omissions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c = self.h.cache(root / "cache")
+            store = RunHistoryStore(root / "runs.db")
+            try:
+                idx = pd.date_range("2019-01-02", periods=650, freq="B")
+                closes = np.linspace(100.0, 140.0, len(idx)) + np.sin(np.arange(len(idx)) / 7.0) * 4.0
+                base_frame = pd.DataFrame(
+                    {"Date": idx.strftime("%Y-%m-%d"), "Open": closes, "High": closes + 1.0, "Low": closes - 1.0, "Close": closes, "Volume": 1_000_000}
+                )
+
+                # 1. Legacy Parquet WFA controls: "Date", lowercase "date", and interior NaN Close
+                for pq_label, df_mut in (
+                    ("upper_Date", lambda d: d),
+                    ("lower_date", lambda d: d.rename(columns={"Date": "date"})),
+                    ("nan_close", lambda d: d.assign(Close=d["Close"].mask(d.index.isin([10, 120, 420])))),
+                ):
+                    pq_dir = root / f"pq_{pq_label}"
+                    pq_dir.mkdir()
+                    pq_path = pq_dir / "SAMPLE.parquet"
+                    df_mut(base_frame.copy()).to_parquet(pq_path, index=False)
+                    pq_cfg = {
+                        "dataset_id": "LEGACY_CSV:SAMPLE",
+                        "strategy": "PureMLStrategy",
+                        "mode": "expanding",
+                        "n_folds": 3,
+                        "train_ratio": 0.5,
+                        "purge_gap": 5,
+                        "params": {"feature_set": "basic", "model_type": "xgboost", "enable_hpo": False, "tree_max_depth": 4, "tree_n_estimators": 250},
+                    }
+                    with patch.object(engine, "DATA_DIR", pq_dir):
+                        pq_res = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(pq_cfg, cache=c)))
+                        with self.subTest(parquet_wfa=pq_label):
+                            store.upsert_job(
+                                job_id=f"ok_r29_pq_{pq_label}", kind="wfa", label=pq_label, status="completed",
+                                created_at=1, config=pq_cfg, result=pq_res, cache=c,
+                            )
+                            tampered = json.loads(json.dumps(pq_res))
+                            tampered["stitched_curve"][10]["date"] = "1999-01-01"
+                            with self.assertRaises(PersistenceInvariantError):
+                                store.upsert_job(
+                                    job_id=f"bad_r29_pq_{pq_label}", kind="wfa", label=pq_label, status="completed",
+                                    created_at=2, config=pq_cfg, result=tampered, cache=c,
+                                )
+
+                # 2. Legacy CSV WFA with start_date="" / end_date="" normalizes provenance to None; forged "" rejected
+                csv_dir = root / "csv_empty"
+                csv_dir.mkdir()
+                base_frame.to_csv(csv_dir / "SAMPLE.csv", index=False)
+                empty_cfg = {
+                    "dataset_id": "LEGACY_CSV:SAMPLE",
+                    "strategy": "PureMLStrategy",
+                    "start_date": "",
+                    "end_date": "",
+                    "mode": "expanding",
+                    "n_folds": 3,
+                    "train_ratio": 0.5,
+                    "purge_gap": 5,
+                    "params": {"feature_set": "basic", "model_type": "xgboost", "enable_hpo": False},
+                }
+                with patch.object(engine, "DATA_DIR", csv_dir):
+                    empty_res = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(empty_cfg, cache=c)))
+                    self.assertIsNone(empty_res["metadata"]["data_provenance"]["requested_start_utc"])
+                    self.assertIsNone(empty_res["metadata"]["data_provenance"]["requested_end_utc"])
+                    store.upsert_job(
+                        job_id="ok_r29_empty_dates", kind="wfa", label="empty", status="completed",
+                        created_at=3, config=empty_cfg, result=empty_res, cache=c,
+                    )
+                    forged_empty = json.loads(json.dumps(empty_res))
+                    forged_empty["metadata"]["data_provenance"]["requested_start_utc"] = ""
+                    with self.assertRaises(PersistenceInvariantError):
+                        store.upsert_job(
+                            job_id="bad_r29_forged_empty_start", kind="wfa", label="bad_empty", status="completed",
+                            created_at=4, config=empty_cfg, result=forged_empty, cache=c,
+                        )
+                    forged_empty_end = json.loads(json.dumps(empty_res))
+                    forged_empty_end["metadata"]["data_provenance"]["requested_end_utc"] = ""
+                    with self.assertRaises(PersistenceInvariantError):
+                        store.upsert_job(
+                            job_id="bad_r29_forged_empty_end", kind="wfa", label="bad_empty_end", status="completed",
+                            created_at=5, config=empty_cfg, result=forged_empty_end, cache=c,
+                        )
+
+                def _assert_all_4_pass(body: dict[str, Any], prov: dict[str, Any], tag: str) -> None:
+                    with self.subTest(manifest_pass=tag):
+                        mid, _ = c.write_input_manifest(body)
+                        c.read_input_manifest(mid)
+                        c.replay_input_manifest(mid)
+                        called: list[bool] = []
+                        c.register_snapshot_reference(
+                            snapshot_sha256=prov["snapshot_sha256"],
+                            replay_manifest_id=prov["replay_manifest_id"],
+                            input_manifest_id=mid,
+                            extra_refs=body["snapshot_refs"],
+                            register_fn=lambda *a: called.append(True),
+                        )
+                        self.assertEqual(called, [True])
+
+                def _assert_all_4_reject(body: dict[str, Any], prov: dict[str, Any], tag: str) -> None:
+                    with self.subTest(manifest_reject=tag):
+                        with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                            c.write_input_manifest(body)
+                        bad_mid = _write_raw_manifest(c, body)
+                        with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                            c.read_input_manifest(bad_mid)
+                        with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                            c.replay_input_manifest(bad_mid)
+                        called: list[bool] = []
+                        with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                            c.register_snapshot_reference(
+                                snapshot_sha256=prov["snapshot_sha256"],
+                                replay_manifest_id=prov["replay_manifest_id"],
+                                input_manifest_id=bad_mid,
+                                extra_refs=body["snapshot_refs"],
+                                register_fn=lambda *a: called.append(True),
+                            )
+                        self.assertEqual(called, [])
+
+                # 4. purged_v2 bar_native CV manifest omitting min_purge_gap & requested_purge_gap with gap=7 > horizon=5
+                cv7_cfg = {
+                    **self.h.cfg,
+                    "lookback_mode": "bar_native",
+                    "prediction_horizon_bars": 5,
+                    "params": {
+                        **self.h.cfg["params"],
+                        "model_type": "logistic_regression",
+                        "n_epochs": 5,
+                        "enable_cv": True,
+                        "cv_folds": 3,
+                        "cv_purge_gap": 7,
+                        "feature_set": "macro",
+                        "lookback_mode": "bar_native",
+                        "prediction_horizon_bars": 5,
+                    },
+                }
+                cv7_res = json.loads(json.dumps(engine.run_backtest(cv7_cfg, cache=c).to_dict()))
+                cv7_prov = cv7_res["metadata"]["data_provenance"]
+                cv7_body = c.read_input_manifest(cv7_prov["input_manifest_id"])
+
+                # Explicitly verify optional include_missing_flags omission on basic & extended when body flag is False
+                from preprocessing_pipeline import feature_names_for_set
+
+                for fs in ("basic", "extended"):
+                    fnames_fs = feature_names_for_set(fs, include_missing_flags=False)
+                    omitted_b = copy.deepcopy(cv7_body)
+                    omitted_b["include_missing_flags"] = False
+                    omitted_b["requested_feature_set"] = fs
+                    omitted_b["effective_feature_set"] = fs
+                    fts_fs = omitted_b["fitted_transforms_summary"]
+                    fts_fs.pop("cross_validation", None)
+                    fts_fs.pop("include_missing_flags", None)
+                    fts_fs["requested_feature_set"] = fs
+                    fts_fs["effective_feature_set"] = fs
+                    fts_fs["feature_names"] = list(fnames_fs)
+                    fts_fs["mean"] = [0.0] * len(fnames_fs)
+                    fts_fs["std"] = [1.0] * len(fnames_fs)
+                    fts_fs["macro_scale_state"] = None
+                    fts_fs["fund_transform_state"] = None
+                    _assert_all_4_pass(omitted_b, cv7_prov, f"{fs}_omit_imf_false")
+                    explicit_bad = copy.deepcopy(omitted_b)
+                    explicit_bad["fitted_transforms_summary"]["include_missing_flags"] = True
+                    _assert_all_4_reject(explicit_bad, cv7_prov, f"{fs}_explicit_imf_true_vs_false")
+
+                cv7_omit = copy.deepcopy(cv7_body)
+                cv7_omit["fitted_transforms_summary"]["cross_validation"].pop("min_purge_gap", None)
+                cv7_omit["fitted_transforms_summary"]["cross_validation"].pop("requested_purge_gap", None)
+                _assert_all_4_pass(cv7_omit, cv7_prov, "purged_v2_bar_native_omit_gaps_7_gt_h5")
+
+                cv7_nonunif = copy.deepcopy(cv7_omit)
+                cv7_nonunif["fitted_transforms_summary"]["cross_validation"]["folds"][0]["purge_gap"] = 5
+                _assert_all_4_reject(cv7_nonunif, cv7_prov, "purged_v2_bar_native_nonuniform_5_7_7")
+
+                cv7_subh = copy.deepcopy(cv7_omit)
+                cv7_subh["fitted_transforms_summary"]["cross_validation"]["purge_gap"] = 4
+                for cf in cv7_subh["fitted_transforms_summary"]["cross_validation"]["folds"]:
+                    cf["purge_gap"] = 4
+                _assert_all_4_reject(cv7_subh, cv7_prov, "purged_v2_bar_native_sub_horizon_4")
+
+                # 5. All 4 CV omission bypasses rejected across all 4 boundaries (+ legacy uniform positive control)
+                leg_cv_omit_ok = copy.deepcopy(cv7_omit)
+                leg_cv_omit_ok["split_policy"] = "legacy_v1"
+                leg_cv_omit_ok["fitted_transforms_summary"]["split_policy"] = "legacy_v1"
+                leg_cv_omit_ok["fitted_transforms_summary"]["cross_validation"]["purge_gap"] = 2
+                for cf in leg_cv_omit_ok["fitted_transforms_summary"]["cross_validation"]["folds"]:
+                    cf["purge_gap"] = 2
+                    cf["fitted_transforms_summary"]["split_policy"] = "legacy_v1"
+                _assert_all_4_pass(leg_cv_omit_ok, cv7_prov, "legacy_v1_omit_gaps_uniform_2")
+
+                leg_cv_nonunif = copy.deepcopy(leg_cv_omit_ok)
+                leg_cv_nonunif["fitted_transforms_summary"]["cross_validation"]["folds"][0]["purge_gap"] = 1
+                _assert_all_4_reject(leg_cv_nonunif, cv7_prov, "legacy_v1_omit_gaps_nonuniform_1_2_2")
+
+                # Forged horizon retained only in CV folds with gaps forged to 0
+                h_only_folds = copy.deepcopy(cv7_omit)
+                h_only_folds.pop("prediction_horizon_bars", None)
+                h_only_folds["fitted_transforms_summary"].pop("prediction_horizon_bars", None)
+                h_only_folds["fitted_transforms_summary"]["cross_validation"]["purge_gap"] = 0
+                for cf in h_only_folds["fitted_transforms_summary"]["cross_validation"]["folds"]:
+                    cf["purge_gap"] = 0
+                    cf["fitted_transforms_summary"]["prediction_horizon_bars"] = 5
+                _assert_all_4_reject(h_only_folds, cv7_prov, "horizon_only_in_cv_folds_gaps_0")
+
+                # Body omits include_missing_flags; primary 18F macro vs 19F flagged CV fold
+                flagged_cfg = {
+                    **self.h.cfg,
+                    "params": {
+                        **self.h.cfg["params"],
+                        "model_type": "logistic_regression",
+                        "n_epochs": 5,
+                        "enable_cv": True,
+                        "cv_folds": 3,
+                        "feature_set": "macro",
+                        "include_missing_flags": True,
+                    },
+                }
+                flagged_res = json.loads(json.dumps(engine.run_backtest(flagged_cfg, cache=c).to_dict()))
+                flagged_body = c.read_input_manifest(flagged_res["metadata"]["data_provenance"]["input_manifest_id"])
+                flags_mismatch = copy.deepcopy(cv7_body)
+                flags_mismatch.pop("include_missing_flags", None)
+                flags_mismatch["fitted_transforms_summary"]["cross_validation"]["folds"][0]["fitted_transforms_summary"] = copy.deepcopy(
+                    flagged_body["fitted_transforms_summary"]["cross_validation"]["folds"][0]["fitted_transforms_summary"]
+                )
+                _assert_all_4_reject(flags_mismatch, cv7_prov, "omitted_body_flags_primary_18f_vs_fold_19f")
+
+                # Body omits split_policy; primary purged_v2 vs CV fold legacy_v1
+                policy_mismatch = copy.deepcopy(cv7_body)
+                policy_mismatch.pop("split_policy", None)
+                policy_mismatch["fitted_transforms_summary"]["cross_validation"]["folds"][0]["fitted_transforms_summary"]["split_policy"] = "legacy_v1"
+                _assert_all_4_reject(policy_mismatch, cv7_prov, "omitted_body_policy_primary_purged_vs_fold_legacy")
+
+                # 6. Multi-fold WFA cross-state mismatch when body omits split_policy or include_missing_flags
+                wfa_m_cfg = {
+                    "dataset_id": "NASDAQ:AAPL",
+                    "strategy": "PureMLStrategy",
+                    "adjustment": "splits",
+                    "mode": "expanding",
+                    "n_folds": 3,
+                    "train_ratio": 0.5,
+                    "params": {"feature_set": "macro", "model_type": "xgboost", "enable_hpo": False},
+                }
+                wfa_m_res = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(wfa_m_cfg, cache=c)))
+                wfa_m_prov = wfa_m_res["metadata"]["data_provenance"]
+                wfa_m_body = c.read_input_manifest(wfa_m_prov["input_manifest_id"])
+                wfa_pol_bad = copy.deepcopy(wfa_m_body)
+                wfa_pol_bad.pop("split_policy", None)
+                wfa_pol_bad["fitted_transforms_summary"]["folds"][0]["split_policy"] = "purged_v2"
+                wfa_pol_bad["fitted_transforms_summary"]["folds"][1]["split_policy"] = "legacy_v1"
+                _assert_all_4_reject(wfa_pol_bad, wfa_m_prov, "wfa_omitted_body_policy_cross_fold_mismatch")
+
+                wfa_flag_bad = copy.deepcopy(wfa_m_body)
+                wfa_flag_bad.pop("include_missing_flags", None)
+                wfa_flag_bad["fitted_transforms_summary"]["folds"][0]["include_missing_flags"] = False
+                wfa_flag_bad["fitted_transforms_summary"]["folds"][1] = copy.deepcopy(
+                    flagged_body["fitted_transforms_summary"]["cross_validation"]["folds"][0]["fitted_transforms_summary"]
+                )
+                wfa_flag_bad["fitted_transforms_summary"]["folds"][1]["include_missing_flags"] = True
+                _assert_all_4_reject(wfa_flag_bad, wfa_m_prov, "wfa_omitted_body_flags_cross_fold_mismatch")
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
