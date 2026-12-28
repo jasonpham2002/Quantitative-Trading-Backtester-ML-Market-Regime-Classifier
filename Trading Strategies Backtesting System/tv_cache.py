@@ -342,6 +342,20 @@ def _cal_parse_bound_to_utc(cal: Any, value: str | dt.date | dt.datetime, *, is_
     return (e_excl - dt.timedelta(microseconds=1)) if is_end else s_utc
 
 
+def _validate_utc_bounds(start_date: str, end_date: str) -> None:
+    s_ts = pd.Timestamp(start_date) if is_datetime_bound(start_date) else pd.Timestamp(start_date[:10])
+    s_utc = s_ts.tz_localize("UTC") if s_ts.tzinfo is None else s_ts.tz_convert("UTC")
+    if is_datetime_bound(end_date):
+        e_ts = pd.Timestamp(end_date)
+        e_utc = e_ts.tz_localize("UTC") if e_ts.tzinfo is None else e_ts.tz_convert("UTC")
+        if e_utc < s_utc:
+            raise CalendarRangeError(f"end_date {end_date} precedes start_date {start_date}")
+    else:
+        e_excl = pd.Timestamp(end_date[:10], tz="UTC") + pd.Timedelta(days=1)
+        if e_excl <= s_utc:
+            raise CalendarRangeError(f"end_date {end_date} precedes start_date {start_date}")
+
+
 def _cal_bounds_half_open(cal: Any, start: Any, end: Any) -> tuple[dt.datetime, dt.datetime]:
     if hasattr(cal, "bounds_to_utc_half_open"):
         return cal.bounds_to_utc_half_open(start, end)
@@ -2074,16 +2088,12 @@ class MarketDataCache:
         if start_date and end_date:
             if calendar is not None:
                 # Validate bounds (raises CalendarRangeError if end precedes start)
-                _cal_bounds_half_open(calendar, start_date, end_date)
-            elif is_datetime_bound(start_date) or is_datetime_bound(end_date):
-                s_ts = pd.Timestamp(start_date)
-                e_ts = pd.Timestamp(end_date)
-                s_utc = s_ts.tz_localize("UTC") if s_ts.tzinfo is None else s_ts.tz_convert("UTC")
-                e_utc = e_ts.tz_localize("UTC") if e_ts.tzinfo is None else e_ts.tz_convert("UTC")
-                if e_utc < s_utc:
-                    raise CalendarRangeError(f"end_date {end_date} precedes start_date {start_date}")
-            elif end_date[:10] < start_date[:10]:
-                raise CalendarRangeError(f"end_date {end_date} precedes start_date {start_date}")
+                if hasattr(calendar, "validate_bounds"):
+                    calendar.validate_bounds(start_date, end_date)
+                else:
+                    _cal_bounds_half_open(calendar, start_date, end_date)
+            else:
+                _validate_utc_bounds(start_date, end_date)
         if df.empty or (not start_date and not end_date):
             return df.copy()
         if calendar is not None:
@@ -2569,15 +2579,16 @@ class MarketDataCache:
         if replay_manifest_id is not None and not _is_sha64(replay_manifest_id):
             raise CacheCorruptionError(f"Invalid replay_manifest_id: {replay_manifest_id!r}")
         if start_date and end_date:
-            if is_datetime_bound(start_date) or is_datetime_bound(end_date):
+            if is_datetime_bound(start_date) and is_datetime_bound(end_date):
                 s_chk = pd.Timestamp(start_date)
                 e_chk = pd.Timestamp(end_date)
                 s_chk_u = s_chk.tz_localize("UTC") if s_chk.tzinfo is None else s_chk.tz_convert("UTC")
                 e_chk_u = e_chk.tz_localize("UTC") if e_chk.tzinfo is None else e_chk.tz_convert("UTC")
                 if e_chk_u < s_chk_u:
                     raise CalendarRangeError(f"end_date {end_date} precedes start_date {start_date}")
-            elif end_date[:10] < start_date[:10]:
-                raise CalendarRangeError(f"end_date {end_date} precedes start_date {start_date}")
+            elif not is_datetime_bound(start_date) and not is_datetime_bound(end_date):
+                if end_date[:10] < start_date[:10]:
+                    raise CalendarRangeError(f"end_date {end_date} precedes start_date {start_date}")
 
         norm_iv = normalize_interval(interval)
         req_adj = normalize_adjustment(adjustment)
@@ -2602,6 +2613,14 @@ class MarketDataCache:
 
         logical_key = self._build_logical_key(ident.canonical_symbol, norm_iv, eff_adj, req_sess)
         cal = get_market_calendar(ident.calendar_id, clock_fn=lambda: now) if ident.calendar_id else None
+        if start_date and end_date:
+            if cal is not None:
+                if hasattr(cal, "validate_bounds"):
+                    cal.validate_bounds(start_date, end_date)
+                else:
+                    _cal_bounds_half_open(cal, start_date, end_date)
+            else:
+                _validate_utc_bounds(start_date, end_date)
 
         # H-04 / H-11: Immutable manifest-bound replay (zero network, preserves ORIGINAL acquisition provenance!)
         if is_replay:

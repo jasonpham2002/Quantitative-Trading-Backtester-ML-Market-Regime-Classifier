@@ -4308,6 +4308,105 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
             )
             self.assertEqual(len(cal.filter_df_by_bounds(bars_1h, start=exact_ts.strftime("%Y-%m-%dT%H:%M:%Sz"))), len(cal.filter_df_by_bounds(bars_1h, start=lower_ns)) + 1)
 
+    def test_r33_mixed_instant_and_date_only_bounds_across_execution_modes(self) -> None:
+        from market_calendar import CalendarRangeError, MarketCalendar
+
+        def _session_1m_bars(day_str: str) -> pd.DataFrame:
+            idx = pd.date_range(f"{day_str} 14:30:00+00:00", periods=390, freq="1min")
+            n = len(idx)
+            closes = np.linspace(150.0, 156.0, n) + np.sin(np.arange(n) / 12.0) * 1.2
+            return pd.DataFrame(
+                {"Open": closes - 0.1, "High": closes + 0.3, "Low": closes - 0.3, "Close": closes, "Volume": 100_000.0},
+                index=idx,
+            )
+
+        bars_1m = pd.concat([_session_1m_bars("2022-02-11"), _session_1m_bars("2022-02-14")])
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c_1m = prior.prior.support.make_stub_cache(root / "cache_1m", {"NASDAQ:AAPL": bars_1m})
+            # Warm cache for 1m
+            c_1m.get_ohlcv("NASDAQ:AAPL", interval="1m", adjustment="splits", session_type="regular", start_date="2022-02-11", end_date="2022-02-14")
+            store = RunHistoryStore(root / "runs.db")
+            try:
+                base_bt = {
+                    "dataset_id": "NASDAQ:AAPL",
+                    "strategy": "MACrossover",
+                    "interval": "1m",
+                    "adjustment": "splits",
+                    "start_date": "2022-02-14T14:30:00Z",
+                    "params": {"short_window": 5, "long_window": 10},
+                }
+                bt_date_end = json.loads(json.dumps(engine.run_backtest({**base_bt, "end_date": "2022-02-14"}, cache=c_1m).to_dict()))
+                bt_inst_end = json.loads(json.dumps(engine.run_backtest({**base_bt, "end_date": "2022-02-14T23:59:59Z"}, cache=c_1m).to_dict()))
+                self.assertEqual(len(bt_date_end["equity_curve"]), 390)
+                self.assertEqual(bt_date_end["equity_curve"], bt_inst_end["equity_curve"])
+                store.save_run("ok_r33_bt_date", {**base_bt, "end_date": "2022-02-14"}, bt_date_end, cache=c_1m)
+                store.upsert_job(job_id="ok_r33_bt_job", kind="backtest", label="mixed", status="completed", created_at=1, config={**base_bt, "end_date": "2022-02-14"}, result=bt_date_end, cache=c_1m)
+
+                base_wfa = {
+                    **base_bt,
+                    "mode": "expanding",
+                    "n_folds": 3,
+                    "train_ratio": 0.5,
+                    "purge_gap": 5,
+                }
+                wfa_date_end = json.loads(json.dumps(walk_forward.run_walk_forward_analysis({**base_wfa, "end_date": "2022-02-14"}, cache=c_1m)))
+                wfa_inst_end = json.loads(json.dumps(walk_forward.run_walk_forward_analysis({**base_wfa, "end_date": "2022-02-14T23:59:59Z"}, cache=c_1m)))
+                self.assertEqual(wfa_date_end["stitched_curve"], wfa_inst_end["stitched_curve"])
+                store.upsert_job(job_id="ok_r33_wfa_job", kind="wfa", label="mixed", status="completed", created_at=2, config={**base_wfa, "end_date": "2022-02-14"}, result=wfa_date_end, cache=c_1m)
+
+                base_sw = {
+                    **base_bt,
+                    "x_axis": {"name": "short_window", "type": "integer", "min": 3, "max": 5, "steps": 2},
+                    "y_axis": {"name": "long_window", "type": "integer", "min": 10, "max": 12, "steps": 2},
+                }
+                sw_date_end = json.loads(json.dumps(sweep.run_parameter_sweep({**base_sw, "end_date": "2022-02-14"}, cache=c_1m)))
+                sw_inst_end = json.loads(json.dumps(sweep.run_parameter_sweep({**base_sw, "end_date": "2022-02-14T23:59:59Z"}, cache=c_1m)))
+                self.assertEqual(sw_date_end["cells"], sw_inst_end["cells"])
+                store.upsert_job(job_id="ok_r33_sw_job", kind="sweep", label="mixed", status="completed", created_at=3, config={**base_sw, "end_date": "2022-02-14"}, result=sw_date_end, cache=c_1m)
+
+                # Reverse-direction mixed control: date-only start + instant end on same exchange-local day
+                rev_mixed_cfg = {**base_bt, "start_date": "2022-02-14", "end_date": "2022-02-14T20:59:00Z"}
+                rev_mixed = json.loads(json.dumps(engine.run_backtest(rev_mixed_cfg, cache=c_1m).to_dict()))
+                self.assertEqual(len(rev_mixed["equity_curve"]), 390)
+                store.upsert_job(job_id="ok_r33_rev_mixed", kind="backtest", label="revmixed", status="completed", created_at=4, config=rev_mixed_cfg, result=rev_mixed, cache=c_1m)
+
+                # Reversed mixed-bound & 1ns-reversed rejections across calendar, cache, and engine
+                cal = MarketCalendar("XNYS")
+                for bad_s, bad_e in (
+                    ("2022-02-15T05:00:00Z", "2022-02-14"),
+                    ("2022-02-14", "2022-02-14T04:59:59Z"),
+                    ("2022-02-14T14:30:00.000000001Z", "2022-02-14T14:30:00Z"),
+                ):
+                    with self.subTest(reversed_bounds=(bad_s, bad_e)):
+                        with self.assertRaises(CalendarRangeError):
+                            cal.validate_bounds(bad_s, bad_e)
+                        with self.assertRaises(CalendarRangeError):
+                            c_1m.get_ohlcv("NASDAQ:AAPL", interval="1m", adjustment="splits", session_type="regular", start_date=bad_s, end_date=bad_e)
+                        with self.assertRaises(ValueError):
+                            engine.run_backtest({**base_bt, "start_date": bad_s, "end_date": bad_e}, cache=c_1m)
+
+                # Legacy CSV mixed bounds: valid inclusive date-only end passes & persists; reversed raises ValueError
+                leg_dir = root / "leg_r33"
+                leg_dir.mkdir()
+                idx_d = pd.date_range("2019-01-02", periods=650, freq="B")
+                cl_d = np.linspace(100.0, 140.0, len(idx_d))
+                pd.DataFrame({"Date": idx_d.strftime("%Y-%m-%d"), "Open": cl_d, "High": cl_d + 1.0, "Low": cl_d - 1.0, "Close": cl_d, "Volume": 1_000_000}).to_csv(leg_dir / "SAMPLE.csv", index=False)
+                leg_cfg = {
+                    "dataset_id": "LEGACY_CSV:SAMPLE",
+                    "strategy": "MACrossover",
+                    "start_date": "2019-02-01T14:30:00Z",
+                    "end_date": "2021-05-03",
+                    "params": {"short_window": 5, "long_window": 10},
+                }
+                with patch.object(engine, "DATA_DIR", leg_dir):
+                    leg_res = json.loads(json.dumps(engine.run_backtest(leg_cfg, cache=c_1m).to_dict()))
+                    store.upsert_job(job_id="ok_r33_leg_mixed", kind="backtest", label="leg", status="completed", created_at=5, config=leg_cfg, result=leg_res, cache=c_1m)
+                    with self.assertRaises(ValueError):
+                        engine.run_backtest({**leg_cfg, "start_date": "2021-05-04T00:00:00Z", "end_date": "2021-05-03"}, cache=c_1m)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

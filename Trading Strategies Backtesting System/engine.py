@@ -223,9 +223,13 @@ def _slice_window_df(
             if is_datetime_bound(end_date):
                 e_ts = pd.Timestamp(end_date)
                 e_u = e_ts.tz_localize("UTC") if e_ts.tzinfo is None else e_ts.tz_convert("UTC")
+                if start_date and e_u < s_u:
+                    raise ValueError("End date must be on or after Start date.")
                 out = out.loc[out.index <= e_u]
             else:
                 e_ts = pd.Timestamp(str(end_date)[:10], tz="UTC") + pd.Timedelta(days=1)
+                if start_date and e_ts <= s_u:
+                    raise ValueError("End date must be on or after Start date.")
                 out = out.loc[out.index < e_ts]
         return out.copy()
     out = df.copy()
@@ -234,14 +238,17 @@ def _slice_window_df(
         s_n = s_ts.tz_convert("UTC").tz_localize(None) if s_ts.tzinfo is not None else s_ts
         out = out.loc[out.index >= s_n]
     if end_date:
-        e_ts = pd.Timestamp(end_date)
-        e_n = e_ts.tz_convert("UTC").tz_localize(None) if e_ts.tzinfo is not None else e_ts
-        if start_date:
-            s_ts2 = pd.Timestamp(start_date)
-            s_n2 = s_ts2.tz_convert("UTC").tz_localize(None) if s_ts2.tzinfo is not None else s_ts2
-            if e_n < s_n2:
+        if is_datetime_bound(end_date):
+            e_ts = pd.Timestamp(end_date)
+            e_n = e_ts.tz_convert("UTC").tz_localize(None) if e_ts.tzinfo is not None else e_ts
+            if start_date and e_n < s_n:
                 raise ValueError("End date must be on or after Start date.")
-        out = out.loc[out.index <= e_n]
+            out = out.loc[out.index <= e_n]
+        else:
+            e_excl = pd.Timestamp(str(end_date)[:10]) + pd.Timedelta(days=1)
+            if start_date and e_excl <= s_n:
+                raise ValueError("End date must be on or after Start date.")
+            out = out.loc[out.index < e_excl]
     return out
 
 
@@ -684,12 +691,18 @@ def _load_dataset_impl(
     req_start = _parse_optional_date(start_date, "start_date")
     req_end = _parse_optional_date(end_date, "end_date")
     if req_start is not None and req_end is not None:
-        s_chk = pd.Timestamp(req_start)
-        e_chk = pd.Timestamp(req_end)
-        s_chk_u = s_chk.tz_localize("UTC") if s_chk.tzinfo is None else s_chk.tz_convert("UTC")
-        e_chk_u = e_chk.tz_localize("UTC") if e_chk.tzinfo is None else e_chk.tz_convert("UTC")
-        if e_chk_u < s_chk_u:
-            raise ValueError("End date must be on or after Start date.")
+        s_is_dt = is_datetime_bound(req_start)
+        e_is_dt = is_datetime_bound(req_end)
+        if s_is_dt and e_is_dt:
+            s_chk = pd.Timestamp(req_start)
+            e_chk = pd.Timestamp(req_end)
+            s_chk_u = s_chk.tz_localize("UTC") if s_chk.tzinfo is None else s_chk.tz_convert("UTC")
+            e_chk_u = e_chk.tz_localize("UTC") if e_chk.tzinfo is None else e_chk.tz_convert("UTC")
+            if e_chk_u < s_chk_u:
+                raise ValueError("End date must be on or after Start date.")
+        elif not s_is_dt and not e_is_dt:
+            if req_end[:10] < req_start[:10]:
+                raise ValueError("End date must be on or after Start date.")
     canon_interval = normalize_supported_interval(interval)
     canon_adj = normalize_phase2_adjustment(adjustment)
     canon_sess = normalize_phase2_session(session_type)
@@ -705,6 +718,18 @@ def _load_dataset_impl(
             raise ValueError(
                 f"Legacy CSV dataset '{key}' only supports daily ('1D') interval (requested '{canon_interval}')."
             )
+        if req_start is not None and req_end is not None and (is_datetime_bound(req_start) != is_datetime_bound(req_end)):
+            s_l = pd.Timestamp(req_start)
+            s_n = s_l.tz_convert("UTC").tz_localize(None) if s_l.tzinfo is not None else s_l
+            if is_datetime_bound(req_end):
+                e_l = pd.Timestamp(req_end)
+                e_n = e_l.tz_convert("UTC").tz_localize(None) if e_l.tzinfo is not None else e_l
+                if e_n < s_n:
+                    raise ValueError("End date must be on or after Start date.")
+            else:
+                e_excl = pd.Timestamp(req_end[:10]) + pd.Timedelta(days=1)
+                if e_excl <= s_n:
+                    raise ValueError("End date must be on or after Start date.")
         legacy_catalog = _discover_legacy_csv_datasets()
         matched = legacy_catalog.get(key)
         if matched is None:

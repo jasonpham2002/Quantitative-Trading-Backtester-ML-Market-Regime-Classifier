@@ -623,12 +623,41 @@ class MarketCalendar:
         s_utc, e_excl_utc = self.date_range_to_utc_half_open_bounds(d, d)
         return (e_excl_utc - dt.timedelta(microseconds=1)) if is_end else s_utc
 
+    def validate_bounds(
+        self,
+        start: str | dt.date | dt.datetime | pd.Timestamp | None,
+        end: str | dt.date | dt.datetime | pd.Timestamp | None,
+    ) -> None:
+        """Validates chronological bound ordering using exchange-local inclusive end-of-day for date-only bounds."""
+        if start is None or end is None:
+            return
+        if is_datetime_bound(start) or is_datetime_bound(end):
+            s_ts = (
+                _parse_iso_timestamp_to_utc(start, UTC)
+                if is_datetime_bound(start)
+                else pd.Timestamp(self.parse_bound_to_utc(start, is_end=False))
+            )
+            end_is_instant = is_datetime_bound(end)
+            e_ts = (
+                _parse_iso_timestamp_to_utc(end, UTC)
+                if end_is_instant
+                else pd.Timestamp(self.date_range_to_utc_half_open_bounds(_parse_iso_date(end), _parse_iso_date(end))[1])
+            )
+            if (e_ts < s_ts) if end_is_instant else (e_ts <= s_ts):
+                raise CalendarRangeError(f"end {end!r} precedes start {start!r}")
+            return
+        start_d = _parse_iso_date(start)
+        end_d = _parse_iso_date(end)
+        if end_d < start_d:
+            raise CalendarRangeError(f"end_date {end_d} precedes start_date {start_d}")
+
     def bounds_to_utc_half_open(
         self,
         start: str | dt.date | dt.datetime | pd.Timestamp,
         end: str | dt.date | dt.datetime | pd.Timestamp,
     ) -> tuple[dt.datetime, dt.datetime]:
         """Returns half-open ``[start_inclusive_utc, end_exclusive_utc)`` for date-only OR ISO-8601 instant bounds."""
+        self.validate_bounds(start, end)
         if not is_datetime_bound(start) and not is_datetime_bound(end):
             return self.date_range_to_utc_half_open_bounds(start, end)
         s_utc = self.parse_bound_to_utc(start, is_end=False)
