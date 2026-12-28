@@ -82,6 +82,16 @@ MANIFEST_SCHEMA_VERSION = 1
 INPUT_MANIFEST_SCHEMA_VERSION = "input_manifest_v1"
 SUPPORTED_INPUT_MANIFEST_SCHEMA_VERSIONS: frozenset[str] = frozenset({INPUT_MANIFEST_SCHEMA_VERSION})
 SUPPORTED_FEATURE_SCHEMA_VERSIONS: frozenset[str] = frozenset({"phase4_quant_v1"})
+SUPPORTED_INPUT_MANIFEST_TRANSFORM_VERSIONS: frozenset[str] = frozenset({
+    "train_only_zscore_winsor_v1",
+    "train_only_zscore_winsor_v2",
+    "train_only_zscore_winsor_v3",
+    "train_only_zscore_winsor_v4",
+})
+SUPPORTED_INPUT_MANIFEST_FEATURE_SETS: frozenset[str] = frozenset({"basic", "extended", "macro", "full_quant"})
+SUPPORTED_INPUT_MANIFEST_SPLIT_POLICIES: frozenset[str] = frozenset({"purged_v2", "legacy_v1"})
+SUPPORTED_INPUT_MANIFEST_LOOKBACK_MODES: frozenset[str] = frozenset({"bar_native", "trading_day_scaled", "calendar_time_scaled"})
+SUPPORTED_INPUT_MANIFEST_FALLBACKS: frozenset[str] = frozenset({"macro", "fixed_width_imputed", "error"})
 PROVIDER_REVISION = "tradingview-rs@5794fe4a"
 UPSTREAM_COMMIT_PIN = "5794fe4a6f0cfc94383d588f59a389b2ab193389"
 COMPATIBLE_CACHE_PROVIDER_REVISIONS: frozenset[str] = frozenset({PROVIDER_REVISION})
@@ -4358,6 +4368,60 @@ class MarketDataCache:
                 isinstance(fsv, str) and fsv in SUPPORTED_FEATURE_SCHEMA_VERSIONS,
                 f"unsupported feature_schema_version {fsv!r}",
             )
+        if "transform_version" in body:
+            tv = body["transform_version"]
+            require(
+                isinstance(tv, str) and tv in SUPPORTED_INPUT_MANIFEST_TRANSFORM_VERSIONS,
+                f"unsupported transform_version {tv!r}",
+            )
+        if "requested_feature_set" in body:
+            rfs = body["requested_feature_set"]
+            require(
+                isinstance(rfs, str) and rfs in SUPPORTED_INPUT_MANIFEST_FEATURE_SETS,
+                f"invalid requested_feature_set {rfs!r}",
+            )
+        if "effective_feature_set" in body:
+            efs = body["effective_feature_set"]
+            ok_efs = (
+                (isinstance(efs, str) and efs in SUPPORTED_INPUT_MANIFEST_FEATURE_SETS)
+                or (
+                    isinstance(efs, list)
+                    and bool(efs)
+                    and all(isinstance(x, str) and x in SUPPORTED_INPUT_MANIFEST_FEATURE_SETS for x in efs)
+                )
+            )
+            require(ok_efs, f"invalid effective_feature_set {efs!r}")
+        if "split_policy" in body:
+            sp = body["split_policy"]
+            require(
+                isinstance(sp, str) and sp in SUPPORTED_INPUT_MANIFEST_SPLIT_POLICIES,
+                f"invalid split_policy {sp!r}",
+            )
+        if "lookback_mode" in body:
+            lm = body["lookback_mode"]
+            require(
+                isinstance(lm, str) and lm in SUPPORTED_INPUT_MANIFEST_LOOKBACK_MODES,
+                f"invalid lookback_mode {lm!r}",
+            )
+        if "prediction_horizon_bars" in body:
+            phb = body["prediction_horizon_bars"]
+            require(_is_int(phb) and phb >= 1, f"invalid prediction_horizon_bars {phb!r}")
+        if "include_missing_flags" in body:
+            imf = body["include_missing_flags"]
+            require(isinstance(imf, bool), f"invalid include_missing_flags {imf!r}")
+        if "non_equity_fallback" in body:
+            nef = body["non_equity_fallback"]
+            require(
+                isinstance(nef, str) and nef in SUPPORTED_INPUT_MANIFEST_FALLBACKS,
+                f"invalid non_equity_fallback {nef!r}",
+            )
+        if "feature_fallback_reason" in body and body["feature_fallback_reason"] is not None:
+            fbr = body["feature_fallback_reason"]
+            ok_fbr = (
+                (isinstance(fbr, str) and bool(fbr.strip()))
+                or (isinstance(fbr, list) and all(x is None or (isinstance(x, str) and bool(x.strip())) for x in fbr))
+            )
+            require(ok_fbr, f"invalid feature_fallback_reason {fbr!r}")
 
         primary = body.get("primary_ohlcv")
         require(isinstance(primary, dict), "missing primary")
@@ -4798,7 +4862,7 @@ class MarketDataCache:
                 result_body = input_bodies[input_manifest_id]
                 result_refs = {(ref["kind"], ref["role"]): ref for ref in result_body["snapshot_refs"]}
                 feature_set = result_body.get("requested_feature_set")
-                if feature_set in {"macro", "full_quant"}:
+                if isinstance(feature_set, str) and feature_set in {"macro", "full_quant"}:
                     primary = result_body["primary_ohlcv"]
                     start = pd.Timestamp(result_body["calendar_window_start_utc"]) if result_body.get("calendar_window_start_utc") else pd.Timestamp(primary["start_date"]) - pd.Timedelta(days=60)
                     end = pd.Timestamp(result_body["calendar_window_end_utc"]) if result_body.get("calendar_window_end_utc") else pd.Timestamp(primary["end_date"]) + pd.Timedelta(days=45)
@@ -4812,12 +4876,18 @@ class MarketDataCache:
                     if source_ref is None or any(ref.get(field) != source_ref.get(field) for field in ("snapshot_sha256", "replay_manifest_id")):
                         raise SnapshotIdentityMismatchError("Result input dependency contradicts the source input manifest")
 
+            if extra_refs is not None:
+                if not isinstance(extra_refs, (list, tuple)) or any(not isinstance(er, dict) for er in extra_refs):
+                    raise SnapshotIdentityMismatchError("extra_refs must be a list or tuple of dict entries")
             for er in (extra_refs or ()):
-                if not isinstance(er, dict):
-                    continue
-                ekind = str(er.get("kind") or "").strip()
+                raw_ekind = er.get("kind")
+                if not isinstance(raw_ekind, str) or raw_ekind.strip() not in {"ohlcv", "ohlcv_splits", "fundamentals", "calendar"}:
+                    raise SnapshotIdentityMismatchError(f"Unsupported snapshot_ref kind: {raw_ekind!r}")
+                ekind = raw_ekind.strip()
                 esha = er.get("snapshot_sha256")
-                if ekind not in {"ohlcv_splits", "fundamentals", "calendar"}:
+                if ekind == "ohlcv":
+                    if er.get("snapshot_sha256") != snapshot_sha256 or er.get("replay_manifest_id") != replay_manifest_id:
+                        raise SnapshotIdentityMismatchError("snapshot_refs ohlcv entry contradicts primary snapshot")
                     continue
                 if not _is_sha64(esha):
                     raise CacheCorruptionError(f"Invalid {ekind} snapshot_sha256: {esha!r}")
@@ -4873,6 +4943,8 @@ class MarketDataCache:
                 "replay_manifest_id": replay_manifest_id,
                 "dataset_version": int(body["dataset_version"]),
                 "logical_key": dict(body["logical_key"]),
+                "effective_adjustment": body.get("effective_adjustment"),
+                "effective_session_type": body.get("effective_session_type"),
             }
             if register_with_meta_fn is not None:
                 reg_result = register_with_meta_fn(snapshot_sha256, replay_manifest_id, verified_meta)

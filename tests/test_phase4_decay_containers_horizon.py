@@ -70,7 +70,11 @@ class TestDecayContainersHorizon(unittest.TestCase):
             self.assertEqual(current.ml_diagnostics['transform_version'],TRANSFORM_VERSION)
             self.assertNotEqual(current.metadata['data_provenance']['input_manifest_id'],old['input_manifest_id'])
             self.assertEqual(before,(c.input_manifests_dir/f"{old['input_manifest_id']}.json").read_bytes())
-            bad,_=c.write_input_manifest({**c.read_input_manifest(old['input_manifest_id']),'transform_version':'unsupported'})
+            bad_body={**c.read_input_manifest(old['input_manifest_id']),'transform_version':'unsupported'}
+            with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                c.write_input_manifest(bad_body)
+            bad=tv_cache._sha256_json(bad_body)
+            (c.input_manifests_dir/f'{bad}.json').write_text(json.dumps({'input_manifest_id':bad,'body':bad_body}),encoding='utf-8')
             with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
                 engine.run_backtest({**self.helper.cfg,'input_manifest_id':bad},cache=c)
             data,_,cal=prior.prior.TestAstraPhase4().inputs()

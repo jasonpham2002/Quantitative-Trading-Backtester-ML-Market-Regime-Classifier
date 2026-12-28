@@ -1662,6 +1662,10 @@ def _resolve_input_manifest_pins(
         m_tv = m_body.get("transform_version", LEGACY_TRANSFORM_VERSION)
         if not isinstance(m_tv, str) or m_tv not in SUPPORTED_TRANSFORM_VERSIONS:
             raise SnapshotIdentityMismatchError("Unsupported pinned transform version")
+        if "requested_feature_set" in m_body:
+            m_rfs = m_body["requested_feature_set"]
+            if not isinstance(m_rfs, str) or m_rfs not in {"basic", "extended", "macro", "full_quant"}:
+                raise SnapshotIdentityMismatchError("Unsupported pinned requested_feature_set")
         for key, default in {"feature_set": None, "split_policy": "purged_v2", "lookback_mode": "bar_native",
                              "prediction_horizon_bars": 5, "include_missing_flags": False, "non_equity_fallback": "macro"}.items():
             if phase4_opts.get(key) is None:
@@ -2145,9 +2149,16 @@ def _prepare_phase4_ml_inputs(
     return cal_df, fund_series, split_close, input_meta
 
 
+_ARCHIVED_SUMMARY_VERSIONS = frozenset({
+    "train_only_zscore_winsor_v1",
+    "train_only_zscore_winsor_v2",
+    "train_only_zscore_winsor_v3",
+})
+
+
 def _summarize_fitted_transform(state: dict[str, Any]) -> dict[str, Any]:
     """Serializable fitted values sufficient to audit a model's preprocessing coordinates."""
-    return _sanitize_value({
+    payload: dict[str, Any] = {
         "feature_schema_version": state.get("schema_version"),
         "transform_version": state.get("transform_version"),
         "requested_feature_set": state.get("requested_feature_set"),
@@ -2161,7 +2172,15 @@ def _summarize_fitted_transform(state: dict[str, Any]) -> dict[str, Any]:
         "macro_scale_state": state.get("macro_scale_state"),
         "fund_transform_state": state.get("fund_transform_state"),
         "fundamental_eligibility": state.get("fundamental_eligibility"),
-    })
+    }
+    if state.get("transform_version") not in _ARCHIVED_SUMMARY_VERSIONS:
+        payload.update({
+            "split_policy": state.get("split_policy"),
+            "lookback_mode": state.get("lookback_mode"),
+            "prediction_horizon_bars": state.get("prediction_horizon_bars"),
+            "fundamental_lag_days": state.get("fundamental_lag_days"),
+        })
+    return _sanitize_value(payload)
 
 
 def _record_phase4_fitted_transforms(
@@ -2313,6 +2332,20 @@ def resolve_effective_ml_params(
         hpo_flag = _strict_param_bool(prm["enable_hpo"], "enable_hpo")
     else:
         hpo_flag = False
+    if "enable_cv" in prm:
+        _strict_param_bool(prm["enable_cv"], "enable_cv")
+    if "hpo_budget" in prm:
+        if not isinstance(prm["hpo_budget"], str) or prm["hpo_budget"].lower() not in {"quick", "thorough"}:
+            raise ValueError(f"Unsupported hpo_budget {prm['hpo_budget']!r}.")
+    if "hpo_metric" in prm:
+        if not isinstance(prm["hpo_metric"], str) or prm["hpo_metric"].lower() not in {"roc_auc", "f1_score", "log_loss"}:
+            raise ValueError(f"Unsupported hpo_metric {prm['hpo_metric']!r}.")
+    if "cv_mode" in prm:
+        if not isinstance(prm["cv_mode"], str) or prm["cv_mode"].lower() not in {"expanding", "rolling"}:
+            raise ValueError(f"Unsupported cv_mode {prm['cv_mode']!r}.")
+    if "ensemble_weighting" in prm:
+        if not isinstance(prm["ensemble_weighting"], str) or prm["ensemble_weighting"].lower() not in {"val_auc", "equal"}:
+            raise ValueError(f"Unsupported ensemble_weighting {prm['ensemble_weighting']!r}.")
     run_hpo = kind in {"backtest", "wfa"} and hpo_flag and model_type in HPO_CAPABLE_MODELS
     out: dict[str, Any] = {
         "model_type": model_type,
@@ -2474,9 +2507,10 @@ def _validate_ml_strategy_params(
         bad = [m for m in deduped if m not in ALL_INDIVIDUAL_MODELS]
         if bad:
             raise ValueError(f"Unsupported ensemble member model(s): {bad}")
-        if "ensemble_weighting" in params:
-            if not isinstance(params["ensemble_weighting"], str) or params["ensemble_weighting"].lower() not in {"val_auc", "equal"}:
-                raise ValueError(f"Unsupported ensemble_weighting {params['ensemble_weighting']!r}.")
+
+    if "ensemble_weighting" in params:
+        if not isinstance(params["ensemble_weighting"], str) or params["ensemble_weighting"].lower() not in {"val_auc", "equal"}:
+            raise ValueError(f"Unsupported ensemble_weighting {params['ensemble_weighting']!r}.")
 
     if "smooth_window" not in swept or "smooth_window" in params:
         smooth_w = _strict_param_int(params["smooth_window"] if "smooth_window" in params else 3, "smooth_window")
@@ -2515,17 +2549,16 @@ def _validate_ml_strategy_params(
     enable_cv = False
     if "enable_cv" in params:
         enable_cv = _strict_param_bool(params["enable_cv"], "enable_cv")
-    if enable_hpo and kind in {"backtest", "wfa"}:
-        if "hpo_budget" in params:
-            if not isinstance(params["hpo_budget"], str) or params["hpo_budget"].lower() not in {"quick", "thorough"}:
-                raise ValueError(f"Unsupported hpo_budget {params['hpo_budget']!r}.")
-        if "hpo_metric" in params:
-            if not isinstance(params["hpo_metric"], str) or params["hpo_metric"].lower() not in {"roc_auc", "f1_score", "log_loss"}:
-                raise ValueError(f"Unsupported hpo_metric {params['hpo_metric']!r}.")
+    if "hpo_budget" in params:
+        if not isinstance(params["hpo_budget"], str) or params["hpo_budget"].lower() not in {"quick", "thorough"}:
+            raise ValueError(f"Unsupported hpo_budget {params['hpo_budget']!r}.")
+    if "hpo_metric" in params:
+        if not isinstance(params["hpo_metric"], str) or params["hpo_metric"].lower() not in {"roc_auc", "f1_score", "log_loss"}:
+            raise ValueError(f"Unsupported hpo_metric {params['hpo_metric']!r}.")
+    if "cv_mode" in params:
+        if not isinstance(params["cv_mode"], str) or params["cv_mode"].lower() not in {"expanding", "rolling"}:
+            raise ValueError(f"Unsupported cv_mode {params['cv_mode']!r}.")
     if kind == "backtest" and enable_cv:
-        if "cv_mode" in params:
-            if not isinstance(params["cv_mode"], str) or params["cv_mode"].lower() not in {"expanding", "rolling"}:
-                raise ValueError(f"Unsupported cv_mode {params['cv_mode']!r}.")
         cv_folds = _strict_param_int(params["cv_folds"] if "cv_folds" in params else 4, "cv_folds")
         if not (2 <= cv_folds <= 10):
             raise ValueError(f"cv_folds must be between 2 and 10 (got {cv_folds}).")

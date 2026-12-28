@@ -500,6 +500,7 @@ def run_walk_forward_analysis(
             fold_hpo_applied = bool(fold_res.get("hpo_applied", False))
             fold_hpo_meta: dict[str, Any] = {}
             if enable_hpo:
+                fold_hpo_meta["val_bars"] = int(len(fold["X_val"])) if fold["X_val"] is not None else 0
                 fold_hpo_meta["hpo_applied"] = fold_hpo_applied
                 if not fold_hpo_applied:
                     fold_hpo_meta["hpo_fallback_reason"] = (
