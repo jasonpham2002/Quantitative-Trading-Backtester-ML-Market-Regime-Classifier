@@ -112,6 +112,7 @@ def _canon_tv_sess(raw: Any) -> str:
 
 
 _ALLOWED_RUN_PROVIDERS = frozenset({"tradingview", "legacy_csv", "legacy_csv_local"})
+_ALLOWED_JOB_STATUSES = frozenset({"queued", "running", "completed", "failed", "cancelled"})
 
 
 def _strict_eq(a: Any, b: Any) -> bool:
@@ -688,6 +689,10 @@ def _validate_persisted_phase4_settings(
                         f_is_days = _strict_int(fold.get("is_days"), f"folds[{fi}].is_days")
                         if f_is_bars != f_is_days or f_is_bars < 15:
                             raise PersistenceInvariantError(f"Invalid is_bars/is_days on HPO WFA fold {fi + 1}")
+                        f_oos_bars = _strict_int(fold.get("oos_bars"), f"folds[{fi}].oos_bars")
+                        f_oos_days = _strict_int(fold.get("oos_days"), f"folds[{fi}].oos_days")
+                        if f_oos_bars != f_oos_days or f_oos_bars < 10:
+                            raise PersistenceInvariantError(f"Invalid oos_bars/oos_days on HPO WFA fold {fi + 1}")
                         f_val_bars = _strict_int(fold.get("val_bars"), f"folds[{fi}].val_bars")
                         if f_val_bars < 0:
                             raise PersistenceInvariantError(f"Invalid val_bars on HPO WFA fold {fi + 1}")
@@ -695,6 +700,41 @@ def _validate_persisted_phase4_settings(
                         f_pvt = _strict_int(fold.get("purged_val_to_test"), f"folds[{fi}].purged_val_to_test")
                         if f_ptv < 0 or f_pvt < 0:
                             raise PersistenceInvariantError(f"Invalid purge counts on HPO WFA fold {fi + 1}")
+                        eff_pol_chk = options.get("split_policy") or "purged_v2"
+                        eff_lb_chk = str(options.get("lookback_mode") or "bar_native").lower()
+                        if eff_pol_chk == "legacy_v1":
+                            if f_ptv != 0 or f_pvt != eff_purge:
+                                raise PersistenceInvariantError(
+                                    f"Recorded purge counts ({f_ptv}, {f_pvt}) contradict legacy_v1 purge_gap={eff_purge} on WFA fold {fi + 1}"
+                                )
+                            span_lv = f_is_bars + f_val_bars
+                            exp_val_lv = max(10, int(span_lv * 0.15)) if span_lv >= 25 else 0
+                            if f_val_bars != exp_val_lv:
+                                raise PersistenceInvariantError(
+                                    f"Recorded val_bars ({f_val_bars}) contradicts legacy_v1 split ({exp_val_lv}) on WFA fold {fi + 1}"
+                                )
+                        elif not is_tv:
+                            min_p = max(eff_purge, exp_target_horizon)
+                            span_p2 = f_is_bars + f_ptv + f_val_bars + f_pvt
+                            if span_p2 >= 30:
+                                exp_va_span = max(10, int(span_p2 * 0.15))
+                                if (f_val_bars + f_pvt) != exp_va_span:
+                                    raise PersistenceInvariantError(
+                                        f"Recorded val_bars+purged_val_to_test ({f_val_bars + f_pvt}) contradicts purged_v2 split ({exp_va_span}) on WFA fold {fi + 1}"
+                                    )
+                                if f_ptv < min_p or f_pvt < min_p:
+                                    raise PersistenceInvariantError(
+                                        f"Recorded purge counts ({f_ptv}, {f_pvt}) below minimum ({min_p}) on WFA fold {fi + 1}"
+                                    )
+                                if eff_lb_chk == "bar_native" and (f_ptv != min_p or f_pvt != min_p):
+                                    raise PersistenceInvariantError(
+                                        f"Recorded bar_native purge counts ({f_ptv}, {f_pvt}) contradict purge_gap={min_p} on WFA fold {fi + 1}"
+                                    )
+                            else:
+                                if f_val_bars != 0 or f_ptv != 0 or f_pvt < min_p:
+                                    raise PersistenceInvariantError(
+                                        f"Invalid short purged_v2 fold counts on WFA fold {fi + 1}"
+                                    )
                         f_hpo_app = fold.get("hpo_applied")
                         if not isinstance(f_hpo_app, bool):
                             raise PersistenceInvariantError(f"Missing or invalid hpo_applied flag on HPO WFA fold {fi + 1}")
@@ -774,6 +814,49 @@ def _validate_persisted_phase4_settings(
                             def_sl = _strict_int(20 if raw_sl_def is None else raw_sl_def, "seq_len")
                             if f_hd != def_hd or (eff_model in SEQUENTIAL_MODELS and f_sl != def_sl):
                                 raise PersistenceInvariantError(f"Effective saved WFA fallback torch parameters contradict result fold {fi + 1}")
+                if eff_ml["enable_hpo"] and not is_tv:
+                    min_train_end = (
+                        folds[0]["is_bars"]
+                        + folds[0]["purged_train_to_val"]
+                        + folds[0]["val_bars"]
+                        + folds[0]["purged_val_to_test"]
+                    )
+                    total_oos = sum(f["oos_bars"] for f in folds)
+                    n_sched = min_train_end + total_oos
+                    if min_train_end != int(n_sched * eff_tr):
+                        raise PersistenceInvariantError("Legacy WFA fold schedule contradicts train_ratio")
+                    exp_fold_size = (n_sched - min_train_end) // eff_folds
+                    if exp_fold_size < 10:
+                        raise PersistenceInvariantError("Legacy WFA fold size below minimum")
+                    for fi, fold in enumerate(folds):
+                        exp_oos = (n_sched - min_train_end) - fi * exp_fold_size if fi == eff_folds - 1 else exp_fold_size
+                        if fold["oos_bars"] != exp_oos:
+                            raise PersistenceInvariantError(f"Legacy WFA fold {fi + 1} oos_bars contradicts schedule")
+                        test_start_k = min_train_end + fi * exp_fold_size
+                        raw_train_start_k = (
+                            0
+                            if eff_mode == "expanding"
+                            else max(0, (test_start_k - eff_purge) - max(15, min_train_end - eff_purge))
+                        )
+                        exp_span_k = test_start_k - raw_train_start_k
+                        act_span_k = (
+                            fold["is_bars"]
+                            + fold["purged_train_to_val"]
+                            + fold["val_bars"]
+                            + fold["purged_val_to_test"]
+                        )
+                        if act_span_k != exp_span_k:
+                            raise PersistenceInvariantError(f"Legacy WFA fold {fi + 1} span contradicts schedule")
+                        is_s_ts = _strict_int(fold.get("is_start_timestamp"), f"folds[{fi}].is_start_timestamp")
+                        is_e_ts = _strict_int(fold.get("is_end_timestamp"), f"folds[{fi}].is_end_timestamp")
+                        oos_s_ts = _strict_int(fold.get("oos_start_timestamp"), f"folds[{fi}].oos_start_timestamp")
+                        oos_e_ts = _strict_int(fold.get("oos_end_timestamp"), f"folds[{fi}].oos_end_timestamp")
+                        if not (is_s_ts <= is_e_ts < oos_s_ts <= oos_e_ts):
+                            raise PersistenceInvariantError(f"Legacy WFA fold {fi + 1} timestamps are not chronological")
+                        if fi > 0:
+                            prev_oos_e = _strict_int(folds[fi - 1].get("oos_end_timestamp"), f"folds[{fi - 1}].oos_end_timestamp")
+                            if prev_oos_e >= oos_s_ts:
+                                raise PersistenceInvariantError(f"Legacy WFA fold {fi + 1} overlaps prior OOS window")
 
         elif kind == "sweep":
             if is_ml and options["sweep_eval_split"] != meta.get("sweep_eval_split"):
@@ -1074,6 +1157,7 @@ def _validate_persisted_phase4_settings(
         if len(set(observed_tv)) > 1:
             raise PersistenceInvariantError("Conflicting transform_version values across result provenance, diagnostics, and fitted states")
 
+        observed_df = None
         if is_tv and pins is not None:
             for key, field in (("snapshot_sha256", "snapshot_sha256"), ("replay_manifest_id", "replay_manifest_id"), ("expected_dataset_version", "dataset_version")):
                 if pins[key] is not None and not _strict_eq(pins[key], provenance.get(field)):
@@ -1083,67 +1167,10 @@ def _validate_persisted_phase4_settings(
                                       snapshot_sha256=provenance["snapshot_sha256"], replay_manifest_id=provenance["replay_manifest_id"],
                                       cache_only=True, allow_partial_history=bool(config.get("allow_partial_history", False)),
                                       drop_incomplete_last_bar=bool(config.get("drop_incomplete_last_bar", True))).df
+            observed_df = observed
             for actual, field in ((observed.index.min(), "effective_first_utc"), (observed.index.max(), "effective_last_utc")):
                 if observed.empty or provenance.get(field) is None or pd.to_datetime(actual, utc=True) != pd.to_datetime(provenance[field], utc=True):
                     raise PersistenceInvariantError("Effective saved date window contradicts observed result bounds")
-            if kind == "wfa" and is_ml and eff_ml.get("enable_hpo"):
-                obs_frame = to_interval_frame(observed, interval=pins["interval"], calendar_id=provenance.get("calendar_id"))
-                obs_idx = obs_frame.index.tz_convert("UTC") if obs_frame.index.tz is not None else obs_frame.index
-                ohlcv_cols = [c for c in ("Open", "High", "Low", "Close", "Volume") if c in obs_frame.columns]
-                eff_pol = options.get("split_policy") or "purged_v2"
-                for fi, fold in enumerate(result["folds"]):
-                    try:
-                        if obs_idx.tz is None:
-                            is_s = pd.Timestamp(fold["is_start"]).tz_localize(None)
-                            is_e = pd.Timestamp(fold["is_end"]).tz_localize(None)
-                            oos_s = pd.Timestamp(fold["oos_start"]).tz_localize(None)
-                        else:
-                            is_s = pd.to_datetime(fold["is_start_timestamp"], unit="s", utc=True)
-                            is_e = pd.to_datetime(fold["is_end_timestamp"], unit="s", utc=True)
-                            oos_s = pd.to_datetime(fold["oos_start_timestamp"], unit="s", utc=True)
-                    except (KeyError, TypeError, ValueError) as exc:
-                        raise PersistenceInvariantError(f"Invalid fold timestamps on HPO WFA fold {fi + 1}") from exc
-                    obs_is_n = int(((obs_idx >= is_s) & (obs_idx <= is_e)).sum())
-                    obs_gap_n = int(((obs_idx > is_e) & (obs_idx < oos_s)).sum())
-                    f_is_b = int(fold["is_bars"])
-                    f_val_b = int(fold["val_bars"])
-                    f_ptv = int(fold["purged_train_to_val"])
-                    f_pvt = int(fold["purged_val_to_test"])
-                    if f_is_b > obs_is_n or (f_ptv + f_val_b + f_pvt) > obs_gap_n:
-                        raise PersistenceInvariantError(
-                            f"Recorded fold bar counts exceed observed bars on HPO WFA fold {fi + 1}"
-                        )
-                    obs_span = obs_frame.iloc[np.flatnonzero((obs_idx >= is_s) & (obs_idx < oos_s))]
-                    span_clean = (
-                        not obs_span.empty
-                        and bool(ohlcv_cols)
-                        and bool(np.isfinite(obs_span[ohlcv_cols].to_numpy(dtype=float)).all())
-                        and ("Close" not in obs_span.columns or bool((obs_span["Close"] > 0).all()))
-                    )
-                    if span_clean:
-                        if f_is_b != obs_is_n or (f_ptv + f_val_b + f_pvt) != obs_gap_n:
-                            raise PersistenceInvariantError(
-                                f"Recorded fold bar counts contradict observed clean bars on HPO WFA fold {fi + 1}"
-                            )
-                        if eff_pol == "legacy_v1":
-                            span_lv = f_is_b + f_val_b
-                            exp_val = max(10, int(span_lv * 0.15)) if span_lv >= 25 else 0
-                            if f_val_b != exp_val:
-                                raise PersistenceInvariantError(
-                                    f"Recorded val_bars ({f_val_b}) contradicts legacy_v1 split ({exp_val}) on HPO WFA fold {fi + 1}"
-                                )
-                        else:
-                            span_p2 = f_is_b + f_ptv + f_val_b + f_pvt
-                            if span_p2 >= 30:
-                                exp_va_span = max(10, int(span_p2 * 0.15))
-                                if (f_val_b + f_pvt) != exp_va_span:
-                                    raise PersistenceInvariantError(
-                                        f"Recorded val_bars+purged_val_to_test ({f_val_b + f_pvt}) contradicts purged_v2 split ({exp_va_span}) on HPO WFA fold {fi + 1}"
-                                    )
-                            elif f_val_b != 0:
-                                raise PersistenceInvariantError(
-                                    f"Unexpected val_bars ({f_val_b}) for short purged_v2 span ({span_p2}) on HPO WFA fold {fi + 1}"
-                                )
 
         meta_prm_label = "metadata.params" if kind == "backtest" else "metadata.base_params"
         meta_prm_obj = meta.get("params") if kind == "backtest" else meta.get("base_params")
@@ -1185,6 +1212,71 @@ def _validate_persisted_phase4_settings(
         if is_tv and options["feature_set"] in {"macro", "full_quant"} and not provenance.get("input_manifest_id"):
             raise PersistenceInvariantError("Effective rich feature requirements require a durable input_manifest_id result input manifest")
         eff_fs = options["feature_set"]
+        if is_tv and pins is not None and observed_df is not None and kind == "wfa" and is_ml and eff_ml.get("enable_hpo"):
+            from market_calendar import format_series_timestamp
+            from preprocessing_pipeline import Pipeline
+            from walk_forward import _safe_calendar, _slice_window_df
+
+            cal_id = provenance.get("calendar_id") or "XNYS"
+            cal = _safe_calendar(cal_id)
+            obs_frame = to_interval_frame(observed_df, interval=pins["interval"], calendar_id=cal_id)
+            win_df = _slice_window_df(
+                obs_frame,
+                pins["start_date"],
+                pins["end_date"],
+                calendar=cal,
+                interval=pins["interval"],
+                session_type=pins["session_type"],
+            )
+            sched_pipe = Pipeline(
+                win_df.copy(),
+                ticker=provenance.get("canonical_symbol") or pins["dataset_id"],
+                feature_set=("basic" if eff_fs == "basic" else "extended"),
+                split_policy=(options.get("split_policy") or "purged_v2"),
+                lookback_mode=str(options.get("lookback_mode") or "bar_native"),
+                interval=pins["interval"],
+                calendar_id=cal_id,
+                session_type=pins["session_type"],
+                prediction_horizon_bars=exp_target_horizon,
+            )
+            sched_pipe.generate_features()
+            sched_pipe.generate_target(horizon=exp_target_horizon)
+            sched_pipe.clean_and_prepare()
+            exp_folds = sched_pipe.compute_walk_forward_fold_schedule(
+                n_folds=eff_folds,
+                mode=eff_mode,
+                min_train_ratio=eff_tr,
+                purge_gap=eff_purge,
+                val_ratio=0.15,
+                split_policy=(options.get("split_policy") or "purged_v2"),
+            )
+            if len(exp_folds) != len(result["folds"]):
+                raise PersistenceInvariantError("Recorded WFA fold count contradicts exact Pipeline schedule")
+            for fi, (fold, exp_f) in enumerate(zip(result["folds"], exp_folds)):
+                for count_key in ("is_bars", "val_bars", "oos_bars", "purged_train_to_val", "purged_val_to_test"):
+                    if int(fold[count_key]) != int(exp_f[count_key]):
+                        raise PersistenceInvariantError(
+                            f"Recorded {count_key} ({fold[count_key]}) contradicts exact schedule ({exp_f[count_key]}) on WFA fold {fi + 1}"
+                        )
+                is_s_fmt = format_series_timestamp(sched_pipe.clean_df.index[exp_f["tr_idx"][0]], interval=pins["interval"], calendar=cal)
+                is_e_fmt = format_series_timestamp(sched_pipe.clean_df.index[exp_f["tr_idx"][-1]], interval=pins["interval"], calendar=cal)
+                oos_s_fmt = format_series_timestamp(sched_pipe.clean_df.index[exp_f["te_idx"][0]], interval=pins["interval"], calendar=cal)
+                oos_e_fmt = format_series_timestamp(sched_pipe.clean_df.index[exp_f["te_idx"][-1]], interval=pins["interval"], calendar=cal)
+                for date_key, ts_key, fmt in (
+                    ("is_start", "is_start_timestamp", is_s_fmt),
+                    ("is_end", "is_end_timestamp", is_e_fmt),
+                    ("oos_start", "oos_start_timestamp", oos_s_fmt),
+                    ("oos_end", "oos_end_timestamp", oos_e_fmt),
+                ):
+                    if fold.get(date_key) != fmt["date"] or not _strict_eq(fold.get(ts_key), fmt["timestamp"]):
+                        raise PersistenceInvariantError(
+                            f"Recorded {date_key}/{ts_key} contradicts exact schedule on WFA fold {fi + 1}"
+                        )
+                expected_hpo = exp_f["is_bars"] >= 35 and exp_f["val_bars"] >= 12
+                if fold["hpo_applied"] != expected_hpo:
+                    raise PersistenceInvariantError(
+                        f"Recorded hpo_applied contradicts exact schedule eligibility on WFA fold {fi + 1}"
+                    )
 
         p4_keys = ("feature_set", "split_policy", "lookback_mode", "prediction_horizon_bars", "fundamental_lag_days", "include_missing_flags", "non_equity_fallback")
         body = None
@@ -3009,6 +3101,8 @@ class RunHistoryStore:
         if not isinstance(raw_status, str) or not raw_status.strip():
             raise PersistenceInvariantError(f"Job status must be a non-empty string: {raw_status!r}")
         norm_status = raw_status.strip()
+        if norm_status not in _ALLOWED_JOB_STATUSES:
+            raise PersistenceInvariantError(f"Unsupported job status: {raw_status!r}")
         record = {**record, "kind": norm_kind, "status": norm_status}
         if norm_status == "completed" and norm_kind in {"backtest", "sweep", "wfa"}:
             cfg = record.get("config")
@@ -3095,6 +3189,10 @@ class RunHistoryStore:
                     if existing["kind"] != kind:
                         raise PersistenceInvariantError(
                             f"Cannot change existing job {job_id!r} kind from {existing['kind']!r} to {kind!r}"
+                        )
+                    if existing["status"] == "completed" and status != "completed":
+                        raise PersistenceInvariantError(
+                            f"Cannot downgrade completed job {job_id!r} to status {status!r}"
                         )
                     if require_empty_placeholder:
                         ex_cfg = (existing["config_json"] or "").strip()

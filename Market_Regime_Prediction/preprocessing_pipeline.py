@@ -1573,7 +1573,7 @@ class Pipeline:
             self.test_df["target"].values.reshape(-1, 1),
         )
 
-    def generate_walk_forward_splits(
+    def compute_walk_forward_fold_schedule(
         self,
         n_folds=4,
         mode="expanding",
@@ -1582,8 +1582,8 @@ class Pipeline:
         val_ratio=0.0,
         *,
         split_policy: str | None = None,
-    ):
-        """Generates leak-free chronological walk-forward CV folds ('expanding' or 'rolling')."""
+    ) -> list[dict[str, Any]]:
+        """Computes exact chronological walk-forward fold indices and purge counts without fitting transforms."""
         if not (2 <= n_folds <= 10):
             raise ValueError("n_folds must be between 2 and 10.")
         mode_norm = str(mode).lower()
@@ -1611,7 +1611,7 @@ class Pipeline:
 
         rolling_width = max(15, min_train_end - eff_gap)
         bar_gap = eff_gap if (purge_gap is not None or self.lookback_mode == "bar_native") else 0
-        folds = []
+        schedule: list[dict[str, Any]] = []
 
         for k in range(n_folds):
             test_start_s = min_train_end + k * fold_size
@@ -1671,6 +1671,53 @@ class Pipeline:
                             f"Fold {k + 1} has insufficient rows after purged_v2 purge "
                             f"(train={len(tr_idx)}, test={len(te_idx)})."
                         )
+
+            schedule.append({
+                "fold": k + 1,
+                "tr_idx": tr_idx,
+                "va_idx": va_idx,
+                "te_idx": te_idx,
+                "is_bars": int(len(tr_idx)),
+                "val_bars": int(len(va_idx)) if va_idx is not None else 0,
+                "oos_bars": int(len(te_idx)),
+                "purged_train_to_val": int(p_tv),
+                "purged_val_to_test": int(p_vt),
+                "eff_gap": int(eff_gap),
+                "policy": policy,
+            })
+
+        return schedule
+
+    def generate_walk_forward_splits(
+        self,
+        n_folds=4,
+        mode="expanding",
+        min_train_ratio=0.45,
+        purge_gap: int | None = None,
+        val_ratio=0.0,
+        *,
+        split_policy: str | None = None,
+    ):
+        """Generates leak-free chronological walk-forward CV folds ('expanding' or 'rolling')."""
+        schedule = self.compute_walk_forward_fold_schedule(
+            n_folds=n_folds,
+            mode=mode,
+            min_train_ratio=min_train_ratio,
+            purge_gap=purge_gap,
+            val_ratio=val_ratio,
+            split_policy=split_policy,
+        )
+        folds = []
+
+        for entry in schedule:
+            k = int(entry["fold"]) - 1
+            tr_idx = entry["tr_idx"]
+            va_idx = entry["va_idx"]
+            te_idx = entry["te_idx"]
+            p_tv = int(entry["purged_train_to_val"])
+            p_vt = int(entry["purged_val_to_test"])
+            eff_gap = int(entry["eff_gap"])
+            policy = entry["policy"]
 
             train_start_pos = int(tr_idx[0])
             val_start_pos = int(va_idx[0]) if va_idx is not None else None

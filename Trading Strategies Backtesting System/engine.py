@@ -1666,6 +1666,14 @@ def _resolve_input_manifest_pins(
             m_rfs = m_body["requested_feature_set"]
             if not isinstance(m_rfs, str) or m_rfs not in {"basic", "extended", "macro", "full_quant"}:
                 raise SnapshotIdentityMismatchError("Unsupported pinned requested_feature_set")
+        if "prediction_horizon_bars" in m_body:
+            m_phb = m_body["prediction_horizon_bars"]
+            if isinstance(m_phb, bool) or not isinstance(m_phb, int) or not (1 <= m_phb <= 60):
+                raise SnapshotIdentityMismatchError(f"Invalid pinned prediction_horizon_bars {m_phb!r}")
+        if "fundamental_lag_days" in m_body:
+            m_lag = m_body["fundamental_lag_days"]
+            if isinstance(m_lag, bool) or not isinstance(m_lag, int) or not (0 <= m_lag <= 180):
+                raise SnapshotIdentityMismatchError(f"Invalid pinned fundamental_lag_days {m_lag!r}")
         for key, default in {"feature_set": None, "split_policy": "purged_v2", "lookback_mode": "bar_native",
                              "prediction_horizon_bars": 5, "include_missing_flags": False, "non_equity_fallback": "macro"}.items():
             if phase4_opts.get(key) is None:
@@ -1750,6 +1758,9 @@ def _resolve_input_manifest_pins(
             end_date = _p_info["end_date"]
         if fund_lag is None and m_body.get("fundamental_lag_days") is not None:
             fund_lag = int(m_body["fundamental_lag_days"])
+        if fund_lag is not None:
+            phase4_opts["fundamental_lag_days"] = int(fund_lag)
+            resolve_and_validate_phase4_options({**phase4_opts, "strategy": cfg.get("strategy")})
         if not snapshot_sha256 and _p_info.get("snapshot_sha256"):
             snapshot_sha256 = _p_info["snapshot_sha256"]
         if not replay_manifest_id and _p_info.get("replay_manifest_id"):

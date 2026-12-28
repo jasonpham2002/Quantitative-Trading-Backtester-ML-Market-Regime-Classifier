@@ -4405,7 +4405,7 @@ class MarketDataCache:
             )
         if "prediction_horizon_bars" in body:
             phb = body["prediction_horizon_bars"]
-            require(_is_int(phb) and phb >= 1, f"invalid prediction_horizon_bars {phb!r}")
+            require(_is_int(phb) and 1 <= phb <= 60, f"invalid prediction_horizon_bars {phb!r}")
         if "include_missing_flags" in body:
             imf = body["include_missing_flags"]
             require(isinstance(imf, bool), f"invalid include_missing_flags {imf!r}")
@@ -4419,9 +4419,46 @@ class MarketDataCache:
             fbr = body["feature_fallback_reason"]
             ok_fbr = (
                 (isinstance(fbr, str) and bool(fbr.strip()))
-                or (isinstance(fbr, list) and all(x is None or (isinstance(x, str) and bool(x.strip())) for x in fbr))
+                or (
+                    isinstance(fbr, list)
+                    and bool(fbr)
+                    and all(x is None or (isinstance(x, str) and bool(x.strip())) for x in fbr)
+                )
             )
             require(ok_fbr, f"invalid feature_fallback_reason {fbr!r}")
+        if "effective_feature_set" in body and body.get("feature_fallback_reason") is not None:
+            efs = body["effective_feature_set"]
+            fbr = body["feature_fallback_reason"]
+            if isinstance(efs, list):
+                require(isinstance(fbr, list) and len(fbr) == len(efs), "feature_fallback_reason list length mismatch")
+            elif isinstance(efs, str):
+                require(isinstance(fbr, str), "feature_fallback_reason must be scalar string for single-state manifest")
+        fts = body.get("fitted_transforms_summary")
+        if isinstance(fts, dict):
+            if "folds" in fts:
+                require(isinstance(fts["folds"], list) and bool(fts["folds"]), "invalid fitted_transforms_summary.folds")
+                n_fts_folds = len(fts["folds"])
+                if "effective_feature_set" in body:
+                    require(
+                        isinstance(body["effective_feature_set"], list) and len(body["effective_feature_set"]) == n_fts_folds,
+                        "effective_feature_set list length must match fitted_transforms_summary.folds",
+                    )
+                if "feature_fallback_reason" in body and body["feature_fallback_reason"] is not None:
+                    require(
+                        isinstance(body["feature_fallback_reason"], list) and len(body["feature_fallback_reason"]) == n_fts_folds,
+                        "feature_fallback_reason list length must match fitted_transforms_summary.folds",
+                    )
+            else:
+                if "effective_feature_set" in body:
+                    require(
+                        isinstance(body["effective_feature_set"], str),
+                        "effective_feature_set must be scalar string for single-state manifest",
+                    )
+                if "feature_fallback_reason" in body and body["feature_fallback_reason"] is not None:
+                    require(
+                        isinstance(body["feature_fallback_reason"], str),
+                        "feature_fallback_reason must be scalar string for single-state manifest",
+                    )
 
         primary = body.get("primary_ohlcv")
         require(isinstance(primary, dict), "missing primary")
@@ -4478,7 +4515,7 @@ class MarketDataCache:
         require(isinstance(funds, dict) and all(isinstance(key, str) for key in funds), "invalid fundamentals map")
         fund_shas = []
         lag = body.get("fundamental_lag_days", 45)
-        require(_is_int(lag) and lag >= 0, "invalid fundamental lag")
+        require(_is_int(lag) and 0 <= lag <= 180, f"invalid fundamental lag {lag!r}")
         for key, entry in sorted(funds.items()):
             require(isinstance(entry, dict), "invalid fundamental entry")
             fid, period = entry.get("fund_id"), entry.get("period")
@@ -4879,6 +4916,10 @@ class MarketDataCache:
             if extra_refs is not None:
                 if not isinstance(extra_refs, (list, tuple)) or any(not isinstance(er, dict) for er in extra_refs):
                     raise SnapshotIdentityMismatchError("extra_refs must be a list or tuple of dict entries")
+                if input_manifest_id is None and len(extra_refs) > 0:
+                    raise SnapshotIdentityMismatchError(
+                        "Cannot register extraneous snapshot extra_refs without a verified input_manifest_id"
+                    )
             for er in (extra_refs or ()):
                 raw_ekind = er.get("kind")
                 if not isinstance(raw_ekind, str) or raw_ekind.strip() not in {"ohlcv", "ohlcv_splits", "fundamentals", "calendar"}:

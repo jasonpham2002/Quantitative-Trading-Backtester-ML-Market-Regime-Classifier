@@ -2550,11 +2550,16 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
                         with self.assertRaises(PersistenceInvariantError):
                             store.save_run(f"bad_none_{key}", {"dataset_id": "NASDAQ:AAPL", "strategy": "PureMLStrategy", "adjustment": "splits", "params": prm}, cv_res, cache=c)
 
-                # 9. Legacy omitted-params validation & prohibited TV fields
-                leg_res = json.loads(json.dumps(engine.run_backtest({"dataset_id": "LEGACY:SPY_5Y", "strategy": "MACrossover"}).to_dict()))
-                leg_local = json.loads(json.dumps(leg_res))
-                leg_local["metadata"]["dataset_id"] = "LEGACY_CSV:FOO"
-                leg_local["metadata"]["data_provenance"] = {"provider": "legacy_csv_local", "dataset_id": "LEGACY_CSV:FOO", "canonical_symbol": None, "snapshot_sha256": None, "replay_manifest_id": None}
+                # 9. Legacy omitted-params validation & prohibited TV fields (self-contained disposable CSV)
+                leg_dir = root / "legacy_data"
+                leg_dir.mkdir(exist_ok=True)
+                leg_idx = pd.date_range("2021-01-04", periods=120, freq="B")
+                leg_closes = np.linspace(100.0, 120.0, len(leg_idx)) + np.sin(np.arange(len(leg_idx)) / 4.0) * 3.0
+                pd.DataFrame(
+                    {"Date": leg_idx.strftime("%Y-%m-%d"), "Open": leg_closes, "High": leg_closes + 1.0, "Low": leg_closes - 1.0, "Close": leg_closes, "Volume": 1_000_000}
+                ).to_csv(leg_dir / "FOO.csv", index=False)
+                with patch.object(engine, "DATA_DIR", leg_dir):
+                    leg_local = json.loads(json.dumps(engine.run_backtest({"dataset_id": "LEGACY_CSV:FOO", "strategy": "MACrossover"}).to_dict()))
                 leg_unk = json.loads(json.dumps(leg_local))
                 leg_unk["metadata"]["strategy"] = "Unknown"
                 with self.assertRaises(PersistenceInvariantError):
@@ -2585,6 +2590,164 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
                             store.save_run(f"bad_tp_{pk}", tech_cfg, bad_p, cache=c)
                         with self.assertRaises((PersistenceInvariantError, tv_cache.SnapshotIdentityMismatchError)):
                             store.upsert_job(job_id=f"bad_tp_{pk}", kind="backtest", label=pk, status="completed", created_at=9, config=tech_cfg, result=bad_p, cache=c)
+            finally:
+                store.close()
+
+    def test_r25_wfa_hpo_schedule_job_status_manifest_bounds_and_direct_refs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c = self.h.cache(root / "cache")
+            store = RunHistoryStore(root / "runs.db")
+            leg_dir = root / "legacy_data"
+            leg_dir.mkdir()
+            idx = pd.date_range("2019-01-02", periods=650, freq="B")
+            closes = np.linspace(100.0, 140.0, len(idx)) + np.sin(np.arange(len(idx)) / 7.0) * 4.0
+            pd.DataFrame(
+                {"Date": idx.strftime("%Y-%m-%d"), "Open": closes, "High": closes + 1.0, "Low": closes - 1.0, "Close": closes, "Volume": 1_000_000}
+            ).to_csv(leg_dir / "LONG.csv", index=False)
+            try:
+                # 1. TV WFA HPO schedule bypasses (shift val_bars->purged_val_to_test & fold date shrink)
+                xgb_cfg = {
+                    "dataset_id": "NASDAQ:AAPL",
+                    "strategy": "PureMLStrategy",
+                    "adjustment": "splits",
+                    "n_folds": 3,
+                    "train_ratio": 0.5,
+                    "params": {"feature_set": "basic", "model_type": "xgboost", "enable_hpo": True, "tree_max_depth": 4, "tree_n_estimators": 250},
+                }
+                xgb_res = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(xgb_cfg, cache=c)))
+                t_idx = next(i for i, f in enumerate(xgb_res["folds"]) if f.get("hpo_applied") is True)
+                t_fold = xgb_res["folds"][t_idx]
+
+                # Vector 1: shift val_bars -> purged_val_to_test
+                shifted = json.loads(json.dumps(xgb_res))
+                sf = shifted["folds"][t_idx]
+                total_va = sf["val_bars"] + sf["purged_val_to_test"]
+                sf["val_bars"] = 5
+                sf["purged_val_to_test"] = total_va - 5
+                sf["hpo_applied"] = False
+                sf["hpo_fallback_reason"] = f"Insufficient fold rows for HPO (train={sf['is_bars']}, val=5)"
+                sf["best_params"].pop("tree_lr", None)
+                sf["best_params"]["max_depth"] = 4
+                sf["best_params"]["trees"] = 250
+                with self.assertRaises(PersistenceInvariantError):
+                    store.upsert_job(job_id="bad_r25_shift", kind="wfa", label="bad", status="completed", created_at=1, config=xgb_cfg, result=shifted, cache=c)
+
+                # Vector 3: fold date shrink to 20 bars
+                obs_df = c.get_ohlcv("NASDAQ:AAPL", adjustment="splits", cache_only=True).df
+                d_strs = [ts.strftime("%Y-%m-%d") for ts in obs_df.index]
+                d_ts = [int(ts.timestamp()) for ts in obs_df.index]
+                shrunk = json.loads(json.dumps(xgb_res))
+                kf = shrunk["folds"][t_idx]
+                kf["is_start"], kf["is_start_timestamp"] = d_strs[0], d_ts[0]
+                kf["is_end"], kf["is_end_timestamp"] = d_strs[19], d_ts[19]
+                kf["oos_start"], kf["oos_start_timestamp"] = d_strs[25], d_ts[25]
+                kf["is_bars"] = kf["is_days"] = 20
+                kf["val_bars"] = 0
+                kf["purged_train_to_val"] = 0
+                kf["purged_val_to_test"] = 5
+                kf["hpo_applied"] = False
+                kf["hpo_fallback_reason"] = "Insufficient fold rows for HPO (train=20, val=0)"
+                kf["best_params"].pop("tree_lr", None)
+                kf["best_params"]["max_depth"] = 4
+                kf["best_params"]["trees"] = 250
+                with self.assertRaises(PersistenceInvariantError):
+                    store.upsert_job(job_id="bad_r25_shrink", kind="wfa", label="bad", status="completed", created_at=2, config=xgb_cfg, result=shrunk, cache=c)
+
+                # Positive control: genuine tuned TV WFA passes
+                store.upsert_job(job_id="ok_r25_tv_wfa", kind="wfa", label="ok", status="completed", created_at=3, config=xgb_cfg, result=xgb_res, cache=c)
+
+                # Vector 2: legacy CSV WFA HPO bypasses rejected; genuine legacy passes
+                with patch.object(engine, "DATA_DIR", leg_dir):
+                    leg_wfa_cfg = {
+                        "dataset_id": "LEGACY_CSV:LONG",
+                        "strategy": "PureMLStrategy",
+                        "n_folds": 3,
+                        "train_ratio": 0.5,
+                        "params": {"feature_set": "basic", "model_type": "xgboost", "enable_hpo": True, "tree_max_depth": 4, "tree_n_estimators": 250},
+                    }
+                    leg_wfa_res = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(leg_wfa_cfg, cache=c)))
+                lt_idx = next(i for i, f in enumerate(leg_wfa_res["folds"]) if f.get("hpo_applied") is True)
+                leg_bad_val = json.loads(json.dumps(leg_wfa_res))
+                lf = leg_bad_val["folds"][lt_idx]
+                lf["val_bars"] = 5
+                lf["hpo_applied"] = False
+                lf["hpo_fallback_reason"] = f"Insufficient fold rows for HPO (train={lf['is_bars']}, val=5)"
+                lf["best_params"].pop("tree_lr", None)
+                lf["best_params"]["max_depth"] = 4
+                lf["best_params"]["trees"] = 250
+                with self.assertRaises(PersistenceInvariantError):
+                    store.upsert_job(job_id="bad_r25_leg_val", kind="wfa", label="bad", status="completed", created_at=4, config=leg_wfa_cfg, result=leg_bad_val, cache=c)
+                leg_bad_shift = json.loads(json.dumps(leg_wfa_res))
+                lsf = leg_bad_shift["folds"][lt_idx]
+                ltot = lsf["val_bars"] + lsf["purged_val_to_test"]
+                lsf["val_bars"] = 5
+                lsf["purged_val_to_test"] = ltot - 5
+                lsf["hpo_applied"] = False
+                lsf["hpo_fallback_reason"] = f"Insufficient fold rows for HPO (train={lsf['is_bars']}, val=5)"
+                lsf["best_params"].pop("tree_lr", None)
+                lsf["best_params"]["max_depth"] = 4
+                lsf["best_params"]["trees"] = 250
+                with self.assertRaises(PersistenceInvariantError):
+                    store.upsert_job(job_id="bad_r25_leg_shift", kind="wfa", label="bad", status="completed", created_at=5, config=leg_wfa_cfg, result=leg_bad_shift, cache=c)
+                store.upsert_job(job_id="ok_r25_leg_wfa", kind="wfa", label="ok", status="completed", created_at=6, config=leg_wfa_cfg, result=leg_wfa_res, cache=c)
+
+                # 2. Invalid job status & completed-job downgrade protection preserve GC reference
+                macro_res = json.loads(json.dumps(engine.run_backtest(self.h.cfg, cache=c).to_dict()))
+                orig_mid = macro_res["metadata"]["data_provenance"]["input_manifest_id"]
+                store.upsert_job(job_id="gc_keep", kind="backtest", label="gc", status="completed", created_at=7, config=self.h.cfg, result=macro_res, cache=c)
+                self.assertIn(orig_mid, store.get_referenced_snapshot_shas("input_manifest"))
+                for bad_st in ("completeed", "running", "failed", "cancelled", "queued"):
+                    with self.subTest(bad_status=bad_st), self.assertRaises(PersistenceInvariantError):
+                        store.upsert_job(job_id="gc_keep", kind="backtest", label="gc", status=bad_st, created_at=7, config=None, result=None, cache=c)
+                    self.assertEqual(store.get_job_record("gc_keep")["status"], "completed")
+                    self.assertIn(orig_mid, store.get_referenced_snapshot_shas("input_manifest"))
+
+                # 3. Manifest boundary validation: [], [None, None], horizon=999, fundamental_lag_days=999
+                orig_body = c.read_input_manifest(orig_mid)
+                for label, mut, cfg_over in (
+                    ("empty_fbr_list", lambda b: b.__setitem__("feature_fallback_reason", []), {}),
+                    ("fbr_list_on_scalar", lambda b: b.__setitem__("feature_fallback_reason", [None, None]), {}),
+                    ("horizon_999", lambda b: b.__setitem__("prediction_horizon_bars", 999), {"prediction_horizon_bars": 5}),
+                    ("lag_999", lambda b: b.__setitem__("fundamental_lag_days", 999), {}),
+                ):
+                    bad_body = copy.deepcopy(orig_body)
+                    mut(bad_body)
+                    with self.subTest(manifest_case=label):
+                        with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                            c.write_input_manifest(bad_body)
+                        bad_mid = _write_raw_manifest(c, bad_body)
+                        with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                            c.read_input_manifest(bad_mid)
+                        with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                            c.replay_input_manifest(bad_mid)
+                        with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                            engine.run_backtest({**self.h.cfg, **cfg_over, "input_manifest_id": bad_mid}, cache=c)
+                        tampered = json.loads(json.dumps(macro_res))
+                        tampered["metadata"]["data_provenance"]["input_manifest_id"] = bad_mid
+                        tampered["ml_diagnostics"]["input_manifest_id"] = bad_mid
+                        with self.assertRaises((PersistenceInvariantError, tv_cache.SnapshotIdentityMismatchError)):
+                            store.save_run(f"bad_r25_{label}", {**self.h.cfg, **cfg_over}, tampered, cache=c)
+                        with self.assertRaises((PersistenceInvariantError, tv_cache.SnapshotIdentityMismatchError)):
+                            store.upsert_job(job_id=f"bad_r25_{label}", kind="backtest", label=label, status="completed", created_at=8, config={**self.h.cfg, **cfg_over}, result=tampered, cache=c)
+
+                # 4. Direct register_snapshot_reference rejects extraneous refs without input_manifest_id
+                mp = macro_res["metadata"]["data_provenance"]
+                cal_ref = next(r for r in orig_body["snapshot_refs"] if r["kind"] == "calendar")
+                primary_ref = next(r for r in orig_body["snapshot_refs"] if r["kind"] == "ohlcv")
+                for label, extra in (
+                    ("calendar_ref", [cal_ref]),
+                    ("primary_ref", [primary_ref]),
+                    ("full_refs", orig_body["snapshot_refs"]),
+                ):
+                    with self.subTest(direct_ref=label), self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                        c.register_snapshot_reference(
+                            snapshot_sha256=mp["snapshot_sha256"],
+                            replay_manifest_id=mp["replay_manifest_id"],
+                            input_manifest_id=None,
+                            extra_refs=extra,
+                            register_fn=lambda *a: self.fail("should not invoke register_fn"),
+                        )
             finally:
                 store.close()
 
