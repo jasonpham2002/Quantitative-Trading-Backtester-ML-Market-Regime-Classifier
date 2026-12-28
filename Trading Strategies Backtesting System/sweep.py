@@ -280,11 +280,16 @@ def run_parameter_sweep(
     canon_interval = normalize_supported_interval(config.get("interval") or "1D")
     canon_sess = normalize_phase2_session(config.get("session_type") or "regular")
     execution_mode = str(config.get("execution_mode", "same_bar_close_legacy"))
-    base_params = dict(config.get("params") or {})
-    x_axis = dict(config.get("x_axis") or {})
-    y_axis = dict(config.get("y_axis") or {})
+    raw_params = config.get("params")
+    if raw_params is not None and not isinstance(raw_params, dict):
+        raise ValueError("Sweep params must be a JSON object.")
+    base_params = dict(raw_params or {})
+    raw_x_axis = config.get("x_axis")
+    raw_y_axis = config.get("y_axis")
 
-    x_vals, y_vals = validate_sweep_axes(strategy_id, x_axis, y_axis, base_params)
+    x_vals, y_vals = validate_sweep_axes(strategy_id, raw_x_axis, raw_y_axis, base_params)
+    x_axis = dict(raw_x_axis)
+    y_axis = dict(raw_y_axis)
     total_cells = len(x_vals) * len(y_vals)
 
     # Unified strict validation & conflict rejection BEFORE any manifest read / cache / provider access!

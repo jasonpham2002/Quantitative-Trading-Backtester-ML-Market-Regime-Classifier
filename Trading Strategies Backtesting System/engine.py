@@ -2803,7 +2803,7 @@ def _fit_predict_fold_ml(
         weighting = str(params.get("ensemble_weighting", "val_auc")).lower()
         ens_params = dict(params)
         ens_params.setdefault("n_epochs", 1500)
-        ens_params.setdefault("torch_epochs", min(50, int(params.get("torch_epochs", 50))))
+        ens_params.setdefault("torch_epochs", 50)
         seq_len = int(ens_params.get("seq_len", 20))
         val_ctx = prior_val_context if (prior_val_context is not None and len(prior_val_context) >= seq_len - 1) else None
         clf = SoftVotingRegimeEnsemble(member_models=members, weighting=weighting)

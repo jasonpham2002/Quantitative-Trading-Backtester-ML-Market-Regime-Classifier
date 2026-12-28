@@ -118,8 +118,8 @@ class BacktestJobManager:
             if kind == "sweep":
                 validate_sweep_axes(
                     str(eff_config.get("strategy", "MACrossover")),
-                    dict(eff_config.get("x_axis") or {}),
-                    dict(eff_config.get("y_axis") or {}),
+                    eff_config.get("x_axis"),
+                    eff_config.get("y_axis"),
                     eff_config.get("params") or {},
                 )
             resolved = resolve_and_validate_phase4_options(
