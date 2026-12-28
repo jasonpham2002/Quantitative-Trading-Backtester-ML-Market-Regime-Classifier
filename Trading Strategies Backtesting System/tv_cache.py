@@ -32,6 +32,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import json
+import math
 from numbers import Real
 import os
 from pathlib import Path
@@ -4415,6 +4416,78 @@ class MarketDataCache:
                 isinstance(nef, str) and nef in SUPPORTED_INPUT_MANIFEST_FALLBACKS,
                 f"invalid non_equity_fallback {nef!r}",
             )
+        def _validate_fitted_state(st: Any, label: str) -> None:
+            require(isinstance(st, dict) and bool(st), f"{label} must be a non-empty JSON object")
+            require("folds" not in st, f"nested folds not allowed in {label}")
+            fsv_s = st.get("feature_schema_version", st.get("schema_version"))
+            require(
+                isinstance(fsv_s, str) and fsv_s in SUPPORTED_FEATURE_SCHEMA_VERSIONS,
+                f"invalid feature_schema_version in {label}: {fsv_s!r}",
+            )
+            tv_s = st.get("transform_version")
+            require(
+                isinstance(tv_s, str) and tv_s in SUPPORTED_INPUT_MANIFEST_TRANSFORM_VERSIONS,
+                f"invalid transform_version in {label}: {tv_s!r}",
+            )
+            rfs_s = st.get("requested_feature_set")
+            require(
+                isinstance(rfs_s, str) and rfs_s in SUPPORTED_INPUT_MANIFEST_FEATURE_SETS,
+                f"invalid requested_feature_set in {label}: {rfs_s!r}",
+            )
+            efs_s = st.get("effective_feature_set")
+            require(
+                isinstance(efs_s, str) and efs_s in SUPPORTED_INPUT_MANIFEST_FEATURE_SETS,
+                f"invalid effective_feature_set in {label}: {efs_s!r}",
+            )
+            fbr_s = st.get("feature_fallback_reason")
+            require(
+                fbr_s is None or (isinstance(fbr_s, str) and bool(fbr_s.strip())),
+                f"invalid feature_fallback_reason in {label}: {fbr_s!r}",
+            )
+            fnames = st.get("feature_names")
+            require(
+                isinstance(fnames, list)
+                and bool(fnames)
+                and all(isinstance(x, str) and bool(x.strip()) for x in fnames),
+                f"invalid feature_names in {label}",
+            )
+            for stat_key in ("mean", "std"):
+                stat_vals = st.get(stat_key)
+                require(
+                    isinstance(stat_vals, list)
+                    and len(stat_vals) == len(fnames)
+                    and all(
+                        not isinstance(x, bool)
+                        and isinstance(x, (int, float))
+                        and math.isfinite(float(x))
+                        for x in stat_vals
+                    ),
+                    f"invalid {stat_key} in {label}",
+                )
+            if "include_missing_flags" in st:
+                require(isinstance(st["include_missing_flags"], bool), f"invalid include_missing_flags in {label}")
+            if "non_equity_fallback" in st:
+                require(
+                    isinstance(st["non_equity_fallback"], str) and st["non_equity_fallback"] in SUPPORTED_INPUT_MANIFEST_FALLBACKS,
+                    f"invalid non_equity_fallback in {label}",
+                )
+            if "split_policy" in st:
+                require(
+                    isinstance(st["split_policy"], str) and st["split_policy"] in SUPPORTED_INPUT_MANIFEST_SPLIT_POLICIES,
+                    f"invalid split_policy in {label}",
+                )
+            if "lookback_mode" in st:
+                require(
+                    isinstance(st["lookback_mode"], str) and st["lookback_mode"] in SUPPORTED_INPUT_MANIFEST_LOOKBACK_MODES,
+                    f"invalid lookback_mode in {label}",
+                )
+            if "prediction_horizon_bars" in st:
+                phb_s = st["prediction_horizon_bars"]
+                require(_is_int(phb_s) and 1 <= phb_s <= 60, f"invalid prediction_horizon_bars in {label}")
+            if "fundamental_lag_days" in st:
+                lag_s = st["fundamental_lag_days"]
+                require(_is_int(lag_s) and 0 <= lag_s <= 180, f"invalid fundamental_lag_days in {label}")
+
         if "feature_fallback_reason" in body and body["feature_fallback_reason"] is not None:
             fbr = body["feature_fallback_reason"]
             ok_fbr = (
@@ -4426,6 +4499,12 @@ class MarketDataCache:
                 )
             )
             require(ok_fbr, f"invalid feature_fallback_reason {fbr!r}")
+        if "feature_fallback_reason" in body and isinstance(body["feature_fallback_reason"], list):
+            require(
+                isinstance(body.get("effective_feature_set"), list)
+                and len(body["feature_fallback_reason"]) == len(body["effective_feature_set"]),
+                "feature_fallback_reason list requires matching effective_feature_set list",
+            )
         if "effective_feature_set" in body and body.get("feature_fallback_reason") is not None:
             efs = body["effective_feature_set"]
             fbr = body["feature_fallback_reason"]
@@ -4433,32 +4512,59 @@ class MarketDataCache:
                 require(isinstance(fbr, list) and len(fbr) == len(efs), "feature_fallback_reason list length mismatch")
             elif isinstance(efs, str):
                 require(isinstance(fbr, str), "feature_fallback_reason must be scalar string for single-state manifest")
-        fts = body.get("fitted_transforms_summary")
-        if isinstance(fts, dict):
+        if "fitted_transforms_summary" in body:
+            fts = body["fitted_transforms_summary"]
+            require(isinstance(fts, dict) and bool(fts), "fitted_transforms_summary must be a non-empty JSON object")
             if "folds" in fts:
+                require(
+                    set(fts.keys()).issubset({"folds", "cross_validation"}),
+                    "unexpected keys in multi-fold fitted_transforms_summary",
+                )
                 require(isinstance(fts["folds"], list) and bool(fts["folds"]), "invalid fitted_transforms_summary.folds")
-                n_fts_folds = len(fts["folds"])
+                for fi, sf in enumerate(fts["folds"]):
+                    _validate_fitted_state(sf, f"fitted_transforms_summary.folds[{fi}]")
+                fold_effs = [sf["effective_feature_set"] for sf in fts["folds"]]
+                fold_fbrs = [sf.get("feature_fallback_reason") for sf in fts["folds"]]
                 if "effective_feature_set" in body:
                     require(
-                        isinstance(body["effective_feature_set"], list) and len(body["effective_feature_set"]) == n_fts_folds,
-                        "effective_feature_set list length must match fitted_transforms_summary.folds",
+                        body["effective_feature_set"] == fold_effs,
+                        "effective_feature_set must match fitted_transforms_summary.folds",
                     )
-                if "feature_fallback_reason" in body and body["feature_fallback_reason"] is not None:
+                if "feature_fallback_reason" in body:
                     require(
-                        isinstance(body["feature_fallback_reason"], list) and len(body["feature_fallback_reason"]) == n_fts_folds,
-                        "feature_fallback_reason list length must match fitted_transforms_summary.folds",
+                        body["feature_fallback_reason"] == fold_fbrs,
+                        "feature_fallback_reason must match fitted_transforms_summary.folds",
                     )
             else:
+                _validate_fitted_state(fts, "fitted_transforms_summary")
                 if "effective_feature_set" in body:
                     require(
-                        isinstance(body["effective_feature_set"], str),
-                        "effective_feature_set must be scalar string for single-state manifest",
+                        body["effective_feature_set"] == fts["effective_feature_set"],
+                        "effective_feature_set must match fitted_transforms_summary",
                     )
-                if "feature_fallback_reason" in body and body["feature_fallback_reason"] is not None:
+                if "feature_fallback_reason" in body:
                     require(
-                        isinstance(body["feature_fallback_reason"], str),
-                        "feature_fallback_reason must be scalar string for single-state manifest",
+                        body["feature_fallback_reason"] == fts.get("feature_fallback_reason"),
+                        "feature_fallback_reason must match fitted_transforms_summary",
                     )
+            if "cross_validation" in fts:
+                cv_fts = fts["cross_validation"]
+                require(
+                    isinstance(cv_fts, dict) and bool(cv_fts),
+                    "fitted_transforms_summary.cross_validation must be a non-empty JSON object",
+                )
+                if "folds" in cv_fts:
+                    require(
+                        isinstance(cv_fts["folds"], list) and bool(cv_fts["folds"]),
+                        "invalid fitted_transforms_summary.cross_validation.folds",
+                    )
+                    for ci, cf in enumerate(cv_fts["folds"]):
+                        require(isinstance(cf, dict), f"invalid fitted_transforms_summary.cross_validation.folds[{ci}]")
+                        if "fitted_transforms_summary" in cf:
+                            _validate_fitted_state(
+                                cf["fitted_transforms_summary"],
+                                f"fitted_transforms_summary.cross_validation.folds[{ci}].fitted_transforms_summary",
+                            )
 
         primary = body.get("primary_ohlcv")
         require(isinstance(primary, dict), "missing primary")

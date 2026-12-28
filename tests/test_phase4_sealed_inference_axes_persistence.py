@@ -2751,6 +2751,242 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_r26_legacy_wfa_scaled_shrink_tv_legacy_v1_nan_and_manifest_fts_shape(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c = self.h.cache(root / "cache")
+            store = RunHistoryStore(root / "runs.db")
+            leg_dir = root / "legacy_data"
+            leg_dir.mkdir()
+            idx = pd.date_range("2019-01-02", periods=650, freq="B")
+            closes = np.linspace(100.0, 140.0, len(idx)) + np.sin(np.arange(len(idx)) / 7.0) * 4.0
+            pd.DataFrame(
+                {"Date": idx.strftime("%Y-%m-%d"), "Open": closes, "High": closes + 1.0, "Low": closes - 1.0, "Close": closes, "Volume": 1_000_000}
+            ).to_csv(leg_dir / "LONG.csv", index=False)
+            try:
+                # 1. Scaled legacy CSV WFA HPO shift rejection (rolling & expanding, fallback & exact CSV paths)
+                seq = 1
+                for mode in ("rolling", "expanding"):
+                    for lb_mode in ("trading_day_scaled", "calendar_time_scaled"):
+                        cfg = {
+                            "dataset_id": "LEGACY_CSV:LONG",
+                            "strategy": "PureMLStrategy",
+                            "mode": mode,
+                            "n_folds": 3,
+                            "train_ratio": 0.5,
+                            "purge_gap": 5,
+                            "lookback_mode": lb_mode,
+                            "params": {
+                                "feature_set": "basic",
+                                "model_type": "xgboost",
+                                "enable_hpo": True,
+                                "tree_max_depth": 4,
+                                "tree_n_estimators": 250,
+                                "lookback_mode": lb_mode,
+                            },
+                        }
+                        with patch.object(engine, "DATA_DIR", leg_dir):
+                            res = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(cfg, cache=c)))
+                        t_idx = next(i for i, f in enumerate(res["folds"]) if f.get("hpo_applied") is True)
+                        shifted = json.loads(json.dumps(res))
+                        sf = shifted["folds"][t_idx]
+                        tot = sf["val_bars"] + sf["purged_val_to_test"]
+                        sf["val_bars"] = 5
+                        sf["purged_val_to_test"] = tot - 5
+                        sf["hpo_applied"] = False
+                        sf["hpo_fallback_reason"] = f"Insufficient fold rows for HPO (train={sf['is_bars']}, val=5)"
+                        sf["best_params"].pop("tree_lr", None)
+                        sf["best_params"]["max_depth"] = 4
+                        sf["best_params"]["trees"] = 250
+                        with self.subTest(leg_shift=(mode, lb_mode)):
+                            store.upsert_job(job_id=f"ok_r26_{seq}", kind="wfa", label="ok", status="completed", created_at=seq, config=cfg, result=res, cache=c)
+                            seq += 1
+                            with self.assertRaises(PersistenceInvariantError):
+                                store.upsert_job(job_id=f"bad_r26_fb_{seq}", kind="wfa", label="bad", status="completed", created_at=seq, config=cfg, result=shifted, cache=c)
+                            seq += 1
+                            with patch.object(engine, "DATA_DIR", leg_dir), self.assertRaises(PersistenceInvariantError):
+                                store.upsert_job(job_id=f"bad_r26_ex_{seq}", kind="wfa", label="bad", status="completed", created_at=seq, config=cfg, result=shifted, cache=c)
+                            seq += 1
+
+                # 2. Legacy CSV WFA HPO coordinated all-fold shrink & date/timestamp forgery
+                for pol in ("purged_v2", "legacy_v1"):
+                    cfg_p = {
+                        "dataset_id": "LEGACY_CSV:LONG",
+                        "strategy": "PureMLStrategy",
+                        "mode": "expanding",
+                        "n_folds": 3,
+                        "train_ratio": 0.5,
+                        "purge_gap": 5,
+                        "split_policy": pol,
+                        "params": {
+                            "feature_set": "basic",
+                            "model_type": "xgboost",
+                            "enable_hpo": True,
+                            "tree_max_depth": 4,
+                            "tree_n_estimators": 250,
+                            "split_policy": pol,
+                        },
+                    }
+                    with patch.object(engine, "DATA_DIR", leg_dir):
+                        res_p = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(cfg_p, cache=c)))
+                    shrunk = json.loads(json.dumps(res_p))
+                    if pol == "purged_v2":
+                        n_syn, min_te, oos_list = 150, 75, [25, 25, 25]
+                        for fi, f_obj in enumerate(shrunk["folds"]):
+                            span = min_te + fi * 25
+                            va_span = max(10, int(span * 0.15))
+                            val_b = va_span - 5
+                            is_b = span - va_span - 5
+                            f_obj["is_bars"] = f_obj["is_days"] = is_b
+                            f_obj["val_bars"] = val_b
+                            f_obj["purged_train_to_val"] = 5
+                            f_obj["purged_val_to_test"] = 5
+                            f_obj["oos_bars"] = f_obj["oos_days"] = oos_list[fi]
+                            if val_b < 12:
+                                f_obj["hpo_applied"] = False
+                                f_obj["hpo_fallback_reason"] = f"Insufficient fold rows for HPO (train={is_b}, val={val_b})"
+                                f_obj["best_params"].pop("tree_lr", None)
+                                f_obj["best_params"]["max_depth"] = 4
+                                f_obj["best_params"]["trees"] = 250
+                    else:
+                        n_syn, min_te, oos_list = 140, 70, [23, 23, 24]
+                        for fi, f_obj in enumerate(shrunk["folds"]):
+                            span = min_te + fi * 23 - 5
+                            val_b = max(10, int(span * 0.15))
+                            is_b = span - val_b
+                            f_obj["is_bars"] = f_obj["is_days"] = is_b
+                            f_obj["val_bars"] = val_b
+                            f_obj["purged_train_to_val"] = 0
+                            f_obj["purged_val_to_test"] = 5
+                            f_obj["oos_bars"] = f_obj["oos_days"] = oos_list[fi]
+                            if val_b < 12:
+                                f_obj["hpo_applied"] = False
+                                f_obj["hpo_fallback_reason"] = f"Insufficient fold rows for HPO (train={is_b}, val={val_b})"
+                                f_obj["best_params"].pop("tree_lr", None)
+                                f_obj["best_params"]["max_depth"] = 4
+                                f_obj["best_params"]["trees"] = 250
+                    with self.subTest(leg_shrink=pol), self.assertRaises(PersistenceInvariantError):
+                        store.upsert_job(job_id=f"bad_r26_shr_{pol}", kind="wfa", label="bad", status="completed", created_at=seq, config=cfg_p, result=shrunk, cache=c)
+                    seq += 1
+
+                    # Full-payload coordinated truncation (also shrinking stitched_curve/simulated_oos_bars/fold_boundaries)
+                    if pol == "purged_v2":
+                        trunc = json.loads(json.dumps(shrunk))
+                        curve_new = trunc["stitched_curve"][: sum(oos_list)]
+                        trunc["stitched_curve"] = curve_new
+                        trunc["metadata"]["simulated_oos_bars"] = len(curve_new)
+                        trunc["metadata"]["simulated_oos_days"] = len(curve_new)
+                        trunc["metadata"]["start_date"] = curve_new[0]["date"]
+                        trunc["metadata"]["end_date"] = curve_new[-1]["date"]
+                        off = 0
+                        for fi, f_obj in enumerate(trunc["folds"]):
+                            sl = curve_new[off : off + oos_list[fi]]
+                            off += oos_list[fi]
+                            f_obj["oos_start"], f_obj["oos_start_timestamp"] = sl[0]["date"], sl[0]["timestamp"]
+                            f_obj["oos_end"], f_obj["oos_end_timestamp"] = sl[-1]["date"], sl[-1]["timestamp"]
+                            trunc["fold_boundaries"][fi]["start_date"] = sl[0]["date"]
+                            trunc["fold_boundaries"][fi]["start_timestamp"] = sl[0]["timestamp"]
+                            trunc["fold_boundaries"][fi]["end_date"] = sl[-1]["date"]
+                            trunc["fold_boundaries"][fi]["end_timestamp"] = sl[-1]["timestamp"]
+                        with patch.object(engine, "DATA_DIR", leg_dir), self.assertRaises(PersistenceInvariantError):
+                            store.upsert_job(job_id="bad_r26_full_trunc", kind="wfa", label="bad", status="completed", created_at=seq, config=cfg_p, result=trunc, cache=c)
+                        seq += 1
+
+                # Identical is_start_timestamp == is_end_timestamp and mismatched is_end="2099-12-31"
+                same_ts = json.loads(json.dumps(res_p))
+                same_ts["folds"][0]["is_end"] = same_ts["folds"][0]["is_start"]
+                same_ts["folds"][0]["is_end_timestamp"] = same_ts["folds"][0]["is_start_timestamp"]
+                with self.assertRaises(PersistenceInvariantError):
+                    store.upsert_job(job_id="bad_r26_same_ts", kind="wfa", label="bad", status="completed", created_at=seq, config=cfg_p, result=same_ts, cache=c)
+                seq += 1
+                bad_date = json.loads(json.dumps(res_p))
+                bad_date["folds"][0]["is_end"] = "2099-12-31"
+                with self.assertRaises(PersistenceInvariantError):
+                    store.upsert_job(job_id="bad_r26_bad_date", kind="wfa", label="bad", status="completed", created_at=seq, config=cfg_p, result=bad_date, cache=c)
+                seq += 1
+
+                # 3. Genuine TradingView pinned legacy_v1 WFA HPO with interior Volume=NaN rows
+                nan_df = c.get_ohlcv("NASDAQ:AAPL", adjustment="splits").df.copy()
+                nan_df.iloc[410:415, nan_df.columns.get_loc("Volume")] = np.nan
+                c_nan = prior.prior.support.make_stub_cache(root / "nan_cache", {"NASDAQ:AAPL": nan_df})
+                warm = c_nan.get_ohlcv("NASDAQ:AAPL", adjustment="splits")
+                tv_lv_cfg = {
+                    "dataset_id": "NASDAQ:AAPL",
+                    "strategy": "PureMLStrategy",
+                    "adjustment": "splits",
+                    "split_policy": "legacy_v1",
+                    "mode": "expanding",
+                    "n_folds": 3,
+                    "train_ratio": 0.5,
+                    "cache_only": True,
+                    "snapshot_sha256": warm.provenance.snapshot_sha256,
+                    "replay_manifest_id": warm.provenance.replay_manifest_id,
+                    "params": {
+                        "feature_set": "extended",
+                        "model_type": "xgboost",
+                        "enable_hpo": True,
+                        "split_policy": "legacy_v1",
+                    },
+                }
+                tv_lv_res = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(tv_lv_cfg, cache=c_nan)))
+                f0 = tv_lv_res["folds"][0]
+                self.assertNotEqual(f0["val_bars"], max(10, int((f0["is_bars"] + f0["val_bars"]) * 0.15)))
+                store.upsert_job(job_id="ok_r26_tv_lv_nan", kind="wfa", label="ok", status="completed", created_at=seq, config=tv_lv_cfg, result=tv_lv_res, cache=c_nan)
+                seq += 1
+
+                # 4. Malformed fitted_transforms_summary & orphan list feature_fallback_reason across all 4 manifest boundaries
+                macro_res = json.loads(json.dumps(engine.run_backtest(self.h.cfg, cache=c).to_dict()))
+                mp = macro_res["metadata"]["data_provenance"]
+                scalar_body = c.read_input_manifest(mp["input_manifest_id"])
+
+                wfa_macro_cfg = {**self.h.cfg, "n_folds": 3, "train_ratio": 0.5, "params": {**self.h.cfg["params"], "n_epochs": 10}}
+                wfa_macro_res = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(wfa_macro_cfg, cache=c)))
+                wp = wfa_macro_res["metadata"]["data_provenance"]
+                wfa_body = c.read_input_manifest(wp["input_manifest_id"])
+
+                cases: list[tuple[str, dict[str, Any], dict[str, Any], Any]] = [
+                    ("scalar_fts_list", scalar_body, mp, lambda b: b.__setitem__("fitted_transforms_summary", [])),
+                    ("scalar_fts_none", scalar_body, mp, lambda b: b.__setitem__("fitted_transforms_summary", None)),
+                    ("scalar_fts_empty", scalar_body, mp, lambda b: b.__setitem__("fitted_transforms_summary", {})),
+                    ("scalar_fts_junk", scalar_body, mp, lambda b: b.__setitem__("fitted_transforms_summary", {"junk": 1})),
+                    ("wfa_fts_list", wfa_body, wp, lambda b: b.__setitem__("fitted_transforms_summary", [])),
+                    ("wfa_fts_nones", wfa_body, wp, lambda b: b.__setitem__("fitted_transforms_summary", {"folds": [None, None, None]})),
+                    ("wfa_fts_empties", wfa_body, wp, lambda b: b.__setitem__("fitted_transforms_summary", {"folds": [{}, {}, {}]})),
+                    (
+                        "scalar_fts_list_mismatch_fbr",
+                        scalar_body,
+                        mp,
+                        lambda b: b.update({"fitted_transforms_summary": [], "effective_feature_set": ["macro", "macro"], "feature_fallback_reason": [None, None]}),
+                    ),
+                    (
+                        "orphan_fbr_list_no_anchors",
+                        scalar_body,
+                        mp,
+                        lambda b: (b.pop("fitted_transforms_summary", None), b.pop("effective_feature_set", None), b.__setitem__("feature_fallback_reason", [None, None])),
+                    ),
+                ]
+                for label, base_body, prov_obj, mut in cases:
+                    bad_body = copy.deepcopy(base_body)
+                    mut(bad_body)
+                    with self.subTest(fts_case=label):
+                        with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                            c.write_input_manifest(bad_body)
+                        bad_mid = _write_raw_manifest(c, bad_body)
+                        with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                            c.read_input_manifest(bad_mid)
+                        with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                            c.replay_input_manifest(bad_mid)
+                        with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                            c.register_snapshot_reference(
+                                snapshot_sha256=prov_obj["snapshot_sha256"],
+                                replay_manifest_id=prov_obj["replay_manifest_id"],
+                                input_manifest_id=bad_mid,
+                                extra_refs=bad_body["snapshot_refs"],
+                                register_fn=lambda *a: self.fail("should not invoke register_fn"),
+                            )
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
