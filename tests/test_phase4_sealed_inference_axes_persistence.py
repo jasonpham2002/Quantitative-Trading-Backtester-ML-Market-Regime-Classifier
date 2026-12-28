@@ -3655,6 +3655,228 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_r30_lossless_timestamps_omitted_lag_and_unknown_policy_cv_gaps(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c = self.h.cache(root / "cache")
+            store = RunHistoryStore(root / "runs.db")
+            try:
+                # 1. Lossless fractional-second & non-ISO datetime normalization + whitespace-only dates
+                idx = pd.date_range("2019-01-02", periods=650, freq="B")
+                closes = np.linspace(100.0, 140.0, len(idx)) + np.sin(np.arange(len(idx)) / 7.0) * 4.0
+                base_frame = pd.DataFrame(
+                    {"Date": idx.strftime("%Y-%m-%d"), "Open": closes, "High": closes + 1.0, "Low": closes - 1.0, "Close": closes, "Volume": 1_000_000}
+                )
+                csv_dir = root / "csv_r30"
+                csv_dir.mkdir()
+                base_frame.to_csv(csv_dir / "SAMPLE.csv", index=False)
+                base_leg = {
+                    "dataset_id": "LEGACY_CSV:SAMPLE",
+                    "strategy": "PureMLStrategy",
+                    "mode": "expanding",
+                    "n_folds": 3,
+                    "train_ratio": 0.5,
+                    "purge_gap": 5,
+                    "params": {"feature_set": "basic", "model_type": "xgboost", "enable_hpo": False},
+                }
+                with patch.object(engine, "DATA_DIR", csv_dir):
+                    cfg_mid = {**base_leg, "start_date": "2019-02-01T00:00:00Z"}
+                    cfg_frac = {**base_leg, "start_date": "2019-02-01T00:00:00.500Z"}
+                    res_mid = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(cfg_mid, cache=c)))
+                    res_frac = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(cfg_frac, cache=c)))
+                    self.assertEqual(res_mid["metadata"]["data_provenance"]["requested_start_utc"], "2019-02-01T00:00:00Z")
+                    self.assertEqual(res_frac["metadata"]["data_provenance"]["requested_start_utc"], "2019-02-01T00:00:00.5Z")
+                    self.assertNotEqual(res_mid["folds"][0]["is_start"], res_frac["folds"][0]["is_start"])
+                    store.upsert_job(job_id="ok_r30_mid", kind="wfa", label="mid", status="completed", created_at=1, config=cfg_mid, result=res_mid, cache=c)
+                    store.upsert_job(job_id="ok_r30_frac", kind="wfa", label="frac", status="completed", created_at=2, config=cfg_frac, result=res_frac, cache=c)
+                    with self.assertRaises(PersistenceInvariantError):
+                        store.upsert_job(job_id="bad_r30_mid_under_frac", kind="wfa", label="bad", status="completed", created_at=3, config=cfg_frac, result=res_mid, cache=c)
+                    forged_mid = json.loads(json.dumps(res_mid))
+                    forged_mid["metadata"]["data_provenance"]["requested_start_utc"] = "2019-02-01T00:00:00.5Z"
+                    with self.assertRaises(PersistenceInvariantError):
+                        store.upsert_job(job_id="bad_r30_forged_frac_prov", kind="wfa", label="bad", status="completed", created_at=4, config=cfg_frac, result=forged_mid, cache=c)
+
+                    cfg_slash = {**base_leg, "start_date": "2019/02/01 12:00:00", "end_date": "2021-05-03"}
+                    res_slash = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(cfg_slash, cache=c)))
+                    self.assertEqual(res_slash["metadata"]["data_provenance"]["requested_start_utc"], "2019-02-01T12:00:00Z")
+                    store.upsert_job(job_id="ok_r30_slash", kind="wfa", label="slash", status="completed", created_at=5, config=cfg_slash, result=res_slash, cache=c)
+
+                    cfg_ws = {**base_leg, "start_date": "   ", "end_date": "   "}
+                    res_ws = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(cfg_ws, cache=c)))
+                    self.assertIsNone(res_ws["metadata"]["data_provenance"]["requested_start_utc"])
+                    self.assertIsNone(res_ws["metadata"]["data_provenance"]["requested_end_utc"])
+                    store.upsert_job(job_id="ok_r30_ws", kind="wfa", label="ws", status="completed", created_at=6, config=cfg_ws, result=res_ws, cache=c)
+
+                def _assert_all_4_pass(body: dict[str, Any], prov: dict[str, Any], tag: str, cache_obj: Any = c) -> str:
+                    with self.subTest(manifest_pass=tag):
+                        mid, _ = cache_obj.write_input_manifest(body)
+                        cache_obj.read_input_manifest(mid)
+                        cache_obj.replay_input_manifest(mid)
+                        called: list[bool] = []
+                        cache_obj.register_snapshot_reference(
+                            snapshot_sha256=prov["snapshot_sha256"],
+                            replay_manifest_id=prov["replay_manifest_id"],
+                            input_manifest_id=mid,
+                            extra_refs=body["snapshot_refs"],
+                            register_fn=lambda *a: called.append(True),
+                        )
+                        self.assertEqual(called, [True])
+                        return mid
+                    raise AssertionError("unreachable")
+
+                def _assert_all_4_reject(body: dict[str, Any], prov: dict[str, Any], tag: str, cache_obj: Any = c) -> None:
+                    with self.subTest(manifest_reject=tag):
+                        with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                            cache_obj.write_input_manifest(body)
+                        bad_mid = _write_raw_manifest(cache_obj, body)
+                        with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                            cache_obj.read_input_manifest(bad_mid)
+                        with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                            cache_obj.replay_input_manifest(bad_mid)
+                        called: list[bool] = []
+                        with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                            cache_obj.register_snapshot_reference(
+                                snapshot_sha256=prov["snapshot_sha256"],
+                                replay_manifest_id=prov["replay_manifest_id"],
+                                input_manifest_id=bad_mid,
+                                extra_refs=body["snapshot_refs"],
+                                register_fn=lambda *a: called.append(True),
+                            )
+                        self.assertEqual(called, [])
+
+                # 2. Omitted body["fundamental_lag_days"] vs body["fundamentals"] lag=45 & replay_input_manifest
+                fq_cv_cfg = {
+                    **self.h.cfg,
+                    "params": {
+                        **self.h.cfg["params"],
+                        "feature_set": "full_quant",
+                        "model_type": "logistic_regression",
+                        "n_epochs": 5,
+                        "enable_cv": True,
+                        "cv_folds": 3,
+                        "fundamental_lag_days": 45,
+                    },
+                }
+                fq_cv_res = json.loads(json.dumps(engine.run_backtest(fq_cv_cfg, cache=c).to_dict()))
+                fq_cv_prov = fq_cv_res["metadata"]["data_provenance"]
+                fq_cv_body = c.read_input_manifest(fq_cv_prov["input_manifest_id"])
+                self.assertTrue(fq_cv_body.get("fundamentals"))
+
+                fq_cv_lag60 = copy.deepcopy(fq_cv_body)
+                fq_cv_lag60.pop("fundamental_lag_days", None)
+                fq_cv_lag60["fitted_transforms_summary"]["fundamental_lag_days"] = 60
+                for cf in fq_cv_lag60["fitted_transforms_summary"]["cross_validation"]["folds"]:
+                    cf["fitted_transforms_summary"]["fundamental_lag_days"] = 60
+                _assert_all_4_reject(fq_cv_lag60, fq_cv_prov, "fq_cv_omit_body_lag_fts60_vs_funds45")
+
+                fq_cv_omit_ok = copy.deepcopy(fq_cv_body)
+                fq_cv_omit_ok.pop("fundamental_lag_days", None)
+                omit_mid = _assert_all_4_pass(fq_cv_omit_ok, fq_cv_prov, "fq_cv_omit_body_lag_valid_45")
+                c.replay_input_manifest(omit_mid, expected_fundamental_lag_days=45)
+                with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                    c.replay_input_manifest(omit_mid, expected_fundamental_lag_days=60)
+                with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                    engine.run_backtest(
+                        {
+                            **fq_cv_cfg,
+                            "input_manifest_id": omit_mid,
+                            "fundamental_lag_days": 60,
+                            "params": {**fq_cv_cfg["params"], "input_manifest_id": omit_mid, "fundamental_lag_days": 60},
+                        },
+                        cache=c,
+                    )
+
+                fq_wfa_cfg = {
+                    "dataset_id": "NASDAQ:AAPL",
+                    "strategy": "PureMLStrategy",
+                    "adjustment": "splits",
+                    "mode": "expanding",
+                    "n_folds": 3,
+                    "train_ratio": 0.5,
+                    "params": {"feature_set": "full_quant", "model_type": "xgboost", "enable_hpo": False, "fundamental_lag_days": 45},
+                }
+                fq_wfa_res = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(fq_wfa_cfg, cache=c)))
+                fq_wfa_prov = fq_wfa_res["metadata"]["data_provenance"]
+                fq_wfa_body = c.read_input_manifest(fq_wfa_prov["input_manifest_id"])
+                fq_wfa_lag60 = copy.deepcopy(fq_wfa_body)
+                fq_wfa_lag60.pop("fundamental_lag_days", None)
+                for sf in fq_wfa_lag60["fitted_transforms_summary"]["folds"]:
+                    sf["fundamental_lag_days"] = 60
+                _assert_all_4_reject(fq_wfa_lag60, fq_wfa_prov, "fq_wfa_omit_body_lag_folds60_vs_funds45")
+
+                # 3. Unknown split_policy feasible CV purge gaps (bar_native & trading_day_scaled)
+                bn_cfg = {
+                    **self.h.cfg,
+                    "lookback_mode": "bar_native",
+                    "prediction_horizon_bars": 5,
+                    "params": {
+                        **self.h.cfg["params"],
+                        "feature_set": "macro",
+                        "model_type": "logistic_regression",
+                        "n_epochs": 5,
+                        "enable_cv": True,
+                        "cv_folds": 3,
+                        "cv_purge_gap": 2,
+                        "lookback_mode": "bar_native",
+                        "prediction_horizon_bars": 5,
+                    },
+                }
+                bn_res = json.loads(json.dumps(engine.run_backtest(bn_cfg, cache=c).to_dict()))
+                bn_prov = bn_res["metadata"]["data_provenance"]
+                bn_body = c.read_input_manifest(bn_prov["input_manifest_id"])
+
+                def _strip_policy_and_min(src: dict[str, Any], gap_vals: list[int]) -> dict[str, Any]:
+                    b = copy.deepcopy(src)
+                    b.pop("split_policy", None)
+                    fts = b["fitted_transforms_summary"]
+                    fts.pop("split_policy", None)
+                    cv = fts["cross_validation"]
+                    cv.pop("min_purge_gap", None)
+                    cv["requested_purge_gap"] = 2
+                    cv["purge_gap"] = max(gap_vals)
+                    for ci, cf in enumerate(cv["folds"]):
+                        cf["purge_gap"] = gap_vals[ci]
+                        cf["fitted_transforms_summary"].pop("split_policy", None)
+                    return b
+
+                for ok_g in (2, 5):
+                    _assert_all_4_pass(_strip_policy_and_min(bn_body, [ok_g, ok_g, ok_g]), bn_prov, f"bn_no_policy_gap_{ok_g}")
+                for bad_g in (3, 6):
+                    _assert_all_4_reject(_strip_policy_and_min(bn_body, [bad_g, bad_g, bad_g]), bn_prov, f"bn_no_policy_gap_{bad_g}")
+
+                bars_1h = close_schema_mod.TestCloseSchemaInference().bars("2022-01-03", "2022-10-31")
+                _, funds_1h, cal_1h = prior.prior.TestAstraPhase4().inputs()
+                c_1h = prior.prior.support.make_stub_cache(
+                    root / "cache_1h_r30", {"NASDAQ:AAPL": bars_1h}, calendar_df=cal_1h, fundamentals={"NASDAQ:AAPL": funds_1h}
+                )
+                sc_cfg = {
+                    "dataset_id": "NASDAQ:AAPL",
+                    "strategy": "PureMLStrategy",
+                    "interval": "1h",
+                    "adjustment": "splits",
+                    "lookback_mode": "trading_day_scaled",
+                    "prediction_horizon_bars": 5,
+                    "params": {
+                        "feature_set": "macro",
+                        "model_type": "logistic_regression",
+                        "n_epochs": 5,
+                        "enable_cv": True,
+                        "cv_folds": 3,
+                        "cv_purge_gap": 2,
+                        "lookback_mode": "trading_day_scaled",
+                        "prediction_horizon_bars": 5,
+                    },
+                }
+                sc_res = json.loads(json.dumps(engine.run_backtest(sc_cfg, cache=c_1h).to_dict()))
+                sc_prov = sc_res["metadata"]["data_provenance"]
+                sc_body = c_1h.read_input_manifest(sc_prov["input_manifest_id"])
+                for ok_vals in ([2, 2, 2], [37, 38, 39]):
+                    _assert_all_4_pass(_strip_policy_and_min(sc_body, ok_vals), sc_prov, f"sc_no_policy_{ok_vals}", cache_obj=c_1h)
+                for bad_vals in ([3, 3, 3], [2, 5, 6]):
+                    _assert_all_4_reject(_strip_policy_and_min(sc_body, bad_vals), sc_prov, f"sc_no_policy_{bad_vals}", cache_obj=c_1h)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

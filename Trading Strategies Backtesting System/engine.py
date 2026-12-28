@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
+import datetime as dt
 import io
 import math
 import os
@@ -203,6 +204,8 @@ def _slice_window_df(
     session_type: str = "regular",
 ) -> pd.DataFrame:
     """UTC-safe inclusive window slicer handling naive daily CSVs, UTC intraday/weekly, and exact ISO instants."""
+    start_date = _parse_optional_date(start_date, "start_date")
+    end_date = _parse_optional_date(end_date, "end_date")
     if df.empty or (not start_date and not end_date):
         return df.copy()
     is_tz_aware = isinstance(df.index, pd.DatetimeIndex) and df.index.tz is not None
@@ -549,20 +552,41 @@ def list_datasets(*, cache: MarketDataCache | None = None) -> list[dict[str, Any
     return datasets
 
 
-def _parse_optional_date(raw: str | None, field_name: str) -> str | None:
+def _parse_optional_date(raw: Any, field_name: str) -> str | None:
     if raw is None or str(raw).strip() == "":
         return None
-    s = str(raw).strip()
+    if isinstance(raw, pd.Timestamp):
+        if pd.isna(raw):
+            raise ValueError(f"Invalid {field_name} '{raw}'. Expected YYYY-MM-DD or ISO-8601 UTC timestamp.")
+        s = raw.isoformat()
+    elif isinstance(raw, dt.datetime):
+        s = raw.isoformat()
+    elif isinstance(raw, dt.date):
+        return raw.strftime("%Y-%m-%d")
+    else:
+        s = str(raw).strip()
     try:
-        if is_datetime_bound(s):
-            ts = pd.Timestamp(s)
-            if pd.isna(ts):
-                raise ValueError()
-            u = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
-            return u.strftime("%Y-%m-%dT%H:%M:%SZ")
         ts = pd.Timestamp(s)
         if pd.isna(ts):
             raise ValueError()
+        has_time = (
+            is_datetime_bound(raw)
+            or is_datetime_bound(s)
+            or ts.tzinfo is not None
+            or ts.hour != 0
+            or ts.minute != 0
+            or ts.second != 0
+            or ts.microsecond != 0
+            or ts.nanosecond != 0
+            or ":" in s
+        )
+        if has_time:
+            u = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+            frac_ns = int(u.microsecond) * 1000 + int(u.nanosecond)
+            if frac_ns == 0:
+                return u.strftime("%Y-%m-%dT%H:%M:%SZ")
+            frac_str = f"{frac_ns:09d}".rstrip("0")
+            return f"{u.strftime('%Y-%m-%dT%H:%M:%S')}.{frac_str}Z"
         return ts.strftime("%Y-%m-%d")
     except Exception as exc:
         raise ValueError(f"Invalid {field_name} '{raw}'. Expected YYYY-MM-DD or ISO-8601 UTC timestamp.") from exc

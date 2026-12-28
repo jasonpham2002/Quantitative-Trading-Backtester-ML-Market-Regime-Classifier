@@ -4717,6 +4717,7 @@ class MarketDataCache:
                 require(isinstance(fbr, list) and len(fbr) == len(efs), "feature_fallback_reason list length mismatch")
             elif isinstance(efs, str):
                 require(isinstance(fbr, str), "feature_fallback_reason must be scalar string for single-state manifest")
+        resolved_fts: dict[str, Any] = {}
         if "fitted_transforms_summary" in body:
             fts = body["fitted_transforms_summary"]
             require(isinstance(fts, dict) and bool(fts), "fitted_transforms_summary must be a non-empty JSON object")
@@ -4734,7 +4735,7 @@ class MarketDataCache:
                     )
                     for fi, sf in enumerate(fts["folds"])
                 ]
-                _reconcile_manifest_states(fold_state_tuples)
+                resolved_fts = _reconcile_manifest_states(fold_state_tuples)
                 fold_effs = [sf["effective_feature_set"] for sf in fts["folds"]]
                 fold_fbrs = [sf.get("feature_fallback_reason") for sf in fts["folds"]]
                 if "effective_feature_set" in body:
@@ -4801,10 +4802,10 @@ class MarketDataCache:
                                 f"cross_validation.folds[{ci}].{fk} contradicts fitted_transforms_summary",
                             )
                     cv_state_tuples.append((cf_label, cf_st, cf_info))
-                resolved_cfg = _reconcile_manifest_states([("fitted_transforms_summary", fts, primary_info), *cv_state_tuples])
-                cv_policy = resolved_cfg["split_policy"]
-                cv_lookback = resolved_cfg["lookback_mode"]
-                cv_horizon = resolved_cfg["prediction_horizon_bars"]
+                resolved_fts = _reconcile_manifest_states([("fitted_transforms_summary", fts, primary_info), *cv_state_tuples])
+                cv_policy = resolved_fts["split_policy"]
+                cv_lookback = resolved_fts["lookback_mode"]
+                cv_horizon = resolved_fts["prediction_horizon_bars"]
                 cv_pg = cv_fts.get("purge_gap")
                 require(
                     _is_int(cv_pg) and cv_pg >= 0,
@@ -4824,79 +4825,62 @@ class MarketDataCache:
                         "invalid fitted_transforms_summary.cross_validation.requested_purge_gap",
                     )
                     req_pg = int(cv_fts["requested_purge_gap"])
-                if min_pg is not None and req_pg is not None:
-                    if cv_policy == "legacy_v1":
-                        require(
-                            min_pg == req_pg,
-                            "cross_validation.min_purge_gap contradicts requested_purge_gap under legacy_v1",
-                        )
-                    elif cv_policy == "purged_v2" and cv_horizon is not None:
-                        require(
-                            min_pg == max(req_pg, cv_horizon),
-                            "cross_validation.min_purge_gap contradicts max(requested_purge_gap, prediction_horizon_bars)",
-                        )
-                    else:
-                        require(min_pg >= req_pg, "cross_validation.min_purge_gap below requested_purge_gap")
-                        if cv_horizon is not None:
-                            require(
-                                min_pg in {req_pg, max(req_pg, cv_horizon)},
-                                "cross_validation.min_purge_gap contradicts requested_purge_gap/horizon",
-                            )
-                elif min_pg is not None and cv_policy == "purged_v2" and cv_horizon is not None:
-                    require(
-                        min_pg >= cv_horizon,
-                        "cross_validation.min_purge_gap below prediction_horizon_bars",
-                    )
-                if min_pg is not None:
-                    known_min: int | None = min_pg
-                    exact_known = True
-                elif req_pg is not None:
-                    if cv_policy == "legacy_v1":
-                        known_min = req_pg
-                        exact_known = True
-                    elif cv_policy == "purged_v2" and cv_horizon is not None:
-                        known_min = max(req_pg, cv_horizon)
-                        exact_known = True
-                    else:
-                        known_min = req_pg
-                        exact_known = False
-                elif cv_policy == "purged_v2" and cv_horizon is not None:
-                    known_min = int(cv_horizon)
-                    exact_known = False
-                else:
-                    known_min = None
-                    exact_known = False
-                is_legacy_cv = cv_policy == "legacy_v1"
-                is_bar_native_cv = str(cv_lookback or "").lower() == "bar_native"
-                must_be_uniform = is_legacy_cv or is_bar_native_cv
-                allow_scaled_ge = (not is_legacy_cv) and (not is_bar_native_cv)
                 fold_gaps: list[int] = []
                 for ci, cf in enumerate(cv_folds):
                     cfg_fg = cf.get("purge_gap")
                     require(_is_int(cfg_fg) and cfg_fg >= 0, f"invalid purge_gap on cross_validation.folds[{ci}]")
-                    if known_min is not None:
-                        if exact_known and not allow_scaled_ge:
-                            require(
-                                cfg_fg == known_min,
-                                f"cross_validation.folds[{ci}].purge_gap contradicts expected {known_min}",
-                            )
-                        else:
-                            require(
-                                cfg_fg >= known_min,
-                                f"cross_validation.folds[{ci}].purge_gap below minimum {known_min}",
-                            )
                     fold_gaps.append(int(cfg_fg))
-                if must_be_uniform:
-                    require(
-                        len(set(fold_gaps)) == 1,
-                        "cross_validation fold purge_gap values must be uniform under legacy_v1 or bar_native",
-                    )
+
+                def _cv_gaps_valid_for_policy(policy: str) -> bool:
+                    if policy == "legacy_v1":
+                        if min_pg is not None and req_pg is not None and min_pg != req_pg:
+                            return False
+                        eff_min = min_pg if min_pg is not None else req_pg
+                        if len(set(fold_gaps)) != 1:
+                            return False
+                        if eff_min is not None:
+                            return fold_gaps[0] == eff_min and cv_pg == eff_min
+                        return cv_pg == fold_gaps[0]
+                    if policy == "purged_v2":
+                        if min_pg is not None and req_pg is not None:
+                            if cv_horizon is not None:
+                                if min_pg != max(req_pg, cv_horizon):
+                                    return False
+                            elif min_pg < req_pg or min_pg > max(req_pg, 60):
+                                return False
+                        elif min_pg is not None and cv_horizon is not None and min_pg < cv_horizon:
+                            return False
+                        if min_pg is not None:
+                            eff_min, exact_bar, bar_upper = min_pg, True, min_pg
+                        elif req_pg is not None and cv_horizon is not None:
+                            eff_min = max(req_pg, cv_horizon)
+                            exact_bar, bar_upper = True, eff_min
+                        elif req_pg is not None:
+                            eff_min, exact_bar, bar_upper = req_pg, False, max(req_pg, 60)
+                        elif cv_horizon is not None:
+                            eff_min, exact_bar, bar_upper = int(cv_horizon), False, None
+                        else:
+                            eff_min, exact_bar, bar_upper = 1, False, None
+                        if str(cv_lookback or "").lower() == "bar_native":
+                            if len(set(fold_gaps)) != 1:
+                                return False
+                            if exact_bar:
+                                if fold_gaps[0] != eff_min:
+                                    return False
+                            elif fold_gaps[0] < eff_min or (bar_upper is not None and fold_gaps[0] > bar_upper):
+                                return False
+                        elif any(g < eff_min for g in fold_gaps):
+                            return False
+                        return cv_pg == max([eff_min, *fold_gaps])
+                    return False
+
+                candidate_policies = (cv_policy,) if cv_policy is not None else ("legacy_v1", "purged_v2")
                 require(
-                    cv_pg == max(([known_min] if known_min is not None else []) + fold_gaps),
-                    "cross_validation.purge_gap contradicts fold max",
+                    any(_cv_gaps_valid_for_policy(pol) for pol in candidate_policies),
+                    f"cross_validation purge_gap values {fold_gaps} (purge_gap={cv_pg}, min_purge_gap={min_pg}, requested_purge_gap={req_pg}) are infeasible for policy={cv_policy or 'any'}",
                 )
             elif "folds" not in fts:
-                _reconcile_manifest_states([("fitted_transforms_summary", fts, primary_info)])
+                resolved_fts = _reconcile_manifest_states([("fitted_transforms_summary", fts, primary_info)])
 
         primary = body.get("primary_ohlcv")
         require(isinstance(primary, dict), "missing primary")
@@ -4952,8 +4936,13 @@ class MarketDataCache:
         funds = body.get("fundamentals") or {}
         require(isinstance(funds, dict) and all(isinstance(key, str) for key in funds), "invalid fundamentals map")
         fund_shas = []
-        lag = body.get("fundamental_lag_days", 45)
+        resolved_lag = resolved_fts.get("fundamental_lag_days")
+        lag = body.get("fundamental_lag_days")
+        if lag is None:
+            lag = resolved_lag if resolved_lag is not None else 45
         require(_is_int(lag) and 0 <= lag <= 180, f"invalid fundamental lag {lag!r}")
+        if resolved_lag is not None:
+            require(resolved_lag == lag, "fitted_transforms_summary.fundamental_lag_days contradicts fundamental lag")
         for key, entry in sorted(funds.items()):
             require(isinstance(entry, dict), "invalid fundamental entry")
             fid, period = entry.get("fund_id"), entry.get("period")
@@ -5125,13 +5114,35 @@ class MarketDataCache:
             raise SnapshotIdentityMismatchError(
                 f"Input manifest {input_manifest_id} binds dataset_version {p_info['dataset_version']}, not {expected_dataset_version}."
             )
+        effective_manifest_lag: int | None = None
+        if body.get("fundamental_lag_days") is not None:
+            effective_manifest_lag = int(body["fundamental_lag_days"])
+        else:
+            fts_obj = body.get("fitted_transforms_summary")
+            if isinstance(fts_obj, dict):
+                cand_states: list[Any] = []
+                if isinstance(fts_obj.get("folds"), list):
+                    cand_states.extend(fts_obj["folds"])
+                else:
+                    cand_states.append(fts_obj)
+                    cv_obj = fts_obj.get("cross_validation")
+                    if isinstance(cv_obj, dict) and isinstance(cv_obj.get("folds"), list):
+                        for cf in cv_obj["folds"]:
+                            if isinstance(cf, dict):
+                                cand_states.append(cf.get("fitted_transforms_summary"))
+                for cst in cand_states:
+                    if isinstance(cst, dict) and cst.get("fundamental_lag_days") is not None:
+                        effective_manifest_lag = int(cst["fundamental_lag_days"])
+                        break
+            if effective_manifest_lag is None and body.get("fundamentals"):
+                effective_manifest_lag = 45
         if (
             expected_fundamental_lag_days is not None
-            and body.get("fundamental_lag_days") is not None
-            and int(expected_fundamental_lag_days) != int(body["fundamental_lag_days"])
+            and effective_manifest_lag is not None
+            and int(expected_fundamental_lag_days) != effective_manifest_lag
         ):
             raise SnapshotIdentityMismatchError(
-                f"Input manifest {input_manifest_id} binds fundamental_lag_days={body['fundamental_lag_days']}, "
+                f"Input manifest {input_manifest_id} binds fundamental_lag_days={effective_manifest_lag}, "
                 f"not {expected_fundamental_lag_days}."
             )
 
@@ -5181,7 +5192,7 @@ class MarketDataCache:
                 finfo["canonical_symbol"],
                 finfo["fund_id"],
                 period=finfo["period"],
-                fundamental_lag_days=int(finfo.get("fundamental_lag_days", body.get("fundamental_lag_days", 45))),
+                fundamental_lag_days=int(finfo.get("fundamental_lag_days", effective_manifest_lag if effective_manifest_lag is not None else 45)),
                 cache_only=True,
                 pinned_snapshot_sha256=finfo["snapshot_sha256"],
             )
