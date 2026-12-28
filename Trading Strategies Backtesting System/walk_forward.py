@@ -497,6 +497,15 @@ def run_walk_forward_analysis(
                 "start_exchange_date": oos_s_fmt["exchange_date"],
                 "end_exchange_date": oos_e_fmt["exchange_date"],
             })
+            fold_hpo_applied = bool(fold_res.get("hpo_applied", False))
+            fold_hpo_meta: dict[str, Any] = {}
+            if enable_hpo:
+                fold_hpo_meta["hpo_applied"] = fold_hpo_applied
+                if not fold_hpo_applied:
+                    fold_hpo_meta["hpo_fallback_reason"] = (
+                        f"Insufficient fold rows for HPO "
+                        f"(train={len(fold['X_train'])}, val={len(fold['X_val']) if fold['X_val'] is not None else 0})"
+                    )
             fold_rows.append({
                 "fold": idx,
                 "is_start": is_s_fmt["date"],
@@ -512,6 +521,7 @@ def run_walk_forward_analysis(
                 "is_bars": int(len(f_train_df)),
                 "oos_bars": int(len(f_test_df)),
                 "best_params": best_fold_params,
+                **fold_hpo_meta,
                 "is_return": float(m_is["Total returns"]),
                 "is_sharpe": float(m_is["Sharpe Ratio"]),
                 "oos_return": float(m_oos["Total returns"]),

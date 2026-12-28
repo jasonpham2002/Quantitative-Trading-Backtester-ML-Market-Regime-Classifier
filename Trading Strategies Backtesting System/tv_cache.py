@@ -4343,18 +4343,20 @@ class MarketDataCache:
             if not ok:
                 raise SnapshotIdentityMismatchError(f"Inconsistent input manifest graph: {message}")
 
+        sv = body.get("schema_version")
         require(
-            body.get("schema_version") in SUPPORTED_INPUT_MANIFEST_SCHEMA_VERSIONS,
-            f"unsupported input manifest schema_version {body.get('schema_version')!r}",
+            isinstance(sv, str) and sv in SUPPORTED_INPUT_MANIFEST_SCHEMA_VERSIONS,
+            f"unsupported input manifest schema_version {sv!r}",
         )
         if (
             "feature_schema_version" in body
             or body.get("requested_feature_set") is not None
             or body.get("fitted_transforms_summary") is not None
         ):
+            fsv = body.get("feature_schema_version")
             require(
-                body.get("feature_schema_version") in SUPPORTED_FEATURE_SCHEMA_VERSIONS,
-                f"unsupported feature_schema_version {body.get('feature_schema_version')!r}",
+                isinstance(fsv, str) and fsv in SUPPORTED_FEATURE_SCHEMA_VERSIONS,
+                f"unsupported feature_schema_version {fsv!r}",
             )
 
         primary = body.get("primary_ohlcv")
@@ -4765,9 +4767,10 @@ class MarketDataCache:
             ]
             # Phase 4 (P1-1): validate ALL secondary snapshots & input_manifest under LOCK_SH before SQLite commit!
             input_bodies = {}
+            for m in (input_manifest_id, source_input_manifest_id):
+                if m is not None and not _is_sha64(m):
+                    raise CacheCorruptionError(f"Invalid input_manifest_id: {m!r}")
             for mid in dict.fromkeys(m for m in (input_manifest_id, source_input_manifest_id) if m is not None):
-                if not _is_sha64(mid):
-                    raise CacheCorruptionError(f"Invalid input_manifest_id: {mid!r}")
                 self._ensure_safe_dir(self.input_manifests_dir)
                 im_fp = self._ensure_safe_file(self.input_manifests_dir / f"{mid}.json")
                 if not im_fp.is_file():

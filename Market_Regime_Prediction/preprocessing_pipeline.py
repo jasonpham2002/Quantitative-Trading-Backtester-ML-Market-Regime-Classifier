@@ -266,7 +266,7 @@ class Pipeline:
         if not isinstance(fundamental_lag_days, int) or isinstance(fundamental_lag_days, bool) or fundamental_lag_days < 0:
             raise ValueError(f"fundamental_lag_days must be int >= 0, got {fundamental_lag_days!r}")
 
-        if transform_version not in SUPPORTED_TRANSFORM_VERSIONS:
+        if not isinstance(transform_version, str) or transform_version not in SUPPORTED_TRANSFORM_VERSIONS:
             raise ValueError("Unsupported transform version")
         self.transform_version = transform_version
         self.raw_data = dataset.copy()
@@ -1743,7 +1743,8 @@ class Pipeline:
             raise ValueError("Expected one fitted transform state; select a fold before inference")
         state = dict(supplied)
         version = state.get("schema_version", state.get("feature_schema_version"))
-        if version != FEATURE_SCHEMA_VERSION or state.get("transform_version") not in SUPPORTED_TRANSFORM_VERSIONS:
+        st_tv = state.get("transform_version")
+        if version != FEATURE_SCHEMA_VERSION or not isinstance(st_tv, str) or st_tv not in SUPPORTED_TRANSFORM_VERSIONS:
             raise ValueError("Unsupported fitted transform/schema version")
         if "feature_schema_version" in state and state["feature_schema_version"] != version:
             raise ValueError("Conflicting fitted schema versions")

@@ -80,7 +80,11 @@ class PersistenceCancelledError(RuntimeError):
 
 
 def _canon_tv_adj(raw: Any) -> str:
-    s = str(raw or "dividends").strip().lower()
+    if raw is None:
+        return "dividends"
+    if not isinstance(raw, str) or not raw.strip():
+        raise PersistenceInvariantError(f"Invalid TradingView adjustment for persistence: {raw!r}")
+    s = raw.strip().lower()
     if s in ("none", "unadjusted"):
         return "none"
     if s in ("split", "splits"):
@@ -91,7 +95,11 @@ def _canon_tv_adj(raw: Any) -> str:
 
 
 def _canon_tv_sess(raw: Any) -> str:
-    s = str(raw or "regular").strip().lower().replace("_", "")
+    if raw is None:
+        return "regular"
+    if not isinstance(raw, str) or not raw.strip():
+        raise PersistenceInvariantError(f"Invalid TradingView session_type for persistence: {raw!r}")
+    s = raw.strip().lower().replace("_", "")
     if s in ("regular", "rth"):
         return "regular"
     if s in ("extended", "ext"):
@@ -104,6 +112,12 @@ def _canon_tv_sess(raw: Any) -> str:
 
 
 _ALLOWED_RUN_PROVIDERS = frozenset({"tradingview", "legacy_csv", "legacy_csv_local"})
+
+
+def _strict_eq(a: Any, b: Any) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    return a == b
 
 
 def _strict_float(val: Any, label: str) -> float:
@@ -165,7 +179,7 @@ def _validate_persistence_identity_and_provenance(
         raise PersistenceInvariantError(f"Persisted {subject} has no requested dataset identity (config/metadata dataset_id).")
 
     prov_provider = prov.get("provider")
-    if prov_provider not in _ALLOWED_RUN_PROVIDERS:
+    if not isinstance(prov_provider, str) or prov_provider not in _ALLOWED_RUN_PROVIDERS:
         raise PersistenceInvariantError(f"Unknown or missing {subject} provenance provider: {prov_provider!r}")
     if prov_provider != expected_kind:
         raise PersistenceInvariantError(
@@ -174,13 +188,25 @@ def _validate_persistence_identity_and_provenance(
         )
 
     if expected_kind != "tradingview":
-        for pin_key in ("snapshot_sha256", "replay_manifest_id", "expected_dataset_version", "input_manifest_id"):
+        for pin_key in (
+            "snapshot_sha256",
+            "replay_manifest_id",
+            "expected_dataset_version",
+            "input_manifest_id",
+            "dataset_version",
+            "calendar_snapshot_sha256",
+            "fundamentals_snapshot_sha256",
+        ):
             if (pin_key in cfg_dict and cfg_dict[pin_key] is not None) or (
                 pin_key in cfg_params and cfg_params[pin_key] is not None
             ):
                 raise PersistenceInvariantError(
                     f"Legacy dataset {subject} cannot specify TradingView pin {pin_key}."
                 )
+        if cfg_dict.get("snapshot_refs") or cfg_params.get("snapshot_refs"):
+            raise PersistenceInvariantError(
+                f"Legacy dataset {subject} config cannot specify TradingView snapshot_refs."
+            )
         if prov.get("canonical_symbol"):
             raise PersistenceInvariantError(
                 f"Legacy dataset {subject} provenance must not carry a TradingView canonical_symbol."
@@ -200,12 +226,25 @@ def _validate_persistence_identity_and_provenance(
             raise PersistenceInvariantError(
                 f"Legacy dataset {subject} provenance must not carry TradingView snapshot_refs."
             )
-        if meta.get("input_manifest_id") is not None or (
-            isinstance(ml_diag, dict) and ml_diag.get("input_manifest_id") is not None
-        ):
-            raise PersistenceInvariantError(
-                f"Legacy dataset {subject} result must not carry TradingView input_manifest_id."
-            )
+        for res_owner_name, res_owner in (("metadata", meta), ("ml_diagnostics", ml_diag)):
+            if not isinstance(res_owner, dict):
+                continue
+            for tv_res_key in (
+                "input_manifest_id",
+                "replay_manifest_id",
+                "dataset_version",
+                "calendar_snapshot_sha256",
+                "fundamentals_snapshot_sha256",
+                "canonical_symbol",
+            ):
+                if res_owner.get(tv_res_key) is not None:
+                    raise PersistenceInvariantError(
+                        f"Legacy dataset {subject} {res_owner_name} must not carry TradingView field {tv_res_key}."
+                    )
+            if res_owner.get("snapshot_refs"):
+                raise PersistenceInvariantError(
+                    f"Legacy dataset {subject} {res_owner_name} must not carry TradingView snapshot_refs."
+                )
         legacy_ids = {v for _, v in classified}
         if len(legacy_ids) != 1:
             raise PersistenceInvariantError(
@@ -220,9 +259,14 @@ def _validate_persistence_identity_and_provenance(
 
     strategy = str(meta.get("strategy") or cfg_dict.get("strategy") or "")
     feature_set = cfg_dict.get("feature_set") if cfg_dict.get("feature_set") is not None else cfg_params.get("feature_set")
+    if feature_set is not None and not isinstance(feature_set, str):
+        raise PersistenceInvariantError(f"Invalid feature_set in {subject} config: {feature_set!r}")
+    prov_req_fs = prov.get("requested_feature_set")
+    if prov_req_fs is not None and not isinstance(prov_req_fs, str):
+        raise PersistenceInvariantError(f"Invalid requested_feature_set in {subject} provenance: {prov_req_fs!r}")
     needs_inputs = (
         feature_set in {"macro", "full_quant"}
-        or prov.get("requested_feature_set") in {"macro", "full_quant"}
+        or prov_req_fs in {"macro", "full_quant"}
         or bool(prov.get("calendar_snapshot_sha256") or prov.get("fundamentals_snapshot_sha256"))
     )
     if strategy in {"MLHybridStrategy", "PureMLStrategy"} and needs_inputs and not _is_sha64(prov.get("input_manifest_id")):
@@ -296,13 +340,27 @@ def _validate_persistence_identity_and_provenance(
                     f"Requested expected_dataset_version {val!r} contradicts provenance dataset_version {ds_ver!r}."
                 )
             req_expected_ver = val
-    top_im = cfg_dict["input_manifest_id"] if ("input_manifest_id" in cfg_dict and cfg_dict["input_manifest_id"] is not None) else None
-    prm_im = cfg_params["input_manifest_id"] if ("input_manifest_id" in cfg_params and cfg_params["input_manifest_id"] is not None) else None
+    top_im = None
+    if "input_manifest_id" in cfg_dict and cfg_dict["input_manifest_id"] is not None:
+        top_im = cfg_dict["input_manifest_id"]
+        if not _is_sha64(top_im):
+            raise PersistenceInvariantError(f"Requested input_manifest_id must be a valid 64-hex string: {top_im!r}")
+    prm_im = None
+    if "input_manifest_id" in cfg_params and cfg_params["input_manifest_id"] is not None:
+        prm_im = cfg_params["input_manifest_id"]
+        if not _is_sha64(prm_im):
+            raise PersistenceInvariantError(f"Requested params.input_manifest_id must be a valid 64-hex string: {prm_im!r}")
     if top_im is not None and prm_im is not None and top_im != prm_im:
         raise PersistenceInvariantError(
             f"Conflicting requested input_manifest_id between config ({top_im!r}) and params ({prm_im!r})."
         )
     source_input_manifest_id = top_im if top_im is not None else prm_im
+
+    for prov_str_key in ("interval", "effective_adjustment", "requested_adjustment", "effective_session_type", "requested_session_type"):
+        if prov_str_key in prov and prov[prov_str_key] is not None:
+            pv = prov[prov_str_key]
+            if not isinstance(pv, str) or not pv.strip():
+                raise PersistenceInvariantError(f"Invalid empty or non-string provenance {prov_str_key}: {pv!r}")
 
     if cache is None:
         raise PersistenceInvariantError(
@@ -313,12 +371,17 @@ def _validate_persistence_identity_and_provenance(
         canon_norm,
         cache,
     )
+    lk_interval = prov["interval"] if prov.get("interval") is not None else (meta["interval"] if meta.get("interval") is not None else "1D")
+    if not isinstance(lk_interval, str) or not lk_interval.strip():
+        raise PersistenceInvariantError(f"Invalid interval for logical_key: {lk_interval!r}")
+    lk_adj = prov["effective_adjustment"] if prov.get("effective_adjustment") is not None else prov.get("requested_adjustment")
+    lk_sess = prov["effective_session_type"] if prov.get("effective_session_type") is not None else prov.get("requested_session_type")
     expected_lk = {
         "provider": "tradingview",
         "canonical_symbol": canon_norm,
-        "interval": str(prov.get("interval") or meta.get("interval") or "1D").strip(),
-        "adjustment": _canon_tv_adj(prov.get("effective_adjustment") or prov.get("requested_adjustment")),
-        "session_type": _canon_tv_sess(prov.get("effective_session_type") or prov.get("requested_session_type")),
+        "interval": lk_interval.strip(),
+        "adjustment": _canon_tv_adj(lk_adj),
+        "session_type": _canon_tv_sess(lk_sess),
     }
     return "tradingview", {
         "canon_norm": canon_norm,
@@ -360,8 +423,9 @@ def _validate_persisted_phase4_settings(
     raw_prm = config.get("params")
     if raw_prm is not None and not isinstance(raw_prm, dict):
         raise PersistenceInvariantError("Persisted config.params must be a JSON object.")
-    if provenance.get("provider") != "tradingview" or cache is None:
-        return
+    is_tv = provenance.get("provider") == "tradingview"
+    if is_tv and cache is None:
+        raise PersistenceInvariantError("Persisting a TradingView record requires a MarketDataCache instance.")
     from engine import (
         ENSEMBLE_MODELS,
         SEQUENTIAL_MODELS,
@@ -378,7 +442,7 @@ def _validate_persisted_phase4_settings(
         sync_phase4_options_into_config,
     )
     from preprocessing_pipeline import FEATURE_SCHEMA_VERSION, SUPPORTED_TRANSFORM_VERSIONS
-    from sweep import validate_sweep_axes, validate_sweep_axis_names
+    from sweep import STRICT_INTEGER_SWEEP_AXES, validate_sweep_axes, validate_sweep_axis_names
     from tv_cache import SUPPORTED_FEATURE_SCHEMA_VERSIONS, SUPPORTED_INPUT_MANIFEST_SCHEMA_VERSIONS
     import pandas as pd
 
@@ -420,8 +484,10 @@ def _validate_persisted_phase4_settings(
 
     try:
         options = resolve_and_validate_phase4_options(config, is_sweep=kind == "sweep", is_wfa=kind == "wfa")
-        pins = _resolve_input_manifest_pins(config=config, phase4_opts=options, cache=cache)
-        options["fundamental_lag_days"] = pins["fundamental_lag_days"]
+        pins: dict[str, Any] | None = None
+        if is_tv:
+            pins = _resolve_input_manifest_pins(config=config, phase4_opts=options, cache=cache)
+            options["fundamental_lag_days"] = pins["fundamental_lag_days"]
         effective = sync_phase4_options_into_config(config, options, is_sweep=kind == "sweep")
         resolve_and_validate_phase4_options(effective, is_sweep=kind == "sweep", is_wfa=kind == "wfa")
 
@@ -435,15 +501,23 @@ def _validate_persisted_phase4_settings(
         if provenance.get("execution_mode") is not None and eff_exec != provenance["execution_mode"]:
             raise PersistenceInvariantError("Effective saved execution_mode contradicts its result provenance")
 
-        if provenance.get("requested_adjustment") is not None:
-            if _canon_tv_adj(pins["adjustment"]) != _canon_tv_adj(provenance["requested_adjustment"]):
-                raise PersistenceInvariantError("Effective saved requested adjustment contradicts its result provenance")
-        if provenance.get("interval") is not None:
-            if pins["interval"] != normalize_supported_interval(provenance["interval"]):
-                raise PersistenceInvariantError("Effective saved interval contradicts its result provenance")
-        res_sess = provenance.get("requested_session_type") or provenance.get("effective_session_type")
-        if res_sess and _canon_tv_sess(pins["session_type"]) != _canon_tv_sess(res_sess):
-            raise PersistenceInvariantError("Effective saved session_type contradicts its result provenance")
+        if is_tv and pins is not None:
+            if provenance.get("requested_adjustment") is not None:
+                if _canon_tv_adj(pins["adjustment"]) != _canon_tv_adj(provenance["requested_adjustment"]):
+                    raise PersistenceInvariantError("Effective saved requested adjustment contradicts its result provenance")
+            if "interval" in provenance and provenance["interval"] is not None:
+                p_iv = provenance["interval"]
+                if not isinstance(p_iv, str) or not p_iv.strip():
+                    raise PersistenceInvariantError("Invalid empty or non-string provenance interval")
+                if pins["interval"] != normalize_supported_interval(p_iv):
+                    raise PersistenceInvariantError("Effective saved interval contradicts its result provenance")
+            res_sess = (
+                provenance["requested_session_type"]
+                if provenance.get("requested_session_type") is not None
+                else provenance.get("effective_session_type")
+            )
+            if res_sess is not None and _canon_tv_sess(pins["session_type"]) != _canon_tv_sess(res_sess):
+                raise PersistenceInvariantError("Effective saved session_type contradicts its result provenance")
 
         for field, default in (
             ("starting_capital", 100_000.0),
@@ -468,7 +542,7 @@ def _validate_persisted_phase4_settings(
             if meta.get("mode") is not None and eff_mode != str(meta["mode"]).lower():
                 raise PersistenceInvariantError("Effective saved WFA mode contradicts its result")
             eff_folds = _strict_int(config.get("n_folds", 5), "n_folds")
-            if meta.get("n_folds") is not None and eff_folds != meta["n_folds"]:
+            if meta.get("n_folds") is not None and eff_folds != _strict_int(meta["n_folds"], "metadata.n_folds"):
                 raise PersistenceInvariantError("Effective saved WFA n_folds contradicts its result")
             if isinstance(result.get("folds"), list) and eff_folds != len(result["folds"]):
                 raise PersistenceInvariantError("Effective saved WFA n_folds contradicts result fold count")
@@ -476,7 +550,7 @@ def _validate_persisted_phase4_settings(
             if meta.get("train_ratio") is not None and not math.isclose(eff_tr, _strict_float(meta["train_ratio"], "metadata.train_ratio"), rel_tol=0.0, abs_tol=1e-9):
                 raise PersistenceInvariantError("Effective saved WFA train_ratio contradicts its result")
             eff_purge = _strict_int(config.get("purge_gap", 5), "purge_gap")
-            if meta.get("purge_gap") is not None and eff_purge != meta["purge_gap"]:
+            if meta.get("purge_gap") is not None and eff_purge != _strict_int(meta["purge_gap"], "metadata.purge_gap"):
                 raise PersistenceInvariantError("Effective saved WFA purge_gap contradicts its result")
             if "purge_gap_bars" in meta and _strict_int(meta["purge_gap_bars"], "metadata.purge_gap_bars") != eff_purge:
                 raise PersistenceInvariantError("Effective saved WFA purge_gap_bars contradicts its result")
@@ -517,6 +591,20 @@ def _validate_persisted_phase4_settings(
                     if eff_model != f_mt.strip().lower():
                         raise PersistenceInvariantError(f"Effective saved WFA model_type contradicts result fold {fi + 1}")
                     _validate_param_dict(fixed_fold_extra, f_bp, f"folds[{fi}].best_params", require_all=True)
+                    if eff_ml["enable_hpo"]:
+                        f_hpo_app = fold.get("hpo_applied")
+                        if not isinstance(f_hpo_app, bool):
+                            raise PersistenceInvariantError(f"Missing or invalid hpo_applied flag on HPO WFA fold {fi + 1}")
+                        if f_hpo_app:
+                            if fold.get("hpo_fallback_reason") is not None:
+                                raise PersistenceInvariantError(f"Unexpected hpo_fallback_reason on tuned WFA fold {fi + 1}")
+                        else:
+                            f_hpo_fb = fold.get("hpo_fallback_reason")
+                            if not isinstance(f_hpo_fb, str) or not f_hpo_fb.strip():
+                                raise PersistenceInvariantError(f"Missing hpo_fallback_reason on non-tuned HPO WFA fold {fi + 1}")
+                    elif fold.get("hpo_applied") is True:
+                        raise PersistenceInvariantError(f"Unexpected hpo_applied=True on non-HPO WFA fold {fi + 1}")
+
                     if eff_model in TREE_MODELS:
                         f_md = _strict_int(f_bp.get("max_depth"), f"folds[{fi}].best_params.max_depth")
                         f_trees = _strict_int(f_bp.get("trees"), f"folds[{fi}].best_params.trees")
@@ -527,10 +615,12 @@ def _validate_persisted_phase4_settings(
                                 raise PersistenceInvariantError(f"Unexpected HPO tree_lr on non-HPO WFA fold {fi + 1}")
                             if f_md != eff_ml["tree_max_depth"] or f_trees != eff_ml["tree_n_estimators"]:
                                 raise PersistenceInvariantError(f"Effective saved WFA tree parameters contradict result fold {fi + 1}")
-                        elif "tree_lr" in f_bp:
-                            if _strict_float(f_bp["tree_lr"], f"folds[{fi}].best_params.tree_lr") <= 0.0:
-                                raise PersistenceInvariantError(f"Invalid tree_lr on WFA fold {fi + 1}")
+                        elif fold["hpo_applied"]:
+                            if "tree_lr" not in f_bp or _strict_float(f_bp["tree_lr"], f"folds[{fi}].best_params.tree_lr") <= 0.0:
+                                raise PersistenceInvariantError(f"Missing or invalid tree_lr on tuned WFA fold {fi + 1}")
                         else:
+                            if "tree_lr" in f_bp:
+                                raise PersistenceInvariantError(f"Unexpected tree_lr on fallback WFA fold {fi + 1}")
                             def_md = _strict_int(prm.get("tree_max_depth", 6 if eff_model == "random_forest" else 4), "tree_max_depth")
                             def_trees = _strict_int(prm.get("tree_n_estimators", 200), "tree_n_estimators")
                             if f_md != def_md or f_trees != def_trees:
@@ -562,10 +652,12 @@ def _validate_persisted_phase4_settings(
                                 raise PersistenceInvariantError(f"Unexpected HPO lr on non-HPO WFA fold {fi + 1}")
                             if f_hd != eff_ml["hidden_dim"] or (eff_model in SEQUENTIAL_MODELS and f_sl != eff_ml["seq_len"]):
                                 raise PersistenceInvariantError(f"Effective saved WFA torch parameters contradict result fold {fi + 1}")
-                        elif "lr" in f_bp:
-                            if _strict_float(f_bp["lr"], f"folds[{fi}].best_params.lr") <= 0.0:
-                                raise PersistenceInvariantError(f"Invalid lr on WFA fold {fi + 1}")
+                        elif fold["hpo_applied"]:
+                            if "lr" not in f_bp or _strict_float(f_bp["lr"], f"folds[{fi}].best_params.lr") <= 0.0:
+                                raise PersistenceInvariantError(f"Missing or invalid lr on tuned WFA fold {fi + 1}")
                         else:
+                            if "lr" in f_bp:
+                                raise PersistenceInvariantError(f"Unexpected lr on fallback WFA fold {fi + 1}")
                             def_hd = _strict_int(prm.get("hidden_dim", 32), "hidden_dim")
                             raw_sl_def = prm.get("seq_len")
                             def_sl = _strict_int(20 if raw_sl_def is None else raw_sl_def, "seq_len")
@@ -590,17 +682,40 @@ def _validate_persisted_phase4_settings(
                         raise PersistenceInvariantError(f"Effective saved sweep {axis_key} must be a JSON object")
                     if cfg_ax.get("name") != res_ax.get("name") or exp_vals != res_ax.get("values"):
                         raise PersistenceInvariantError(f"Effective saved sweep {axis_key} contradicts its result")
+                rec_x_vals, rec_y_vals = x_vals, y_vals
                 swept_axes = (cfg_x["name"], cfg_y["name"])
             else:
                 res_x, res_y = result.get("x_axis"), result.get("y_axis")
                 if not isinstance(res_x, dict) or not isinstance(res_y, dict):
                     raise PersistenceInvariantError("Recorded sweep result x_axis and y_axis must be JSON objects")
                 rx_name, ry_name = validate_sweep_axis_names(eff_strategy, res_x, res_y, prm)
-                for axis_key, res_ax in (("x_axis", res_x), ("y_axis", res_y)):
-                    vals = res_ax.get("values")
-                    if not isinstance(vals, list) or len(vals) < 2:
-                        raise PersistenceInvariantError(f"Recorded sweep result {axis_key} must contain at least 2 values")
+                rec_vals_pair: list[list[int | float]] = []
+                for axis_key, ax_name, res_ax in (("x_axis", rx_name, res_x), ("y_axis", ry_name, res_y)):
+                    raw_vals = res_ax.get("values")
+                    if not isinstance(raw_vals, list) or not (2 <= len(raw_vals) <= 12):
+                        raise PersistenceInvariantError(f"Recorded sweep result {axis_key} must contain between 2 and 12 values")
+                    parsed_vals: list[int | float] = []
+                    for vi, rv in enumerate(raw_vals):
+                        if ax_name in STRICT_INTEGER_SWEEP_AXES:
+                            parsed_vals.append(_strict_int(rv, f"{axis_key}.values[{vi}]"))
+                        else:
+                            parsed_vals.append(_strict_float(rv, f"{axis_key}.values[{vi}]"))
+                    for vi in range(len(parsed_vals) - 1):
+                        if not (parsed_vals[vi] < parsed_vals[vi + 1]):
+                            raise PersistenceInvariantError(
+                                f"Recorded sweep result {axis_key}.values must be strictly increasing and unique"
+                            )
+                    rec_vals_pair.append(parsed_vals)
+                rec_x_vals, rec_y_vals = rec_vals_pair[0], rec_vals_pair[1]
                 swept_axes = (rx_name, ry_name)
+            expected_total = len(rec_x_vals) * len(rec_y_vals)
+            if expected_total > 144:
+                raise PersistenceInvariantError(f"Recorded sweep grid size ({expected_total}) exceeds maximum 144")
+            if "total_cells" in meta and _strict_int(meta["total_cells"], "metadata.total_cells") != expected_total:
+                raise PersistenceInvariantError("Recorded sweep metadata.total_cells contradicts axis grid dimensions")
+            if "cells" in result:
+                if not isinstance(result["cells"], list) or len(result["cells"]) != expected_total:
+                    raise PersistenceInvariantError("Recorded sweep cells count contradicts axis grid dimensions")
             if is_ml or "params" in config:
                 validate_strategy_params(
                     eff_strategy,
@@ -622,21 +737,22 @@ def _validate_persisted_phase4_settings(
                     swept_axes=swept_axes,
                 )
                 _validate_param_dict(eff_ml, meta["base_params"], "base_params", require_all=True)
-            elif isinstance(meta.get("base_params"), dict):
-                bp = meta["base_params"]
+            else:
+                exp_tech: dict[str, Any] = {}
                 if eff_strategy == "MACrossover":
                     exp_tech = {
                         k: _strict_int(prm.get(k, d), k)
                         for k, d in (("short_window", 20), ("long_window", 50))
                         if k not in swept_axes
                     }
-                    _validate_param_dict(exp_tech, bp, "base_params")
                 elif eff_strategy == "RSIMeanReversion":
-                    exp_tech = {}
                     for k, d in (("time_window", 14), ("oversold", 30.0), ("overbought", 70.0)):
                         if k not in swept_axes:
                             exp_tech[k] = _strict_int(prm.get(k, d), k) if k == "time_window" else _strict_float(prm.get(k, d), k)
-                    _validate_param_dict(exp_tech, bp, "base_params")
+                if "params" in config or exp_tech:
+                    if not isinstance(meta.get("base_params"), dict):
+                        raise PersistenceInvariantError("Missing required recorded sweep base_params")
+                    _validate_param_dict(exp_tech, meta["base_params"], "base_params", require_all=True)
 
         elif kind == "backtest" and is_ml:
             validate_strategy_params(eff_strategy, prm, kind="backtest")
@@ -652,27 +768,40 @@ def _validate_persisted_phase4_settings(
             _validate_param_dict(eff_ml, res_params, "params", require_all=True)
             eff_model = eff_ml["model_type"]
             eff_hpo = eff_ml["enable_hpo"]
-            if ml_diag.get("model_type") is not None and eff_model != str(ml_diag["model_type"]).lower():
+            diag_mt = ml_diag.get("model_type")
+            if not isinstance(diag_mt, str) or eff_model != diag_mt.strip().lower():
                 raise PersistenceInvariantError("Effective saved model_type contradicts ml_diagnostics")
-            if eff_hpo != bool((ml_diag.get("hpo") or {}).get("enabled", False)):
+            hpo_obj = ml_diag.get("hpo")
+            if hpo_obj is not None and not isinstance(hpo_obj, dict):
+                raise PersistenceInvariantError("ml_diagnostics.hpo must be a JSON object or null")
+            if eff_hpo != bool((hpo_obj or {}).get("enabled", False)):
                 raise PersistenceInvariantError("Effective saved enable_hpo contradicts ml_diagnostics")
-            if eff_hpo and isinstance(ml_diag.get("hpo"), dict):
-                hpo_obj = ml_diag["hpo"]
-                if hpo_obj.get("budget") is not None and str(prm.get("hpo_budget", "quick")).lower() != str(hpo_obj["budget"]).lower():
+            if eff_hpo:
+                if not isinstance(hpo_obj, dict):
+                    raise PersistenceInvariantError("Missing required ml_diagnostics.hpo for HPO-enabled run")
+                hpo_b = hpo_obj.get("budget")
+                if not isinstance(hpo_b, str) or str(prm.get("hpo_budget", "quick")).lower() != hpo_b.lower():
                     raise PersistenceInvariantError("Effective saved hpo_budget contradicts ml_diagnostics")
-                if hpo_obj.get("metric") is not None and str(prm.get("hpo_metric", "roc_auc")).lower() != str(hpo_obj["metric"]).lower():
+                hpo_m = hpo_obj.get("metric")
+                if not isinstance(hpo_m, str) or str(prm.get("hpo_metric", "roc_auc")).lower() != hpo_m.lower():
                     raise PersistenceInvariantError("Effective saved hpo_metric contradicts ml_diagnostics")
             eff_cv = bool(prm.get("enable_cv", False))
             if "enable_cv" not in res_params or not isinstance(res_params["enable_cv"], bool) or eff_cv != res_params["enable_cv"]:
                 raise PersistenceInvariantError("Effective saved enable_cv contradicts its result")
+            ml_cv_raw = ml_diag.get("cross_validation")
+            if ml_cv_raw is not None and not isinstance(ml_cv_raw, dict):
+                raise PersistenceInvariantError("ml_diagnostics.cross_validation must be a JSON object or null")
+            sum_cv_raw = summary.get("cross_validation")
+            if sum_cv_raw is not None and not isinstance(sum_cv_raw, dict):
+                raise PersistenceInvariantError("fitted_transforms_summary.cross_validation must be a JSON object or null")
             if not eff_cv:
-                if ml_diag.get("cross_validation"):
+                if ml_cv_raw:
                     raise PersistenceInvariantError("Effective saved enable_cv=False contradicts ml_diagnostics.cross_validation")
-                if summary.get("cross_validation"):
+                if sum_cv_raw:
                     raise PersistenceInvariantError("Effective saved enable_cv=False contradicts fitted_transforms_summary.cross_validation")
             else:
-                ml_cv = ml_diag.get("cross_validation")
-                sum_cv = summary.get("cross_validation")
+                ml_cv = ml_cv_raw
+                sum_cv = sum_cv_raw
                 if not isinstance(ml_cv, dict) or not ml_cv:
                     raise PersistenceInvariantError("Missing required ml_diagnostics.cross_validation for CV-enabled run")
                 if not isinstance(sum_cv, dict) or not sum_cv:
@@ -726,6 +855,11 @@ def _validate_persisted_phase4_settings(
                             raise PersistenceInvariantError(
                                 f"Missing required fitted_transforms_summary on {cv_label}.folds[{fi}]"
                             )
+                        for f_key in ("requested_feature_set", "effective_feature_set", "feature_fallback_reason"):
+                            if f_key not in f_obj or not _strict_eq(f_obj[f_key], f_fts.get(f_key)):
+                                raise PersistenceInvariantError(
+                                    f"CV fold {f_key} contradicts fitted_transforms_summary on {cv_label}.folds[{fi}]"
+                                )
                         fold_gaps.append(fg)
                     expected_max = max([eff_cv_purge] + fold_gaps)
                     if cv_pg != expected_max:
@@ -739,33 +873,23 @@ def _validate_persisted_phase4_settings(
 
         elif kind == "backtest" and "params" in config:
             validate_strategy_params(eff_strategy, prm, kind="backtest")
-            if isinstance(meta.get("params"), dict):
-                res_params = meta["params"]
-                if eff_strategy == "MACrossover":
-                    exp_tech = {
-                        k: _strict_int(prm.get(k, d), k)
-                        for k, d in (("short_window", 20), ("long_window", 50))
-                    }
-                    _validate_param_dict(exp_tech, res_params, "params")
-                elif eff_strategy == "RSIMeanReversion":
-                    exp_tech = {
-                        "time_window": _strict_int(prm.get("time_window", 14), "time_window"),
-                        "oversold": _strict_float(prm.get("oversold", 30.0), "oversold"),
-                        "overbought": _strict_float(prm.get("overbought", 70.0), "overbought"),
-                    }
-                    _validate_param_dict(exp_tech, res_params, "params")
+            if not isinstance(meta.get("params"), dict):
+                raise PersistenceInvariantError("Missing required recorded backtest metadata.params")
+            res_params = meta["params"]
+            if eff_strategy == "MACrossover":
+                exp_tech = {
+                    k: _strict_int(prm.get(k, d), k)
+                    for k, d in (("short_window", 20), ("long_window", 50))
+                }
+                _validate_param_dict(exp_tech, res_params, "params", require_all=True)
+            elif eff_strategy == "RSIMeanReversion":
+                exp_tech = {
+                    "time_window": _strict_int(prm.get("time_window", 14), "time_window"),
+                    "oversold": _strict_float(prm.get("oversold", 30.0), "oversold"),
+                    "overbought": _strict_float(prm.get("overbought", 70.0), "overbought"),
+                }
+                _validate_param_dict(exp_tech, res_params, "params", require_all=True)
 
-        all_states: list[dict[str, Any]] = []
-        primary_states: list[dict[str, Any]] = []
-        if isinstance(summary, dict) and summary:
-            all_states.append(summary)
-            if isinstance(summary.get("folds"), list):
-                fold_states = [f for f in summary["folds"] if isinstance(f, dict)]
-                all_states.extend(fold_states)
-                if kind == "wfa" and is_ml:
-                    primary_states.extend(fold_states)
-            elif is_ml:
-                primary_states.append(summary)
         cv_fold_states: list[dict[str, Any]] = []
         for cv_src in (
             summary.get("cross_validation") if isinstance(summary, dict) else None,
@@ -774,8 +898,25 @@ def _validate_persisted_phase4_settings(
             if isinstance(cv_src, dict) and isinstance(cv_src.get("folds"), list):
                 for f_obj in cv_src["folds"]:
                     if isinstance(f_obj, dict) and isinstance(f_obj.get("fitted_transforms_summary"), dict):
-                        all_states.append(f_obj["fitted_transforms_summary"])
                         cv_fold_states.append(f_obj["fitted_transforms_summary"])
+
+        all_states: list[dict[str, Any]] = []
+        primary_states: list[dict[str, Any]] = []
+        if is_ml and kind == "wfa":
+            primary_states = list(summary["folds"])
+            all_states = [summary, *primary_states, *cv_fold_states]
+        elif is_ml and kind in {"backtest", "sweep"}:
+            if "folds" in summary:
+                raise PersistenceInvariantError(f"Unexpected folds key in {kind} fitted_transforms_summary")
+            if summary:
+                primary_states = [summary]
+                all_states = [summary, *cv_fold_states]
+            else:
+                all_states = list(cv_fold_states)
+        elif summary:
+            all_states = [summary, *cv_fold_states]
+        elif cv_fold_states:
+            all_states = list(cv_fold_states)
 
         observed_fsv: list[Any] = []
         observed_tv: list[Any] = []
@@ -804,21 +945,28 @@ def _validate_persisted_phase4_settings(
         if len(set(observed_tv)) > 1:
             raise PersistenceInvariantError("Conflicting transform_version values across result provenance, diagnostics, and fitted states")
 
-        for key, field in (("snapshot_sha256", "snapshot_sha256"), ("replay_manifest_id", "replay_manifest_id"), ("expected_dataset_version", "dataset_version")):
-            if pins[key] is not None and pins[key] != provenance.get(field):
-                raise PersistenceInvariantError("Effective saved primary pin contradicts its result")
-        observed = cache.get_ohlcv(pins["dataset_id"], interval=pins["interval"], adjustment=pins["adjustment"],
-                                  session_type=pins["session_type"], start_date=pins["start_date"], end_date=pins["end_date"],
-                                  snapshot_sha256=provenance["snapshot_sha256"], replay_manifest_id=provenance["replay_manifest_id"],
-                                  cache_only=True, allow_partial_history=bool(config.get("allow_partial_history", False)),
-                                  drop_incomplete_last_bar=bool(config.get("drop_incomplete_last_bar", True))).df
-        for actual, field in ((observed.index.min(), "effective_first_utc"), (observed.index.max(), "effective_last_utc")):
-            if observed.empty or provenance.get(field) is None or pd.to_datetime(actual, utc=True) != pd.to_datetime(provenance[field], utc=True):
-                raise PersistenceInvariantError("Effective saved date window contradicts observed result bounds")
+        if is_tv and pins is not None:
+            for key, field in (("snapshot_sha256", "snapshot_sha256"), ("replay_manifest_id", "replay_manifest_id"), ("expected_dataset_version", "dataset_version")):
+                if pins[key] is not None and not _strict_eq(pins[key], provenance.get(field)):
+                    raise PersistenceInvariantError("Effective saved primary pin contradicts its result")
+            observed = cache.get_ohlcv(pins["dataset_id"], interval=pins["interval"], adjustment=pins["adjustment"],
+                                      session_type=pins["session_type"], start_date=pins["start_date"], end_date=pins["end_date"],
+                                      snapshot_sha256=provenance["snapshot_sha256"], replay_manifest_id=provenance["replay_manifest_id"],
+                                      cache_only=True, allow_partial_history=bool(config.get("allow_partial_history", False)),
+                                      drop_incomplete_last_bar=bool(config.get("drop_incomplete_last_bar", True))).df
+            for actual, field in ((observed.index.min(), "effective_first_utc"), (observed.index.max(), "effective_last_utc")):
+                if observed.empty or provenance.get(field) is None or pd.to_datetime(actual, utc=True) != pd.to_datetime(provenance[field], utc=True):
+                    raise PersistenceInvariantError("Effective saved date window contradicts observed result bounds")
 
         meta_prm_label = "metadata.params" if kind == "backtest" else "metadata.base_params"
         meta_prm_obj = meta.get("params") if kind == "backtest" else meta.get("base_params")
-        for c_name, c_obj in (("metadata", meta), (meta_prm_label, meta_prm_obj), ("ml_diagnostics", ml_diag_ver)):
+        ref_containers: list[tuple[str, Any]] = [
+            ("metadata", meta),
+            (meta_prm_label, meta_prm_obj),
+            ("ml_diagnostics", ml_diag_ver),
+            *((f"fitted_transforms[{si}]", st) for si, st in enumerate(all_states)),
+        ]
+        for c_name, c_obj in ref_containers:
             if not isinstance(c_obj, dict):
                 continue
             for ref_field in (
@@ -830,12 +978,16 @@ def _validate_persisted_phase4_settings(
                 "dataset_version",
                 "canonical_symbol",
             ):
-                if ref_field in c_obj and c_obj[ref_field] != provenance.get(ref_field):
+                if ref_field in c_obj and not _strict_eq(c_obj[ref_field], provenance.get(ref_field)):
                     raise PersistenceInvariantError(f"Contradictory {ref_field} between provenance and {c_name}")
             if "interval" in c_obj:
-                if c_obj["interval"] is None or provenance.get("interval") is None:
+                if not is_tv and "interval" not in provenance:
+                    continue
+                c_iv = c_obj["interval"]
+                p_iv = provenance.get("interval")
+                if not isinstance(c_iv, str) or not c_iv.strip() or not isinstance(p_iv, str) or not p_iv.strip():
                     raise PersistenceInvariantError(f"Contradictory interval between provenance and {c_name}")
-                if normalize_supported_interval(c_obj["interval"]) != normalize_supported_interval(provenance["interval"]):
+                if normalize_supported_interval(c_iv) != normalize_supported_interval(p_iv):
                     raise PersistenceInvariantError(f"Contradictory interval between provenance and {c_name}")
 
         if not is_ml and not provenance.get("input_manifest_id") and not summary:
@@ -843,56 +995,100 @@ def _validate_persisted_phase4_settings(
         if options["feature_set"] is None:
             model = str(prm.get("model_type", "xgboost" if eff_strategy == "PureMLStrategy" else "logistic_regression")).lower()
             options["feature_set"] = "basic" if model == "logistic_regression" else "extended"
-        if options["feature_set"] in {"macro", "full_quant"} and not provenance.get("input_manifest_id"):
+        if is_tv and options["feature_set"] in {"macro", "full_quant"} and not provenance.get("input_manifest_id"):
             raise PersistenceInvariantError("Effective rich feature requirements require a durable input_manifest_id result input manifest")
         eff_fs = options["feature_set"]
 
         p4_keys = ("feature_set", "split_policy", "lookback_mode", "prediction_horizon_bars", "fundamental_lag_days", "include_missing_flags", "non_equity_fallback")
-        body = cache.read_input_manifest(provenance["input_manifest_id"]) if provenance.get("input_manifest_id") else None
-        source = pins.get("manifest_body")
-        if source:
-            if not isinstance(source.get("schema_version"), str) or source.get("schema_version") not in SUPPORTED_INPUT_MANIFEST_SCHEMA_VERSIONS:
-                raise PersistenceInvariantError("Unsupported source input manifest schema_version")
-            src_fsv = source.get("feature_schema_version", FEATURE_SCHEMA_VERSION)
-            if not isinstance(src_fsv, str) or src_fsv not in SUPPORTED_FEATURE_SCHEMA_VERSIONS:
-                raise PersistenceInvariantError("Unsupported source feature_schema_version")
-        if provenance.get("input_manifest_id"):
-            if not isinstance(body.get("schema_version"), str) or body.get("schema_version") not in SUPPORTED_INPUT_MANIFEST_SCHEMA_VERSIONS:
-                raise PersistenceInvariantError("Unsupported result input manifest schema_version")
-            manifest_fsv = body.get("feature_schema_version", FEATURE_SCHEMA_VERSION)
-            if not isinstance(manifest_fsv, str) or manifest_fsv not in SUPPORTED_FEATURE_SCHEMA_VERSIONS:
-                raise PersistenceInvariantError("Unsupported result feature_schema_version")
-            if provenance.get("feature_schema_version", FEATURE_SCHEMA_VERSION) != manifest_fsv or any(v != manifest_fsv for v in observed_fsv):
-                raise PersistenceInvariantError("Result provenance, manifest and fitted feature_schema_version contradict")
-            req_adj = (body.get("primary_ohlcv") or {}).get("requested_adjustment")
-            if req_adj is not None and _canon_tv_adj(req_adj) != _canon_tv_adj(pins["adjustment"]):
-                raise PersistenceInvariantError("Effective saved requested adjustment contradicts its result input manifest")
-            version = body.get("transform_version", "train_only_zscore_winsor_v1")
-            if not isinstance(version, str) or version not in SUPPORTED_TRANSFORM_VERSIONS:
-                raise PersistenceInvariantError("Unsupported result manifest transform_version")
-            if version != provenance.get("transform_version") or any(v != version for v in observed_tv):
-                raise PersistenceInvariantError("Result manifest, provenance and fitted transform versions contradict")
-            for key in p4_keys:
-                recorded = body.get("requested_feature_set" if key == "feature_set" else key)
-                if recorded is None or options[key] != recorded:
-                    raise PersistenceInvariantError(f"Effective saved config {key} contradicts its result input manifest")
+        body = None
+        source = None
+        if is_tv and pins is not None:
+            body = cache.read_input_manifest(provenance["input_manifest_id"]) if provenance.get("input_manifest_id") else None
+            source = pins.get("manifest_body")
+            if source:
+                src_sv = source.get("schema_version")
+                if not isinstance(src_sv, str) or src_sv not in SUPPORTED_INPUT_MANIFEST_SCHEMA_VERSIONS:
+                    raise PersistenceInvariantError("Unsupported source input manifest schema_version")
+                src_fsv = source.get("feature_schema_version", FEATURE_SCHEMA_VERSION)
+                if not isinstance(src_fsv, str) or src_fsv not in SUPPORTED_FEATURE_SCHEMA_VERSIONS:
+                    raise PersistenceInvariantError("Unsupported source feature_schema_version")
+            if provenance.get("input_manifest_id"):
+                b_sv = body.get("schema_version")
+                if not isinstance(b_sv, str) or b_sv not in SUPPORTED_INPUT_MANIFEST_SCHEMA_VERSIONS:
+                    raise PersistenceInvariantError("Unsupported result input manifest schema_version")
+                manifest_fsv = body.get("feature_schema_version", FEATURE_SCHEMA_VERSION)
+                if not isinstance(manifest_fsv, str) or manifest_fsv not in SUPPORTED_FEATURE_SCHEMA_VERSIONS:
+                    raise PersistenceInvariantError("Unsupported result feature_schema_version")
+                if provenance.get("feature_schema_version", FEATURE_SCHEMA_VERSION) != manifest_fsv or any(v != manifest_fsv for v in observed_fsv):
+                    raise PersistenceInvariantError("Result provenance, manifest and fitted feature_schema_version contradict")
+                req_adj = (body.get("primary_ohlcv") or {}).get("requested_adjustment")
+                if req_adj is not None and _canon_tv_adj(req_adj) != _canon_tv_adj(pins["adjustment"]):
+                    raise PersistenceInvariantError("Effective saved requested adjustment contradicts its result input manifest")
+                version = body.get("transform_version", "train_only_zscore_winsor_v1")
+                if not isinstance(version, str) or version not in SUPPORTED_TRANSFORM_VERSIONS:
+                    raise PersistenceInvariantError("Unsupported result manifest transform_version")
+                if version != provenance.get("transform_version") or any(v != version for v in observed_tv):
+                    raise PersistenceInvariantError("Result manifest, provenance and fitted transform versions contradict")
+                for key in p4_keys:
+                    recorded = body.get("requested_feature_set" if key == "feature_set" else key)
+                    if recorded is None:
+                        raise PersistenceInvariantError(f"Effective saved config {key} contradicts its result input manifest")
+                    _assert_param_match(options[key], recorded, f"input_manifest.{key}")
 
-        def _check_container_p4(c_obj: dict[str, Any], c_name: str, keys: tuple[str, ...], *, check_plain_fs: bool = False) -> None:
+        def _check_container_p4(
+            c_obj: dict[str, Any],
+            c_name: str,
+            keys: tuple[str, ...],
+            *,
+            check_plain_fs: bool = False,
+            required_keys: tuple[str, ...] = (),
+        ) -> None:
             for key in keys:
                 rec_key = "requested_feature_set" if key == "feature_set" else key
-                if rec_key in c_obj and c_obj[rec_key] is not None and options[key] != c_obj[rec_key]:
-                    raise PersistenceInvariantError(f"Effective saved config {key} contradicts {c_name}.{rec_key}")
-            if check_plain_fs and "feature_set" in c_obj and c_obj["feature_set"] is not None and options["feature_set"] != c_obj["feature_set"]:
-                raise PersistenceInvariantError(f"Effective saved config feature_set contradicts {c_name}.feature_set")
+                if rec_key not in c_obj:
+                    if key in required_keys and options[key] is not None and not (check_plain_fs and key == "feature_set"):
+                        raise PersistenceInvariantError(f"Missing required {c_name}.{rec_key}")
+                    continue
+                if c_obj[rec_key] is None:
+                    if options[key] is not None:
+                        raise PersistenceInvariantError(f"Effective saved config {key} contradicts null {c_name}.{rec_key}")
+                    continue
+                _assert_param_match(options[key], c_obj[rec_key], f"{c_name}.{rec_key}")
+            if check_plain_fs:
+                if "feature_set" not in c_obj:
+                    if "feature_set" in required_keys and options["feature_set"] is not None:
+                        raise PersistenceInvariantError(f"Missing required {c_name}.feature_set")
+                elif c_obj["feature_set"] is None:
+                    if options["feature_set"] is not None:
+                        raise PersistenceInvariantError(f"Effective saved config feature_set contradicts null {c_name}.feature_set")
+                else:
+                    _assert_param_match(options["feature_set"], c_obj["feature_set"], f"{c_name}.feature_set")
 
-        _check_container_p4(meta, "metadata", p4_keys, check_plain_fs=True)
+        meta_req: tuple[str, ...] = ()
+        if is_ml and kind == "sweep":
+            meta_req = ("split_policy", "lookback_mode", "prediction_horizon_bars")
+        elif is_ml and kind == "wfa":
+            meta_req = ("split_policy", "lookback_mode", "prediction_horizon_bars", "fundamental_lag_days")
+        _check_container_p4(meta, "metadata", p4_keys, check_plain_fs=True, required_keys=meta_req)
         if isinstance(meta_prm_obj, dict):
-            _check_container_p4(meta_prm_obj, meta_prm_label, p4_keys, check_plain_fs=True)
+            _check_container_p4(
+                meta_prm_obj,
+                meta_prm_label,
+                p4_keys,
+                check_plain_fs=True,
+                required_keys=(p4_keys if is_ml else ()),
+            )
         if ml_diag_ver:
-            _check_container_p4(ml_diag_ver, "ml_diagnostics", p4_keys, check_plain_fs=False)
+            _check_container_p4(
+                ml_diag_ver,
+                "ml_diagnostics",
+                p4_keys,
+                check_plain_fs=False,
+                required_keys=(p4_keys if (is_ml and kind == "backtest") else ()),
+            )
         _check_container_p4(provenance, "data_provenance", p4_keys, check_plain_fs=True)
         for si, st in enumerate(all_states):
-            _check_container_p4(st, f"fitted_transforms[{si}]", ("feature_set", "include_missing_flags", "non_equity_fallback"), check_plain_fs=False)
+            _check_container_p4(st, f"fitted_transforms[{si}]", p4_keys, check_plain_fs=False)
 
         if is_ml:
             def _check_state_fallback(st: dict[str, Any], label: str) -> None:
@@ -929,65 +1125,83 @@ def _validate_persisted_phase4_settings(
             if kind == "backtest":
                 auth_eff = summary["effective_feature_set"]
                 auth_fb = summary.get("feature_fallback_reason")
-                if meta_prm_obj.get("effective_feature_set") != auth_eff:
+                if not _strict_eq(meta_prm_obj.get("effective_feature_set"), auth_eff):
                     raise PersistenceInvariantError("metadata.params.effective_feature_set contradicts fitted_transforms_summary")
-                if ml_diag_ver.get("requested_feature_set") != eff_fs:
+                if "feature_fallback_reason" in meta_prm_obj and not _strict_eq(meta_prm_obj["feature_fallback_reason"], auth_fb):
+                    raise PersistenceInvariantError("metadata.params.feature_fallback_reason contradicts fitted_transforms_summary")
+                for c_name, c_obj in (("metadata", meta), ("data_provenance", provenance)):
+                    if "effective_feature_set" in c_obj and not _strict_eq(c_obj["effective_feature_set"], auth_eff):
+                        raise PersistenceInvariantError(f"{c_name}.effective_feature_set contradicts fitted_transforms_summary")
+                    if "feature_fallback_reason" in c_obj and not _strict_eq(c_obj["feature_fallback_reason"], auth_fb):
+                        raise PersistenceInvariantError(f"{c_name}.feature_fallback_reason contradicts fitted_transforms_summary")
+                if not _strict_eq(ml_diag_ver.get("requested_feature_set"), eff_fs):
                     raise PersistenceInvariantError("ml_diagnostics.requested_feature_set contradicts effective config")
-                if ml_diag_ver.get("effective_feature_set") != auth_eff:
+                if not _strict_eq(ml_diag_ver.get("effective_feature_set"), auth_eff):
                     raise PersistenceInvariantError("ml_diagnostics.effective_feature_set contradicts fitted_transforms_summary")
-                if ml_diag_ver.get("feature_set") != auth_eff:
+                if not _strict_eq(ml_diag_ver.get("feature_set"), auth_eff):
                     raise PersistenceInvariantError("ml_diagnostics.feature_set contradicts effective_feature_set")
-                if ml_diag_ver.get("feature_fallback_reason") != auth_fb:
+                if not _strict_eq(ml_diag_ver.get("feature_fallback_reason"), auth_fb):
                     raise PersistenceInvariantError("ml_diagnostics.feature_fallback_reason contradicts fitted_transforms_summary")
                 if body is not None:
-                    if body.get("effective_feature_set") != auth_eff:
+                    if not _strict_eq(body.get("effective_feature_set"), auth_eff):
                         raise PersistenceInvariantError("input_manifest.effective_feature_set contradicts fitted_transforms_summary")
-                    if body.get("feature_fallback_reason") != auth_fb:
+                    if not _strict_eq(body.get("feature_fallback_reason"), auth_fb):
                         raise PersistenceInvariantError("input_manifest.feature_fallback_reason contradicts fitted_transforms_summary")
             elif kind == "sweep":
                 auth_eff = summary["effective_feature_set"]
                 auth_fb = summary.get("feature_fallback_reason")
-                if meta.get("requested_feature_set") != eff_fs:
+                if not _strict_eq(meta.get("requested_feature_set"), eff_fs):
                     raise PersistenceInvariantError("sweep metadata.requested_feature_set contradicts effective config")
-                if meta.get("effective_feature_set") != auth_eff:
+                if not _strict_eq(meta.get("effective_feature_set"), auth_eff):
                     raise PersistenceInvariantError("sweep metadata.effective_feature_set contradicts fitted_transforms_summary")
-                if meta.get("feature_fallback_reason") != auth_fb:
+                if not _strict_eq(meta.get("feature_fallback_reason"), auth_fb):
                     raise PersistenceInvariantError("sweep metadata.feature_fallback_reason contradicts fitted_transforms_summary")
+                if "effective_feature_set" in provenance and not _strict_eq(provenance["effective_feature_set"], auth_eff):
+                    raise PersistenceInvariantError("sweep data_provenance.effective_feature_set contradicts fitted_transforms_summary")
+                if "feature_fallback_reason" in provenance and not _strict_eq(provenance["feature_fallback_reason"], auth_fb):
+                    raise PersistenceInvariantError("sweep data_provenance.feature_fallback_reason contradicts fitted_transforms_summary")
                 if isinstance(meta_prm_obj, dict):
-                    if "effective_feature_set" in meta_prm_obj and meta_prm_obj["effective_feature_set"] != auth_eff:
+                    if "effective_feature_set" in meta_prm_obj and not _strict_eq(meta_prm_obj["effective_feature_set"], auth_eff):
                         raise PersistenceInvariantError("sweep metadata.base_params.effective_feature_set contradicts fitted_transforms_summary")
-                    if "feature_fallback_reason" in meta_prm_obj and meta_prm_obj["feature_fallback_reason"] != auth_fb:
+                    if "feature_fallback_reason" in meta_prm_obj and not _strict_eq(meta_prm_obj["feature_fallback_reason"], auth_fb):
                         raise PersistenceInvariantError("sweep metadata.base_params.feature_fallback_reason contradicts fitted_transforms_summary")
                 if body is not None:
-                    if body.get("effective_feature_set") != auth_eff:
+                    if not _strict_eq(body.get("effective_feature_set"), auth_eff):
                         raise PersistenceInvariantError("input_manifest.effective_feature_set contradicts sweep fitted_transforms_summary")
-                    if body.get("feature_fallback_reason") != auth_fb:
+                    if not _strict_eq(body.get("feature_fallback_reason"), auth_fb):
                         raise PersistenceInvariantError("input_manifest.feature_fallback_reason contradicts sweep fitted_transforms_summary")
             elif kind == "wfa":
                 fold_effs = [st["effective_feature_set"] for st in summary["folds"]]
                 fold_fbs = [st.get("feature_fallback_reason") for st in summary["folds"]]
                 meta_eff = fold_effs[0] if len(set(fold_effs)) == 1 else fold_effs
                 meta_fb = next((r for r in fold_fbs if r), None)
-                if meta.get("requested_feature_set") != eff_fs:
+                if not _strict_eq(meta.get("requested_feature_set"), eff_fs):
                     raise PersistenceInvariantError("WFA metadata.requested_feature_set contradicts effective config")
-                if meta.get("effective_feature_set") != meta_eff:
+                if not _strict_eq(meta.get("effective_feature_set"), meta_eff):
                     raise PersistenceInvariantError("WFA metadata.effective_feature_set contradicts fitted_transforms_summary.folds")
-                if meta.get("feature_fallback_reason") != meta_fb:
+                if not _strict_eq(meta.get("feature_fallback_reason"), meta_fb):
                     raise PersistenceInvariantError("WFA metadata.feature_fallback_reason contradicts fitted_transforms_summary.folds")
+                if "effective_feature_set" in provenance and not _strict_eq(provenance["effective_feature_set"], meta_eff):
+                    raise PersistenceInvariantError("WFA data_provenance.effective_feature_set contradicts fitted_transforms_summary.folds")
+                if "feature_fallback_reason" in provenance and not _strict_eq(provenance["feature_fallback_reason"], meta_fb):
+                    raise PersistenceInvariantError("WFA data_provenance.feature_fallback_reason contradicts fitted_transforms_summary.folds")
                 for fi, fold in enumerate(result["folds"]):
-                    if fold.get("effective_feature_set") != fold_effs[fi]:
+                    if not _strict_eq(fold.get("effective_feature_set"), fold_effs[fi]):
                         raise PersistenceInvariantError(f"WFA fold {fi + 1} effective_feature_set contradicts fitted_transforms_summary")
-                    if fold.get("feature_fallback_reason") != fold_fbs[fi]:
+                    if not _strict_eq(fold.get("feature_fallback_reason"), fold_fbs[fi]):
                         raise PersistenceInvariantError(f"WFA fold {fi + 1} feature_fallback_reason contradicts fitted_transforms_summary")
-                if isinstance(meta_prm_obj, dict) and "effective_feature_set" in meta_prm_obj and meta_prm_obj["effective_feature_set"] != meta_eff:
-                    raise PersistenceInvariantError("WFA metadata.base_params.effective_feature_set contradicts fitted_transforms_summary")
+                if isinstance(meta_prm_obj, dict):
+                    if "effective_feature_set" in meta_prm_obj and not _strict_eq(meta_prm_obj["effective_feature_set"], meta_eff):
+                        raise PersistenceInvariantError("WFA metadata.base_params.effective_feature_set contradicts fitted_transforms_summary")
+                    if "feature_fallback_reason" in meta_prm_obj and not _strict_eq(meta_prm_obj["feature_fallback_reason"], meta_fb):
+                        raise PersistenceInvariantError("WFA metadata.base_params.feature_fallback_reason contradicts fitted_transforms_summary")
                 if body is not None:
-                    if body.get("effective_feature_set") != fold_effs:
+                    if not _strict_eq(body.get("effective_feature_set"), fold_effs):
                         raise PersistenceInvariantError("input_manifest.effective_feature_set contradicts WFA fitted_transforms_summary.folds")
-                    if body.get("feature_fallback_reason") != fold_fbs:
+                    if not _strict_eq(body.get("feature_fallback_reason"), fold_fbs):
                         raise PersistenceInvariantError("input_manifest.feature_fallback_reason contradicts WFA fitted_transforms_summary.folds")
 
-        if source and source.get("transform_version", "train_only_zscore_winsor_v1") != provenance.get("transform_version"):
+        if source and not _strict_eq(source.get("transform_version", "train_only_zscore_winsor_v1"), provenance.get("transform_version")):
             raise PersistenceInvariantError("Source and result transform versions contradict")
     except ValueError as exc:
         raise PersistenceInvariantError(str(exc)) from exc
@@ -2018,21 +2232,35 @@ class RunHistoryStore:
             if kind == "input_manifest":
                 configs = ro_conn.execute("SELECT config_json FROM runs").fetchall()
                 if _table_exists(ro_conn, "jobs"):
-                    configs += ro_conn.execute("SELECT config_json FROM jobs WHERE status = 'completed'").fetchall()
+                    configs += ro_conn.execute(
+                        "SELECT config_json FROM jobs WHERE status = 'completed' AND kind IN ('backtest', 'sweep', 'wfa')"
+                    ).fetchall()
                 for (payload,) in configs:
                     cfg = json.loads(payload or "{}")
-                    for owner in (cfg, cfg.get("params") or {}):
+                    if not isinstance(cfg, dict):
+                        continue
+                    cfg_prm = cfg.get("params")
+                    owners = (cfg, cfg_prm) if isinstance(cfg_prm, dict) else (cfg,)
+                    for owner in owners:
                         if owner.get("input_manifest_id"):
                             rows.append((owner["input_manifest_id"], None))
             if _table_exists(ro_conn, "jobs"):
-                for (payload,) in ro_conn.execute("SELECT result_json FROM jobs WHERE status = 'completed' AND result_json IS NOT NULL"):
-                    prov = (json.loads(payload).get("metadata") or {}).get("data_provenance") or {}
+                for (payload,) in ro_conn.execute(
+                    "SELECT result_json FROM jobs WHERE status = 'completed' AND kind IN ('backtest', 'sweep', 'wfa') AND result_json IS NOT NULL"
+                ):
+                    parsed = json.loads(payload)
+                    if not isinstance(parsed, dict):
+                        continue
+                    meta_obj = parsed.get("metadata")
+                    prov = meta_obj.get("data_provenance") if isinstance(meta_obj, dict) else None
+                    if not isinstance(prov, dict):
+                        continue
                     if kind == "input_manifest" and prov.get("input_manifest_id"):
                         rows.append((prov["input_manifest_id"], None))
                     if kind == "ohlcv" and prov.get("snapshot_sha256"):
                         rows.append((prov["snapshot_sha256"], prov.get("replay_manifest_id")))
                     for ref in prov.get("snapshot_refs") or []:
-                        if ref.get("kind") == kind:
+                        if isinstance(ref, dict) and ref.get("kind") == kind:
                             rows.append((ref.get("snapshot_sha256"), ref.get("replay_manifest_id")))
         finally:
             ro_conn.close()
@@ -2276,9 +2504,24 @@ class RunHistoryStore:
 
         ml_summary = None
         if ml_diag:
-            cls = ml_diag.get("classification") or {}
-            cv = ml_diag.get("cross_validation") or {}
-            hpo = ml_diag.get("hpo") or {}
+            cls = ml_diag.get("classification")
+            if cls is not None and not isinstance(cls, dict):
+                raise PersistenceInvariantError("ml_diagnostics.classification must be a JSON object or null.")
+            cls = cls or {}
+            cv = ml_diag.get("cross_validation")
+            if cv is not None and not isinstance(cv, dict):
+                raise PersistenceInvariantError("ml_diagnostics.cross_validation must be a JSON object or null.")
+            cv = cv or {}
+            cv_sum = cv.get("summary")
+            if cv_sum is not None and not isinstance(cv_sum, dict):
+                raise PersistenceInvariantError("ml_diagnostics.cross_validation.summary must be a JSON object or null.")
+            cv_sr = (cv_sum or {}).get("sharpe_ratio")
+            if cv_sr is not None and not isinstance(cv_sr, dict):
+                raise PersistenceInvariantError("ml_diagnostics.cross_validation.summary.sharpe_ratio must be a JSON object or null.")
+            hpo = ml_diag.get("hpo")
+            if hpo is not None and not isinstance(hpo, dict):
+                raise PersistenceInvariantError("ml_diagnostics.hpo must be a JSON object or null.")
+            hpo = hpo or {}
             ml_summary = {
                 "model_label": ml_diag.get("model_label"),
                 "model_type": ml_diag.get("model_type"),
@@ -2286,7 +2529,7 @@ class RunHistoryStore:
                 "f1_score": cls.get("f1_score"),
                 "roc_auc": cls.get("roc_auc"),
                 "cv_enabled": bool(cv),
-                "cv_mean_sharpe": ((cv.get("summary") or {}).get("sharpe_ratio") or {}).get("mean") if cv else None,
+                "cv_mean_sharpe": (cv_sr or {}).get("mean") if cv else None,
                 "hpo_enabled": bool(hpo),
                 "hpo_best_score": hpo.get("best_score") if hpo else None,
             }
@@ -2396,6 +2639,7 @@ class RunHistoryStore:
             return run_id
 
         # Non-TradingView (explicit legacy CSV or synthetic legacy tests)
+        _validate_persisted_phase4_settings(config, prov, cache, kind="backtest", result=result_dict)
         self._insert_run_and_refs_atomic(
             run_id=run_id,
             created_at=created_at,
@@ -2572,7 +2816,7 @@ class RunHistoryStore:
             cfg = record.get("config")
             res = record.get("result")
             if cfg is None and res is None:
-                self._upsert_job_record(**record)
+                self._upsert_job_record(require_empty_placeholder=True, **record)
                 return
             if cfg is not None and not isinstance(cfg, dict):
                 raise PersistenceInvariantError("Completed job config must be a JSON object")
@@ -2593,7 +2837,8 @@ class RunHistoryStore:
                 subject="completed job",
             )
             if expected_kind != "tradingview":
-                self._upsert_job_record(**record)
+                _validate_persisted_phase4_settings(cfg_dict, prov, cache, kind=record.get("kind", "backtest"), result=res)
+                self._upsert_job_record(overwrite_completed=True, **record)
                 return
 
             assert tv is not None
@@ -2616,7 +2861,7 @@ class RunHistoryStore:
                         f"Requested expected_dataset_version {req_expected_ver!r} contradicts verified dataset_version {verified_ver!r}."
                     )
                 _validate_persisted_phase4_settings(cfg_dict, prov, cache, kind=record.get("kind", "backtest"), result=res)
-                self._upsert_job_record(**record)
+                self._upsert_job_record(overwrite_completed=True, **record)
 
             cache.register_snapshot_reference(
                 snapshot_sha256=tv["snap_sha"],
@@ -2648,16 +2893,50 @@ class RunHistoryStore:
         error: str | None = None,
         config: dict[str, Any] | None = None,
         result: dict[str, Any] | None = None,
+        require_empty_placeholder: bool = False,
+        overwrite_completed: bool = False,
     ) -> None:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                self._conn.execute(
+                if require_empty_placeholder:
+                    existing = self._conn.execute(
+                        "SELECT config_json, result_json FROM jobs WHERE job_id = ?",
+                        (job_id,),
+                    ).fetchone()
+                    if existing is not None:
+                        ex_cfg = (existing["config_json"] or "").strip()
+                        if ex_cfg not in ("", "{}") or existing["result_json"] is not None:
+                            raise PersistenceInvariantError(
+                                "Cannot promote existing job with unvalidated config/result to completed via empty placeholder"
+                            )
+                if overwrite_completed:
+                    conflict_sql = """
+                    ON CONFLICT(job_id) DO UPDATE SET
+                        kind = excluded.kind,
+                        status = excluded.status,
+                        started_at = COALESCE(excluded.started_at, jobs.started_at),
+                        finished_at = COALESCE(excluded.finished_at, jobs.finished_at),
+                        progress_pct = excluded.progress_pct,
+                        message = excluded.message,
+                        error = excluded.error,
+                        config_json = excluded.config_json,
+                        result_json = excluded.result_json
                     """
-                    INSERT INTO jobs (
-                        job_id, kind, label, status, created_at, started_at, finished_at,
-                        progress_pct, message, error, config_json, result_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                elif config is not None:
+                    conflict_sql = """
+                    ON CONFLICT(job_id) DO UPDATE SET
+                        status = excluded.status,
+                        started_at = COALESCE(excluded.started_at, jobs.started_at),
+                        finished_at = COALESCE(excluded.finished_at, jobs.finished_at),
+                        progress_pct = excluded.progress_pct,
+                        message = excluded.message,
+                        error = excluded.error,
+                        config_json = excluded.config_json,
+                        result_json = COALESCE(excluded.result_json, jobs.result_json)
+                    """
+                else:
+                    conflict_sql = """
                     ON CONFLICT(job_id) DO UPDATE SET
                         status = excluded.status,
                         started_at = COALESCE(excluded.started_at, jobs.started_at),
@@ -2666,6 +2945,14 @@ class RunHistoryStore:
                         message = excluded.message,
                         error = excluded.error,
                         result_json = COALESCE(excluded.result_json, jobs.result_json)
+                    """
+                self._conn.execute(
+                    f"""
+                    INSERT INTO jobs (
+                        job_id, kind, label, status, created_at, started_at, finished_at,
+                        progress_pct, message, error, config_json, result_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    {conflict_sql}
                     """,
                     (
                         job_id,

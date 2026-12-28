@@ -1653,11 +1653,14 @@ def _resolve_input_manifest_pins(
         if _im_cache is None:
             raise ValueError(f"Cannot resolve input_manifest_id={input_manifest_id!r} without an available cache.")
         m_body = _im_cache.read_input_manifest(str(input_manifest_id))
-        if m_body.get("schema_version") not in SUPPORTED_INPUT_MANIFEST_SCHEMA_VERSIONS:
+        m_sv = m_body.get("schema_version")
+        if not isinstance(m_sv, str) or m_sv not in SUPPORTED_INPUT_MANIFEST_SCHEMA_VERSIONS:
             raise SnapshotIdentityMismatchError("Unsupported pinned input manifest schema version")
-        if m_body.get("feature_schema_version", FEATURE_SCHEMA_VERSION) not in SUPPORTED_FEATURE_SCHEMA_VERSIONS:
+        m_fsv = m_body.get("feature_schema_version", FEATURE_SCHEMA_VERSION)
+        if not isinstance(m_fsv, str) or m_fsv not in SUPPORTED_FEATURE_SCHEMA_VERSIONS:
             raise SnapshotIdentityMismatchError("Unsupported pinned feature schema version")
-        if m_body.get("transform_version", LEGACY_TRANSFORM_VERSION) not in SUPPORTED_TRANSFORM_VERSIONS:
+        m_tv = m_body.get("transform_version", LEGACY_TRANSFORM_VERSION)
+        if not isinstance(m_tv, str) or m_tv not in SUPPORTED_TRANSFORM_VERSIONS:
             raise SnapshotIdentityMismatchError("Unsupported pinned transform version")
         for key, default in {"feature_set": None, "split_policy": "purged_v2", "lookback_mode": "bar_native",
                              "prediction_horizon_bars": 5, "include_missing_flags": False, "non_equity_fallback": "macro"}.items():
@@ -1872,9 +1875,11 @@ def _prepare_phase4_ml_inputs(
             calendar_window=macro_calendar_window(window_df.index.min(), window_df.index.max()),
         )
         m_body = {**replayed["manifest"], **(replayed.get("calendar_context") or {})}
-        if m_body.get("schema_version") not in SUPPORTED_INPUT_MANIFEST_SCHEMA_VERSIONS:
+        m_sv = m_body.get("schema_version")
+        if not isinstance(m_sv, str) or m_sv not in SUPPORTED_INPUT_MANIFEST_SCHEMA_VERSIONS:
             raise SnapshotIdentityMismatchError("Unsupported pinned input manifest schema version")
-        if m_body.get("feature_schema_version", FEATURE_SCHEMA_VERSION) not in SUPPORTED_FEATURE_SCHEMA_VERSIONS:
+        m_fsv = m_body.get("feature_schema_version", FEATURE_SCHEMA_VERSION)
+        if not isinstance(m_fsv, str) or m_fsv not in SUPPORTED_FEATURE_SCHEMA_VERSIONS:
             raise SnapshotIdentityMismatchError("Unsupported pinned feature schema version")
         p_info_rep = m_body.get("primary_ohlcv") or {}
         if p_info_rep.get("incomplete_bar_policy") == "include_incomplete_last_bar_explicit":
@@ -2304,7 +2309,7 @@ def resolve_effective_ml_params(
         raise ValueError(f"Unsupported regime classifier '{model_type}'.")
 
     uses_val = model_type in VAL_SPLIT_MODELS
-    if "enable_hpo" in prm and prm["enable_hpo"] is not None:
+    if "enable_hpo" in prm:
         hpo_flag = _strict_param_bool(prm["enable_hpo"], "enable_hpo")
     else:
         hpo_flag = False
@@ -2469,7 +2474,7 @@ def _validate_ml_strategy_params(
         bad = [m for m in deduped if m not in ALL_INDIVIDUAL_MODELS]
         if bad:
             raise ValueError(f"Unsupported ensemble member model(s): {bad}")
-        if "ensemble_weighting" in params and params["ensemble_weighting"] is not None:
+        if "ensemble_weighting" in params:
             if not isinstance(params["ensemble_weighting"], str) or params["ensemble_weighting"].lower() not in {"val_auc", "equal"}:
                 raise ValueError(f"Unsupported ensemble_weighting {params['ensemble_weighting']!r}.")
 
@@ -2505,20 +2510,20 @@ def _validate_ml_strategy_params(
         _validate_technical_params(raw_base, params, swept=swept, check_ordering=True, only_present=False)
 
     enable_hpo = False
-    if "enable_hpo" in params and params["enable_hpo"] is not None:
+    if "enable_hpo" in params:
         enable_hpo = _strict_param_bool(params["enable_hpo"], "enable_hpo")
     enable_cv = False
-    if "enable_cv" in params and params["enable_cv"] is not None:
+    if "enable_cv" in params:
         enable_cv = _strict_param_bool(params["enable_cv"], "enable_cv")
     if enable_hpo and kind in {"backtest", "wfa"}:
-        if "hpo_budget" in params and params["hpo_budget"] is not None:
+        if "hpo_budget" in params:
             if not isinstance(params["hpo_budget"], str) or params["hpo_budget"].lower() not in {"quick", "thorough"}:
                 raise ValueError(f"Unsupported hpo_budget {params['hpo_budget']!r}.")
-        if "hpo_metric" in params and params["hpo_metric"] is not None:
+        if "hpo_metric" in params:
             if not isinstance(params["hpo_metric"], str) or params["hpo_metric"].lower() not in {"roc_auc", "f1_score", "log_loss"}:
                 raise ValueError(f"Unsupported hpo_metric {params['hpo_metric']!r}.")
     if kind == "backtest" and enable_cv:
-        if "cv_mode" in params and params["cv_mode"] is not None:
+        if "cv_mode" in params:
             if not isinstance(params["cv_mode"], str) or params["cv_mode"].lower() not in {"expanding", "rolling"}:
                 raise ValueError(f"Unsupported cv_mode {params['cv_mode']!r}.")
         cv_folds = _strict_param_int(params["cv_folds"] if "cv_folds" in params else 4, "cv_folds")
@@ -2802,6 +2807,7 @@ def _fit_predict_fold_ml(
     is_seq = m in SEQUENTIAL_MODELS
     f_names = list((transform_state or {}).get("feature_names") or ml_pipe.feature_names)
     inner_state: dict[str, Any] | None = None
+    hpo_applied = False
 
     if ml_pipe.clean_df is not None:
         if train_clean_positions is None and f_train_df is not None and len(f_train_df) == len(X_tr):
@@ -2858,6 +2864,7 @@ def _fit_predict_fold_ml(
 
     elif m in TREE_MODELS:
         if enable_hpo and X_val is not None and len(X_tr) >= 35 and len(X_val) >= 12:
+            hpo_applied = True
             X_it, y_it, X_iv, y_iv, X_tu, y_tu, _, _, inner_state = _inner_hpo_purged_split(
                 X_tr, y_tr, X_val, y_val, f_train_df,
                 f_train_target_ref_ts=(
@@ -2966,6 +2973,7 @@ def _fit_predict_fold_ml(
             X_te_in, y_te_in = X_te, y_te
 
         if enable_hpo and X_val is not None and len(X_tr) >= 35 and len(X_val) >= 12:
+            hpo_applied = True
             X_it, y_it, X_iv, y_iv, X_tu, y_tu, iv_ctx, tu_ctx, inner_state = _inner_hpo_purged_split(
                 X_tr, y_tr, X_val, y_val, f_train_df,
                 f_train_target_ref_ts=(
@@ -3061,6 +3069,7 @@ def _fit_predict_fold_ml(
         "best_fold_params": best_p,
         "model": clf,
         "inner_transform_state": inner_state,
+        "hpo_applied": hpo_applied,
     }
 
 
