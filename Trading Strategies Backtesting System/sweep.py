@@ -125,6 +125,8 @@ def _build_axis_values(
     *,
     resolved_type: str | None = None,
 ) -> list[int | float]:
+    if not isinstance(spec, dict):
+        raise ValueError(f"Axis {axis_label} spec must be a JSON object.")
     raw_min = spec.get("min")
     raw_max = spec.get("max")
     raw_steps = spec.get("steps")
@@ -161,8 +163,11 @@ def _build_axis_values(
             raise ValueError(f"Axis {axis_label} integer range produces fewer than 2 distinct values.")
         return vals
     vals = [round(float(v), 4) for v in raw]
-    if len(set(vals)) < 2:
-        raise ValueError(f"Axis {axis_label} numeric range produces fewer than 2 distinct values.")
+    if len(set(vals)) != len(vals):
+        raise ValueError(
+            f"Axis {axis_label} numeric range collapses to duplicate rounded values "
+            f"({len(set(vals))}/{len(vals)} distinct)."
+        )
     return vals
 
 
@@ -191,6 +196,8 @@ def validate_sweep_axis_names(
     params: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
     """Validates sweep axis names and distinctness against post-fit supported axes."""
+    if not isinstance(x_axis, dict) or not isinstance(y_axis, dict):
+        raise ValueError("Both x_axis and y_axis must be JSON objects.")
     x_name = x_axis.get("name")
     y_name = y_axis.get("name")
     if not isinstance(x_name, str) or not x_name.strip() or not isinstance(y_name, str) or not y_name.strip():

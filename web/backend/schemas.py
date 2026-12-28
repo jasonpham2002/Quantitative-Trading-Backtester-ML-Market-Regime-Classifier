@@ -264,6 +264,20 @@ class SweepAxisSpec(BaseModel):
     max: FiniteFloat
     steps: int = Field(default=6, ge=2, le=12)
 
+    @field_validator("min", "max", mode="before")
+    @classmethod
+    def validate_strict_bound(cls, value: Any) -> Any:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"Sweep axis bound must be a finite number, got {type(value).__name__}: {value!r}.")
+        return value
+
+    @field_validator("steps", mode="before")
+    @classmethod
+    def validate_strict_steps(cls, value: Any) -> Any:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"Sweep axis steps must be a strict integer, got {type(value).__name__}: {value!r}.")
+        return value
+
 
 class ParameterSweepRequest(_DailyDataOptionsMixin):
     dataset_id: str | None = Field(default=None)

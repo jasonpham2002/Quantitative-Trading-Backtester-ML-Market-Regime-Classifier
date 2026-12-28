@@ -704,6 +704,384 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
             self.assertEqual(res_rsi["x_axis"]["values"], [20.5, 30.5])
             self.assertGreater(res_rsi["metadata"]["valid_cells"], 0)
 
+    def test_pureml_sweep_preserves_non_swept_inverted_thresholds(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c = self.h.cache(root / "cache")
+            store = RunHistoryStore(root / "runs.db")
+            try:
+                # 1. Sweeping entry_threshold with fixed exit_threshold=0.50 (omitted base entry_threshold=0.45 < 0.50)
+                cfg_entry = {
+                    "dataset_id": "NASDAQ:AAPL",
+                    "strategy": "PureMLStrategy",
+                    "adjustment": "splits",
+                    "params": {"feature_set": "basic", "model_type": "logistic_regression", "n_epochs": 10, "exit_threshold": 0.50},
+                    "x_axis": {"name": "entry_threshold", "type": "number", "min": 0.55, "max": 0.65, "steps": 2},
+                    "y_axis": {"name": "smooth_window", "type": "integer", "min": 1, "max": 3, "steps": 2},
+                }
+                res_entry = sweep.run_parameter_sweep(cfg_entry, cache=c)
+                self.assertAlmostEqual(res_entry["metadata"]["base_params"]["exit_threshold"], 0.50)
+                store.upsert_job(job_id="ok_entry", kind="sweep", label="ok", status="completed", created_at=1, config=cfg_entry, result=res_entry, cache=c)
+                bad_entry = copy.deepcopy(cfg_entry)
+                bad_entry["params"]["exit_threshold"] = 0.35
+                before = tuple(store._conn.iterdump())
+                with self.assertRaises(PersistenceInvariantError):
+                    store.upsert_job(job_id="bad_entry", kind="sweep", label="bad", status="completed", created_at=2, config=bad_entry, result=res_entry, cache=c)
+                self.assertEqual(before, tuple(store._conn.iterdump()))
+
+                # 2. Inverted base (entry=0.30, exit=0.49), sweeping entry [0.45, 0.55] -> 2/4 valid cells preserved
+                cfg_inv = {
+                    "dataset_id": "NASDAQ:AAPL",
+                    "strategy": "PureMLStrategy",
+                    "adjustment": "splits",
+                    "params": {"feature_set": "basic", "model_type": "logistic_regression", "n_epochs": 10, "entry_threshold": 0.30, "exit_threshold": 0.49},
+                    "x_axis": {"name": "entry_threshold", "type": "number", "min": 0.45, "max": 0.55, "steps": 2},
+                    "y_axis": {"name": "smooth_window", "type": "integer", "min": 1, "max": 3, "steps": 2},
+                }
+                res_inv = sweep.run_parameter_sweep(cfg_inv, cache=c)
+                self.assertEqual(res_inv["metadata"]["valid_cells"], 2)
+                self.assertAlmostEqual(res_inv["metadata"]["base_params"]["exit_threshold"], 0.49)
+                store.upsert_job(job_id="ok_inv", kind="sweep", label="ok_inv", status="completed", created_at=3, config=cfg_inv, result=res_inv, cache=c)
+                bad_inv = copy.deepcopy(cfg_inv)
+                bad_inv["params"]["exit_threshold"] = 0.35
+                with self.assertRaises(PersistenceInvariantError):
+                    store.upsert_job(job_id="bad_inv", kind="sweep", label="bad_inv", status="completed", created_at=4, config=bad_inv, result=res_inv, cache=c)
+
+                # 3. Symmetric case: sweeping exit_threshold with fixed entry_threshold=0.30 (omitted exit=0.35 > 0.30)
+                cfg_exit = {
+                    "dataset_id": "NASDAQ:AAPL",
+                    "strategy": "PureMLStrategy",
+                    "adjustment": "splits",
+                    "params": {"feature_set": "basic", "model_type": "logistic_regression", "n_epochs": 10, "entry_threshold": 0.30},
+                    "x_axis": {"name": "exit_threshold", "type": "number", "min": 0.10, "max": 0.25, "steps": 2},
+                    "y_axis": {"name": "smooth_window", "type": "integer", "min": 1, "max": 3, "steps": 2},
+                }
+                res_exit = sweep.run_parameter_sweep(cfg_exit, cache=c)
+                self.assertAlmostEqual(res_exit["metadata"]["base_params"]["entry_threshold"], 0.30)
+                store.upsert_job(job_id="ok_exit", kind="sweep", label="ok_exit", status="completed", created_at=5, config=cfg_exit, result=res_exit, cache=c)
+            finally:
+                store.close()
+
+    def test_ensemble_member_hyperparams_and_tree_random_state_validated(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c = self.h.cache(root / "cache")
+            store = RunHistoryStore(root / "runs.db")
+            try:
+                ens_cfg = {
+                    "dataset_id": "NASDAQ:AAPL",
+                    "strategy": "PureMLStrategy",
+                    "adjustment": "splits",
+                    "params": {
+                        "feature_set": "basic",
+                        "model_type": "voting_ensemble",
+                        "ensemble_members": ["logistic_regression", "xgboost"],
+                        "n_epochs": 10,
+                        "tree_n_estimators": 10,
+                    },
+                }
+                ens_res = engine.run_backtest(ens_cfg, cache=c).to_dict()
+                bad_ens = copy.deepcopy(ens_cfg)
+                bad_ens["params"]["n_epochs"] = 150
+                for mode in ("history", "job"):
+                    before = tuple(store._conn.iterdump())
+                    with self.subTest(kind="ens_bt", mode=mode), self.assertRaises(PersistenceInvariantError):
+                        if mode == "history":
+                            store.save_run("bad_ens", bad_ens, ens_res, cache=c)
+                        else:
+                            store.upsert_job(job_id="bad_ens", kind="backtest", label="bad", status="completed", created_at=1, config=bad_ens, result=ens_res, cache=c)
+                    self.assertEqual(before, tuple(store._conn.iterdump()))
+                store.save_run("ok_ens", ens_cfg, ens_res, cache=c)
+                store.upsert_job(job_id="ok_ens", kind="backtest", label="ok", status="completed", created_at=1, config=ens_cfg, result=ens_res, cache=c)
+
+                wfa_ens_cfg = {**ens_cfg, "n_folds": 3, "train_ratio": 0.5}
+                wfa_ens_res = walk_forward.run_walk_forward_analysis(wfa_ens_cfg, cache=c)
+                bad_wfa_ens = copy.deepcopy(wfa_ens_cfg)
+                bad_wfa_ens["params"]["n_epochs"] = 150
+                with self.assertRaises(PersistenceInvariantError):
+                    store.upsert_job(job_id="bad_wfa_ens", kind="wfa", label="bad", status="completed", created_at=2, config=bad_wfa_ens, result=wfa_ens_res, cache=c)
+                store.upsert_job(job_id="ok_wfa_ens", kind="wfa", label="ok", status="completed", created_at=2, config=wfa_ens_cfg, result=wfa_ens_res, cache=c)
+
+                rf_cfg = {
+                    "dataset_id": "NASDAQ:AAPL",
+                    "strategy": "PureMLStrategy",
+                    "adjustment": "splits",
+                    "params": {"feature_set": "basic", "model_type": "random_forest", "tree_n_estimators": 10},
+                }
+                rf_res = engine.run_backtest(rf_cfg, cache=c).to_dict()
+                bad_rf = copy.deepcopy(rf_cfg)
+                bad_rf["params"]["random_state"] = 99
+                for mode in ("history", "job"):
+                    before = tuple(store._conn.iterdump())
+                    with self.subTest(kind="rf_seed", mode=mode), self.assertRaises(PersistenceInvariantError):
+                        if mode == "history":
+                            store.save_run("bad_rf", bad_rf, rf_res, cache=c)
+                        else:
+                            store.upsert_job(job_id="bad_rf", kind="backtest", label="bad", status="completed", created_at=3, config=bad_rf, result=rf_res, cache=c)
+                    self.assertEqual(before, tuple(store._conn.iterdump()))
+                store.save_run("ok_rf", rf_cfg, rf_res, cache=c)
+            finally:
+                store.close()
+
+    def test_cv_raw_min_and_cross_field_purge_consistency(self) -> None:
+        bars = close_schema_mod.TestCloseSchemaInference().bars("2022-01-03", "2022-10-31")
+        cal = prior.prior.support._make_calendar_df("2022-01-03", 24)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c = prior.prior.support.make_stub_cache(root / "cache", {"NASDAQ:AAPL": bars}, calendar_df=cal)
+            store = RunHistoryStore(root / "runs.db")
+            try:
+                for mode in ("bar_native", "trading_day_scaled", "calendar_time_scaled"):
+                    cfg = {
+                        "dataset_id": "NASDAQ:AAPL",
+                        "interval": "1h",
+                        "strategy": "PureMLStrategy",
+                        "adjustment": "splits",
+                        "params": {
+                            "feature_set": "basic",
+                            "model_type": "logistic_regression",
+                            "n_epochs": 5,
+                            "enable_cv": True,
+                            "cv_folds": 3,
+                            "cv_purge_gap": 2,
+                            "prediction_horizon_bars": 5,
+                            "lookback_mode": mode,
+                        },
+                    }
+                    res = engine.run_backtest(cfg, cache=c).to_dict()
+                    with self.subTest(mode=mode):
+                        self.assertEqual(res["metadata"]["params"]["cv_requested_purge_gap"], 2)
+                        self.assertEqual(res["metadata"]["params"]["cv_min_purge_gap"], 5)
+                        self.assertEqual(res["ml_diagnostics"]["cross_validation"]["requested_purge_gap"], 2)
+                        self.assertEqual(res["ml_diagnostics"]["cross_validation"]["min_purge_gap"], 5)
+                        store.save_run(f"ok_raw_{mode}", cfg, res, cache=c)
+                        store.upsert_job(job_id=f"ok_raw_{mode}", kind="backtest", label="ok", status="completed", created_at=1, config=cfg, result=res, cache=c)
+
+                        # Mutated raw requested gap 2 -> 4 (still below horizon 5) must reject
+                        bad_cfg = copy.deepcopy(cfg)
+                        bad_cfg["params"]["cv_purge_gap"] = 4
+                        for kind_mode in ("history", "job"):
+                            with self.assertRaises(PersistenceInvariantError):
+                                if kind_mode == "history":
+                                    store.save_run(f"bad_raw_{mode}", bad_cfg, res, cache=c)
+                                else:
+                                    store.upsert_job(job_id=f"bad_raw_{mode}", kind="backtest", label="bad", status="completed", created_at=2, config=bad_cfg, result=res, cache=c)
+
+                        # Cross-field contradictions
+                        m1 = copy.deepcopy(res)
+                        m1["ml_diagnostics"]["cross_validation"]["purge_gap"] = 999
+                        m2 = copy.deepcopy(res)
+                        m2["metadata"]["data_provenance"]["fitted_transforms_summary"]["cross_validation"]["requested_purge_gap"] = 999
+                        m3 = copy.deepcopy(res)
+                        m3["metadata"]["params"]["cv_purge_gap"] = 999
+                        m4 = copy.deepcopy(res)
+                        m4["ml_diagnostics"]["cross_validation"]["folds"][0]["purge_gap"] = 999
+                        for label, bad_res in (("ml_purge", m1), ("sum_req", m2), ("param_purge", m3), ("fold_gap", m4)):
+                            before = tuple(store._conn.iterdump())
+                            with self.assertRaises(PersistenceInvariantError, msg=f"{mode}:{label}"):
+                                store.save_run(f"bad_{label}_{mode}", cfg, bad_res, cache=c)
+                            with self.assertRaises(PersistenceInvariantError, msg=f"{mode}:{label}:job"):
+                                store.upsert_job(job_id=f"bad_{label}_{mode}", kind="backtest", label="bad", status="completed", created_at=3, config=cfg, result=bad_res, cache=c)
+                            self.assertEqual(before, tuple(store._conn.iterdump()))
+            finally:
+                store.close()
+
+    def test_nested_and_conflicting_fitted_versions_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c = self.h.cache(root / "cache")
+            store = RunHistoryStore(root / "runs.db")
+            try:
+                cv_cfg = {
+                    "dataset_id": "NASDAQ:AAPL",
+                    "strategy": "PureMLStrategy",
+                    "adjustment": "splits",
+                    "params": {"feature_set": "basic", "model_type": "logistic_regression", "n_epochs": 5, "enable_cv": True, "cv_folds": 3, "cv_purge_gap": 5},
+                }
+                cv_res = engine.run_backtest(cv_cfg, cache=c).to_dict()
+                wfa_cfg = {**cv_cfg, "n_folds": 3, "train_ratio": 0.5, "params": {"feature_set": "basic", "model_type": "logistic_regression", "n_epochs": 5}}
+                wfa_res = walk_forward.run_walk_forward_analysis(wfa_cfg, cache=c)
+
+                # 1. Nested CV fold transform_version
+                t1 = copy.deepcopy(cv_res)
+                t1["metadata"]["data_provenance"]["fitted_transforms_summary"]["cross_validation"]["folds"][0]["fitted_transforms_summary"]["transform_version"] = "future_v99"
+                # 2. Conflicting schema_version alias alongside valid feature_schema_version
+                t2 = copy.deepcopy(cv_res)
+                t2["metadata"]["data_provenance"]["fitted_transforms_summary"]["schema_version"] = "future_v99"
+                # 3. Stripped provenance.transform_version with conflicting ml_diagnostics vs fitted_transforms_summary
+                t3 = copy.deepcopy(cv_res)
+                t3["metadata"]["data_provenance"].pop("transform_version", None)
+                t3["ml_diagnostics"]["transform_version"] = "train_only_zscore_winsor_v1"
+                t3["metadata"]["data_provenance"]["fitted_transforms_summary"]["transform_version"] = "train_only_zscore_winsor_v3"
+                # 4. WFA container top-level future_v99 alongside valid folds
+                t4 = copy.deepcopy(wfa_res)
+                t4["metadata"]["data_provenance"]["fitted_transforms_summary"]["transform_version"] = "future_v99"
+
+                for label, bad_res, cfg, kind in (
+                    ("cv_nested_tv", t1, cv_cfg, "backtest"),
+                    ("schema_alias", t2, cv_cfg, "backtest"),
+                    ("stripped_prov_conflict", t3, cv_cfg, "backtest"),
+                    ("wfa_container_tv", t4, wfa_cfg, "wfa"),
+                ):
+                    with self.subTest(case=label):
+                        before = tuple(store._conn.iterdump())
+                        if kind == "backtest":
+                            with self.assertRaises(PersistenceInvariantError):
+                                store.save_run(f"bad_{label}", cfg, bad_res, cache=c)
+                        with self.assertRaises(PersistenceInvariantError):
+                            store.upsert_job(job_id=f"bad_{label}", kind=kind, label="bad", status="completed", created_at=1, config=cfg, result=bad_res, cache=c)
+                        self.assertEqual(before, tuple(store._conn.iterdump()))
+            finally:
+                store.close()
+
+    def test_completed_job_rejects_missing_or_wrong_provider_and_preserves_placeholders(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c = self.h.cache(root / "cache")
+            store = RunHistoryStore(root / "runs.db")
+            try:
+                bt_cfg = {"dataset_id": "NASDAQ:AAPL", "strategy": "MACrossover", "adjustment": "splits", "params": {"short_window": 10, "long_window": 30}}
+                bt_res = engine.run_backtest(bt_cfg, cache=c).to_dict()
+
+                missing_prov = copy.deepcopy(bt_res)
+                missing_prov["metadata"]["data_provenance"].pop("provider", None)
+                wrong_prov = copy.deepcopy(bt_res)
+                wrong_prov["metadata"]["data_provenance"]["provider"] = "legacy_csv"
+
+                for label, bad_res in (("missing_provider", missing_prov), ("wrong_provider", wrong_prov), ("none_result", None)):
+                    before = tuple(store._conn.iterdump())
+                    with self.subTest(case=label), self.assertRaises(PersistenceInvariantError):
+                        store.upsert_job(job_id=f"bad_{label}", kind="backtest", label="bad", status="completed", created_at=1, config=bt_cfg, result=bad_res, cache=c)
+                    self.assertEqual(before, tuple(store._conn.iterdump()))
+
+                # Placeholder expiry and non-completed lifecycle controls remain allowed
+                store.upsert_job(job_id="placeholder", kind="backtest", label="expiry", status="completed", created_at=2)
+                self.assertEqual(store.get_job_record("placeholder")["status"], "completed")
+                store.upsert_job(job_id="running_ok", kind="backtest", label="running", status="running", created_at=3, config=bt_cfg, result=missing_prov)
+                self.assertEqual(store.get_job_record("running_ok")["status"], "running")
+            finally:
+                store.close()
+
+    def test_wfa_validates_all_folds_and_reports_hpo_effective_caps(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c = self.h.cache(root / "cache")
+            store = RunHistoryStore(root / "runs.db")
+            try:
+                wfa_cfg = {**self.h.cfg, "n_folds": 3, "train_ratio": 0.5}
+                wfa_res = walk_forward.run_walk_forward_analysis(wfa_cfg, cache=c)
+                bad_fold2 = copy.deepcopy(wfa_res)
+                bad_fold2["folds"][1]["best_params"]["model_type"] = "xgboost"
+                before = tuple(store._conn.iterdump())
+                with self.assertRaises(PersistenceInvariantError):
+                    store.upsert_job(job_id="bad_f2", kind="wfa", label="bad", status="completed", created_at=1, config=wfa_cfg, result=bad_fold2, cache=c)
+                self.assertEqual(before, tuple(store._conn.iterdump()))
+
+                xgb_wfa_cfg = {
+                    "dataset_id": "NASDAQ:AAPL",
+                    "strategy": "PureMLStrategy",
+                    "adjustment": "splits",
+                    "n_folds": 3,
+                    "train_ratio": 0.5,
+                    "params": {"feature_set": "basic", "model_type": "xgboost", "enable_hpo": True},
+                }
+                xgb_wfa_res = walk_forward.run_walk_forward_analysis(xgb_wfa_cfg, cache=c)
+                bp_x = xgb_wfa_res["metadata"]["base_params"]
+                self.assertEqual(bp_x["tree_patience"], 15)
+                self.assertEqual(bp_x["requested_tree_patience"], 20)
+                store.upsert_job(job_id="ok_xgb_hpo", kind="wfa", label="ok", status="completed", created_at=2, config=xgb_wfa_cfg, result=xgb_wfa_res, cache=c)
+                bad_x = copy.deepcopy(xgb_wfa_cfg)
+                bad_x["params"]["tree_patience"] = 18
+                with self.assertRaises(PersistenceInvariantError):
+                    store.upsert_job(job_id="bad_xgb_hpo", kind="wfa", label="bad", status="completed", created_at=3, config=bad_x, result=xgb_wfa_res, cache=c)
+
+                mlp_wfa_cfg = {
+                    "dataset_id": "NASDAQ:AAPL",
+                    "strategy": "PureMLStrategy",
+                    "adjustment": "splits",
+                    "n_folds": 3,
+                    "train_ratio": 0.5,
+                    "params": {"feature_set": "basic", "model_type": "mlp", "enable_hpo": True, "patience": 11},
+                }
+                mlp_wfa_res = walk_forward.run_walk_forward_analysis(mlp_wfa_cfg, cache=c)
+                bp_m = mlp_wfa_res["metadata"]["base_params"]
+                self.assertEqual(bp_m["patience"], 8)
+                self.assertEqual(bp_m["requested_patience"], 11)
+                self.assertEqual(bp_m["torch_epochs"], 40)
+                self.assertEqual(bp_m["requested_torch_epochs"], 50)
+                store.upsert_job(job_id="ok_mlp_hpo", kind="wfa", label="ok", status="completed", created_at=4, config=mlp_wfa_cfg, result=mlp_wfa_res, cache=c)
+                bad_m = copy.deepcopy(mlp_wfa_cfg)
+                bad_m["params"].pop("patience")
+                with self.assertRaises(PersistenceInvariantError):
+                    store.upsert_job(job_id="bad_mlp_hpo", kind="wfa", label="bad", status="completed", created_at=5, config=bad_m, result=mlp_wfa_res, cache=c)
+            finally:
+                store.close()
+
+    def test_api_sweep_rejects_coerced_scalars_duplicates_and_non_dict_axes(self) -> None:
+        from fastapi.testclient import TestClient
+        from app import create_app
+
+        bad_payloads = [
+            {"name": "smooth_window", "type": "integer", "min": True, "max": 3, "steps": 2},
+            {"name": "smooth_window", "type": "integer", "min": 1, "max": 3, "steps": 2.0},
+            {"name": "smooth_window", "type": "integer", "min": 1, "max": 3, "steps": "2"},
+            {"name": "entry_threshold", "type": "number", "min": 0.45, "max": 0.4501, "steps": 4},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c = self.h.cache(root / "cache")
+            store = RunHistoryStore(root / "runs.db")
+            try:
+                with TestClient(create_app(db_path=root / "api.db", cache=c)) as client:
+                    for x_ax in bad_payloads:
+                        cfg = {
+                            "dataset_id": "NASDAQ:AAPL",
+                            "strategy": "PureMLStrategy",
+                            "adjustment": "splits",
+                            "params": {"model_type": "logistic_regression", "feature_set": "basic", "n_epochs": 10},
+                            "x_axis": x_ax,
+                            "y_axis": {"name": "exit_threshold", "type": "number", "min": 0.25, "max": 0.35, "steps": 2},
+                        }
+                        with self.subTest(x_axis=x_ax):
+                            resp = client.post("/api/sweeps", json=cfg)
+                            self.assertEqual(resp.status_code, 422, resp.text)
+                            with self.assertRaises(ValueError):
+                                sweep.run_parameter_sweep(cfg, cache=c)
+                    self.assertEqual(client.get("/api/jobs").json()["jobs"], [])
+
+                sw_cfg = {**self.h.cfg, **self.h.axes}
+                sw_res = sweep.run_parameter_sweep(sw_cfg, cache=c)
+                bad_non_dict = {**sw_cfg, "x_axis": "not_a_dict"}
+                with self.assertRaises(ValueError):
+                    sweep.validate_sweep_axes("PureMLStrategy", "not_a_dict", sw_cfg["y_axis"], sw_cfg["params"])
+                with self.assertRaises(PersistenceInvariantError):
+                    store.upsert_job(job_id="bad_nd", kind="sweep", label="bad", status="completed", created_at=1, config=bad_non_dict, result=sw_res, cache=c)
+            finally:
+                store.close()
+
+    def test_technical_backtest_rejects_contradictory_date_window(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c = self.h.cache(root / "cache")
+            store = RunHistoryStore(root / "runs.db")
+            try:
+                cfg_full = {"dataset_id": "NASDAQ:AAPL", "strategy": "MACrossover", "adjustment": "splits"}
+                res_full = engine.run_backtest(cfg_full, cache=c).to_dict()
+                bad_win = {**cfg_full, "start_date": "2020-01-02"}
+                for mode in ("history", "job"):
+                    before = tuple(store._conn.iterdump())
+                    with self.subTest(mode=mode), self.assertRaises(PersistenceInvariantError):
+                        if mode == "history":
+                            store.save_run("bad_win", bad_win, res_full, cache=c)
+                        else:
+                            store.upsert_job(job_id="bad_win", kind="backtest", label="bad", status="completed", created_at=1, config=bad_win, result=res_full, cache=c)
+                    self.assertEqual(before, tuple(store._conn.iterdump()))
+                # Positive control: omitted params and matching full window remain accepted
+                store.save_run("ok_win", cfg_full, res_full, cache=c)
+                store.upsert_job(job_id="ok_win", kind="backtest", label="ok", status="completed", created_at=2, config=cfg_full, result=res_full, cache=c)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

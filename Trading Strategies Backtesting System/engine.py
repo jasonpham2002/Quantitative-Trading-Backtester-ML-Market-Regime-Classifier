@@ -2213,6 +2213,64 @@ def _strict_param_int(val: Any, label: str) -> int:
     return val
 
 
+def _resolve_ensemble_member_params(
+    members: list[str],
+    prm: dict[str, Any],
+    *,
+    kind: str,
+) -> dict[str, Any]:
+    """Resolves canonical ensemble config and member-specific consumed hyperparameters."""
+    deduped = list(dict.fromkeys(str(x).lower() for x in members))
+    out: dict[str, Any] = {
+        "ensemble_members": deduped,
+        "ensemble_weighting": str(prm.get("ensemble_weighting", "val_auc")).lower(),
+    }
+    if "logistic_regression" in deduped:
+        out["learning_rate"] = _strict_param_float(prm.get("learning_rate", 0.05), "learning_rate")
+        out["n_epochs"] = _strict_param_int(
+            prm.get("n_epochs", 1500 if kind == "wfa" else 3000), "n_epochs"
+        )
+    tree_members = [m for m in deduped if m in TREE_MODELS]
+    if tree_members:
+        out["tree_n_estimators"] = _strict_param_int(prm.get("tree_n_estimators", 200), "tree_n_estimators")
+        out["tree_lr"] = _strict_param_float(prm.get("tree_lr", 0.05), "tree_lr")
+        out["tree_subsample"] = _strict_param_float(prm.get("tree_subsample", 0.85), "tree_subsample")
+        out["tree_colsample"] = _strict_param_float(prm.get("tree_colsample", 0.85), "tree_colsample")
+        out["tree_patience"] = _strict_param_int(prm.get("tree_patience", 20), "tree_patience")
+        out["lgb_num_leaves"] = _strict_param_int(prm.get("lgb_num_leaves", 15), "lgb_num_leaves")
+        out["rf_min_samples_leaf"] = _strict_param_int(prm.get("rf_min_samples_leaf", 5), "rf_min_samples_leaf")
+        out["random_state"] = _strict_param_int(prm.get("random_state", 42), "random_state")
+        depth_defaults = {6 if m == "random_forest" else 4 for m in tree_members}
+        if len(depth_defaults) == 1:
+            d_def = next(iter(depth_defaults))
+            out["tree_max_depth"] = _strict_param_int(prm.get("tree_max_depth", d_def), "tree_max_depth")
+        else:
+            out["tree_max_depth_gbdt"] = _strict_param_int(prm.get("tree_max_depth", 4), "tree_max_depth")
+            out["tree_max_depth_rf"] = _strict_param_int(prm.get("tree_max_depth", 6), "tree_max_depth")
+    torch_members = [m for m in deduped if m in TORCH_MODELS]
+    if torch_members:
+        out["torch_epochs"] = _strict_param_int(
+            prm.get("torch_epochs", 50 if kind == "wfa" else 80), "torch_epochs"
+        )
+        out["torch_lr"] = _strict_param_float(prm.get("torch_lr", 0.001), "torch_lr")
+        out["hidden_dim"] = _strict_param_int(prm.get("hidden_dim", 32), "hidden_dim")
+        out["dropout"] = _strict_param_float(prm.get("dropout", 0.2), "dropout")
+        out["patience"] = _strict_param_int(prm.get("patience", 15), "patience")
+        out["filters"] = _strict_param_int(prm.get("filters", 32), "filters")
+        out["random_state"] = _strict_param_int(prm.get("random_state", 42), "random_state")
+        layer_defaults = {1 if m in {"lstm", "gru", "transformer"} else 2 for m in torch_members}
+        if len(layer_defaults) == 1:
+            l_def = next(iter(layer_defaults))
+            out["num_layers"] = _strict_param_int(prm.get("num_layers", l_def), "num_layers")
+        else:
+            out["num_layers_seq"] = _strict_param_int(prm.get("num_layers", 1), "num_layers")
+            out["num_layers_dense"] = _strict_param_int(prm.get("num_layers", 2), "num_layers")
+        if any(m in SEQUENTIAL_MODELS for m in torch_members):
+            raw_sl = prm.get("seq_len")
+            out["seq_len"] = _strict_param_int(20 if raw_sl is None else raw_sl, "seq_len")
+    return out
+
+
 def resolve_effective_ml_params(
     strategy_id: str,
     params: dict[str, Any] | None,
@@ -2270,8 +2328,6 @@ def resolve_effective_ml_params(
     if strategy_id == "PureMLStrategy":
         et = _strict_param_float(prm.get("entry_threshold", 0.45), "entry_threshold")
         xt = _strict_param_float(prm.get("exit_threshold", 0.35), "exit_threshold")
-        if kind == "sweep" and xt > et:
-            et, xt = 0.45, 0.35
         if "entry_threshold" not in swept:
             out["entry_threshold"] = et
         if "exit_threshold" not in swept:
@@ -2296,14 +2352,26 @@ def resolve_effective_ml_params(
 
     if run_hpo:
         if model_type in TREE_MODELS:
-            out["tree_patience"] = _strict_param_int(prm.get("tree_patience", 20), "tree_patience")
+            req_tp = _strict_param_int(prm.get("tree_patience", 20), "tree_patience")
+            if kind == "wfa":
+                out["requested_tree_patience"] = req_tp
+                out["tree_patience"] = min(15, req_tp)
+            else:
+                out["tree_patience"] = req_tp
         elif model_type in TORCH_MODELS:
-            out["torch_epochs"] = _strict_param_int(
-                prm.get("torch_epochs", 50 if kind == "wfa" else 60), "torch_epochs"
-            )
-            out["patience"] = _strict_param_int(
-                prm.get("patience", 8 if kind == "wfa" else 12), "patience"
-            )
+            if kind == "wfa":
+                req_te = _strict_param_int(prm.get("torch_epochs", 50), "torch_epochs")
+                out["requested_torch_epochs"] = req_te
+                out["torch_epochs"] = min(40, req_te)
+                out["patience"] = 8
+                out["requested_patience"] = (
+                    _strict_param_int(prm["patience"], "patience")
+                    if ("patience" in prm and prm["patience"] is not None)
+                    else None
+                )
+            else:
+                out["torch_epochs"] = _strict_param_int(prm.get("torch_epochs", 60), "torch_epochs")
+                out["patience"] = _strict_param_int(prm.get("patience", 12), "patience")
     elif model_type == "logistic_regression":
         out["learning_rate"] = _strict_param_float(prm.get("learning_rate", 0.05), "learning_rate")
         default_epochs = 3000 if (kind == "backtest" or (kind == "sweep" and sweep_eval_split == "test")) else 2000
@@ -2318,10 +2386,10 @@ def resolve_effective_ml_params(
         out["tree_patience"] = _strict_param_int(prm.get("tree_patience", 20), "tree_patience")
         out["lgb_num_leaves"] = _strict_param_int(prm.get("lgb_num_leaves", 15), "lgb_num_leaves")
         out["rf_min_samples_leaf"] = _strict_param_int(prm.get("rf_min_samples_leaf", 5), "rf_min_samples_leaf")
+        out["random_state"] = _strict_param_int(prm.get("random_state", 42), "random_state")
     elif model_type in ENSEMBLE_MODELS:
         raw_members = list(prm.get("ensemble_members") or ["xgboost", "lightgbm", "logistic_regression"])
-        out["ensemble_members"] = list(dict.fromkeys(str(x).lower() for x in raw_members))
-        out["ensemble_weighting"] = str(prm.get("ensemble_weighting", "val_auc")).lower()
+        out.update(_resolve_ensemble_member_params(raw_members, prm, kind=kind))
     elif model_type in TORCH_MODELS:
         out["torch_epochs"] = _strict_param_int(
             prm.get("torch_epochs", 60 if kind == "wfa" else 80), "torch_epochs"
@@ -3071,6 +3139,7 @@ def _fit_regime_model_split(
                 "tree_patience": clf.patience,
                 "lgb_num_leaves": clf.num_leaves,
                 "rf_min_samples_leaf": clf.min_samples_leaf,
+                "random_state": clf.random_state,
             }
 
         elif m in ENSEMBLE_MODELS:
@@ -3110,7 +3179,7 @@ def _fit_regime_model_split(
             eval_dict = clf.evaluate(y_te_in, preds, y_prob=probs)
             roc_auc = float(eval_dict.get("ROC-AUC", 0.5))
             ensemble_summary = clf.get_member_summary(X_te_in, y_te_in, eval_threshold, smooth_window, prev_ctx_2d=te_ctx)
-            resolved_extra = {"ensemble_members": clf.member_models, "ensemble_weighting": weighting}
+            resolved_extra = _resolve_ensemble_member_params(clf.member_models, params, kind="backtest")
 
         else:  # PyTorch
             torch_epochs = int(params.get("torch_epochs", 80))
@@ -3267,6 +3336,7 @@ def _fit_regime_model_split(
                 "tree_patience": clf.patience,
                 "lgb_num_leaves": clf.num_leaves,
                 "rf_min_samples_leaf": clf.min_samples_leaf,
+                "random_state": clf.random_state,
             }
 
     ml_diagnostics = None
@@ -3400,6 +3470,7 @@ def _run_walk_forward_cv(
     cv_mode: str,
     cv_folds: int,
     cv_purge_gap: int,
+    raw_cv_purge_gap: int | None = None,
     threshold: float,
     smooth_window: int,
     starting_capital: float,
@@ -3573,7 +3644,8 @@ def _run_walk_forward_cv(
         "mode": cv_mode,
         "n_folds": len(fold_rows),
         "purge_gap": eff_top_purge,
-        "requested_purge_gap": int(cv_purge_gap),
+        "min_purge_gap": int(cv_purge_gap),
+        "requested_purge_gap": int(cv_purge_gap if raw_cv_purge_gap is None else raw_cv_purge_gap),
         "folds": fold_rows,
         "summary": {
             "accuracy": _agg("accuracy"),
@@ -3851,6 +3923,7 @@ def run_backtest(
                 cv_mode=cv_mode,
                 cv_folds=cv_folds,
                 cv_purge_gap=cv_purge_gap,
+                raw_cv_purge_gap=raw_cv_purge,
                 threshold=eval_threshold,
                 smooth_window=smooth_window,
                 starting_capital=starting_capital,
@@ -3867,7 +3940,8 @@ def run_backtest(
                 "cv_mode": cv_mode,
                 "cv_folds": cv_folds,
                 "cv_purge_gap": ml_diagnostics["cross_validation"]["purge_gap"],
-                "cv_requested_purge_gap": int(cv_purge_gap),
+                "cv_min_purge_gap": int(cv_purge_gap),
+                "cv_requested_purge_gap": int(raw_cv_purge),
             })
 
         _record_phase4_fitted_transforms(
