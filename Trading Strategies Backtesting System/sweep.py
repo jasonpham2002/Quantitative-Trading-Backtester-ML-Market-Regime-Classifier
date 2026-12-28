@@ -104,6 +104,63 @@ def _build_axis_values(spec: dict[str, Any], axis_label: str) -> list[int | floa
     return [round(float(v), 4) for v in raw]
 
 
+def get_allowed_sweep_axis_names(strategy_id: str, params: dict[str, Any] | None = None) -> frozenset[str]:
+    """Returns parameter names genuinely swept post-fit for a strategy configuration."""
+    if strategy_id == "MACrossover":
+        return frozenset({"short_window", "long_window"})
+    if strategy_id == "RSIMeanReversion":
+        return frozenset({"oversold", "overbought", "time_window"})
+    if strategy_id == "PureMLStrategy":
+        return frozenset({"entry_threshold", "exit_threshold", "smooth_window"})
+    if strategy_id == "MLHybridStrategy":
+        base = str((params or {}).get("base_strategy", "MACrossover"))
+        if base == "MACrossover":
+            return frozenset({"threshold", "smooth_window", "short_window", "long_window"})
+        if base == "RSIMeanReversion":
+            return frozenset({"threshold", "smooth_window", "oversold", "overbought", "time_window"})
+        raise ValueError(f"Unsupported base_strategy '{base}'.")
+    raise ValueError(f"Unsupported sweep strategy '{strategy_id}'.")
+
+
+def validate_sweep_axis_names(
+    strategy_id: str,
+    x_axis: dict[str, Any],
+    y_axis: dict[str, Any],
+    params: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Validates sweep axis names and distinctness against post-fit supported axes."""
+    x_name = x_axis.get("name")
+    y_name = y_axis.get("name")
+    if not isinstance(x_name, str) or not x_name.strip() or not isinstance(y_name, str) or not y_name.strip():
+        raise ValueError("Both x_axis and y_axis parameter names are required.")
+    if x_name == y_name:
+        raise ValueError("Axis X and Axis Y must select two different parameters.")
+    allowed = get_allowed_sweep_axis_names(strategy_id, params)
+    for axis_label, name in (("X", x_name), ("Y", y_name)):
+        if name not in allowed:
+            raise ValueError(
+                f"Unsupported sweep axis '{name}' ({axis_label}) for strategy '{strategy_id}'. "
+                f"Supported post-fit sweep axes: {sorted(allowed)}."
+            )
+    return x_name, y_name
+
+
+def validate_sweep_axes(
+    strategy_id: str,
+    x_axis: dict[str, Any],
+    y_axis: dict[str, Any],
+    params: dict[str, Any] | None = None,
+) -> tuple[list[int | float], list[int | float]]:
+    """Validates sweep axis names, distinctness, bounds, and grid size before fitting."""
+    validate_sweep_axis_names(strategy_id, x_axis, y_axis, params)
+    x_vals = _build_axis_values(x_axis, "X")
+    y_vals = _build_axis_values(y_axis, "Y")
+    total_cells = len(x_vals) * len(y_vals)
+    if total_cells > 144:
+        raise ValueError(f"Grid size ({total_cells} cells) exceeds maximum 144.")
+    return x_vals, y_vals
+
+
 def _is_valid_cell(strategy_id: str, params: dict[str, Any]) -> bool:
     if strategy_id == "PureMLStrategy":
         entry_t = float(params.get("entry_threshold", 0.45))
@@ -156,18 +213,8 @@ def run_parameter_sweep(
     x_axis = dict(config.get("x_axis") or {})
     y_axis = dict(config.get("y_axis") or {})
 
-    if strategy_id not in {"MACrossover", "RSIMeanReversion", "MLHybridStrategy", "PureMLStrategy"}:
-        raise ValueError(f"Unsupported sweep strategy '{strategy_id}'.")
-    if not x_axis.get("name") or not y_axis.get("name"):
-        raise ValueError("Both x_axis and y_axis parameter names are required.")
-    if x_axis["name"] == y_axis["name"]:
-        raise ValueError("Axis X and Axis Y must select two different parameters.")
-
-    x_vals = _build_axis_values(x_axis, "X")
-    y_vals = _build_axis_values(y_axis, "Y")
+    x_vals, y_vals = validate_sweep_axes(strategy_id, x_axis, y_axis, base_params)
     total_cells = len(x_vals) * len(y_vals)
-    if total_cells > 144:
-        raise ValueError(f"Grid size ({total_cells} cells) exceeds maximum 144.")
 
     # Unified strict validation & conflict rejection BEFORE any manifest read / cache / provider access!
     phase4_opts = resolve_and_validate_phase4_options(config, base_params, is_sweep=True)

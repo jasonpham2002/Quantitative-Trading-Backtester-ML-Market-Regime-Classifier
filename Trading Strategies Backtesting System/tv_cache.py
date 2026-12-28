@@ -79,6 +79,9 @@ from tv_symbols import (
 UTC = dt.timezone.utc
 CACHE_SCHEMA_VERSION = 3
 MANIFEST_SCHEMA_VERSION = 1
+INPUT_MANIFEST_SCHEMA_VERSION = "input_manifest_v1"
+SUPPORTED_INPUT_MANIFEST_SCHEMA_VERSIONS: frozenset[str] = frozenset({INPUT_MANIFEST_SCHEMA_VERSION})
+SUPPORTED_FEATURE_SCHEMA_VERSIONS: frozenset[str] = frozenset({"phase4_quant_v1"})
 PROVIDER_REVISION = "tradingview-rs@5794fe4a"
 UPSTREAM_COMMIT_PIN = "5794fe4a6f0cfc94383d588f59a389b2ab193389"
 COMPATIBLE_CACHE_PROVIDER_REVISIONS: frozenset[str] = frozenset({PROVIDER_REVISION})
@@ -4339,6 +4342,20 @@ class MarketDataCache:
         def require(ok: bool, message: str) -> None:
             if not ok:
                 raise SnapshotIdentityMismatchError(f"Inconsistent input manifest graph: {message}")
+
+        require(
+            body.get("schema_version") in SUPPORTED_INPUT_MANIFEST_SCHEMA_VERSIONS,
+            f"unsupported input manifest schema_version {body.get('schema_version')!r}",
+        )
+        if (
+            "feature_schema_version" in body
+            or body.get("requested_feature_set") is not None
+            or body.get("fitted_transforms_summary") is not None
+        ):
+            require(
+                body.get("feature_schema_version") in SUPPORTED_FEATURE_SCHEMA_VERSIONS,
+                f"unsupported feature_schema_version {body.get('feature_schema_version')!r}",
+            )
 
         primary = body.get("primary_ohlcv")
         require(isinstance(primary, dict), "missing primary")

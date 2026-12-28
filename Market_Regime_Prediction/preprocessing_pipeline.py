@@ -323,6 +323,10 @@ class Pipeline:
 
         self._observable_df: pd.DataFrame | None = None
         self._has_label_gaps = False
+        self._structural_target_mask: np.ndarray | None = None
+        self._schedule_orig_positions: np.ndarray | None = None
+        self._schedule_index: pd.Index | None = None
+        self._clean_schedule_positions: np.ndarray | None = None
         self.clean_df: pd.DataFrame | None = None
         self._raw_target_ref_ts: pd.Series | None = None
         self.target_ref_ts: pd.Series | None = None
@@ -672,6 +676,7 @@ class Pipeline:
         close = self.df["Close"].astype("float64")
         n = len(self.df)
         if n == 0:
+            self._structural_target_mask = np.array([], dtype=bool)
             self.df["forward_return"] = pd.Series(dtype="float64")
             self.df["target"] = pd.Series(dtype="float64")
             self._raw_target_ref_ts = pd.Series(
@@ -682,6 +687,7 @@ class Pipeline:
         c_arr = close.to_numpy(dtype="float64")
         future_close = np.full(n, np.nan, dtype="float64")
         ref_ts_list: list[pd.Timestamp | None] = [None] * n
+        struct_tgt = np.zeros(n, dtype=bool)
 
         if self.lookback_mode == "bar_native":
             sma_50 = close.rolling(window=50).mean().to_numpy(dtype="float64")
@@ -690,6 +696,8 @@ class Pipeline:
                 idx_vals = self.df.index
                 for i in range(n - h):
                     ref_ts_list[i] = _to_utc_ts(idx_vals[i + h])
+            pos_idx = np.arange(n)
+            struct_tgt = (pos_idx >= 49) & (pos_idx < max(0, n - h))
         elif self.lookback_mode == "trading_day_scaled":
             if self.interval == "1D":
                 if self.split_policy == "legacy_v1":
@@ -697,6 +705,8 @@ class Pipeline:
                     for i in range(max(0, n - h)):
                         future_close[i] = c_arr[i + h]
                         ref_ts_list[i] = _to_utc_ts(self.df.index[i + h])
+                    pos_idx = np.arange(n)
+                    struct_tgt = (pos_idx >= 49) & (pos_idx < max(0, n - h))
                 else:
                     _, dates = compute_decision_cutoffs(pd.DatetimeIndex(self.df.index), interval="1D", calendar_id=self.calendar_id, session_type=self.session_type)
                     sessions = self._expected_sessions(dates)
@@ -710,6 +720,7 @@ class Pipeline:
                         target = ranks[d] + h
                         j = observed.get(sessions[target]) if target < len(sessions) else None
                         if j is not None:
+                            struct_tgt[i] = True
                             future_close[i] = c_arr[j]
                             ref_ts_list[i] = _to_utc_ts(self.df.index[j])
             elif self.interval == "1W":
@@ -718,6 +729,7 @@ class Pipeline:
                 sma_50 = pd.Series(c_arr, index=axis).rolling("50D", min_periods=1).mean().to_numpy(copy=True)
                 sma_50[(positions - positions[0]) < 50] = np.nan
                 targets = np.searchsorted(positions, positions + h, side="left")
+                struct_tgt = (targets < n) & ((positions - positions[0]) >= 50)
                 for i, j in enumerate(targets):
                     if j < n:
                         future_close[i] = c_arr[j]
@@ -745,6 +757,7 @@ class Pipeline:
                     if tgt_s_idx < len(unique_sessions):
                         tgt_pos = sess_to_last_pos.get(unique_sessions[tgt_s_idx])
                         if tgt_pos is not None:
+                            struct_tgt[i] = True
                             future_close[i] = c_arr[tgt_pos]
                             ref_ts_list[i] = utc_idx[tgt_pos]
         else:
@@ -757,11 +770,14 @@ class Pipeline:
             sma_50 = sma50_t
             target_ns = ts_ns + int(h * 86400 * 1e9)
             pos = np.searchsorted(ts_ns, target_ns, side="left")
+            struct_tgt = (pos < n) & ((ts_ns - ts_ns[0]) >= int(50 * 86400 * 1e9))
             for i in range(n):
                 p = int(pos[i])
                 if p < n:
                     future_close[i] = c_arr[p]
                     ref_ts_list[i] = utc_idx[p]
+
+        self._structural_target_mask = struct_tgt
 
         forward_return = (future_close - c_arr) / c_arr
         target = np.where(future_close > sma_50, 1.0, 0.0)
@@ -790,6 +806,42 @@ class Pipeline:
         idx = index_or_df.index if isinstance(index_or_df, pd.DataFrame) else index_or_df
         return self.target_ref_ts.reindex(idx)
 
+    def _compute_structural_schedule_positions(self, horizon: int) -> np.ndarray:
+        """Chronological bar positions eligible purely from index/calendar structure (independent of OHLCV/macro values)."""
+        n = len(self.df)
+        if n == 0:
+            return np.array([], dtype="int64")
+        if self.lookback_mode == "bar_native":
+            return np.arange(49, max(49, n - horizon), dtype="int64")
+        c = 100.0 + np.arange(n, dtype="float64") * 0.01
+        synth = pd.DataFrame(
+            {"Open": c, "High": c + 0.01, "Low": c - 0.01, "Close": c, "Volume": np.full(n, 1000.0, dtype="float64")},
+            index=self.df.index,
+        )
+        synth_feat, _ = self._compute_ohlcv_features_on(synth)
+        feat_ok = synth_feat[self._core_required_cols].notna().all(axis=1).to_numpy()
+        tgt_ok = (
+            self._structural_target_mask
+            if (self._structural_target_mask is not None and len(self._structural_target_mask) == n)
+            else np.ones(n, dtype=bool)
+        )
+        return np.flatnonzero(feat_ok & tgt_ok).astype("int64")
+
+    def _active_schedule(self) -> tuple[pd.Index, np.ndarray]:
+        if (
+            self._schedule_index is not None
+            and self._clean_schedule_positions is not None
+            and len(self._schedule_index) > 0
+            and len(self._clean_schedule_positions) == len(self.clean_df)
+            and (len(self._clean_schedule_positions) == 0 or (self._clean_schedule_positions >= 0).all())
+        ):
+            return self._schedule_index, self._clean_schedule_positions
+        return self.clean_df.index, np.arange(len(self.clean_df), dtype="int64")
+
+    @staticmethod
+    def _slice_clean_by_schedule(clean_sched_pos: np.ndarray, start_s: int, end_s: int) -> list[int]:
+        return [int(i) for i in np.flatnonzero((clean_sched_pos >= start_s) & (clean_sched_pos < end_s))]
+
     def clean_and_prepare(self):
         """Drops warmup/non-finite core OHLCV rows and target-less tail rows without dropping valid optional fundamentals."""
         self.df = self.df.replace([np.inf, -np.inf], np.nan)
@@ -813,6 +865,9 @@ class Pipeline:
         self.clean_df["target"] = self.clean_df["target"].astype(int)
         self.target_ref_ts = self._raw_target_ref_ts.iloc[orig_pos].copy()
         self._clean_row_orig_positions = orig_pos
+        self._schedule_orig_positions = self._compute_structural_schedule_positions(self._last_horizon)
+        self._schedule_index = self.df.index[self._schedule_orig_positions]
+        self._clean_schedule_positions = self._schedule_index.get_indexer(self.clean_df.index)
         supervised_positions = self._observable_df.index.get_indexer(self.clean_df.index)
         self._has_label_gaps = bool((np.diff(supervised_positions) > 1).any())
 
@@ -1008,6 +1063,39 @@ class Pipeline:
         self.mean_ = state["mean_"].copy()
         self.std_ = state["std_"].copy()
 
+    def _purge_positions_before_boundary(
+        self,
+        df_frame: pd.DataFrame,
+        cand_positions: Sequence[int],
+        boundary_ts: pd.Timestamp,
+        boundary_sched_pos: int,
+        clean_sched_pos: np.ndarray,
+        *,
+        min_bar_purge: int = 0,
+    ) -> tuple[list[int], int]:
+        """Returns indices in ``cand_positions`` strictly purged before ``(boundary_ts, boundary_sched_pos)``."""
+        if self.target_ref_ts is not None and df_frame is self.clean_df and len(self.target_ref_ts) == len(df_frame):
+            ref_col = self.target_ref_ts
+        elif self.target_ref_ts is not None:
+            ref_col = self.target_ref_ts.reindex(df_frame.index)
+        elif "target_ref_ts" in df_frame.columns:
+            ref_col = df_frame["target_ref_ts"]
+        else:
+            ref_col = None
+        use_bar_purge = self.lookback_mode == "bar_native" or min_bar_purge > 0
+        bar_limit = boundary_sched_pos - max(0, int(min_bar_purge))
+
+        kept: list[int] = []
+        for i in cand_positions:
+            if use_bar_purge and int(clean_sched_pos[i]) >= bar_limit:
+                continue
+            if ref_col is not None:
+                rt = ref_col.iloc[i]
+                if pd.isna(rt) or _to_utc_ts(rt) >= boundary_ts:
+                    continue
+            kept.append(int(i))
+        return kept, len(cand_positions) - len(kept)
+
     def _purge_prefix_before(
         self,
         df_frame: pd.DataFrame,
@@ -1020,32 +1108,14 @@ class Pipeline:
         """Returns indices in [candidate_start, candidate_end) strictly purged before ``df_frame.index[next_eval_start]``."""
         if next_eval_start >= len(df_frame):
             return list(range(candidate_start, candidate_end)), 0
-        first_eval_ts = _to_utc_ts(df_frame.index[next_eval_start])
-        if self.target_ref_ts is not None and df_frame is self.clean_df and len(self.target_ref_ts) == len(df_frame):
-            ref_col = self.target_ref_ts
-        elif self.target_ref_ts is not None:
-            ref_col = self.target_ref_ts.reindex(df_frame.index)
-        elif "target_ref_ts" in df_frame.columns:
-            ref_col = df_frame["target_ref_ts"]
-        else:
-            ref_col = None
-        bar_limit = next_eval_start - max(0, int(min_bar_purge))
-
-        kept: list[int] = []
-        for i in range(candidate_start, candidate_end):
-            if self.lookback_mode == "bar_native" and i >= bar_limit:
-                continue
-            if min_bar_purge > 0 and i >= bar_limit:
-                continue
-            if ref_col is not None:
-                rt = ref_col.iloc[i]
-                if pd.isna(rt):
-                    continue
-                if _to_utc_ts(rt) >= first_eval_ts:
-                    continue
-            kept.append(i)
-        purged = (candidate_end - candidate_start) - len(kept)
-        return kept, int(purged)
+        return self._purge_positions_before_boundary(
+            df_frame,
+            list(range(candidate_start, candidate_end)),
+            _to_utc_ts(df_frame.index[next_eval_start]),
+            next_eval_start,
+            np.arange(len(df_frame), dtype="int64"),
+            min_bar_purge=min_bar_purge,
+        )
 
     @staticmethod
     def _fit_transform_arrays(train_raw, *other_raws):
@@ -1177,25 +1247,34 @@ class Pipeline:
             self.clean_and_prepare()
 
         policy = self._effective_policy(split_policy)
-        n = len(self.clean_df)
-        split_idx = int(n * train_ratio)
+        sched_idx, clean_sched_pos = self._active_schedule()
+        n_sched = len(sched_idx)
+        split_idx = int(n_sched * train_ratio)
 
         if policy == "legacy_v1":
-            tr_idx = list(range(0, split_idx))
-            te_idx = list(range(split_idx, n))
+            tr_idx = self._slice_clean_by_schedule(clean_sched_pos, 0, split_idx)
+            te_idx = self._slice_clean_by_schedule(clean_sched_pos, split_idx, n_sched)
             purged_cnt = 0
+            if len(tr_idx) < 1 or len(te_idx) < 1:
+                raise ValueError(
+                    f"Insufficient rows ({len(self.clean_df)}) for legacy_v1 train/test split (train={len(tr_idx)}, test={len(te_idx)})."
+                )
         else:
             if purge_gap is not None:
                 bar_gap = max(0, int(purge_gap))
             else:
                 bar_gap = self._last_horizon if self.lookback_mode == "bar_native" else 0
-            tr_idx, purged_cnt = self._purge_prefix_before(
-                self.clean_df, 0, split_idx, split_idx, min_bar_purge=bar_gap
-            )
-            te_idx = list(range(split_idx, n))
+            tr_cand = self._slice_clean_by_schedule(clean_sched_pos, 0, split_idx)
+            if split_idx < n_sched:
+                tr_idx, purged_cnt = self._purge_positions_before_boundary(
+                    self.clean_df, tr_cand, _to_utc_ts(sched_idx[split_idx]), split_idx, clean_sched_pos, min_bar_purge=bar_gap
+                )
+            else:
+                tr_idx, purged_cnt = tr_cand, 0
+            te_idx = self._slice_clean_by_schedule(clean_sched_pos, split_idx, n_sched)
             if len(tr_idx) < 5 or len(te_idx) < 1:
                 raise ValueError(
-                    f"Insufficient rows ({n}) after purged_v2 train->test purge (train={len(tr_idx)}, test={len(te_idx)})."
+                    f"Insufficient rows ({len(self.clean_df)}) after purged_v2 train->test purge (train={len(tr_idx)}, test={len(te_idx)})."
                 )
 
         state = self._fit_transform_state(
@@ -1218,7 +1297,7 @@ class Pipeline:
         )
         self.val_df = None
         self.tune_df = None
-        self._partition_positions = {"train": (0, tr_idx[-1] + 1), "test": (split_idx, n)}
+        self._partition_positions = {"train": (tr_idx[0], tr_idx[-1] + 1), "test": (te_idx[0], te_idx[-1] + 1)}
         self.split_diagnostics = {
             "split_policy": policy,
             "lookback_mode": self.lookback_mode,
@@ -1227,7 +1306,7 @@ class Pipeline:
             "test_rows": len(te_idx),
             "purged_train_to_test": purged_cnt,
             "total_purged_rows": purged_cnt,
-            "test_start_ts": str(self.clean_df.index[split_idx]) if split_idx < n else None,
+            "test_start_ts": str(sched_idx[split_idx]) if split_idx < n_sched else None,
         }
 
         y_train = self.train_df["target"].values.reshape(-1, 1)
@@ -1253,27 +1332,44 @@ class Pipeline:
             self.clean_and_prepare()
 
         policy = self._effective_policy(split_policy)
-        n = len(self.clean_df)
-        train_end = int(n * train_ratio)
-        val_end = train_end + int(n * val_ratio)
+        sched_idx, clean_sched_pos = self._active_schedule()
+        n_sched = len(sched_idx)
+        train_end = int(n_sched * train_ratio)
+        val_end = train_end + int(n_sched * val_ratio)
 
         if policy == "legacy_v1":
-            tr_idx = list(range(0, train_end))
-            va_idx = list(range(train_end, val_end))
-            te_idx = list(range(val_end, n))
+            tr_idx = self._slice_clean_by_schedule(clean_sched_pos, 0, train_end)
+            va_idx = self._slice_clean_by_schedule(clean_sched_pos, train_end, val_end)
+            te_idx = self._slice_clean_by_schedule(clean_sched_pos, val_end, n_sched)
             p_tv = 0
             p_vt = 0
+            if min(len(tr_idx), len(va_idx), len(te_idx)) < 1:
+                raise ValueError(
+                    f"Insufficient rows ({len(self.clean_df)}) for legacy_v1 3-way split (train={len(tr_idx)}, val={len(va_idx)}, test={len(te_idx)})."
+                )
         else:
             if purge_gap is not None:
                 bar_gap = max(0, int(purge_gap))
             else:
                 bar_gap = self._last_horizon if self.lookback_mode == "bar_native" else 0
-            tr_idx, p_tv = self._purge_prefix_before(self.clean_df, 0, train_end, train_end, min_bar_purge=bar_gap)
-            va_idx, p_vt = self._purge_prefix_before(self.clean_df, train_end, val_end, val_end, min_bar_purge=bar_gap)
-            te_idx = list(range(val_end, n))
+            tr_cand = self._slice_clean_by_schedule(clean_sched_pos, 0, train_end)
+            va_cand = self._slice_clean_by_schedule(clean_sched_pos, train_end, val_end)
+            te_idx = self._slice_clean_by_schedule(clean_sched_pos, val_end, n_sched)
+            if train_end < n_sched:
+                tr_idx, p_tv = self._purge_positions_before_boundary(
+                    self.clean_df, tr_cand, _to_utc_ts(sched_idx[train_end]), train_end, clean_sched_pos, min_bar_purge=bar_gap
+                )
+            else:
+                tr_idx, p_tv = tr_cand, 0
+            if val_end < n_sched:
+                va_idx, p_vt = self._purge_positions_before_boundary(
+                    self.clean_df, va_cand, _to_utc_ts(sched_idx[val_end]), val_end, clean_sched_pos, min_bar_purge=bar_gap
+                )
+            else:
+                va_idx, p_vt = va_cand, 0
             if min(len(tr_idx), len(va_idx), len(te_idx)) < 1:
                 raise ValueError(
-                    f"Insufficient rows ({n}) after purged_v2 3-way purge (train={len(tr_idx)}, val={len(va_idx)}, test={len(te_idx)})."
+                    f"Insufficient rows ({len(self.clean_df)}) after purged_v2 3-way purge (train={len(tr_idx)}, val={len(va_idx)}, test={len(te_idx)})."
                 )
 
         state = self._fit_transform_state(
@@ -1301,9 +1397,9 @@ class Pipeline:
         )
         self.tune_df = None
         self._partition_positions = {
-            "train": (0, tr_idx[-1] + 1),
-            "val": (train_end, val_end),
-            "test": (val_end, n),
+            "train": (tr_idx[0], tr_idx[-1] + 1),
+            "val": (va_idx[0], va_idx[-1] + 1),
+            "test": (te_idx[0], te_idx[-1] + 1),
         }
         self.split_diagnostics = {
             "split_policy": policy,
@@ -1315,8 +1411,8 @@ class Pipeline:
             "purged_train_to_val": p_tv,
             "purged_val_to_test": p_vt,
             "total_purged_rows": p_tv + p_vt,
-            "val_start_ts": str(self.clean_df.index[train_end]),
-            "test_start_ts": str(self.clean_df.index[val_end]),
+            "val_start_ts": str(sched_idx[train_end]) if train_end < n_sched else None,
+            "test_start_ts": str(sched_idx[val_end]) if val_end < n_sched else None,
         }
 
         return (
@@ -1351,26 +1447,27 @@ class Pipeline:
             self.clean_and_prepare()
 
         policy = self._effective_policy(split_policy)
-        n = len(self.clean_df)
-        train_end = int(n * train_ratio)
-        val_end = train_end + int(n * val_ratio)
-        tune_end = val_end + int(n * tune_ratio)
+        sched_idx, clean_sched_pos = self._active_schedule()
+        n_sched = len(sched_idx)
+        train_end = int(n_sched * train_ratio)
+        val_end = train_end + int(n_sched * val_ratio)
+        tune_end = val_end + int(n_sched * tune_ratio)
 
         if policy == "legacy_v1":
             eff_gap = 5 if purge_gap is None else int(purge_gap)
             if eff_gap < 0:
                 raise ValueError("purge_gap must be >= 0.")
             test_start = tune_end + eff_gap
-            if min(train_end, val_end - train_end, tune_end - val_end, n - test_start) < 10:
+            tr_idx = self._slice_clean_by_schedule(clean_sched_pos, 0, train_end)
+            va_idx = self._slice_clean_by_schedule(clean_sched_pos, train_end, val_end)
+            tu_idx = self._slice_clean_by_schedule(clean_sched_pos, val_end, tune_end)
+            te_idx = self._slice_clean_by_schedule(clean_sched_pos, test_start, n_sched)
+            if min(len(tr_idx), len(va_idx), len(tu_idx), len(te_idx)) < 10:
                 raise ValueError(
-                    f"Insufficient rows ({n}) for 4-way HPO split with purge_gap={eff_gap}. Widen the date range."
+                    f"Insufficient rows ({len(self.clean_df)}) for 4-way HPO split with purge_gap={eff_gap}. Widen the date range."
                 )
-            tr_idx = list(range(0, train_end))
-            va_idx = list(range(train_end, val_end))
-            tu_idx = list(range(val_end, tune_end))
-            te_idx = list(range(test_start, n))
             p_tv, p_vt, p_tt = 0, 0, eff_gap
-            val_start_pos, tune_start_pos, test_start_pos = train_end, val_end, test_start
+            val_start_s, tune_start_s, test_start_s = train_end, val_end, test_start
         else:
             if purge_gap is not None:
                 eff_gap = int(purge_gap)
@@ -1380,14 +1477,32 @@ class Pipeline:
             else:
                 eff_gap = self._last_horizon
                 bar_gap = eff_gap if self.lookback_mode == "bar_native" else 0
-            val_start_pos, tune_start_pos, test_start_pos = train_end, val_end, tune_end
-            tr_idx, p_tv = self._purge_prefix_before(self.clean_df, 0, train_end, val_start_pos, min_bar_purge=bar_gap)
-            va_idx, p_vt = self._purge_prefix_before(self.clean_df, train_end, val_end, tune_start_pos, min_bar_purge=bar_gap)
-            tu_idx, p_tt = self._purge_prefix_before(self.clean_df, val_end, tune_end, test_start_pos, min_bar_purge=bar_gap)
-            te_idx = list(range(test_start_pos, n))
+            val_start_s, tune_start_s, test_start_s = train_end, val_end, tune_end
+            tr_cand = self._slice_clean_by_schedule(clean_sched_pos, 0, train_end)
+            va_cand = self._slice_clean_by_schedule(clean_sched_pos, train_end, val_end)
+            tu_cand = self._slice_clean_by_schedule(clean_sched_pos, val_end, tune_end)
+            if val_start_s < n_sched:
+                tr_idx, p_tv = self._purge_positions_before_boundary(
+                    self.clean_df, tr_cand, _to_utc_ts(sched_idx[val_start_s]), val_start_s, clean_sched_pos, min_bar_purge=bar_gap
+                )
+            else:
+                tr_idx, p_tv = tr_cand, 0
+            if tune_start_s < n_sched:
+                va_idx, p_vt = self._purge_positions_before_boundary(
+                    self.clean_df, va_cand, _to_utc_ts(sched_idx[tune_start_s]), tune_start_s, clean_sched_pos, min_bar_purge=bar_gap
+                )
+            else:
+                va_idx, p_vt = va_cand, 0
+            if test_start_s < n_sched:
+                tu_idx, p_tt = self._purge_positions_before_boundary(
+                    self.clean_df, tu_cand, _to_utc_ts(sched_idx[test_start_s]), test_start_s, clean_sched_pos, min_bar_purge=bar_gap
+                )
+            else:
+                tu_idx, p_tt = tu_cand, 0
+            te_idx = self._slice_clean_by_schedule(clean_sched_pos, test_start_s, n_sched)
             if min(len(tr_idx), len(va_idx), len(tu_idx), len(te_idx)) < 10:
                 raise ValueError(
-                    f"Insufficient rows ({n}) for purged_v2 4-way HPO split "
+                    f"Insufficient rows ({len(self.clean_df)}) for purged_v2 4-way HPO split "
                     f"(train={len(tr_idx)}, val={len(va_idx)}, tune={len(tu_idx)}, test={len(te_idx)})."
                 )
 
@@ -1421,10 +1536,10 @@ class Pipeline:
         )
 
         self._partition_positions = {
-            "train": (0, tr_idx[-1] + 1),
-            "val": (val_start_pos, tune_start_pos),
-            "tune": (tune_start_pos, test_start_pos),
-            "test": (test_start_pos, n),
+            "train": (tr_idx[0], tr_idx[-1] + 1),
+            "val": (va_idx[0], va_idx[-1] + 1),
+            "tune": (tu_idx[0], tu_idx[-1] + 1),
+            "test": (te_idx[0], te_idx[-1] + 1),
         }
         self.split_diagnostics = {
             "split_policy": policy,
@@ -1438,9 +1553,9 @@ class Pipeline:
             "purged_val_to_tune": p_vt,
             "purged_tune_to_test": p_tt,
             "total_purged_rows": p_tv + p_vt + p_tt,
-            "val_start_ts": str(self.clean_df.index[val_start_pos]),
-            "tune_start_ts": str(self.clean_df.index[tune_start_pos]),
-            "test_start_ts": str(self.clean_df.index[test_start_pos]),
+            "val_start_ts": str(sched_idx[val_start_s]) if val_start_s < n_sched else None,
+            "tune_start_ts": str(sched_idx[tune_start_s]) if tune_start_s < n_sched else None,
+            "test_start_ts": str(sched_idx[test_start_s]) if test_start_s < n_sched else None,
         }
 
         return (
@@ -1481,12 +1596,13 @@ class Pipeline:
         if eff_gap < 0:
             raise ValueError("purge_gap must be >= 0.")
 
-        n = len(self.clean_df)
-        min_train_end = int(n * min_train_ratio)
-        fold_size = (n - min_train_end) // n_folds
+        sched_idx, clean_sched_pos = self._active_schedule()
+        n_sched = len(sched_idx)
+        min_train_end = int(n_sched * min_train_ratio)
+        fold_size = (n_sched - min_train_end) // n_folds
         if fold_size < 10:
             raise ValueError(
-                f"Insufficient rows ({n}) for {n_folds} walk-forward folds. Reduce folds or widen date range."
+                f"Insufficient rows ({n_sched}) for {n_folds} walk-forward folds. Reduce folds or widen date range."
             )
 
         rolling_width = max(15, min_train_end - eff_gap)
@@ -1494,61 +1610,67 @@ class Pipeline:
         folds = []
 
         for k in range(n_folds):
-            test_start = min_train_end + k * fold_size
-            test_end = n if k == n_folds - 1 else test_start + fold_size
-            raw_train_start = 0 if mode_norm == "expanding" else max(0, (test_start - eff_gap) - rolling_width)
+            test_start_s = min_train_end + k * fold_size
+            test_end_s = n_sched if k == n_folds - 1 else test_start_s + fold_size
+            raw_train_start_s = 0 if mode_norm == "expanding" else max(0, (test_start_s - eff_gap) - rolling_width)
+            te_idx = self._slice_clean_by_schedule(clean_sched_pos, test_start_s, test_end_s)
 
             if policy == "legacy_v1":
-                raw_train_end = test_start - eff_gap
-                train_span = raw_train_end - raw_train_start
-                if train_span < 15 or (test_end - test_start) < 10:
+                raw_train_end_s = test_start_s - eff_gap
+                train_span = raw_train_end_s - raw_train_start_s
+                if train_span < 15 or len(te_idx) < 10:
                     raise ValueError(
-                        f"Fold {k + 1} has insufficient rows (train={train_span}, test={test_end - test_start})."
+                        f"Fold {k + 1} has insufficient rows (train={train_span}, test={len(te_idx)})."
                     )
                 if val_ratio > 0 and train_span >= 25:
                     val_len = max(10, int(train_span * val_ratio))
-                    train_end = raw_train_end - val_len
-                    if train_end - raw_train_start < 15:
+                    train_end_s = raw_train_end_s - val_len
+                    tr_idx = self._slice_clean_by_schedule(clean_sched_pos, raw_train_start_s, train_end_s)
+                    va_idx = self._slice_clean_by_schedule(clean_sched_pos, train_end_s, raw_train_end_s)
+                    if len(tr_idx) < 15 or len(va_idx) < 1:
                         raise ValueError(f"Fold {k + 1} training window too small after carving validation split.")
-                    tr_idx = list(range(raw_train_start, train_end))
-                    va_idx = list(range(train_end, raw_train_end))
-                    val_start_pos = train_end
                 else:
-                    tr_idx = list(range(raw_train_start, raw_train_end))
+                    tr_idx = self._slice_clean_by_schedule(clean_sched_pos, raw_train_start_s, raw_train_end_s)
+                    if len(tr_idx) < 15:
+                        raise ValueError(f"Fold {k + 1} has insufficient rows (train={len(tr_idx)}, test={len(te_idx)}).")
                     va_idx = None
-                    val_start_pos = None
                 p_tv, p_vt = 0, eff_gap
             else:
-                # purged_v2: purge strictly by target_ref_ts < first_eval_bar_ts across every boundary!
-                span_before_test = test_start - raw_train_start
+                # purged_v2: purge strictly by (target_ref_ts, structural schedule boundary) across every boundary!
+                span_before_test = test_start_s - raw_train_start_s
+                test_boundary_ts = _to_utc_ts(sched_idx[test_start_s])
                 if val_ratio > 0 and span_before_test >= 30:
                     val_len = max(10, int(span_before_test * val_ratio))
-                    val_start_pos = test_start - val_len
-                    tr_idx, p_tv = self._purge_prefix_before(
-                        self.clean_df, raw_train_start, val_start_pos, val_start_pos, min_bar_purge=bar_gap
+                    val_start_s = test_start_s - val_len
+                    tr_cand = self._slice_clean_by_schedule(clean_sched_pos, raw_train_start_s, val_start_s)
+                    va_cand = self._slice_clean_by_schedule(clean_sched_pos, val_start_s, test_start_s)
+                    tr_idx, p_tv = self._purge_positions_before_boundary(
+                        self.clean_df, tr_cand, _to_utc_ts(sched_idx[val_start_s]), val_start_s, clean_sched_pos, min_bar_purge=bar_gap
                     )
-                    va_idx, p_vt = self._purge_prefix_before(
-                        self.clean_df, val_start_pos, test_start, test_start, min_bar_purge=bar_gap
+                    va_idx, p_vt = self._purge_positions_before_boundary(
+                        self.clean_df, va_cand, test_boundary_ts, test_start_s, clean_sched_pos, min_bar_purge=bar_gap
                     )
-                    if len(tr_idx) < 15 or len(va_idx) < 5 or (test_end - test_start) < 10:
+                    if len(tr_idx) < 15 or len(va_idx) < 5 or len(te_idx) < 10:
                         raise ValueError(
                             f"Fold {k + 1} has insufficient rows after purged_v2 purge "
-                            f"(train={len(tr_idx)}, val={len(va_idx)}, test={test_end - test_start})."
+                            f"(train={len(tr_idx)}, val={len(va_idx)}, test={len(te_idx)})."
                         )
                 else:
-                    tr_idx, p_vt = self._purge_prefix_before(
-                        self.clean_df, raw_train_start, test_start, test_start, min_bar_purge=bar_gap
+                    tr_cand = self._slice_clean_by_schedule(clean_sched_pos, raw_train_start_s, test_start_s)
+                    tr_idx, p_vt = self._purge_positions_before_boundary(
+                        self.clean_df, tr_cand, test_boundary_ts, test_start_s, clean_sched_pos, min_bar_purge=bar_gap
                     )
                     va_idx = None
-                    val_start_pos = None
                     p_tv = 0
-                    if len(tr_idx) < 15 or (test_end - test_start) < 10:
+                    if len(tr_idx) < 15 or len(te_idx) < 10:
                         raise ValueError(
                             f"Fold {k + 1} has insufficient rows after purged_v2 purge "
-                            f"(train={len(tr_idx)}, test={test_end - test_start})."
+                            f"(train={len(tr_idx)}, test={len(te_idx)})."
                         )
 
-            te_idx = list(range(test_start, test_end))
+            train_start_pos = int(tr_idx[0])
+            val_start_pos = int(va_idx[0]) if va_idx is not None else None
+            test_start_pos = int(te_idx[0])
             fold_state = self._fit_transform_state(
                 self.clean_df,
                 tr_idx,
@@ -1576,7 +1698,7 @@ class Pipeline:
             else:
                 X_val_s, val_df, y_val, prior_val_ctx = None, None, None, None
 
-            prior_test_ctx = self.get_prior_scaled_context(test_start, min(test_start + 1, 61), fold_state)
+            prior_test_ctx = self.get_prior_scaled_context(test_start_pos, min(test_start_pos + 1, 61), fold_state)
 
             folds.append({
                 "fold": k + 1,
@@ -1605,9 +1727,9 @@ class Pipeline:
                 "effective_feature_set": fold_state["effective_feature_set"],
                 "feature_fallback_reason": fold_state["feature_fallback_reason"],
                 "feature_names": list(fold_state["feature_names"]),
-                "train_start_pos": int(raw_train_start),
-                "val_start_pos": int(val_start_pos) if val_start_pos is not None else None,
-                "test_start_pos": int(test_start),
+                "train_start_pos": train_start_pos,
+                "val_start_pos": val_start_pos,
+                "test_start_pos": test_start_pos,
                 "train_clean_positions": list(tr_idx),
                 "val_clean_positions": list(va_idx) if va_idx is not None else None,
                 "test_clean_positions": list(te_idx),
@@ -1743,11 +1865,21 @@ class Pipeline:
                 feat_df[col] = f_df[col].to_numpy()
 
         feat_df = feat_df.replace([np.inf, -np.inf], np.nan)
-        needed_check = list(self._core_required_cols)
-        if self.feature_set in {"macro", "full_quant"}:
+        if len(feat_df) == 0:
+            raise ValueError("Cannot run inference on empty input data; current bar is unavailable.")
+        eff_fs = state["effective_feature_set"]
+        needed_check = list(BASIC_FEATURES) if eff_fs == "basic" else list(EXTENDED_FEATURES)
+        if eff_fs in {"macro", "full_quant"}:
             needed_check.extend(["macro_high_impact_today", "macro_days_to_next_high", "macro_days_since_high"])
         # Drop ONLY warmup rows (NO target, NO tail drop!)
         valid_pos = np.flatnonzero(feat_df[needed_check + ["Close"]].notna().all(axis=1).to_numpy())
+        if len(valid_pos) == 0 or int(valid_pos[-1]) != len(feat_df) - 1:
+            final_ts = feat_df.index[-1]
+            missing_cols = [c for c in (needed_check + ["Close"]) if pd.isna(feat_df[c].iloc[-1])]
+            raise ValueError(
+                f"Current-bar inference unavailable at final timestamp {final_ts}: "
+                f"missing or non-finite required features {missing_cols}."
+            )
         valid_df = feat_df.iloc[valid_pos].copy()
         if macro_events is not None and state.get("macro_scale_state") is not None:
             ewm = transform_macro_surprise_ewm(

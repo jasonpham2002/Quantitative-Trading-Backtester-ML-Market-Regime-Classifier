@@ -19,7 +19,7 @@ from engine import JobCancelledError, _resolve_input_manifest_pins, run_backtest
 from pipeline import resolve_and_validate_phase4_options, sync_phase4_options_into_config
 from portfolio import run_portfolio_simulation
 from stress import run_friction_stress, run_monte_carlo
-from sweep import run_parameter_sweep
+from sweep import run_parameter_sweep, validate_sweep_axis_names
 from walk_forward import run_walk_forward_analysis
 from history import PersistenceCancelledError, PersistenceInvariantError, RunHistoryStore
 
@@ -115,6 +115,13 @@ class BacktestJobManager:
     def submit(self, config: dict[str, Any], kind: str = "backtest") -> str:
         eff_config = dict(config)
         if kind in {"backtest", "sweep", "wfa"}:
+            if kind == "sweep":
+                validate_sweep_axis_names(
+                    str(eff_config.get("strategy", "MACrossover")),
+                    dict(eff_config.get("x_axis") or {}),
+                    dict(eff_config.get("y_axis") or {}),
+                    eff_config.get("params") or {},
+                )
             resolved = resolve_and_validate_phase4_options(
                 eff_config,
                 eff_config.get("params") or {},

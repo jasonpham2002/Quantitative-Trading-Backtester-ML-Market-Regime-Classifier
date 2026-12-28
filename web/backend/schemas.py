@@ -295,6 +295,9 @@ class ParameterSweepRequest(_DailyDataOptionsMixin):
     @model_validator(mode="after")
     def validate_unified_phase4_options(self) -> "ParameterSweepRequest":
         self._apply_unified_phase4(is_sweep=True, is_wfa=False)
+        from sweep import validate_sweep_axis_names
+
+        validate_sweep_axis_names(self.strategy, self.x_axis.model_dump(), self.y_axis.model_dump(), self.params)
         return self
 
 

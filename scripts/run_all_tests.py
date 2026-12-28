@@ -83,6 +83,7 @@ PHASE4_OFFLINE_TESTS: tuple[str, ...] = (
     "test_phase4_review_boundaries.py",
     "test_phase4_persistence_settings.py",
     "test_phase4_derived_context.py",
+    "test_phase4_sealed_inference_axes_persistence.py",
 )
 LIVE_TESTS: tuple[str, ...] = ("test_live_tv_integration.py",)
 STANDALONE_HARNESSES: tuple[str, ...] = (

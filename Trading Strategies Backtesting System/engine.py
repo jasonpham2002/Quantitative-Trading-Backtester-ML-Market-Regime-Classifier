@@ -1638,7 +1638,11 @@ def _resolve_input_manifest_pins(
         raise SnapshotIdentityMismatchError("Multi-input replay requires input_manifest_id; primary OHLCV pins cannot reproduce macro/fundamental inputs. Re-run on latest to create a complete manifest.")
 
     if input_manifest_id:
-        from tv_cache import SnapshotIdentityMismatchError
+        from tv_cache import (
+            SUPPORTED_FEATURE_SCHEMA_VERSIONS,
+            SUPPORTED_INPUT_MANIFEST_SCHEMA_VERSIONS,
+            SnapshotIdentityMismatchError,
+        )
 
         _im_cache = cache
         if _im_cache is None:
@@ -1649,8 +1653,11 @@ def _resolve_input_manifest_pins(
         if _im_cache is None:
             raise ValueError(f"Cannot resolve input_manifest_id={input_manifest_id!r} without an available cache.")
         m_body = _im_cache.read_input_manifest(str(input_manifest_id))
+        if m_body.get("schema_version") not in SUPPORTED_INPUT_MANIFEST_SCHEMA_VERSIONS:
+            raise SnapshotIdentityMismatchError("Unsupported pinned input manifest schema version")
+        if m_body.get("feature_schema_version", FEATURE_SCHEMA_VERSION) not in SUPPORTED_FEATURE_SCHEMA_VERSIONS:
+            raise SnapshotIdentityMismatchError("Unsupported pinned feature schema version")
         if m_body.get("transform_version", LEGACY_TRANSFORM_VERSION) not in SUPPORTED_TRANSFORM_VERSIONS:
-            from tv_cache import SnapshotIdentityMismatchError
             raise SnapshotIdentityMismatchError("Unsupported pinned transform version")
         for key, default in {"feature_set": None, "split_policy": "purged_v2", "lookback_mode": "bar_native",
                              "prediction_horizon_bars": 5, "include_missing_flags": False, "non_equity_fallback": "macro"}.items():
@@ -1846,7 +1853,11 @@ def _prepare_phase4_ml_inputs(
 
     # 1. Exact deterministic offline replay of a pinned composite input_manifest
     if pin_mid and tv_cache is not None:
-        from tv_cache import SnapshotIdentityMismatchError
+        from tv_cache import (
+            SUPPORTED_FEATURE_SCHEMA_VERSIONS,
+            SUPPORTED_INPUT_MANIFEST_SCHEMA_VERSIONS,
+            SnapshotIdentityMismatchError,
+        )
 
         replayed = tv_cache.replay_input_manifest(
             str(pin_mid),
@@ -1861,6 +1872,10 @@ def _prepare_phase4_ml_inputs(
             calendar_window=macro_calendar_window(window_df.index.min(), window_df.index.max()),
         )
         m_body = {**replayed["manifest"], **(replayed.get("calendar_context") or {})}
+        if m_body.get("schema_version") not in SUPPORTED_INPUT_MANIFEST_SCHEMA_VERSIONS:
+            raise SnapshotIdentityMismatchError("Unsupported pinned input manifest schema version")
+        if m_body.get("feature_schema_version", FEATURE_SCHEMA_VERSION) not in SUPPORTED_FEATURE_SCHEMA_VERSIONS:
+            raise SnapshotIdentityMismatchError("Unsupported pinned feature schema version")
         p_info_rep = m_body.get("primary_ohlcv") or {}
         if p_info_rep.get("incomplete_bar_policy") == "include_incomplete_last_bar_explicit":
             obs_n = p_info_rep.get("observed_window_bar_count")
