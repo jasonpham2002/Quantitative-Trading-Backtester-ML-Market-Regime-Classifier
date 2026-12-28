@@ -681,7 +681,9 @@ def _validate_persisted_phase4_settings(
                 eff_ml = resolve_effective_ml_params(eff_strategy, prm, kind="wfa")
                 eff_model = eff_ml["model_type"]
                 if not is_tv:
-                    from engine import _discover_legacy_csv_datasets, _load_df_from_path
+                    import io
+                    from engine import _discover_legacy_csv_datasets
+                    from pipeline import DataPipeline
 
                     prov_sha = provenance.get("snapshot_sha256")
                     if not isinstance(prov_sha, str) or not _SHA64_RE.fullmatch(prov_sha):
@@ -694,34 +696,69 @@ def _validate_persisted_phase4_settings(
                         )
                     leg_ticker, leg_path, leg_fmt, _ = matched_leg
                     try:
-                        actual_sha = hashlib.sha256(leg_path.read_bytes()).hexdigest()
+                        raw_bytes = leg_path.read_bytes()
                     except OSError as exc:
                         raise PersistenceInvariantError(
                             f"Cannot read legacy WFA source CSV for {ds_key!r}"
                         ) from exc
-                    if actual_sha != prov_sha:
+                    if hashlib.sha256(raw_bytes).hexdigest() != prov_sha:
                         raise PersistenceInvariantError(
                             f"Legacy WFA data_provenance.snapshot_sha256 contradicts on-disk CSV for {ds_key!r}"
                         )
-                    legacy_exact_df = _load_df_from_path(leg_ticker, leg_path, leg_fmt)
-                    if legacy_exact_df.empty:
-                        raise PersistenceInvariantError(f"Legacy WFA source CSV is empty for {ds_key!r}")
+                    try:
+                        buf = io.BytesIO(raw_bytes)
+                        if leg_fmt == "parquet":
+                            legacy_exact_df = pd.read_parquet(buf)
+                            if "Date" in legacy_exact_df.columns and not isinstance(legacy_exact_df.index, pd.DatetimeIndex):
+                                legacy_exact_df = legacy_exact_df.set_index("Date")
+                        else:
+                            dp = DataPipeline(start_date=None, end_date=None, ticker=leg_ticker)
+                            legacy_exact_df = dp.fetch_data(buf)
+                        if not isinstance(legacy_exact_df.index, pd.DatetimeIndex):
+                            legacy_exact_df.index = pd.to_datetime(legacy_exact_df.index)
+                        legacy_exact_df = legacy_exact_df.sort_index()
+                    except Exception as exc:
+                        raise PersistenceInvariantError(
+                            f"Cannot parse verified legacy WFA source bytes for {ds_key!r}: {exc}"
+                        ) from exc
+                    if "Close" not in legacy_exact_df.columns or legacy_exact_df.empty:
+                        raise PersistenceInvariantError(f"Legacy WFA source CSV is empty or missing Close for {ds_key!r}")
                     if _strict_int(provenance.get("row_count"), "data_provenance.row_count") != len(legacy_exact_df):
                         raise PersistenceInvariantError("Legacy WFA data_provenance.row_count contradicts verified CSV rows")
-                    if _norm_naive_date(provenance.get("effective_first_utc"), "data_provenance.effective_first_utc") != legacy_exact_df.index.min().normalize():
+                    raw_eff_first = provenance.get("effective_first_utc")
+                    raw_eff_last = provenance.get("effective_last_utc")
+                    exp_first_d = legacy_exact_df.index.min().strftime("%Y-%m-%d")
+                    exp_last_d = legacy_exact_df.index.max().strftime("%Y-%m-%d")
+                    if not isinstance(raw_eff_first, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_eff_first) or raw_eff_first != exp_first_d:
                         raise PersistenceInvariantError("Legacy WFA data_provenance.effective_first_utc contradicts verified CSV")
-                    if _norm_naive_date(provenance.get("effective_last_utc"), "data_provenance.effective_last_utc") != legacy_exact_df.index.max().normalize():
+                    if not isinstance(raw_eff_last, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_eff_last) or raw_eff_last != exp_last_d:
                         raise PersistenceInvariantError("Legacy WFA data_provenance.effective_last_utc contradicts verified CSV")
-                    if "requested_start_utc" in provenance and (provenance["requested_start_utc"] or None) != (config.get("start_date") or None):
-                        raise PersistenceInvariantError("Legacy WFA data_provenance.requested_start_utc contradicts config.start_date")
-                    if "requested_end_utc" in provenance and (provenance["requested_end_utc"] or None) != (config.get("end_date") or None):
-                        raise PersistenceInvariantError("Legacy WFA data_provenance.requested_end_utc contradicts config.end_date")
+
+                    def _strict_opt_date(val: Any, label: str, *, allow_empty: bool = False) -> str | None:
+                        if val is None:
+                            return None
+                        if not isinstance(val, str):
+                            raise PersistenceInvariantError(f"Invalid non-string {label}: {val!r}")
+                        cleaned = val.strip()
+                        if not cleaned:
+                            if allow_empty:
+                                return None
+                            raise PersistenceInvariantError(f"Invalid empty {label}: {val!r}")
+                        _norm_naive_date(cleaned, label)
+                        return cleaned
+
+                    cfg_start_norm = _strict_opt_date(config.get("start_date"), "config.start_date", allow_empty=True)
+                    cfg_end_norm = _strict_opt_date(config.get("end_date"), "config.end_date", allow_empty=True)
+                    if "requested_start_utc" in provenance:
+                        prov_req_start = _strict_opt_date(provenance["requested_start_utc"], "data_provenance.requested_start_utc", allow_empty=False)
+                        if prov_req_start != cfg_start_norm:
+                            raise PersistenceInvariantError("Legacy WFA data_provenance.requested_start_utc contradicts config.start_date")
+                    if "requested_end_utc" in provenance:
+                        prov_req_end = _strict_opt_date(provenance["requested_end_utc"], "data_provenance.requested_end_utc", allow_empty=False)
+                        if prov_req_end != cfg_end_norm:
+                            raise PersistenceInvariantError("Legacy WFA data_provenance.requested_end_utc contradicts config.end_date")
                     if "source_path" in provenance and provenance["source_path"] != leg_path.name:
                         raise PersistenceInvariantError("Legacy WFA data_provenance.source_path contradicts verified CSV filename")
-                    if config.get("start_date"):
-                        _norm_naive_date(config["start_date"], "config.start_date")
-                    if config.get("end_date"):
-                        _norm_naive_date(config["end_date"], "config.end_date")
                 if not isinstance(meta.get("base_params"), dict):
                     raise PersistenceInvariantError("Missing required recorded WFA base_params")
                 _validate_param_dict(eff_ml, meta["base_params"], "base_params", require_all=True)
@@ -741,6 +778,8 @@ def _validate_persisted_phase4_settings(
                 for fi, fold in enumerate(folds):
                     if not isinstance(fold, dict) or not isinstance(fold.get("best_params"), dict):
                         raise PersistenceInvariantError(f"Missing required best_params on WFA fold {fi + 1}")
+                    if _strict_int(fold.get("fold"), f"folds[{fi}].fold") != fi + 1:
+                        raise PersistenceInvariantError(f"WFA folds[{fi}].fold index mismatch")
                     f_bp = fold["best_params"]
                     f_mt = f_bp.get("model_type")
                     if not isinstance(f_mt, str) or not f_mt.strip():
@@ -780,6 +819,8 @@ def _validate_persisted_phase4_settings(
                             if fold.get("hpo_fallback_reason") != expected_fb:
                                 raise PersistenceInvariantError(f"Invalid hpo_fallback_reason on non-tuned HPO WFA fold {fi + 1}")
                     else:
+                        if "val_bars" in fold:
+                            raise PersistenceInvariantError(f"Unexpected val_bars={fold['val_bars']!r} on non-HPO WFA fold {fi + 1}")
                         if "hpo_applied" in fold and not (fold["hpo_applied"] is None or fold["hpo_applied"] is False):
                             raise PersistenceInvariantError(f"Unexpected hpo_applied={fold['hpo_applied']!r} on non-HPO WFA fold {fi + 1}")
                         if fold.get("hpo_fallback_reason") is not None:

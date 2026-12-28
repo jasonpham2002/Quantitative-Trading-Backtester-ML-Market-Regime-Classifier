@@ -4480,6 +4480,8 @@ class MarketDataCache:
                     require(efs_s == "full_quant", f"fallback policy 'fixed_width_imputed' requires effective_feature_set='full_quant' in {label}")
                 elif eff_nef == "error":
                     require(False, f"feature_fallback_reason present under non_equity_fallback='error' in {label}")
+                else:
+                    require(efs_s in {"macro", "full_quant"}, f"invalid fallback target effective_feature_set={efs_s!r} in {label}")
 
             fnames = st.get("feature_names")
             require(
@@ -4602,6 +4604,11 @@ class MarketDataCache:
                 require(tv_s == body["transform_version"], f"{label}.transform_version contradicts manifest")
             if "requested_feature_set" in body:
                 require(rfs_s == body["requested_feature_set"], f"{label}.requested_feature_set contradicts manifest")
+            if "include_missing_flags" in body:
+                require(
+                    type(flags_s) is bool and flags_s == body["include_missing_flags"],
+                    f"{label}.include_missing_flags contradicts manifest",
+                )
             for opt_k in (
                 "include_missing_flags",
                 "non_equity_fallback",
@@ -4696,25 +4703,64 @@ class MarketDataCache:
                     _is_int(cv_n) and 2 <= cv_n <= 10 and cv_n == len(cv_folds),
                     "invalid fitted_transforms_summary.cross_validation.n_folds",
                 )
+                cv_policy = body.get("split_policy", fts.get("split_policy"))
+                cv_lookback = body.get("lookback_mode", fts.get("lookback_mode"))
+                cv_horizon = body.get("prediction_horizon_bars", fts.get("prediction_horizon_bars"))
                 cv_pg = cv_fts.get("purge_gap")
                 require(
                     _is_int(cv_pg) and cv_pg >= 0,
                     "invalid fitted_transforms_summary.cross_validation.purge_gap",
                 )
+                min_pg: int | None = None
                 if "min_purge_gap" in cv_fts:
                     require(
                         _is_int(cv_fts["min_purge_gap"]) and cv_fts["min_purge_gap"] >= 0,
                         "invalid fitted_transforms_summary.cross_validation.min_purge_gap",
                     )
-                    require(
-                        cv_pg >= cv_fts["min_purge_gap"],
-                        "fitted_transforms_summary.cross_validation.purge_gap below min_purge_gap",
-                    )
+                    min_pg = int(cv_fts["min_purge_gap"])
+                req_pg: int | None = None
                 if "requested_purge_gap" in cv_fts:
                     require(
                         _is_int(cv_fts["requested_purge_gap"]) and cv_fts["requested_purge_gap"] >= 0,
                         "invalid fitted_transforms_summary.cross_validation.requested_purge_gap",
                     )
+                    req_pg = int(cv_fts["requested_purge_gap"])
+                if min_pg is not None and req_pg is not None:
+                    if cv_policy == "legacy_v1":
+                        require(
+                            min_pg == req_pg,
+                            "cross_validation.min_purge_gap contradicts requested_purge_gap under legacy_v1",
+                        )
+                    elif cv_policy == "purged_v2" and cv_horizon is not None:
+                        require(
+                            min_pg == max(req_pg, cv_horizon),
+                            "cross_validation.min_purge_gap contradicts max(requested_purge_gap, prediction_horizon_bars)",
+                        )
+                    else:
+                        require(min_pg >= req_pg, "cross_validation.min_purge_gap below requested_purge_gap")
+                        if cv_horizon is not None:
+                            require(
+                                min_pg in {req_pg, max(req_pg, cv_horizon)},
+                                "cross_validation.min_purge_gap contradicts requested_purge_gap/horizon",
+                            )
+                elif min_pg is not None and cv_policy == "purged_v2" and cv_horizon is not None:
+                    require(
+                        min_pg >= cv_horizon,
+                        "cross_validation.min_purge_gap below prediction_horizon_bars",
+                    )
+                if min_pg is not None:
+                    eff_cv_min: int | None = min_pg
+                elif req_pg is not None:
+                    eff_cv_min = (
+                        req_pg
+                        if cv_policy == "legacy_v1"
+                        else (max(req_pg, cv_horizon) if (cv_policy == "purged_v2" and cv_horizon is not None) else req_pg)
+                    )
+                elif cv_policy == "purged_v2" and cv_horizon is not None:
+                    eff_cv_min = int(cv_horizon)
+                else:
+                    eff_cv_min = None
+                allow_scaled_ge = cv_policy != "legacy_v1" and str(cv_lookback or "").lower() != "bar_native"
                 fold_gaps: list[int] = []
                 for ci, cf in enumerate(cv_folds):
                     require(isinstance(cf, dict) and bool(cf), f"invalid fitted_transforms_summary.cross_validation.folds[{ci}]")
@@ -4737,23 +4783,24 @@ class MarketDataCache:
                                 cf[fk] == cf_st.get(fk),
                                 f"cross_validation.folds[{ci}].{fk} contradicts fitted_transforms_summary",
                             )
-                    if "purge_gap" in cf:
-                        require(
-                            _is_int(cf["purge_gap"]) and cf["purge_gap"] >= 0,
-                            f"invalid purge_gap on cross_validation.folds[{ci}]",
-                        )
-                        fold_gaps.append(cf["purge_gap"])
-                if fold_gaps:
-                    if "min_purge_gap" in cv_fts:
-                        require(
-                            cv_pg == max([cv_fts["min_purge_gap"]] + fold_gaps),
-                            "cross_validation.purge_gap contradicts fold max",
-                        )
-                    else:
-                        require(
-                            cv_pg >= max(fold_gaps),
-                            "cross_validation.purge_gap below fold max",
-                        )
+                    cfg_fg = cf.get("purge_gap")
+                    require(_is_int(cfg_fg) and cfg_fg >= 0, f"invalid purge_gap on cross_validation.folds[{ci}]")
+                    if eff_cv_min is not None:
+                        if allow_scaled_ge:
+                            require(
+                                cfg_fg >= eff_cv_min,
+                                f"cross_validation.folds[{ci}].purge_gap below minimum {eff_cv_min}",
+                            )
+                        else:
+                            require(
+                                cfg_fg == eff_cv_min,
+                                f"cross_validation.folds[{ci}].purge_gap contradicts expected {eff_cv_min}",
+                            )
+                    fold_gaps.append(int(cfg_fg))
+                require(
+                    cv_pg == max(([eff_cv_min] if eff_cv_min is not None else []) + fold_gaps),
+                    "cross_validation.purge_gap contradicts fold max",
+                )
 
         primary = body.get("primary_ohlcv")
         require(isinstance(primary, dict), "missing primary")
