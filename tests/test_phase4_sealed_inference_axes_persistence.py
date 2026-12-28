@@ -4138,6 +4138,176 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_r32_inferred_missing_flags_replay_and_calendar_nat_max_z_guards(self) -> None:
+        from market_calendar import (
+            CalendarRangeError,
+            MarketCalendar,
+            _parse_iso_datetime_to_utc,
+            _parse_iso_timestamp_to_utc,
+        )
+        from preprocessing_pipeline import feature_names_for_set
+
+        def _strip_all_flags(src_body: dict[str, Any]) -> dict[str, Any]:
+            b = copy.deepcopy(src_body)
+            b.pop("include_missing_flags", None)
+            fts = b.get("fitted_transforms_summary")
+            if isinstance(fts, dict):
+                fts.pop("include_missing_flags", None)
+                if isinstance(fts.get("folds"), list):
+                    for sf in fts["folds"]:
+                        if isinstance(sf, dict):
+                            sf.pop("include_missing_flags", None)
+                cv = fts.get("cross_validation")
+                if isinstance(cv, dict) and isinstance(cv.get("folds"), list):
+                    for cf in cv["folds"]:
+                        if isinstance(cf, dict) and isinstance(cf.get("fitted_transforms_summary"), dict):
+                            cf["fitted_transforms_summary"].pop("include_missing_flags", None)
+            return b
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c = self.h.cache(root / "cache")
+
+            # 1. Inferred include_missing_flags=True across backtest, WFA, and sweep for macro (19F) and full_quant (26F)
+            for fs, exp_len in (("macro", 19), ("full_quant", 26)):
+                with self.subTest(inferred_flags_fs=fs):
+                    # Backtest
+                    bt_cfg = {
+                        **self.h.cfg,
+                        "params": {
+                            **self.h.cfg["params"],
+                            "feature_set": fs,
+                            "model_type": "logistic_regression",
+                            "n_epochs": 5,
+                            "include_missing_flags": True,
+                        },
+                    }
+                    bt_orig = json.loads(json.dumps(engine.run_backtest(bt_cfg, cache=c).to_dict()))
+                    bt_body = c.read_input_manifest(bt_orig["metadata"]["data_provenance"]["input_manifest_id"])
+                    bt_stripped = _strip_all_flags(bt_body)
+                    self.assertIs(tv_cache.resolve_manifest_effective_field(bt_stripped, "include_missing_flags"), True)
+                    bt_mid, _ = c.write_input_manifest(bt_stripped)
+                    bt_rp_cfg = {
+                        "dataset_id": "NASDAQ:AAPL",
+                        "strategy": "PureMLStrategy",
+                        "adjustment": "splits",
+                        "input_manifest_id": bt_mid,
+                        "params": {"model_type": "logistic_regression", "n_epochs": 5, "input_manifest_id": bt_mid},
+                    }
+                    bt_rp = json.loads(json.dumps(engine.run_backtest(bt_rp_cfg, cache=c).to_dict()))
+                    self.assertIs(bt_rp["ml_diagnostics"]["include_missing_flags"], True)
+                    self.assertEqual(len(bt_rp["ml_diagnostics"]["feature_names"]), exp_len)
+                    self.assertEqual(bt_rp["equity_curve"], bt_orig["equity_curve"])
+
+                    # WFA
+                    wfa_cfg = {
+                        "dataset_id": "NASDAQ:AAPL",
+                        "strategy": "PureMLStrategy",
+                        "adjustment": "splits",
+                        "mode": "expanding",
+                        "n_folds": 3,
+                        "train_ratio": 0.5,
+                        "params": {"feature_set": fs, "model_type": "xgboost", "enable_hpo": False, "include_missing_flags": True},
+                    }
+                    wfa_orig = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(wfa_cfg, cache=c)))
+                    wfa_body = c.read_input_manifest(wfa_orig["metadata"]["data_provenance"]["input_manifest_id"])
+                    wfa_stripped = _strip_all_flags(wfa_body)
+                    self.assertIs(tv_cache.resolve_manifest_effective_field(wfa_stripped, "include_missing_flags"), True)
+                    wfa_mid, _ = c.write_input_manifest(wfa_stripped)
+                    wfa_rp_cfg = {
+                        "dataset_id": "NASDAQ:AAPL",
+                        "strategy": "PureMLStrategy",
+                        "adjustment": "splits",
+                        "mode": "expanding",
+                        "n_folds": 3,
+                        "train_ratio": 0.5,
+                        "input_manifest_id": wfa_mid,
+                        "params": {"model_type": "xgboost", "enable_hpo": False, "input_manifest_id": wfa_mid},
+                    }
+                    wfa_rp = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(wfa_rp_cfg, cache=c)))
+                    self.assertIs(wfa_rp["metadata"]["base_params"]["include_missing_flags"], True)
+                    for sf in wfa_rp["metadata"]["data_provenance"]["fitted_transforms_summary"]["folds"]:
+                        self.assertEqual(len(sf["feature_names"]), exp_len)
+                    self.assertEqual(wfa_rp["stitched_curve"], wfa_orig["stitched_curve"])
+
+                    # Sweep
+                    sw_cfg = {
+                        "dataset_id": "NASDAQ:AAPL",
+                        "strategy": "PureMLStrategy",
+                        "adjustment": "splits",
+                        "x_axis": {"name": "entry_threshold", "type": "number", "min": 0.45, "max": 0.55, "steps": 2},
+                        "y_axis": {"name": "smooth_window", "type": "integer", "min": 1, "max": 3, "steps": 2},
+                        "params": {"feature_set": fs, "model_type": "logistic_regression", "n_epochs": 5, "include_missing_flags": True},
+                    }
+                    sw_orig = json.loads(json.dumps(sweep.run_parameter_sweep(sw_cfg, cache=c)))
+                    sw_body = c.read_input_manifest(sw_orig["metadata"]["data_provenance"]["input_manifest_id"])
+                    sw_stripped = _strip_all_flags(sw_body)
+                    self.assertIs(tv_cache.resolve_manifest_effective_field(sw_stripped, "include_missing_flags"), True)
+                    sw_mid, _ = c.write_input_manifest(sw_stripped)
+                    sw_rp_cfg = {
+                        "dataset_id": "NASDAQ:AAPL",
+                        "strategy": "PureMLStrategy",
+                        "adjustment": "splits",
+                        "input_manifest_id": sw_mid,
+                        "x_axis": {"name": "entry_threshold", "type": "number", "min": 0.45, "max": 0.55, "steps": 2},
+                        "y_axis": {"name": "smooth_window", "type": "integer", "min": 1, "max": 3, "steps": 2},
+                        "params": {"model_type": "logistic_regression", "n_epochs": 5, "input_manifest_id": sw_mid},
+                    }
+                    sw_rp = json.loads(json.dumps(sweep.run_parameter_sweep(sw_rp_cfg, cache=c)))
+                    self.assertIs(sw_rp["metadata"]["base_params"]["include_missing_flags"], True)
+                    self.assertEqual(len(sw_rp["metadata"]["data_provenance"]["fitted_transforms_summary"]["feature_names"]), exp_len)
+
+                    # False stripped control (18F macro / 24F full_quant)
+                    bt_false_cfg = {**bt_cfg, "params": {**bt_cfg["params"], "include_missing_flags": False}}
+                    bt_false = json.loads(json.dumps(engine.run_backtest(bt_false_cfg, cache=c).to_dict()))
+                    bt_false_body = _strip_all_flags(c.read_input_manifest(bt_false["metadata"]["data_provenance"]["input_manifest_id"]))
+                    self.assertIs(tv_cache.resolve_manifest_effective_field(bt_false_body, "include_missing_flags"), False)
+
+            # Invariant basic/extended stripped manifests return None
+            for fs in ("basic", "extended"):
+                fnames_fs = feature_names_for_set(fs, include_missing_flags=False)
+                inv_b = {
+                    "fitted_transforms_summary": {
+                        "effective_feature_set": fs,
+                        "feature_names": list(fnames_fs),
+                    }
+                }
+                self.assertIsNone(tv_cache.resolve_manifest_effective_field(inv_b, "include_missing_flags"))
+
+            # 2. Calendar pd.NaT, pd.Timestamp.max, and lowercase 'z' UTC suffix guards
+            bars_1h = close_schema_mod.TestCloseSchemaInference().bars("2022-01-03", "2022-02-15")
+            cal = MarketCalendar("XNYS")
+            with self.assertRaises(CalendarRangeError):
+                _parse_iso_timestamp_to_utc(pd.NaT)
+            with self.assertRaises(CalendarRangeError):
+                _parse_iso_datetime_to_utc(pd.NaT)
+            with self.assertRaises(CalendarRangeError):
+                cal.filter_df_by_bounds(bars_1h, start=pd.NaT)
+            with self.assertRaises(CalendarRangeError):
+                cal.filter_df_by_bounds(bars_1h, end=pd.NaT)
+            with self.assertRaises(CalendarRangeError):
+                cal.filter_df_by_session_dates(bars_1h, start_date=pd.NaT)
+            with self.assertRaises(CalendarRangeError):
+                cal.filter_df_by_session_dates(bars_1h, end_date=pd.NaT)
+
+            ts_max_utc = pd.Timestamp.max.tz_localize("UTC")
+            self.assertEqual(len(cal.filter_df_by_bounds(bars_1h, end=ts_max_utc)), len(bars_1h))
+            self.assertEqual(len(cal.filter_df_by_session_dates(bars_1h, end_date=ts_max_utc)), len(bars_1h))
+
+            exact_ts = bars_1h.index[10].tz_convert("UTC")
+            upper_ns = exact_ts.strftime("%Y-%m-%dT%H:%M:%S") + ".000000001Z"
+            lower_ns = exact_ts.strftime("%Y-%m-%dT%H:%M:%S") + ".000000001z"
+            self.assertEqual(_parse_iso_timestamp_to_utc(lower_ns), _parse_iso_timestamp_to_utc(upper_ns))
+            pd.testing.assert_frame_equal(
+                cal.filter_df_by_bounds(bars_1h, start=lower_ns),
+                cal.filter_df_by_bounds(bars_1h, start=upper_ns),
+            )
+            pd.testing.assert_frame_equal(
+                cal.filter_df_by_session_dates(bars_1h, start_date=lower_ns),
+                cal.filter_df_by_session_dates(bars_1h, start_date=upper_ns),
+            )
+            self.assertEqual(len(cal.filter_df_by_bounds(bars_1h, start=exact_ts.strftime("%Y-%m-%dT%H:%M:%Sz"))), len(cal.filter_df_by_bounds(bars_1h, start=lower_ns)) + 1)
+
 
 if __name__ == "__main__":
     unittest.main()

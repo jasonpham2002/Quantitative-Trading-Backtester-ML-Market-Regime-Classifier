@@ -963,9 +963,9 @@ def resolve_manifest_effective_field(body: dict[str, Any], field: str) -> Any:
     """Resolves a run-level manifest setting across body, fitted_transforms_summary states, and fundamentals default."""
     if field in body and body[field] is not None:
         return body[field]
+    cand_states: list[Any] = []
     fts_obj = body.get("fitted_transforms_summary")
     if isinstance(fts_obj, dict):
-        cand_states: list[Any] = []
         if isinstance(fts_obj.get("folds"), list):
             cand_states.extend(fts_obj["folds"])
         else:
@@ -978,6 +978,27 @@ def resolve_manifest_effective_field(body: dict[str, Any], field: str) -> Any:
         for cst in cand_states:
             if isinstance(cst, dict) and cst.get(field) is not None:
                 return cst[field]
+    if field == "include_missing_flags" and cand_states:
+        import sys as _sys
+
+        _mrp_dir = str(Path(__file__).resolve().parent.parent / "Market_Regime_Prediction")
+        if _mrp_dir not in _sys.path:
+            _sys.path.insert(0, _mrp_dir)
+        from preprocessing_pipeline import feature_names_for_set
+
+        for cst in cand_states:
+            if not isinstance(cst, dict):
+                continue
+            efs_s = cst.get("effective_feature_set")
+            fnames = cst.get("feature_names")
+            if isinstance(efs_s, str) and efs_s in SUPPORTED_INPUT_MANIFEST_FEATURE_SETS and isinstance(fnames, list):
+                names_false = feature_names_for_set(efs_s, include_missing_flags=False)
+                names_true = feature_names_for_set(efs_s, include_missing_flags=True)
+                if names_true != names_false:
+                    if fnames == names_true:
+                        return True
+                    if fnames == names_false:
+                        return False
     if field == "fundamental_lag_days" and body.get("fundamentals"):
         return 45
     return None
