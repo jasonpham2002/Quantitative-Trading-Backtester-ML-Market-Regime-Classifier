@@ -959,6 +959,36 @@ def _is_sha64(val: Any) -> bool:
     return isinstance(val, str) and len(val) == 64 and bool(_SHA256_RE.fullmatch(val))
 
 
+def resolve_manifest_effective_field(body: dict[str, Any], field: str) -> Any:
+    """Resolves a run-level manifest setting across body, fitted_transforms_summary states, and fundamentals default."""
+    if field in body and body[field] is not None:
+        return body[field]
+    fts_obj = body.get("fitted_transforms_summary")
+    if isinstance(fts_obj, dict):
+        cand_states: list[Any] = []
+        if isinstance(fts_obj.get("folds"), list):
+            cand_states.extend(fts_obj["folds"])
+        else:
+            cand_states.append(fts_obj)
+            cv_obj = fts_obj.get("cross_validation")
+            if isinstance(cv_obj, dict) and isinstance(cv_obj.get("folds"), list):
+                for cf in cv_obj["folds"]:
+                    if isinstance(cf, dict):
+                        cand_states.append(cf.get("fitted_transforms_summary"))
+        for cst in cand_states:
+            if isinstance(cst, dict) and cst.get(field) is not None:
+                return cst[field]
+    if field == "fundamental_lag_days" and body.get("fundamentals"):
+        return 45
+    return None
+
+
+def resolve_effective_manifest_lag(body: dict[str, Any]) -> int | None:
+    """Returns effective integer fundamental_lag_days for a validated manifest, or None when absent everywhere."""
+    val = resolve_manifest_effective_field(body, "fundamental_lag_days")
+    return int(val) if val is not None else None
+
+
 def _parse_iso_utc_strict(val: Any, label: str) -> dt.datetime:
     if not isinstance(val, str) or not val.strip():
         raise CacheCorruptionError(f"Invalid/missing UTC timestamp for {label}: {val!r}")
@@ -4407,6 +4437,9 @@ class MarketDataCache:
         if "prediction_horizon_bars" in body:
             phb = body["prediction_horizon_bars"]
             require(_is_int(phb) and 1 <= phb <= 60, f"invalid prediction_horizon_bars {phb!r}")
+        if "fundamental_lag_days" in body:
+            fld = body["fundamental_lag_days"]
+            require(_is_int(fld) and 0 <= fld <= 180, f"invalid fundamental_lag_days {fld!r}")
         if "include_missing_flags" in body:
             imf = body["include_missing_flags"]
             require(isinstance(imf, bool), f"invalid include_missing_flags {imf!r}")
@@ -4842,11 +4875,13 @@ class MarketDataCache:
                             return fold_gaps[0] == eff_min and cv_pg == eff_min
                         return cv_pg == fold_gaps[0]
                     if policy == "purged_v2":
+                        if min_pg is not None and min_pg < 1:
+                            return False
                         if min_pg is not None and req_pg is not None:
                             if cv_horizon is not None:
                                 if min_pg != max(req_pg, cv_horizon):
                                     return False
-                            elif min_pg < req_pg or min_pg > max(req_pg, 60):
+                            elif min_pg < max(req_pg, 1) or min_pg > max(req_pg, 60):
                                 return False
                         elif min_pg is not None and cv_horizon is not None and min_pg < cv_horizon:
                             return False
@@ -4856,7 +4891,7 @@ class MarketDataCache:
                             eff_min = max(req_pg, cv_horizon)
                             exact_bar, bar_upper = True, eff_min
                         elif req_pg is not None:
-                            eff_min, exact_bar, bar_upper = req_pg, False, max(req_pg, 60)
+                            eff_min, exact_bar, bar_upper = max(req_pg, 1), False, max(req_pg, 60)
                         elif cv_horizon is not None:
                             eff_min, exact_bar, bar_upper = int(cv_horizon), False, None
                         else:
@@ -4937,9 +4972,12 @@ class MarketDataCache:
         require(isinstance(funds, dict) and all(isinstance(key, str) for key in funds), "invalid fundamentals map")
         fund_shas = []
         resolved_lag = resolved_fts.get("fundamental_lag_days")
-        lag = body.get("fundamental_lag_days")
-        if lag is None:
-            lag = resolved_lag if resolved_lag is not None else 45
+        if "fundamental_lag_days" in body:
+            lag = body["fundamental_lag_days"]
+        elif resolved_lag is not None:
+            lag = resolved_lag
+        else:
+            lag = 45
         require(_is_int(lag) and 0 <= lag <= 180, f"invalid fundamental lag {lag!r}")
         if resolved_lag is not None:
             require(resolved_lag == lag, "fitted_transforms_summary.fundamental_lag_days contradicts fundamental lag")
@@ -5114,28 +5152,7 @@ class MarketDataCache:
             raise SnapshotIdentityMismatchError(
                 f"Input manifest {input_manifest_id} binds dataset_version {p_info['dataset_version']}, not {expected_dataset_version}."
             )
-        effective_manifest_lag: int | None = None
-        if body.get("fundamental_lag_days") is not None:
-            effective_manifest_lag = int(body["fundamental_lag_days"])
-        else:
-            fts_obj = body.get("fitted_transforms_summary")
-            if isinstance(fts_obj, dict):
-                cand_states: list[Any] = []
-                if isinstance(fts_obj.get("folds"), list):
-                    cand_states.extend(fts_obj["folds"])
-                else:
-                    cand_states.append(fts_obj)
-                    cv_obj = fts_obj.get("cross_validation")
-                    if isinstance(cv_obj, dict) and isinstance(cv_obj.get("folds"), list):
-                        for cf in cv_obj["folds"]:
-                            if isinstance(cf, dict):
-                                cand_states.append(cf.get("fitted_transforms_summary"))
-                for cst in cand_states:
-                    if isinstance(cst, dict) and cst.get("fundamental_lag_days") is not None:
-                        effective_manifest_lag = int(cst["fundamental_lag_days"])
-                        break
-            if effective_manifest_lag is None and body.get("fundamentals"):
-                effective_manifest_lag = 45
+        effective_manifest_lag = resolve_effective_manifest_lag(body)
         if (
             expected_fundamental_lag_days is not None
             and effective_manifest_lag is not None

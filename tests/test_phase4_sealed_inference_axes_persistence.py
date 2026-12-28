@@ -3877,6 +3877,267 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_r31_purged_zero_gap_null_lag_omit60_replay_tv_dates_and_nanosecond_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c = self.h.cache(root / "cache")
+            store = RunHistoryStore(root / "runs.db")
+            try:
+                def _assert_all_4_pass(body: dict[str, Any], prov: dict[str, Any], tag: str, cache_obj: Any = c) -> str:
+                    with self.subTest(manifest_pass=tag):
+                        mid, _ = cache_obj.write_input_manifest(body)
+                        cache_obj.read_input_manifest(mid)
+                        cache_obj.replay_input_manifest(mid)
+                        called: list[bool] = []
+                        cache_obj.register_snapshot_reference(
+                            snapshot_sha256=prov["snapshot_sha256"],
+                            replay_manifest_id=prov["replay_manifest_id"],
+                            input_manifest_id=mid,
+                            extra_refs=body["snapshot_refs"],
+                            register_fn=lambda *a: called.append(True),
+                        )
+                        self.assertEqual(called, [True])
+                        return mid
+                    raise AssertionError("unreachable")
+
+                def _assert_all_4_reject(body: dict[str, Any], prov: dict[str, Any], tag: str, cache_obj: Any = c) -> None:
+                    with self.subTest(manifest_reject=tag):
+                        with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                            cache_obj.write_input_manifest(body)
+                        bad_mid = _write_raw_manifest(cache_obj, body)
+                        with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                            cache_obj.read_input_manifest(bad_mid)
+                        with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                            cache_obj.replay_input_manifest(bad_mid)
+                        called: list[bool] = []
+                        with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                            cache_obj.register_snapshot_reference(
+                                snapshot_sha256=prov["snapshot_sha256"],
+                                replay_manifest_id=prov["replay_manifest_id"],
+                                input_manifest_id=bad_mid,
+                                extra_refs=body["snapshot_refs"],
+                                register_fn=lambda *a: called.append(True),
+                            )
+                        self.assertEqual(called, [])
+
+                # 1. Impossible zero-gap purged_v2 CV manifests (omitted horizon) rejected across all 4 boundaries
+                bn_cfg = {
+                    **self.h.cfg,
+                    "lookback_mode": "bar_native",
+                    "prediction_horizon_bars": 5,
+                    "params": {
+                        **self.h.cfg["params"],
+                        "feature_set": "macro",
+                        "model_type": "logistic_regression",
+                        "n_epochs": 5,
+                        "enable_cv": True,
+                        "cv_folds": 3,
+                        "cv_purge_gap": 2,
+                        "lookback_mode": "bar_native",
+                        "prediction_horizon_bars": 5,
+                    },
+                }
+                bn_res = json.loads(json.dumps(engine.run_backtest(bn_cfg, cache=c).to_dict()))
+                bn_prov = bn_res["metadata"]["data_provenance"]
+                bn_body = c.read_input_manifest(bn_prov["input_manifest_id"])
+
+                def _omit_h_cv(src: dict[str, Any], *, policy: str | None, req: int | None, min_g: int | None, gaps: list[int]) -> dict[str, Any]:
+                    b = copy.deepcopy(src)
+                    b.pop("prediction_horizon_bars", None)
+                    fts = b["fitted_transforms_summary"]
+                    fts.pop("prediction_horizon_bars", None)
+                    if policy is None:
+                        b.pop("split_policy", None)
+                        fts.pop("split_policy", None)
+                    else:
+                        b["split_policy"] = policy
+                        fts["split_policy"] = policy
+                    cv = fts["cross_validation"]
+                    if req is None:
+                        cv.pop("requested_purge_gap", None)
+                    else:
+                        cv["requested_purge_gap"] = req
+                    if min_g is None:
+                        cv.pop("min_purge_gap", None)
+                    else:
+                        cv["min_purge_gap"] = min_g
+                    cv["purge_gap"] = max(gaps)
+                    for ci, cf in enumerate(cv["folds"]):
+                        cf["purge_gap"] = gaps[ci]
+                        cf["fitted_transforms_summary"].pop("prediction_horizon_bars", None)
+                        if policy is None:
+                            cf["fitted_transforms_summary"].pop("split_policy", None)
+                        else:
+                            cf["fitted_transforms_summary"]["split_policy"] = policy
+                    return b
+
+                _assert_all_4_reject(_omit_h_cv(bn_body, policy="purged_v2", req=0, min_g=None, gaps=[0, 0, 0]), bn_prov, "purged_omit_h_req0_gaps0")
+                _assert_all_4_reject(_omit_h_cv(bn_body, policy="purged_v2", req=0, min_g=0, gaps=[0, 0, 0]), bn_prov, "purged_omit_h_req0_min0_gaps0")
+                _assert_all_4_reject(_omit_h_cv(bn_body, policy="purged_v2", req=None, min_g=0, gaps=[0, 0, 0]), bn_prov, "purged_omit_h_omitreq_min0_gaps0")
+                _assert_all_4_pass(_omit_h_cv(bn_body, policy="purged_v2", req=0, min_g=None, gaps=[1, 1, 1]), bn_prov, "purged_omit_h_req0_gaps1_ok")
+                _assert_all_4_pass(_omit_h_cv(bn_body, policy="legacy_v1", req=0, min_g=None, gaps=[0, 0, 0]), bn_prov, "legacy_req0_gaps0_ok")
+
+                bars_1h = close_schema_mod.TestCloseSchemaInference().bars("2022-01-03", "2022-10-31")
+                _, funds_1h, cal_1h = prior.prior.TestAstraPhase4().inputs()
+                c_1h = prior.prior.support.make_stub_cache(
+                    root / "cache_1h_r31", {"NASDAQ:AAPL": bars_1h}, calendar_df=cal_1h, fundamentals={"NASDAQ:AAPL": funds_1h}
+                )
+                sc_cfg = {
+                    "dataset_id": "NASDAQ:AAPL",
+                    "strategy": "PureMLStrategy",
+                    "interval": "1h",
+                    "adjustment": "splits",
+                    "lookback_mode": "trading_day_scaled",
+                    "prediction_horizon_bars": 5,
+                    "params": {
+                        "feature_set": "macro",
+                        "model_type": "logistic_regression",
+                        "n_epochs": 5,
+                        "enable_cv": True,
+                        "cv_folds": 3,
+                        "cv_purge_gap": 2,
+                        "lookback_mode": "trading_day_scaled",
+                        "prediction_horizon_bars": 5,
+                    },
+                }
+                sc_res = json.loads(json.dumps(engine.run_backtest(sc_cfg, cache=c_1h).to_dict()))
+                sc_prov = sc_res["metadata"]["data_provenance"]
+                sc_body = c_1h.read_input_manifest(sc_prov["input_manifest_id"])
+                _assert_all_4_reject(
+                    _omit_h_cv(sc_body, policy=None, req=0, min_g=None, gaps=[0, 1, 2]),
+                    sc_prov,
+                    "scaled_omit_policy_omit_h_req0_012",
+                    cache_obj=c_1h,
+                )
+
+                # 2. Explicit body["fundamental_lag_days"] = None rejected across all 4 boundaries
+                fq45_cfg = {
+                    **self.h.cfg,
+                    "params": {
+                        **self.h.cfg["params"],
+                        "feature_set": "full_quant",
+                        "model_type": "logistic_regression",
+                        "n_epochs": 5,
+                        "fundamental_lag_days": 45,
+                    },
+                }
+                fq45_res = json.loads(json.dumps(engine.run_backtest(fq45_cfg, cache=c).to_dict()))
+                fq45_prov = fq45_res["metadata"]["data_provenance"]
+                fq45_body = c.read_input_manifest(fq45_prov["input_manifest_id"])
+                null_lag_body = copy.deepcopy(fq45_body)
+                null_lag_body["fundamental_lag_days"] = None
+                null_lag_body["fitted_transforms_summary"].pop("fundamental_lag_days", None)
+                _assert_all_4_reject(null_lag_body, fq45_prov, "explicit_null_body_fundamental_lag_days")
+
+                # 3. Genuine lag=60 manifest with omitted top-level body["fundamental_lag_days"] replays cleanly without explicit lag
+                fq60_cfg = {
+                    **self.h.cfg,
+                    "fundamental_lag_days": 60,
+                    "params": {
+                        **self.h.cfg["params"],
+                        "feature_set": "full_quant",
+                        "model_type": "logistic_regression",
+                        "n_epochs": 5,
+                        "fundamental_lag_days": 60,
+                    },
+                }
+                fq60_res = json.loads(json.dumps(engine.run_backtest(fq60_cfg, cache=c).to_dict()))
+                fq60_prov = fq60_res["metadata"]["data_provenance"]
+                fq60_body = c.read_input_manifest(fq60_prov["input_manifest_id"])
+                omit60_body = copy.deepcopy(fq60_body)
+                omit60_body.pop("fundamental_lag_days", None)
+                omit60_mid = _assert_all_4_pass(omit60_body, fq60_prov, "fq60_omit_top_level_lag_ok")
+
+                rp_bt_cfg = {
+                    "dataset_id": "NASDAQ:AAPL",
+                    "strategy": "PureMLStrategy",
+                    "adjustment": "splits",
+                    "input_manifest_id": omit60_mid,
+                    "params": {"model_type": "logistic_regression", "n_epochs": 5, "input_manifest_id": omit60_mid},
+                }
+                rp_bt_res = json.loads(json.dumps(engine.run_backtest(rp_bt_cfg, cache=c).to_dict()))
+                self.assertEqual(rp_bt_res["metadata"]["params"]["fundamental_lag_days"], 60)
+                with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                    engine.run_backtest({**rp_bt_cfg, "fundamental_lag_days": 45, "params": {**rp_bt_cfg["params"], "fundamental_lag_days": 45}}, cache=c)
+
+                rp_wfa_cfg = {
+                    "dataset_id": "NASDAQ:AAPL",
+                    "strategy": "PureMLStrategy",
+                    "adjustment": "splits",
+                    "mode": "expanding",
+                    "n_folds": 3,
+                    "train_ratio": 0.5,
+                    "input_manifest_id": omit60_mid,
+                    "params": {"model_type": "xgboost", "enable_hpo": False, "input_manifest_id": omit60_mid},
+                }
+                rp_wfa_res = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(rp_wfa_cfg, cache=c)))
+                self.assertEqual(rp_wfa_res["metadata"]["fundamental_lag_days"], 60)
+
+                rp_sw_cfg = {
+                    "dataset_id": "NASDAQ:AAPL",
+                    "strategy": "PureMLStrategy",
+                    "adjustment": "splits",
+                    "input_manifest_id": omit60_mid,
+                    "x_axis": {"name": "entry_threshold", "type": "number", "min": 0.45, "max": 0.55, "steps": 2},
+                    "y_axis": {"name": "smooth_window", "type": "integer", "min": 1, "max": 3, "steps": 2},
+                    "params": {"model_type": "logistic_regression", "n_epochs": 5, "input_manifest_id": omit60_mid},
+                }
+                rp_sw_res = json.loads(json.dumps(sweep.run_parameter_sweep(rp_sw_cfg, cache=c)))
+                self.assertEqual(rp_sw_res["metadata"]["base_params"]["fundamental_lag_days"], 60)
+
+                # 4. TradingView 1D & 1h non-ISO slash datetime & whitespace bounds execute AND persist cleanly
+                for tv_label, cache_obj, base_cfg in (
+                    (
+                        "tv_1d_slash",
+                        c,
+                        {"dataset_id": "NASDAQ:AAPL", "strategy": "PureMLStrategy", "adjustment": "splits", "start_date": "2018/01/02 12:00:00", "params": {"feature_set": "basic", "model_type": "logistic_regression", "n_epochs": 5}},
+                    ),
+                    (
+                        "tv_1d_ws",
+                        c,
+                        {"dataset_id": "NASDAQ:AAPL", "strategy": "PureMLStrategy", "adjustment": "splits", "start_date": "   ", "end_date": "   ", "params": {"feature_set": "basic", "model_type": "logistic_regression", "n_epochs": 5}},
+                    ),
+                    (
+                        "tv_1h_slash",
+                        c_1h,
+                        {"dataset_id": "NASDAQ:AAPL", "strategy": "PureMLStrategy", "interval": "1h", "adjustment": "splits", "start_date": "2022/02/01 15:30:00", "params": {"feature_set": "basic", "model_type": "logistic_regression", "n_epochs": 5}},
+                    ),
+                    (
+                        "tv_1h_ws",
+                        c_1h,
+                        {"dataset_id": "NASDAQ:AAPL", "strategy": "PureMLStrategy", "interval": "1h", "adjustment": "splits", "start_date": "   ", "end_date": "   ", "params": {"feature_set": "basic", "model_type": "logistic_regression", "n_epochs": 5}},
+                    ),
+                ):
+                    with self.subTest(tv_dates=tv_label):
+                        r_bt = json.loads(json.dumps(engine.run_backtest(base_cfg, cache=cache_obj).to_dict()))
+                        store.upsert_job(job_id=f"ok_r31_{tv_label}", kind="backtest", label=tv_label, status="completed", created_at=2, config=base_cfg, result=r_bt, cache=cache_obj)
+                        w_cfg = {**base_cfg, "mode": "expanding", "n_folds": 3, "train_ratio": 0.5, "params": {**base_cfg["params"], "model_type": "xgboost", "enable_hpo": False}}
+                        r_wfa = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(w_cfg, cache=cache_obj)))
+                        store.upsert_job(job_id=f"ok_r31_wfa_{tv_label}", kind="wfa", label=tv_label, status="completed", created_at=3, config=w_cfg, result=r_wfa, cache=cache_obj)
+
+                # 5. Intraday 1h nanosecond-precision lower bound strictly excludes the exact-second bar
+                exact_bar_ts = bars_1h.index[100].tz_convert("UTC")
+                exact_str = exact_bar_ts.strftime("%Y-%m-%dT%H:%M:%SZ")
+                plus_1ns_str = exact_bar_ts.strftime("%Y-%m-%dT%H:%M:%S") + ".000000001Z"
+                end_str = bars_1h.index[140].tz_convert("UTC").strftime("%Y-%m-%dT%H:%M:%SZ")
+                ns_cfg_exact = {
+                    "dataset_id": "NASDAQ:AAPL",
+                    "strategy": "MACrossover",
+                    "interval": "1h",
+                    "adjustment": "splits",
+                    "start_date": exact_str,
+                    "end_date": end_str,
+                    "params": {"short_window": 5, "long_window": 10},
+                }
+                ns_cfg_plus1 = {**ns_cfg_exact, "start_date": plus_1ns_str}
+                ns_res_exact = json.loads(json.dumps(engine.run_backtest(ns_cfg_exact, cache=c_1h).to_dict()))
+                ns_res_plus1 = json.loads(json.dumps(engine.run_backtest(ns_cfg_plus1, cache=c_1h).to_dict()))
+                self.assertEqual(len(ns_res_exact["equity_curve"]), len(ns_res_plus1["equity_curve"]) + 1)
+                self.assertNotEqual(ns_res_exact["equity_curve"][0]["date"], ns_res_plus1["equity_curve"][0]["date"])
+                store.upsert_job(job_id="ok_r31_ns_plus1", kind="backtest", label="ns1", status="completed", created_at=4, config=ns_cfg_plus1, result=ns_res_plus1, cache=c_1h)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

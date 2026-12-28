@@ -1676,8 +1676,8 @@ def _resolve_input_manifest_pins(
     raw_iv = cfg.get("interval")
     raw_adj = cfg.get("adjustment")
     raw_sess = cfg.get("session_type")
-    start_date = cfg.get("start_date")
-    end_date = cfg.get("end_date")
+    start_date = _parse_optional_date(cfg.get("start_date"), "start_date")
+    end_date = _parse_optional_date(cfg.get("end_date"), "end_date")
     m_body: dict[str, Any] | None = None
 
     if (cfg.get("strategy") in {"MLHybridStrategy", "PureMLStrategy"}
@@ -1692,6 +1692,8 @@ def _resolve_input_manifest_pins(
             SUPPORTED_FEATURE_SCHEMA_VERSIONS,
             SUPPORTED_INPUT_MANIFEST_SCHEMA_VERSIONS,
             SnapshotIdentityMismatchError,
+            resolve_effective_manifest_lag,
+            resolve_manifest_effective_field,
         )
 
         _im_cache = cache
@@ -1727,7 +1729,9 @@ def _resolve_input_manifest_pins(
         for key, default in {"feature_set": None, "split_policy": "purged_v2", "lookback_mode": "bar_native",
                              "prediction_horizon_bars": 5, "include_missing_flags": False, "non_equity_fallback": "macro"}.items():
             if phase4_opts.get(key) is None:
-                phase4_opts[key] = m_body.get("requested_feature_set" if key == "feature_set" else key, default)
+                m_key = "requested_feature_set" if key == "feature_set" else key
+                m_val = resolve_manifest_effective_field(m_body, m_key)
+                phase4_opts[key] = m_val if m_val is not None else default
         resolve_and_validate_phase4_options({**phase4_opts, "strategy": cfg.get("strategy")})
         _p_info = m_body.get("primary_ohlcv") or {}
         if _p_info.get("provisional_bar_included") is True:
@@ -1788,14 +1792,15 @@ def _resolve_input_manifest_pins(
                 f"Conflicting expected_dataset_version ({expected_dataset_version}) vs input_manifest "
                 f"primary_ohlcv ({_p_info['dataset_version']})."
             )
+        eff_manifest_lag = resolve_effective_manifest_lag(m_body)
         if (
             fund_lag is not None
-            and m_body.get("fundamental_lag_days") is not None
-            and int(fund_lag) != int(m_body["fundamental_lag_days"])
+            and eff_manifest_lag is not None
+            and int(fund_lag) != eff_manifest_lag
         ):
             raise SnapshotIdentityMismatchError(
                 f"Conflicting fundamental_lag_days ({fund_lag}) vs input_manifest "
-                f"({m_body['fundamental_lag_days']})."
+                f"({eff_manifest_lag})."
             )
 
         dataset_id = _p_info.get("canonical_symbol") or (str(raw_ds) if raw_ds else "SPY")
@@ -1806,8 +1811,8 @@ def _resolve_input_manifest_pins(
             start_date = _p_info["start_date"]
         if not end_date and _p_info.get("end_date"):
             end_date = _p_info["end_date"]
-        if fund_lag is None and m_body.get("fundamental_lag_days") is not None:
-            fund_lag = int(m_body["fundamental_lag_days"])
+        if fund_lag is None and eff_manifest_lag is not None:
+            fund_lag = eff_manifest_lag
         if fund_lag is not None:
             phase4_opts["fundamental_lag_days"] = int(fund_lag)
             resolve_and_validate_phase4_options({**phase4_opts, "strategy": cfg.get("strategy")})

@@ -201,6 +201,28 @@ def _parse_iso_datetime_to_utc(value: str | dt.datetime | pd.Timestamp, default_
     return parsed.astimezone(UTC)
 
 
+def _parse_iso_timestamp_to_utc(value: str | dt.datetime | pd.Timestamp, default_tz: ZoneInfo | dt.timezone = UTC) -> pd.Timestamp:
+    if isinstance(value, pd.Timestamp):
+        if pd.isna(value):
+            raise CalendarRangeError(f"Invalid ISO-8601 timestamp bound: {value!r}")
+        return value.tz_localize(default_tz).tz_convert("UTC") if value.tzinfo is None else value.tz_convert("UTC")
+    if isinstance(value, dt.datetime):
+        ts = pd.Timestamp(value)
+        return ts.tz_localize(default_tz).tz_convert("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+    s = str(value).strip()
+    if not s:
+        raise CalendarRangeError(f"Invalid ISO-8601 timestamp bound: {value!r}")
+    s_iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+    try:
+        dt.datetime.fromisoformat(s_iso)
+        ts = pd.Timestamp(s_iso)
+        if pd.isna(ts):
+            raise ValueError()
+    except Exception as exc:
+        raise CalendarRangeError(f"Invalid ISO-8601 timestamp bound: {value!r}") from exc
+    return ts.tz_localize(default_tz).tz_convert("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+
+
 def _normalize_session_type_local(session_type: str | None) -> str:
     s = (session_type or "regular").strip().lower().replace("_", "")
     if s in ("regular", "rth", ""):
@@ -691,22 +713,30 @@ class MarketCalendar:
         if start is None and end is None:
             return df.copy()
         if is_datetime_bound(start) or is_datetime_bound(end):
-            s_utc = self.parse_bound_to_utc(start, is_end=False) if start is not None else None
-            e_excl = (
-                (_parse_iso_datetime_to_utc(end, UTC) + dt.timedelta(microseconds=1))
-                if (end is not None and is_datetime_bound(end))
-                else (self.date_range_to_utc_half_open_bounds(_parse_iso_date(end), _parse_iso_date(end))[1] if end is not None else None)
+            s_ts = (
+                _parse_iso_timestamp_to_utc(start, UTC)
+                if (start is not None and is_datetime_bound(start))
+                else (pd.Timestamp(self.parse_bound_to_utc(start, is_end=False)) if start is not None else None)
             )
-            if s_utc is not None and e_excl is not None and e_excl <= s_utc:
+            e_excl_ts = (
+                (_parse_iso_timestamp_to_utc(end, UTC) + pd.Timedelta(nanoseconds=1))
+                if (end is not None and is_datetime_bound(end))
+                else (
+                    pd.Timestamp(self.date_range_to_utc_half_open_bounds(_parse_iso_date(end), _parse_iso_date(end))[1])
+                    if end is not None
+                    else None
+                )
+            )
+            if s_ts is not None and e_excl_ts is not None and e_excl_ts <= s_ts:
                 raise CalendarRangeError(f"end {end!r} precedes start {start!r}")
             if df.empty:
                 return df.copy()
             idx_utc = df.index.tz_convert("UTC") if getattr(df.index, "tz", None) is not None else df.index.tz_localize("UTC")
             mask = pd.Series(True, index=df.index)
-            if s_utc is not None:
-                mask &= (idx_utc >= pd.Timestamp(s_utc))
-            if e_excl is not None:
-                mask &= (idx_utc < pd.Timestamp(e_excl))
+            if s_ts is not None:
+                mask &= (idx_utc >= s_ts)
+            if e_excl_ts is not None:
+                mask &= (idx_utc < e_excl_ts)
             return df.loc[mask.to_numpy()].copy()
         if norm_iv in INTRADAY_INTERVALS and not df.empty and getattr(df.index, "tz", None) is not None:
             s_utc = self.date_range_to_utc_half_open_bounds(start, start)[0] if start is not None else None
@@ -736,22 +766,30 @@ class MarketCalendar:
         windows consistently across ``XNYS``, ``XNAS``, ``CRYPTO_24_7``, and ``FX_24_5`` (H-06).
         """
         if is_datetime_bound(start_date) or is_datetime_bound(end_date):
-            s_utc = self.parse_bound_to_utc(start_date, is_end=False) if start_date is not None else None
-            e_excl = (
-                (_parse_iso_datetime_to_utc(end_date, UTC) + dt.timedelta(microseconds=1))
-                if (end_date is not None and is_datetime_bound(end_date))
-                else (self.date_range_to_utc_half_open_bounds(_parse_iso_date(end_date), _parse_iso_date(end_date))[1] if end_date is not None else None)
+            s_ts = (
+                _parse_iso_timestamp_to_utc(start_date, UTC)
+                if (start_date is not None and is_datetime_bound(start_date))
+                else (pd.Timestamp(self.parse_bound_to_utc(start_date, is_end=False)) if start_date is not None else None)
             )
-            if s_utc is not None and e_excl is not None and e_excl <= s_utc:
+            e_excl_ts = (
+                (_parse_iso_timestamp_to_utc(end_date, UTC) + pd.Timedelta(nanoseconds=1))
+                if (end_date is not None and is_datetime_bound(end_date))
+                else (
+                    pd.Timestamp(self.date_range_to_utc_half_open_bounds(_parse_iso_date(end_date), _parse_iso_date(end_date))[1])
+                    if end_date is not None
+                    else None
+                )
+            )
+            if s_ts is not None and e_excl_ts is not None and e_excl_ts <= s_ts:
                 raise CalendarRangeError(f"end_date {end_date} precedes start_date {start_date}")
             if df.empty:
                 return df.copy()
             idx_utc = df.index.tz_convert("UTC") if getattr(df.index, "tz", None) is not None else df.index.tz_localize("UTC")
             mask_arr = pd.Series(True, index=df.index)
-            if s_utc is not None:
-                mask_arr &= (idx_utc >= pd.Timestamp(s_utc))
-            if e_excl is not None:
-                mask_arr &= (idx_utc < pd.Timestamp(e_excl))
+            if s_ts is not None:
+                mask_arr &= (idx_utc >= s_ts)
+            if e_excl_ts is not None:
+                mask_arr &= (idx_utc < e_excl_ts)
             return df.loc[mask_arr.to_numpy()].copy()
 
         start_d = _parse_iso_date(start_date) if start_date is not None else None
