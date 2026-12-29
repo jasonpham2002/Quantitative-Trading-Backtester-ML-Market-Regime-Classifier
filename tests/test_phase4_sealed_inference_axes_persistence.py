@@ -1420,12 +1420,20 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
                             )
                     self.assertEqual(before, tuple(store._conn.iterdump()))
 
-                # Positive control: genuine legacy CSV provenance (including local file snapshot_sha256) persists and GC stays ok
-                store.save_run("leg_ok", base_cfg, json.loads(json.dumps(base_res)), cache=c)
-                store.upsert_job(
-                    job_id="leg_job_ok", kind="backtest", label="leg_ok", status="completed",
-                    created_at=2, config=base_cfg, result=json.loads(json.dumps(base_res)), cache=c,
-                )
+                # Positive control: genuine legacy CSV provenance (real disposable file) persists and GC stays ok
+                leg_dir = root / "leg_csv"
+                leg_dir.mkdir()
+                idx_d = pd.date_range("2022-01-03", periods=60, freq="B", name="Date")
+                cl_d = 100.0 + np.sin(np.arange(len(idx_d)))
+                pd.DataFrame({"Open": cl_d, "High": cl_d + 1.0, "Low": cl_d - 1.0, "Close": cl_d, "Volume": 100_000.0}, index=idx_d).to_csv(leg_dir / "DISP.csv")
+                with patch.object(engine, "DATA_DIR", leg_dir):
+                    ok_leg_cfg = {"dataset_id": "LEGACY_CSV:DISP", "strategy": "MACrossover", "params": {"short_window": 5, "long_window": 15}}
+                    ok_leg_res = json.loads(json.dumps(engine.run_backtest(ok_leg_cfg).to_dict()))
+                    store.save_run("leg_ok", ok_leg_cfg, ok_leg_res, cache=c)
+                    store.upsert_job(
+                        job_id="leg_job_ok", kind="backtest", label="leg_ok", status="completed",
+                        created_at=2, config=ok_leg_cfg, result=ok_leg_res, cache=c,
+                    )
                 self.assertEqual(c.prune_unreferenced_snapshots(store, dry_run=True)["status"], "ok")
             finally:
                 store.close()
@@ -1881,18 +1889,18 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
                 self.assertEqual(store.get_job_record("q_tv")["status"], "running")
 
                 # (C) Completing queued legacy job with clean legacy config overwrites stale config_json
-                clean_leg_cfg = {"dataset_id": "LEGACY:SPY_5Y", "strategy": "MACrossover"}
-                clean_leg_res = {
-                    "metadata": {
-                        "dataset_id": "LEGACY:SPY_5Y",
-                        "strategy": "MACrossover",
-                        "data_provenance": {"provider": "legacy_csv", "dataset_id": "LEGACY:SPY_5Y", "snapshot_sha256": "c" * 64},
-                    }
-                }
-                store.upsert_job(
-                    job_id="q_leg", kind="backtest", label="q_leg", status="completed", created_at=1,
-                    config=clean_leg_cfg, result=clean_leg_res, cache=c,
-                )
+                leg_dir = root / "leg_csv_q"
+                leg_dir.mkdir()
+                idx_q = pd.date_range("2022-01-03", periods=60, freq="B", name="Date")
+                cl_q = 100.0 + np.sin(np.arange(len(idx_q)))
+                pd.DataFrame({"Open": cl_q, "High": cl_q + 1.0, "Low": cl_q - 1.0, "Close": cl_q, "Volume": 100_000.0}, index=idx_q).to_csv(leg_dir / "DISP.csv")
+                with patch.object(engine, "DATA_DIR", leg_dir):
+                    clean_leg_cfg = {"dataset_id": "LEGACY_CSV:DISP", "strategy": "MACrossover", "params": {"short_window": 5, "long_window": 15}}
+                    clean_leg_res = json.loads(json.dumps(engine.run_backtest(clean_leg_cfg).to_dict()))
+                    store.upsert_job(
+                        job_id="q_leg", kind="backtest", label="q_leg", status="completed", created_at=1,
+                        config=clean_leg_cfg, result=clean_leg_res, cache=c,
+                    )
                 rec_leg = store.get_job_record("q_leg")
                 self.assertEqual(rec_leg["status"], "completed")
                 self.assertNotIn("input_manifest_id", rec_leg["config"])
@@ -5068,6 +5076,207 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
                 self.assertIsNotNone(e_out.tzinfo)
                 self.assertEqual(s_out.utcoffset(), dt.timedelta(0))
                 self.assertEqual(e_out.utcoffset(), dt.timedelta(0))
+            finally:
+                store.close()
+
+    def test_r37_unconditional_legacy_sha_split_ohlcv_cal_window_v4_derived_null_and_numeric_curve_invariants(self) -> None:
+        import datetime as dt
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = RunHistoryStore(root / "runs.db")
+            try:
+                def _reject(label: str, kind: str, cfg: dict, res: dict, *, cache_obj=None) -> None:
+                    before = tuple(store._conn.iterdump())
+                    if kind == "backtest":
+                        with self.subTest(case=label, path="save_run"), self.assertRaises(PersistenceInvariantError):
+                            store.save_run(f"bad_{label}", cfg, res, cache=cache_obj)
+                    with self.subTest(case=label, path="upsert_job"), self.assertRaises(PersistenceInvariantError):
+                        store.upsert_job(
+                            job_id=f"bad_{label}",
+                            kind=kind,
+                            label=label,
+                            status="completed",
+                            created_at=1.0,
+                            config=cfg,
+                            result=res,
+                            cache=cache_obj,
+                        )
+                    self.assertEqual(before, tuple(store._conn.iterdump()))
+
+                # 1 & 2. Unconditional legacy SHA verification: forged stub & stripped payload both rejected
+                leg_dir = root / "leg_r37"
+                leg_dir.mkdir()
+                idx = pd.date_range("2020-01-01 15:00", periods=650, freq="B", name="Date")
+                cl = 100.0 + np.sin(np.arange(len(idx)))
+                pd.DataFrame({"Open": cl, "High": cl + 1.0, "Low": cl - 1.0, "Close": cl, "Volume": 100_000.0}, index=idx).to_csv(leg_dir / "REALDATA.csv")
+                with patch.object(engine, "DATA_DIR", leg_dir):
+                    real_cfg = {"dataset_id": "LEGACY_CSV:REALDATA", "strategy": "MACrossover", "params": {"short_window": 2, "long_window": 4}}
+                    real_res = json.loads(json.dumps(engine.run_backtest(real_cfg).to_dict()))
+                    # Genuine run persists and supports comparison
+                    store.save_run("ok_real_r37", real_cfg, real_res)
+                    store.save_run("ok_real_r37_b", real_cfg, real_res)
+                    self.assertEqual(len(store.get_runs_for_comparison(["ok_real_r37", "ok_real_r37_b"])["runs"]), 2)
+
+                    # (1a) Forged 5-key legacy_csv_local stub with internally consistent 160-bar truncated curve
+                    stub_160 = copy.deepcopy(real_res)
+                    stub_160["equity_curve"] = stub_160["equity_curve"][:159] + [stub_160["equity_curve"][-1]]
+                    stub_160["metadata"]["simulated_days"] = 160
+                    stub_160["metadata"]["simulated_bars"] = 160
+                    stub_160["metadata"]["data_provenance"] = {
+                        "provider": "legacy_csv_local",
+                        "dataset_id": "LEGACY_CSV:REALDATA",
+                        "canonical_symbol": None,
+                        "snapshot_sha256": None,
+                        "replay_manifest_id": None,
+                    }
+                    _reject("forged_stub_160", "backtest", real_cfg, stub_160)
+
+                    # (1b) Forged 10-bar fabricated stub on existing file
+                    stub_10 = copy.deepcopy(real_res)
+                    stub_10["equity_curve"] = [
+                        {
+                            "date": f"2099-01-{d:02d}",
+                            "timestamp": 4070908800 + d * 86400,
+                            "exchange_date": f"2099-01-{d:02d}",
+                            "equity": 100000.0,
+                            "drawdown": 0.0,
+                            "benchmark_equity": 100000.0,
+                        }
+                        for d in range(1, 11)
+                    ]
+                    stub_10["metadata"].update({
+                        "simulated_days": 10,
+                        "simulated_bars": 10,
+                        "requested_start_date": "2099-01-01",
+                        "requested_end_date": "2099-01-10",
+                        "effective_start_date": "2099-01-01",
+                        "effective_end_date": "2099-01-10",
+                        "data_provenance": {
+                            "provider": "legacy_csv_local",
+                            "dataset_id": "LEGACY_CSV:REALDATA",
+                            "canonical_symbol": None,
+                            "snapshot_sha256": None,
+                            "replay_manifest_id": None,
+                        },
+                    })
+                    _reject("forged_stub_10", "backtest", real_cfg, stub_10)
+
+                    # (1c) Non-existent LEGACY_CSV:NONEXISTENT minimal stub rejected
+                    nonex = copy.deepcopy(stub_10)
+                    nonex["metadata"]["dataset_id"] = "LEGACY_CSV:NONEXISTENT"
+                    nonex["metadata"]["data_provenance"]["dataset_id"] = "LEGACY_CSV:NONEXISTENT"
+                    _reject("nonexistent_stub", "backtest", {"dataset_id": "LEGACY_CSV:NONEXISTENT", "strategy": "MACrossover"}, nonex)
+
+                    # (2) Stripping equity_curve + 6 prov fields + dates/counts while retaining metrics/trades & fake SHA
+                    stripped_payload = copy.deepcopy(real_res)
+                    stripped_payload.pop("equity_curve", None)
+                    for mk in ("requested_start_date", "requested_end_date", "effective_start_date", "effective_end_date", "simulated_days", "simulated_bars"):
+                        stripped_payload["metadata"].pop(mk, None)
+                    sp_prov = stripped_payload["metadata"]["data_provenance"]
+                    for pk in ("requested_start_utc", "requested_end_utc", "effective_first_utc", "effective_last_utc", "source_path", "row_count"):
+                        sp_prov.pop(pk, None)
+                    sp_prov["snapshot_sha256"] = "f" * 64
+                    _reject("stripped_metrics_trades", "backtest", real_cfg, stripped_payload)
+
+                    # (5) Malformed numeric curve values, metrics shape, starting_capital & WFA stitched_curve
+                    for tag, mut_fn in (
+                        ("eq_dict", lambda r: r["equity_curve"][0].__setitem__("equity", {})),
+                        ("dd_str", lambda r: r["equity_curve"][0].__setitem__("drawdown", "oops")),
+                        ("eq_none", lambda r: r["equity_curve"][0].__setitem__("equity", None)),
+                        ("eq_nan", lambda r: r["equity_curve"][0].__setitem__("equity", float("nan"))),
+                        ("eq_inf", lambda r: r["equity_curve"][0].__setitem__("equity", float("inf"))),
+                        ("miss_eq", lambda r: r["equity_curve"][0].pop("equity")),
+                        ("miss_dd", lambda r: r["equity_curve"][0].pop("drawdown")),
+                        ("metrics_list", lambda r: r.__setitem__("metrics", [1])),
+                        ("start_cap_str", lambda r: r["metrics"].__setitem__("starting_capital", "oops")),
+                    ):
+                        bad_num = copy.deepcopy(real_res)
+                        mut_fn(bad_num)
+                        _reject(f"num_{tag}", "backtest", real_cfg, bad_num)
+
+                    wfa_cfg = {"dataset_id": "LEGACY_CSV:REALDATA", "strategy": "MACrossover", "params": {"short_window": 2, "long_window": 4}, "n_folds": 3, "train_ratio": 0.5, "purge_gap": 5, "mode": "expanding"}
+                    wfa_res = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(wfa_cfg)))
+                    wfa_bad_dd = copy.deepcopy(wfa_res)
+                    wfa_bad_dd["stitched_curve"][0]["drawdown"] = "oops"
+                    _reject("wfa_dd_str", "wfa", wfa_cfg, wfa_bad_dd)
+
+                # 3. Missing start_date/end_date in split_adjusted_ohlcv raises SnapshotIdentityMismatchError (not KeyError)
+                c = self.h.cache(root / "cache_ml")
+                fq_cfg = {**self.h.cfg, "adjustment": "dividends", "params": {**self.h.cfg["params"], "feature_set": "full_quant"}}
+                fq_res = json.loads(json.dumps(engine.run_backtest(fq_cfg, cache=c).to_dict()))
+                fq_prov = fq_res["metadata"]["data_provenance"]
+                fq_body = c.read_input_manifest(fq_prov["input_manifest_id"])
+                self.assertIsInstance(fq_body.get("split_adjusted_ohlcv"), dict)
+                for miss_k in ("start_date", "end_date"):
+                    bad_fq = copy.deepcopy(fq_body)
+                    bad_fq["split_adjusted_ohlcv"].pop(miss_k, None)
+                    raw_mid = _write_raw_manifest(c, bad_fq)
+                    called = []
+                    for step_i, fn in enumerate((
+                        lambda bb=bad_fq: c.write_input_manifest(bb),
+                        lambda m=raw_mid: c.read_input_manifest(m),
+                        lambda m=raw_mid: c.replay_input_manifest(m),
+                        lambda m=raw_mid, bb=bad_fq: c.register_snapshot_reference(
+                            snapshot_sha256=fq_prov["snapshot_sha256"],
+                            replay_manifest_id=fq_prov["replay_manifest_id"],
+                            input_manifest_id=m,
+                            extra_refs=bb["snapshot_refs"],
+                            register_fn=lambda *a: called.append(1),
+                        ),
+                    )):
+                        with self.subTest(split_miss=miss_k, step=step_i), self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                            fn()
+                    self.assertEqual(called, [])
+
+                # 4. Two-sided requested_*_utc nulling rejected on current v4 derived backtest & sweep
+                src_narrow = engine.run_backtest({**self.h.cfg, "start_date": "2018-01-03"}, cache=c)
+                m1 = src_narrow.metadata["data_provenance"]["input_manifest_id"]
+                drv_bt_cfg = {**self.h.cfg, "input_manifest_id": m1, "start_date": "2018-01-02"}
+                drv_bt_res = json.loads(json.dumps(engine.run_backtest(drv_bt_cfg, cache=c).to_dict()))
+                drv_bt_bad = copy.deepcopy(drv_bt_res)
+                drv_bt_bad["metadata"]["data_provenance"]["requested_start_utc"] = None
+                drv_bt_bad["metadata"]["data_provenance"]["requested_end_utc"] = None
+                _reject("v4_derived_bt_null2", "backtest", drv_bt_cfg, drv_bt_bad, cache_obj=c)
+
+                full_bt = engine.run_backtest(self.h.cfg, cache=c)
+                m_full = full_bt.metadata["data_provenance"]["input_manifest_id"]
+                drv_sw_cfg = {
+                    **self.h.cfg,
+                    "input_manifest_id": m_full,
+                    "x_axis": {"name": "entry_threshold", "type": "number", "min": 0.5, "max": 0.6, "steps": 2},
+                    "y_axis": {"name": "exit_threshold", "type": "number", "min": 0.2, "max": 0.3, "steps": 2},
+                }
+                drv_sw_res = json.loads(json.dumps(sweep.run_parameter_sweep(drv_sw_cfg, cache=c)))
+                drv_sw_bad = copy.deepcopy(drv_sw_res)
+                drv_sw_bad["metadata"]["data_provenance"]["requested_start_utc"] = None
+                drv_sw_bad["metadata"]["data_provenance"]["requested_end_utc"] = None
+                _reject("v4_derived_sw_null2", "sweep", drv_sw_cfg, drv_sw_bad, cache_obj=c)
+
+                # 6. replay_input_manifest calendar_window strict ISO & ordering validation
+                for bad_cw in (
+                    ("2018-01-02T12:00:00+00:60", "2019-01-01"),
+                    ("2018/02/01", "2019-01-01"),
+                    ("2019-12-01", "2019-01-01"),
+                    ("2020-01-01", "2019-01-01"),
+                ):
+                    with self.subTest(bad_cw=bad_cw), self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                        c.replay_input_manifest(m_full, calendar_window=bad_cw)
+                for good_cw in (
+                    ("2018-01-02T00:00:00Z", "2019-12-31T23:59:59Z"),
+                    (pd.Timestamp("2018-01-02", tz="UTC"), pd.Timestamp("2019-12-31", tz="UTC")),
+                ):
+                    rp_cw = c.replay_input_manifest(m_full, calendar_window=good_cw)
+                    self.assertIn("calendar_df", rp_cw)
+
+                # 7. _cal_bounds_half_open normalizes naive datetimes from bounds_to_utc_half_open()
+                class _NaiveBoundsCal:
+                    def bounds_to_utc_half_open(self, s, e):
+                        return dt.datetime(2022, 2, 14, 14, 30), dt.datetime(2022, 2, 15, 0, 0)
+
+                sb, eb = tv_cache._cal_bounds_half_open(_NaiveBoundsCal(), "2022-02-14T14:30:00Z", "2022-02-14")
+                self.assertEqual(sb.utcoffset(), dt.timedelta(0))
+                self.assertEqual(eb.utcoffset(), dt.timedelta(0))
             finally:
                 store.close()
 

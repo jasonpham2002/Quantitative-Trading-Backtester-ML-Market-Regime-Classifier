@@ -67,17 +67,18 @@ class TestReviewBoundaries(unittest.TestCase):
     def test_source_calendar_generations_cannot_be_substituted_in_history_or_jobs(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td); c = self.h.cache(root/'cache'); store = prior.RunHistoryStore(root/'runs.db')
-            a = prior.engine.run_backtest(self.h.cfg, cache=c).to_dict()
+            base_cfg = {**self.h.cfg, 'start_date': '2018-01-02', 'end_date': '2021-07-29'}
+            a = prior.engine.run_backtest(base_cfg, cache=c).to_dict()
             amid = a['metadata']['data_provenance']['input_manifest_id']
-            derived_cfg = {**self.h.cfg, 'input_manifest_id': amid, 'start_date': '2019-01-02',
-                           'params': {**self.h.cfg['params'], 'n_epochs': 10}}
+            derived_cfg = {**base_cfg, 'input_manifest_id': amid, 'start_date': '2019-01-02',
+                           'params': {**base_cfg['params'], 'n_epochs': 10}}
             derived = prior.engine.run_backtest(derived_cfg, cache=c).to_dict()
             store.save_run('derived', derived_cfg, derived, cache=c)
             c.provider.calendar_df = c.provider.calendar_df.iloc[::2].copy()
             c.get_or_fetch_economic_calendar(('US',), '2017-11-03', '2021-09-12', refresh=True)
-            b = prior.engine.run_backtest(self.h.cfg, cache=c).to_dict()
+            b = prior.engine.run_backtest(base_cfg, cache=c).to_dict()
             self.assertNotEqual(a['metrics'], b['metrics'])
-            bad_cfg = {**self.h.cfg, 'input_manifest_id': b['metadata']['data_provenance']['input_manifest_id']}
+            bad_cfg = {**base_cfg, 'input_manifest_id': b['metadata']['data_provenance']['input_manifest_id']}
             for mode in ('history', 'jobs'):
                 with self.subTest(mode=mode), self.assertRaises(prior.tv_cache.SnapshotIdentityMismatchError):
                     if mode == 'history':

@@ -52,10 +52,10 @@ class TestPersistenceSettings(unittest.TestCase):
                           ('top', 'target_horizon'), ('nested', 'target_horizon')):
             cfg = {**self.h.cfg, 'input_manifest_id': self.mid, 'params': dict(self.h.cfg['params'])}
             (cfg if slot == 'top' else cfg['params'])[key] = 5
+            replay = prior.engine.run_backtest(cfg, cache=self.cache).to_dict()
             for mode in ('history', 'job'):
-                with self.subTest(mode=mode, slot=slot, key=key): self.write(mode, cfg)
-            replay = prior.engine.run_backtest(cfg, cache=self.cache)
-            self.assertEqual(replay.to_dict()['metrics'], self.result['metrics'])
+                with self.subTest(mode=mode, slot=slot, key=key): self.write(mode, cfg, replay)
+            self.assertEqual(replay['metrics'], self.result['metrics'])
         for conflict in ({'prediction_horizon_bars': 20}, {'target_horizon': 20}):
             cfg = {**self.h.cfg, 'input_manifest_id': self.mid, 'prediction_horizon_bars': 5,
                    'params': {**self.h.cfg['params'], **conflict}}
@@ -82,10 +82,11 @@ class TestPersistenceSettings(unittest.TestCase):
             for mode in ('history', 'job'):
                 with self.subTest(mode=mode, key=key): self.reject_unchanged(mode, cfg)
             cfg[key] = defaults[key]
+            replay = None if key == 'fundamental_lag_days' else prior.engine.run_backtest(cfg, cache=self.cache).to_dict()
             for mode in ('history', 'job'):
                 with self.subTest(mode=mode, key=key, explicit=True):
                     if key == 'fundamental_lag_days': self.reject_unchanged(mode, cfg)
-                    else: self.write(mode, cfg)
+                    else: self.write(mode, cfg, replay)
 
     def test_incomplete_job_lifecycle_does_not_require_completed_result_validation(self):
         cfg = {**self.h.cfg, 'input_manifest_id': self.mid}
@@ -125,8 +126,9 @@ class TestPersistenceSettings(unittest.TestCase):
             with self.subTest(mode=mode): self.reject_unchanged(mode, cfg)
         for end in ('2021-07-29', '2021-07-31'):
             explicit = {**cfg, 'end_date': end}
+            replay = prior.engine.run_backtest(explicit, cache=self.cache).to_dict()
             for mode in ('history', 'job'):
-                with self.subTest(mode=mode, end=end): self.write(mode, explicit)
+                with self.subTest(mode=mode, end=end): self.write(mode, explicit, replay)
         later = prior.engine.run_backtest({**self.h.cfg, 'start_date': '2019-01-02'}, cache=self.cache)
         cfg = {**self.h.cfg, 'input_manifest_id': later.metadata['data_provenance']['input_manifest_id']}
         for mode in ('history', 'job'):
@@ -144,7 +146,10 @@ class TestPersistenceSettings(unittest.TestCase):
             with self.subTest(mode=mode),self.assertRaises((ValueError,prior.tv_cache.CacheError)):
                 self.write(mode,cfg,basic)
             self.assertEqual(before,tuple(self.store._conn.iterdump()))
-            self.write(mode,{**cfg,'feature_set':'basic'},basic)
+            explicit_basic = {**cfg, 'feature_set': 'basic'}
+            basic_replay = prior.engine.run_backtest(explicit_basic, cache=self.cache).to_dict()
+            self.assertEqual(basic_replay['metrics'], basic['metrics'])
+            self.write(mode, explicit_basic, basic_replay)
 
     def test_sweep_sealed_test_usage_matches_effective_configuration(self):
         cfg={**self.h.cfg,**self.h.axes,'sweep_eval_split':'test'}

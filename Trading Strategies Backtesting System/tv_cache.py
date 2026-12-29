@@ -368,18 +368,52 @@ def _validate_utc_bounds(start_date: Any, end_date: Any) -> None:
                 raise CalendarRangeError(f"end_date {end_date} precedes start_date {start_date}")
 
 
+def _parse_strict_iso_bound(val: Any, *, is_end: bool = False, allow_datetime_objs: bool = False) -> pd.Timestamp:
+    if isinstance(val, str):
+        if not val or val != val.strip():
+            raise SnapshotIdentityMismatchError(f"Input manifest has invalid ISO bound {val!r}")
+        try:
+            if _ISO_DATE_ONLY_RE.fullmatch(val):
+                ts = pd.Timestamp(_parse_iso_date(val), tz="UTC")
+                return ts + pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1) if is_end else ts
+            if _ISO_DATETIME_RE.fullmatch(val):
+                return _parse_iso_timestamp_to_utc(val, dt.timezone.utc)
+        except (TypeError, ValueError, CalendarRangeError) as exc:
+            raise SnapshotIdentityMismatchError(f"Input manifest has invalid ISO bound {val!r}") from exc
+        raise SnapshotIdentityMismatchError(f"Input manifest has invalid ISO bound {val!r}")
+    if allow_datetime_objs and not isinstance(val, bool):
+        try:
+            if isinstance(val, pd.Timestamp):
+                if pd.isna(val):
+                    raise SnapshotIdentityMismatchError(f"Input manifest has invalid ISO bound {val!r}")
+                return val.tz_localize("UTC") if val.tzinfo is None else val.tz_convert("UTC")
+            if isinstance(val, dt.datetime):
+                ts = pd.Timestamp(val)
+                return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+            if isinstance(val, dt.date):
+                ts = pd.Timestamp(val, tz="UTC")
+                return ts + pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1) if is_end else ts
+        except (TypeError, ValueError, CalendarRangeError) as exc:
+            raise SnapshotIdentityMismatchError(f"Input manifest has invalid ISO bound {val!r}") from exc
+    raise SnapshotIdentityMismatchError(f"Input manifest has invalid ISO bound {val!r}")
+
+
+def _to_utc_datetime(val: Any) -> dt.datetime:
+    raw = pd.Timestamp(val)
+    return (raw.tz_localize("UTC") if raw.tzinfo is None else raw.tz_convert("UTC")).to_pydatetime()
+
+
 def _cal_bounds_half_open(cal: Any, start: Any, end: Any) -> tuple[dt.datetime, dt.datetime]:
     if hasattr(cal, "bounds_to_utc_half_open"):
-        return cal.bounds_to_utc_half_open(start, end)
+        s_utc, e_excl = cal.bounds_to_utc_half_open(start, end)
+        return _to_utc_datetime(s_utc), _to_utc_datetime(e_excl)
     s_is_dt = is_datetime_bound(start)
     e_is_dt = is_datetime_bound(end)
     s_parsed = _parse_iso_timestamp_to_utc(start, dt.timezone.utc) if s_is_dt else _parse_iso_date(start)
     e_parsed = _parse_iso_timestamp_to_utc(end, dt.timezone.utc) if e_is_dt else _parse_iso_date(end)
     s_utc, e_excl = cal.date_range_to_utc_half_open_bounds(start, end)
-    s_raw = pd.Timestamp(s_utc)
-    s_cal_u = s_raw.tz_localize("UTC") if s_raw.tzinfo is None else s_raw.tz_convert("UTC")
-    e_raw = pd.Timestamp(e_excl)
-    e_cal_u = e_raw.tz_localize("UTC") if e_raw.tzinfo is None else e_raw.tz_convert("UTC")
+    s_cal_u = pd.Timestamp(_to_utc_datetime(s_utc))
+    e_cal_u = pd.Timestamp(_to_utc_datetime(e_excl))
     s_ts = s_parsed if s_is_dt else s_cal_u
     e_ts = e_parsed if e_is_dt else e_cal_u
     if (e_ts < s_ts) if e_is_dt else (e_ts <= s_ts):
@@ -5006,26 +5040,10 @@ class MarketDataCache:
         require(isinstance(primary, dict), "missing primary")
         symbol = primary.get("canonical_symbol")
         require(isinstance(symbol, str) and ":" in symbol, "invalid primary symbol")
-        def _parse_manifest_bound(val: Any, *, is_end: bool) -> pd.Timestamp:
-            if not isinstance(val, str) or not val or val != val.strip():
-                raise SnapshotIdentityMismatchError(f"Input manifest has invalid ISO bound {val!r}")
-            try:
-                if _ISO_DATE_ONLY_RE.fullmatch(val):
-                    d_obj = _parse_iso_date(val)
-                    ts = pd.Timestamp(d_obj, tz="UTC")
-                    if is_end:
-                        ts += pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1)
-                    return ts
-                if _ISO_DATETIME_RE.fullmatch(val):
-                    return _parse_iso_timestamp_to_utc(val, dt.timezone.utc)
-            except (TypeError, ValueError, CalendarRangeError) as exc:
-                raise SnapshotIdentityMismatchError(f"Input manifest has invalid ISO bound {val!r}") from exc
-            raise SnapshotIdentityMismatchError(f"Input manifest has invalid ISO bound {val!r}")
-
         def bounds(entry: dict[str, Any], start: str, end: str) -> tuple[pd.Timestamp, pd.Timestamp]:
             try:
-                first = _parse_manifest_bound(entry[start], is_end=False)
-                last = _parse_manifest_bound(entry[end], is_end=True)
+                first = _parse_strict_iso_bound(entry[start], is_end=False)
+                last = _parse_strict_iso_bound(entry[end], is_end=True)
                 require(not pd.isna(first) and not pd.isna(last) and first <= last, "invalid or reversed window")
                 return first, last
             except SnapshotIdentityMismatchError:
@@ -5050,13 +5068,16 @@ class MarketDataCache:
                 require(entry.get("adjustment") == "splits", "split role adjustment mismatch")
             require(_is_sha64(entry.get("snapshot_sha256")) and _is_sha64(entry.get("replay_manifest_id")), "invalid OHLCV snapshot binding")
             acquisition = self._read_and_validate_manifest(entry["replay_manifest_id"])
+            if kind == "ohlcv_splits":
+                split_start, split_end = bounds(entry, "start_date", "end_date")
+                require(split_start <= primary_start and split_end >= primary_end, "split window does not cover primary")
             try:
                 cal_id_acq = acquisition.get("calendar_id") or (acquisition.get("instrument") or {}).get("calendar_id")
                 if isinstance(cal_id_acq, str) and cal_id_acq.strip():
                     get_market_calendar(cal_id_acq).validate_bounds(entry["start_date"], entry["end_date"])
                 else:
                     _validate_utc_bounds(entry["start_date"], entry["end_date"])
-            except (CalendarRangeError, ValueError) as exc:
+            except (KeyError, CalendarRangeError, ValueError) as exc:
                 raise SnapshotIdentityMismatchError("Input manifest window bounds failed calendar validation") from exc
             key = acquisition["logical_key"]
             require(acquisition["content_sha256"] == entry["snapshot_sha256"], "OHLCV content binding mismatch")
@@ -5065,8 +5086,6 @@ class MarketDataCache:
                 require(entry["dataset_version"] == acquisition["dataset_version"], "OHLCV dataset version mismatch")
             if kind == "ohlcv_splits":
                 require(key["adjustment"] == "splits", "split acquisition adjustment mismatch")
-                split_start, split_end = bounds(entry, "start_date", "end_date")
-                require(split_start <= primary_start and split_end >= primary_end, "split window does not cover primary")
             else:
                 effective = normalize_adjustment(acquisition["effective_adjustment"])
                 identity = InstrumentIdentity.from_dict(acquisition["instrument"])
@@ -5199,11 +5218,18 @@ class MarketDataCache:
         body = self.read_input_manifest(input_manifest_id)
         calendar_context = None
         if calendar_window is not None and body.get("calendar"):
-            start, end = (pd.to_datetime(value, utc=True) for value in calendar_window)
+            if not isinstance(calendar_window, (tuple, list)) or len(calendar_window) != 2:
+                raise SnapshotIdentityMismatchError("Invalid calendar_window override")
+            start = _parse_strict_iso_bound(calendar_window[0], is_end=False, allow_datetime_objs=True)
+            end = _parse_strict_iso_bound(calendar_window[1], is_end=True, allow_datetime_objs=True)
+            if pd.isna(start) or pd.isna(end) or start > end:
+                raise SnapshotIdentityMismatchError("Invalid or reversed calendar_window override")
             years = {int(part["year"]) for part in body["calendar"]}
             if not set(range(start.year, end.year + 1)) <= years:
                 raise SnapshotIdentityMismatchError("Pinned calendar partitions do not cover the requested derived context; no live substitution is permitted")
             parts = [part for part in body["calendar"] if start.year <= int(part["year"]) <= end.year]
+            if not parts:
+                raise SnapshotIdentityMismatchError("Pinned calendar partitions do not cover the requested derived context; no live substitution is permitted")
             roles = {part.get("role") or f"calendar:{'-'.join(part['countries'])}:{part['year']}" for part in parts}
             calendar_context = {"calendar_window_start_utc": start.isoformat(), "calendar_window_end_utc": end.isoformat(),
                                 "calendar": parts,
@@ -5361,8 +5387,8 @@ class MarketDataCache:
                     dt_s = dt_s.tz_localize("UTC") if dt_s.tzinfo is None else dt_s.tz_convert("UTC")
                     dt_e = pd.Timestamp(cw_e)
                     dt_e = dt_e.tz_localize("UTC") if dt_e.tzinfo is None else dt_e.tz_convert("UTC")
-                    s_ts = int(dt_s.to_pydatetime().timestamp())
-                    e_ts = int(dt_e.to_pydatetime().timestamp())
+                    s_ts = int(dt_s.timestamp())
+                    e_ts = int(dt_e.timestamp())
                     comb = comb[(comb["timestamp"] >= s_ts) & (comb["timestamp"] <= e_ts)]
                 out["calendar_df"] = comb.reset_index(drop=True)
             else:

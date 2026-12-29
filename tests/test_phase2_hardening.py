@@ -731,15 +731,7 @@ class TestP203AStrictProvenancePersistence(unittest.TestCase):
         self.assertEqual(row["snapshot_sha256"], prov["snapshot_sha256"])
         self.assertEqual(len(self.store.list_snapshot_refs("ok_pinned_tv")), 1)
 
-        leg = engine.run_backtest({"dataset_id": "LEGACY:SPY_5Y", "strategy": "MACrossover"}).to_dict()
-        leg["metadata"]["dataset_id"] = "LEGACY_CSV:AAPL"
-        leg["metadata"]["data_provenance"] = {
-            "provider": "legacy_csv_local",
-            "dataset_id": "LEGACY_CSV:AAPL",
-            "canonical_symbol": None,
-            "snapshot_sha256": None,
-            "replay_manifest_id": None,
-        }
+        leg = engine.run_backtest({"dataset_id": "LEGACY_CSV:AAPL", "strategy": "MACrossover"}).to_dict()
         self.store.save_run("ok_legacy_local", {"dataset_id": "LEGACY_CSV:AAPL"}, leg)
         lrow = self.store.get_run("ok_legacy_local")
         self.assertIsNotNone(lrow)
