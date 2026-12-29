@@ -382,6 +382,8 @@ def _parse_strict_iso_bound(val: Any, *, is_end: bool = False, allow_datetime_ob
             raise SnapshotIdentityMismatchError(f"Input manifest has invalid ISO bound {val!r}") from exc
         raise SnapshotIdentityMismatchError(f"Input manifest has invalid ISO bound {val!r}")
     if allow_datetime_objs and not isinstance(val, bool):
+        if val is pd.NaT:
+            raise SnapshotIdentityMismatchError(f"Input manifest has invalid ISO bound {val!r}")
         try:
             if isinstance(val, pd.Timestamp):
                 if pd.isna(val):
@@ -389,6 +391,8 @@ def _parse_strict_iso_bound(val: Any, *, is_end: bool = False, allow_datetime_ob
                 return val.tz_localize("UTC") if val.tzinfo is None else val.tz_convert("UTC")
             if isinstance(val, dt.datetime):
                 ts = pd.Timestamp(val)
+                if pd.isna(ts):
+                    raise SnapshotIdentityMismatchError(f"Input manifest has invalid ISO bound {val!r}")
                 return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
             if isinstance(val, dt.date):
                 ts = pd.Timestamp(val, tz="UTC")
@@ -4301,11 +4305,15 @@ class MarketDataCache:
             raise ValueError("countries must contain at least one country code")
         if start_utc is ... or end_utc is ...:
             raise ValueError("start_utc and end_utc are required")
-        dt_start = pd.Timestamp(start_utc)
-        dt_start = (dt_start.tz_localize("UTC") if dt_start.tzinfo is None else dt_start.tz_convert("UTC")).to_pydatetime()
-        dt_end = pd.Timestamp(end_utc)
-        dt_end = (dt_end.tz_localize("UTC") if dt_end.tzinfo is None else dt_end.tz_convert("UTC")).to_pydatetime()
-        if dt_end < dt_start:
+        ts_start = pd.Timestamp(start_utc)
+        if pd.isna(ts_start):
+            raise ValueError("start_utc must be a valid timestamp")
+        ts_start = ts_start.tz_localize("UTC") if ts_start.tzinfo is None else ts_start.tz_convert("UTC")
+        ts_end = pd.Timestamp(end_utc)
+        if pd.isna(ts_end):
+            raise ValueError("end_utc must be a valid timestamp")
+        ts_end = ts_end.tz_localize("UTC") if ts_end.tzinfo is None else ts_end.tz_convert("UTC")
+        if ts_end < ts_start:
             raise ValueError("end_utc must be >= start_utc")
         imp_norm = normalize_economic_importance(min_importance)
 
@@ -4313,7 +4321,7 @@ class MarketDataCache:
         self._ensure_safe_dir(self.calendar_meta_dir, create=True)
 
         now = self._now_utc()
-        years = list(range(dt_start.year, dt_end.year + 1))
+        years = list(range(ts_start.year, ts_end.year + 1))
         part_dfs: list[pd.DataFrame] = []
         partitions_meta: list[dict[str, Any]] = []
         all_warnings: list[str] = []
@@ -4471,9 +4479,7 @@ class MarketDataCache:
                 combined["event_ts_utc"] = pd.to_datetime(combined["event_ts_utc"], utc=True).dt.as_unit("ns")
                 combined = combined.sort_values(["timestamp", "event_id"], kind="mergesort")
                 combined = combined.drop_duplicates(subset=["event_id"], keep="last")
-                s_ts = int(dt_start.timestamp())
-                e_ts = int(dt_end.timestamp())
-                combined = combined[(combined["timestamp"] >= s_ts) & (combined["timestamp"] <= e_ts)].reset_index(drop=True)
+                combined = combined[(combined["event_ts_utc"] >= ts_start) & (combined["event_ts_utc"] <= ts_end)].reset_index(drop=True)
             else:
                 combined = part_dfs[0].copy()
         else:
@@ -5362,7 +5368,7 @@ class MarketDataCache:
                 df_c, _ = self.get_or_fetch_economic_calendar(
                     countries=tuple(cinfo.get("countries") or ("US",)),
                     start_utc=f"{int(cinfo['year'])}-01-01T00:00:00Z",
-                    end_utc=f"{int(cinfo['year'])}-12-31T23:59:59Z",
+                    end_utc=f"{int(cinfo['year'])}-12-31T23:59:59.999999999Z",
                     min_importance=str(cinfo.get("min_importance", "medium")),
                     cache_only=True,
                     pinned_year_snapshots={int(cinfo["year"]): cinfo["snapshot_sha256"]},
@@ -5387,9 +5393,7 @@ class MarketDataCache:
                     dt_s = dt_s.tz_localize("UTC") if dt_s.tzinfo is None else dt_s.tz_convert("UTC")
                     dt_e = pd.Timestamp(cw_e)
                     dt_e = dt_e.tz_localize("UTC") if dt_e.tzinfo is None else dt_e.tz_convert("UTC")
-                    s_ts = int(dt_s.timestamp())
-                    e_ts = int(dt_e.timestamp())
-                    comb = comb[(comb["timestamp"] >= s_ts) & (comb["timestamp"] <= e_ts)]
+                    comb = comb[(comb["event_ts_utc"] >= dt_s) & (comb["event_ts_utc"] <= dt_e)]
                 out["calendar_df"] = comb.reset_index(drop=True)
             else:
                 from tv_provider import _empty_economic_calendar_df

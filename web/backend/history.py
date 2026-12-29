@@ -71,12 +71,15 @@ def _is_pos_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool) and val >= 1
 
 
-def _strict_finite_num(val: Any, label: str) -> float:
+def _strict_float(val: Any, label: str) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
-        raise PersistenceInvariantError(f"{label} must be a finite number.")
-    out = float(val)
+        raise PersistenceInvariantError(f"Invalid numeric setting for {label}: {val!r}")
+    try:
+        out = float(val)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise PersistenceInvariantError(f"Invalid or out-of-range numeric value for {label}: {val!r}") from exc
     if not math.isfinite(out):
-        raise PersistenceInvariantError(f"{label} must be a finite number.")
+        raise PersistenceInvariantError(f"Non-finite numeric setting for {label}: {val!r}")
     return out
 
 
@@ -100,10 +103,10 @@ def _validate_curve_points(
         for rk in ("equity", "drawdown", "benchmark_equity"):
             if rk not in pt:
                 raise PersistenceInvariantError(f"Persisted result {field_name}[{idx}] missing required field '{rk}'.")
-            _strict_finite_num(pt[rk], f"{field_name}[{idx}].{rk}")
+            _strict_float(pt[rk], f"{field_name}[{idx}].{rk}")
         for ok in ("open", "close"):
             if pt.get(ok) is not None:
-                _strict_finite_num(pt[ok], f"{field_name}[{idx}].{ok}")
+                _strict_float(pt[ok], f"{field_name}[{idx}].{ok}")
     return raw_curve
 
 
@@ -113,7 +116,7 @@ def _validate_metrics_dict(raw_metrics: Any) -> dict[str, Any]:
     if not isinstance(raw_metrics, dict):
         raise PersistenceInvariantError("Persisted result metrics must be a JSON object or null.")
     if raw_metrics.get("starting_capital") is not None:
-        _strict_finite_num(raw_metrics["starting_capital"], "metrics.starting_capital")
+        _strict_float(raw_metrics["starting_capital"], "metrics.starting_capital")
     return raw_metrics
 
 
@@ -165,15 +168,6 @@ def _strict_eq(a: Any, b: Any) -> bool:
     if isinstance(a, (bool, int, float)) or isinstance(b, (bool, int, float)):
         return type(a) is type(b) and a == b
     return a == b
-
-
-def _strict_float(val: Any, label: str) -> float:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        raise PersistenceInvariantError(f"Invalid numeric setting for {label}: {val!r}")
-    out = float(val)
-    if not math.isfinite(out):
-        raise PersistenceInvariantError(f"Non-finite numeric setting for {label}: {val!r}")
-    return out
 
 
 def _strict_int(val: Any, label: str) -> int:
@@ -532,7 +526,14 @@ def _validate_persisted_phase4_settings(
     meta = result.get("metadata") or {}
     if not isinstance(meta, dict):
         raise PersistenceInvariantError("Persisted result metadata must be a JSON object.")
-    _validate_metrics_dict(result.get("metrics"))
+    raw_metrics = _validate_metrics_dict(result.get("metrics"))
+    if kind == "wfa":
+        stitched_metrics = result.get("stitched_metrics")
+        if not isinstance(stitched_metrics, dict):
+            raise PersistenceInvariantError("WFA result stitched_metrics must be a JSON object.")
+        for mk, mv in stitched_metrics.items():
+            if mv is not None:
+                _strict_float(mv, f"stitched_metrics.{mk}")
     raw_summary = provenance.get("fitted_transforms_summary")
     if raw_summary is not None and not isinstance(raw_summary, dict):
         raise PersistenceInvariantError("fitted_transforms_summary must be a JSON object.")
@@ -702,6 +703,17 @@ def _validate_persisted_phase4_settings(
             if res_sess is not None and _canon_tv_sess(pins["session_type"]) != _canon_tv_sess(res_sess):
                 raise PersistenceInvariantError("Effective saved session_type contradicts its result provenance")
 
+        eff_starting_capital = _strict_float(config.get("starting_capital", 100_000.0), "starting_capital")
+        if eff_starting_capital <= 0.0:
+            raise PersistenceInvariantError("Effective saved starting_capital must be positive.")
+        if kind == "backtest" and raw_metrics:
+            if "starting_capital" not in raw_metrics or raw_metrics["starting_capital"] is None:
+                raise PersistenceInvariantError("Effective saved starting_capital missing from metrics.starting_capital")
+            if not math.isclose(eff_starting_capital, _strict_float(raw_metrics["starting_capital"], "metrics.starting_capital"), rel_tol=0.0, abs_tol=1e-9):
+                raise PersistenceInvariantError("Effective saved starting_capital contradicts metrics.starting_capital")
+        elif "starting_capital" in raw_metrics and raw_metrics["starting_capital"] is not None:
+            if not math.isclose(eff_starting_capital, _strict_float(raw_metrics["starting_capital"], "metrics.starting_capital"), rel_tol=0.0, abs_tol=1e-9):
+                raise PersistenceInvariantError("Effective saved starting_capital contradicts metrics.starting_capital")
         for field, default in (
             ("starting_capital", 100_000.0),
             ("commission_pct", 0.0),
@@ -1376,7 +1388,6 @@ def _validate_persisted_phase4_settings(
                 obs_first_sess = pd.to_datetime(observed.index.min(), utc=True).strftime("%Y-%m-%d")
                 obs_last_sess = pd.to_datetime(observed.index.max(), utc=True).strftime("%Y-%m-%d")
             source_im_id = options.get("input_manifest_id")
-            source_primary = ((pins.get("manifest_body") or {}).get("primary_ohlcv") or {})
             for bound_name, cfg_val, prov_val, prov_key in (
                 ("start_date", pins["start_date"], prov_req_start, "requested_start_utc"),
                 ("end_date", pins["end_date"], prov_req_end, "requested_end_utc"),

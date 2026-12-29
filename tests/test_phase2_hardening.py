@@ -731,8 +731,14 @@ class TestP203AStrictProvenancePersistence(unittest.TestCase):
         self.assertEqual(row["snapshot_sha256"], prov["snapshot_sha256"])
         self.assertEqual(len(self.store.list_snapshot_refs("ok_pinned_tv")), 1)
 
-        leg = engine.run_backtest({"dataset_id": "LEGACY_CSV:AAPL", "strategy": "MACrossover"}).to_dict()
-        self.store.save_run("ok_legacy_local", {"dataset_id": "LEGACY_CSV:AAPL"}, leg)
+        with tempfile.TemporaryDirectory(prefix="qb_leg_local_") as _leg_td:
+            leg_dir = Path(_leg_td)
+            idx_l = pd.date_range("2022-01-03", periods=60, freq="B", name="Date")
+            cl_l = 100.0 + np.sin(np.arange(len(idx_l)))
+            pd.DataFrame({"Open": cl_l, "High": cl_l + 1.0, "Low": cl_l - 1.0, "Close": cl_l, "Volume": 100_000.0}, index=idx_l).to_csv(leg_dir / "AAPL.csv")
+            with patch.object(engine, "DATA_DIR", leg_dir):
+                leg = engine.run_backtest({"dataset_id": "LEGACY_CSV:AAPL", "strategy": "MACrossover", "params": {"short_window": 5, "long_window": 15}}).to_dict()
+                self.store.save_run("ok_legacy_local", {"dataset_id": "LEGACY_CSV:AAPL", "params": {"short_window": 5, "long_window": 15}}, leg)
         lrow = self.store.get_run("ok_legacy_local")
         self.assertIsNotNone(lrow)
         self.assertEqual(lrow["provider"], "legacy_csv_local")

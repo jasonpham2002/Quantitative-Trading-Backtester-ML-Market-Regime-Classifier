@@ -5280,6 +5280,105 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_r38_exact_calendar_ts_bounds_nat_capital_stitched_metrics_and_overflow_invariants(self) -> None:
+        import datetime as dt
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = RunHistoryStore(root / "runs.db")
+            try:
+                def _reject(label: str, kind: str, cfg: dict, res: dict, *, cache_obj=None) -> None:
+                    before = tuple(store._conn.iterdump())
+                    if kind == "backtest":
+                        with self.subTest(case=label, path="save_run"), self.assertRaises(PersistenceInvariantError):
+                            store.save_run(f"bad_{label}", cfg, res, cache=cache_obj)
+                    with self.subTest(case=label, path="upsert_job"), self.assertRaises(PersistenceInvariantError):
+                        store.upsert_job(
+                            job_id=f"bad_{label}", kind=kind, label=label, status="completed",
+                            created_at=1.0, config=cfg, result=res, cache=cache_obj,
+                        )
+                    self.assertEqual(before, tuple(store._conn.iterdump()))
+
+                # 1. Exact UTC calendar timestamp bounds (no float64 +1s leak or sub-second truncation)
+                c = self.h.cache(root / "cache_r38")
+                cal_df = c.provider.calendar_df.copy()
+                tpl = cal_df.iloc[0].to_dict()
+                extra_rows = []
+                for eid, ts_str in (
+                    ("evt_jun30_1330", "2019-06-30T13:30:00Z"),
+                    ("evt_jul01_0000", "2019-07-01T00:00:00Z"),
+                ):
+                    ts_val = pd.Timestamp(ts_str)
+                    row = dict(tpl)
+                    row["event_id"] = eid
+                    row["event_ts_utc"] = ts_val
+                    if "scheduled_release_ts_utc" in row:
+                        row["scheduled_release_ts_utc"] = ts_val
+                    if "timestamp" in row:
+                        row["timestamp"] = int(ts_val.timestamp())
+                    extra_rows.append(row)
+                c.provider.calendar_df = pd.concat([cal_df, pd.DataFrame(extra_rows)], ignore_index=True)
+
+                bt = json.loads(json.dumps(engine.run_backtest(self.h.cfg, cache=c).to_dict()))
+                mid = bt["metadata"]["data_provenance"]["input_manifest_id"]
+                direct_df, _ = c.get_or_fetch_economic_calendar(
+                    ("US",), "2019-01-01", "2019-06-30T23:59:59.999999999Z", cache_only=True
+                )
+                direct_ids = direct_df["event_id"].tolist()
+                for cw in (("2019-01-01", "2019-06-30"), (dt.date(2019, 1, 1), dt.date(2019, 6, 30))):
+                    rp_df = c.replay_input_manifest(mid, calendar_window=cw)["calendar_df"]
+                    rp_ids = rp_df["event_id"].tolist()
+                    self.assertIn("evt_jun30_1330", rp_ids)
+                    self.assertNotIn("evt_jul01_0000", rp_ids)
+                    self.assertEqual(rp_ids, direct_ids)
+                rp_before = c.replay_input_manifest(
+                    mid, calendar_window=("2019-06-30T00:00:00Z", "2019-06-30T13:29:59.999999999Z")
+                )["calendar_df"]
+                self.assertNotIn("evt_jun30_1330", rp_before["event_id"].tolist())
+                rp_after = c.replay_input_manifest(
+                    mid, calendar_window=("2019-06-30T13:30:00.500Z", "2019-07-02T00:00:00Z")
+                )["calendar_df"]
+                self.assertNotIn("evt_jun30_1330", rp_after["event_id"].tolist())
+                self.assertIn("evt_jul01_0000", rp_after["event_id"].tolist())
+
+                # 2. _parse_strict_iso_bound rejects pd.NaT even when allow_datetime_objs=True
+                with self.assertRaises(tv_cache.SnapshotIdentityMismatchError):
+                    tv_cache._parse_strict_iso_bound(pd.NaT, allow_datetime_objs=True)
+
+                # 3. metrics.starting_capital reconciliation & 10**400 OverflowError protection
+                store.save_run("ok_r38_a", self.h.cfg, bt, cache=c)
+                store.save_run("ok_r38_b", self.h.cfg, bt, cache=c)
+                cmp_res = store.get_runs_for_comparison(["ok_r38_a", "ok_r38_b"])
+                self.assertEqual(cmp_res["runs"][0]["normalized_series"][0]["return_pct"], 0.0)
+                for tag, mut_fn in (
+                    ("cap_1", lambda r: r["metrics"].__setitem__("starting_capital", 1)),
+                    ("cap_none", lambda r: r["metrics"].__setitem__("starting_capital", None)),
+                    ("cap_del", lambda r: r["metrics"].pop("starting_capital", None)),
+                    ("cap_huge", lambda r: r["metrics"].__setitem__("starting_capital", 10**400)),
+                    ("eq_huge", lambda r: r["equity_curve"][0].__setitem__("equity", 10**400)),
+                ):
+                    bad = copy.deepcopy(bt)
+                    mut_fn(bad)
+                    _reject(tag, "backtest", self.h.cfg, bad, cache_obj=c)
+
+                # 4. WFA stitched_metrics container & numeric overflow validation
+                wfa_cfg = {**self.h.cfg, "n_folds": 3, "train_ratio": 0.5, "purge_gap": 5, "mode": "expanding"}
+                wfa_res = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(wfa_cfg, cache=c)))
+                store.upsert_job(
+                    job_id="ok_r38_wfa", kind="wfa", label="wfa", status="completed",
+                    created_at=1.0, config=wfa_cfg, result=wfa_res, cache=c,
+                )
+                for tag, bad_sm in (
+                    ("sm_list", ["bad"]),
+                    ("sm_none", None),
+                    ("sm_huge", {**wfa_res["stitched_metrics"], "sharpe_ratio": 10**400}),
+                ):
+                    bad_wfa = copy.deepcopy(wfa_res)
+                    bad_wfa["stitched_metrics"] = bad_sm
+                    _reject(tag, "wfa", wfa_cfg, bad_wfa, cache_obj=c)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
