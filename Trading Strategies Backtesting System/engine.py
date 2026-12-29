@@ -50,6 +50,11 @@ from pipeline import (
 )
 from market_calendar import (
     MarketCalendar,
+    UTC,
+    _ISO_DATE_ONLY_RE,
+    _ISO_DATETIME_RE,
+    _parse_iso_date,
+    _parse_iso_timestamp_to_utc,
     format_series_timestamp,
     get_annualization_factor,
     get_market_calendar,
@@ -206,9 +211,24 @@ def _slice_window_df(
     """UTC-safe inclusive window slicer handling naive daily CSVs, UTC intraday/weekly, and exact ISO instants."""
     start_date = _parse_optional_date(start_date, "start_date")
     end_date = _parse_optional_date(end_date, "end_date")
+    is_tz_aware = isinstance(df.index, pd.DatetimeIndex) and df.index.tz is not None
+    if start_date and end_date:
+        if calendar is not None and is_tz_aware:
+            calendar.validate_bounds(start_date, end_date)
+        else:
+            s_is_dt = is_datetime_bound(start_date)
+            e_is_dt = is_datetime_bound(end_date)
+            s_ts = _parse_iso_timestamp_to_utc(start_date, UTC) if s_is_dt else pd.Timestamp(_parse_iso_date(start_date), tz="UTC")
+            if e_is_dt:
+                e_ts = _parse_iso_timestamp_to_utc(end_date, UTC)
+                if e_ts < s_ts:
+                    raise ValueError("End date must be on or after Start date.")
+            else:
+                e_excl = pd.Timestamp(_parse_iso_date(end_date), tz="UTC") + pd.Timedelta(days=1)
+                if e_excl <= s_ts:
+                    raise ValueError("End date must be on or after Start date.")
     if df.empty or (not start_date and not end_date):
         return df.copy()
-    is_tz_aware = isinstance(df.index, pd.DatetimeIndex) and df.index.tz is not None
     if is_tz_aware:
         if calendar is not None:
             return calendar.filter_df_by_bounds(
@@ -216,38 +236,30 @@ def _slice_window_df(
             )
         out = df
         if start_date:
-            s_ts = pd.Timestamp(start_date)
-            s_u = s_ts.tz_localize("UTC") if s_ts.tzinfo is None else s_ts.tz_convert("UTC")
-            out = out.loc[out.index >= s_u]
+            s_ts = _parse_iso_timestamp_to_utc(start_date, UTC) if is_datetime_bound(start_date) else pd.Timestamp(_parse_iso_date(start_date), tz="UTC")
+            out = out.loc[out.index >= s_ts]
         if end_date:
             if is_datetime_bound(end_date):
-                e_ts = pd.Timestamp(end_date)
-                e_u = e_ts.tz_localize("UTC") if e_ts.tzinfo is None else e_ts.tz_convert("UTC")
-                if start_date and e_u < s_u:
-                    raise ValueError("End date must be on or after Start date.")
-                out = out.loc[out.index <= e_u]
+                e_ts = _parse_iso_timestamp_to_utc(end_date, UTC)
+                out = out.loc[out.index <= e_ts]
             else:
-                e_ts = pd.Timestamp(str(end_date)[:10], tz="UTC") + pd.Timedelta(days=1)
-                if start_date and e_ts <= s_u:
-                    raise ValueError("End date must be on or after Start date.")
-                out = out.loc[out.index < e_ts]
+                e_excl = pd.Timestamp(_parse_iso_date(end_date), tz="UTC") + pd.Timedelta(days=1)
+                out = out.loc[out.index < e_excl]
         return out.copy()
     out = df.copy()
     if start_date:
-        s_ts = pd.Timestamp(start_date)
-        s_n = s_ts.tz_convert("UTC").tz_localize(None) if s_ts.tzinfo is not None else s_ts
+        s_n = (
+            _parse_iso_timestamp_to_utc(start_date, UTC).tz_localize(None)
+            if is_datetime_bound(start_date)
+            else pd.Timestamp(_parse_iso_date(start_date))
+        )
         out = out.loc[out.index >= s_n]
     if end_date:
         if is_datetime_bound(end_date):
-            e_ts = pd.Timestamp(end_date)
-            e_n = e_ts.tz_convert("UTC").tz_localize(None) if e_ts.tzinfo is not None else e_ts
-            if start_date and e_n < s_n:
-                raise ValueError("End date must be on or after Start date.")
+            e_n = _parse_iso_timestamp_to_utc(end_date, UTC).tz_localize(None)
             out = out.loc[out.index <= e_n]
         else:
-            e_excl = pd.Timestamp(str(end_date)[:10]) + pd.Timedelta(days=1)
-            if start_date and e_excl <= s_n:
-                raise ValueError("End date must be on or after Start date.")
+            e_excl = pd.Timestamp(_parse_iso_date(end_date)) + pd.Timedelta(days=1)
             out = out.loc[out.index < e_excl]
     return out
 
@@ -559,6 +571,15 @@ def list_datasets(*, cache: MarketDataCache | None = None) -> list[dict[str, Any
     return datasets
 
 
+def _format_utc_canonical_ts(ts: pd.Timestamp) -> str:
+    u = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+    frac_ns = int(u.microsecond) * 1000 + int(u.nanosecond)
+    if frac_ns == 0:
+        return u.strftime("%Y-%m-%dT%H:%M:%SZ")
+    frac_str = f"{frac_ns:09d}".rstrip("0")
+    return f"{u.strftime('%Y-%m-%dT%H:%M:%S')}.{frac_str}Z"
+
+
 def _parse_optional_date(raw: Any, field_name: str) -> str | None:
     if raw is None:
         return None
@@ -567,50 +588,24 @@ def _parse_optional_date(raw: Any, field_name: str) -> str | None:
     if isinstance(raw, pd.Timestamp):
         if pd.isna(raw):
             raise ValueError(f"Invalid {field_name} '{raw}'. Expected YYYY-MM-DD or ISO-8601 UTC timestamp.")
-        s = raw.isoformat()
-    elif isinstance(raw, dt.datetime):
-        s = raw.isoformat()
-    elif isinstance(raw, dt.date):
+        return _format_utc_canonical_ts(raw)
+    if isinstance(raw, dt.datetime):
+        return _format_utc_canonical_ts(pd.Timestamp(raw))
+    if isinstance(raw, dt.date):
         return raw.strftime("%Y-%m-%d")
-    elif isinstance(raw, str):
-        s = raw.strip()
-        if not s:
-            return None
-    else:
+    if not isinstance(raw, str):
         raise ValueError(f"Invalid {field_name} '{raw}'. Expected YYYY-MM-DD or ISO-8601 UTC timestamp.")
-    s_norm = s
-    if is_datetime_bound(s):
-        if len(s_norm) > 10 and s_norm[10] == "t":
-            s_norm = s_norm[:10] + "T" + s_norm[11:]
-        if "," in s_norm:
-            s_norm = s_norm.replace(",", ".", 1)
-        if s_norm.endswith(("Z", "z")):
-            s_norm = s_norm[:-1] + "+00:00"
+    s = raw.strip()
+    if not s:
+        return None
     try:
-        ts = pd.Timestamp(s_norm)
-        if pd.isna(ts):
-            raise ValueError()
-        has_time = (
-            is_datetime_bound(raw)
-            or is_datetime_bound(s)
-            or ts.tzinfo is not None
-            or ts.hour != 0
-            or ts.minute != 0
-            or ts.second != 0
-            or ts.microsecond != 0
-            or ts.nanosecond != 0
-            or ":" in s
-        )
-        if has_time:
-            u = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
-            frac_ns = int(u.microsecond) * 1000 + int(u.nanosecond)
-            if frac_ns == 0:
-                return u.strftime("%Y-%m-%dT%H:%M:%SZ")
-            frac_str = f"{frac_ns:09d}".rstrip("0")
-            return f"{u.strftime('%Y-%m-%dT%H:%M:%S')}.{frac_str}Z"
-        return ts.strftime("%Y-%m-%d")
-    except Exception as exc:
+        if _ISO_DATE_ONLY_RE.fullmatch(s):
+            return _parse_iso_date(s).isoformat()
+        if _ISO_DATETIME_RE.fullmatch(s):
+            return _format_utc_canonical_ts(_parse_iso_timestamp_to_utc(s, UTC))
+    except ValueError as exc:
         raise ValueError(f"Invalid {field_name} '{raw}'. Expected YYYY-MM-DD or ISO-8601 UTC timestamp.") from exc
+    raise ValueError(f"Invalid {field_name} '{raw}'. Expected YYYY-MM-DD or ISO-8601 UTC timestamp.")
 
 
 def _build_legacy_provenance(

@@ -374,8 +374,12 @@ def _cal_bounds_half_open(cal: Any, start: Any, end: Any) -> tuple[dt.datetime, 
     s_parsed = _parse_iso_timestamp_to_utc(start, dt.timezone.utc) if s_is_dt else _parse_iso_date(start)
     e_parsed = _parse_iso_timestamp_to_utc(end, dt.timezone.utc) if e_is_dt else _parse_iso_date(end)
     s_utc, e_excl = cal.date_range_to_utc_half_open_bounds(start, end)
-    s_ts = s_parsed if s_is_dt else pd.Timestamp(s_utc)
-    e_ts = e_parsed if e_is_dt else pd.Timestamp(e_excl)
+    s_raw = pd.Timestamp(s_utc)
+    s_cal_u = s_raw.tz_localize("UTC") if s_raw.tzinfo is None else s_raw.tz_convert("UTC")
+    e_raw = pd.Timestamp(e_excl)
+    e_cal_u = e_raw.tz_localize("UTC") if e_raw.tzinfo is None else e_raw.tz_convert("UTC")
+    s_ts = s_parsed if s_is_dt else s_cal_u
+    e_ts = e_parsed if e_is_dt else e_cal_u
     if (e_ts < s_ts) if e_is_dt else (e_ts <= s_ts):
         raise CalendarRangeError(f"end {end!r} precedes start {start!r}")
     return s_utc, e_excl
@@ -2104,8 +2108,12 @@ class MarketDataCache:
         interval: str = "1D",
         session_type: str = "regular",
     ) -> pd.DataFrame:
-        has_s = start_date is not None and start_date != ""
-        has_e = end_date is not None and end_date != ""
+        if start_date == "":
+            start_date = None
+        if end_date == "":
+            end_date = None
+        has_s = start_date is not None
+        has_e = end_date is not None
         if has_s or has_e:
             if calendar is not None:
                 if has_s and has_e:
@@ -2604,8 +2612,12 @@ class MarketDataCache:
             raise CacheCorruptionError(f"Invalid snapshot SHA-256: {snapshot_sha256!r}")
         if replay_manifest_id is not None and not _is_sha64(replay_manifest_id):
             raise CacheCorruptionError(f"Invalid replay_manifest_id: {replay_manifest_id!r}")
-        has_start = start_date is not None and start_date != ""
-        has_end = end_date is not None and end_date != ""
+        if start_date == "":
+            start_date = None
+        if end_date == "":
+            end_date = None
+        has_start = start_date is not None
+        has_end = end_date is not None
         s_pre_dt = is_datetime_bound(start_date) if has_start else False
         e_pre_dt = is_datetime_bound(end_date) if has_end else False
         s_pre = (

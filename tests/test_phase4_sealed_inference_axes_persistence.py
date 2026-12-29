@@ -2560,24 +2560,24 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
                 ).to_csv(leg_dir / "FOO.csv", index=False)
                 with patch.object(engine, "DATA_DIR", leg_dir):
                     leg_local = json.loads(json.dumps(engine.run_backtest({"dataset_id": "LEGACY_CSV:FOO", "strategy": "MACrossover"}).to_dict()))
-                leg_unk = json.loads(json.dumps(leg_local))
-                leg_unk["metadata"]["strategy"] = "Unknown"
-                with self.assertRaises(PersistenceInvariantError):
-                    store.save_run("bad_leg_unk", {"dataset_id": "LEGACY_CSV:FOO", "strategy": "Unknown"}, leg_unk, cache=c)
-                leg_bad_mp = json.loads(json.dumps(leg_local))
-                leg_bad_mp["metadata"]["params"] = {"short_window": "x", "long_window": False}
-                with self.assertRaises(PersistenceInvariantError):
-                    store.save_run("bad_leg_mp", {"dataset_id": "LEGACY_CSV:FOO", "strategy": "MACrossover"}, leg_bad_mp, cache=c)
-                for label, cfg_mut, res_mut in (
-                    ("meta_edv", lambda g: g, lambda r: r["metadata"].__setitem__("expected_dataset_version", 1)),
-                    ("prov_edv", lambda g: g, lambda r: r["metadata"]["data_provenance"].__setitem__("expected_dataset_version", 1)),
-                    ("prov_empty_canon", lambda g: g, lambda r: r["metadata"]["data_provenance"].__setitem__("canonical_symbol", "")),
-                    ("cfg_canon", lambda g: {**g, "canonical_symbol": "NASDAQ:AAPL"}, lambda r: r),
-                    ("prm_canon", lambda g: {**g, "params": {"canonical_symbol": "NASDAQ:AAPL"}}, lambda r: r),
-                ):
-                    with self.subTest(leg_tv=label), self.assertRaises(PersistenceInvariantError):
-                        store.save_run(f"bad_ltv_{label}", cfg_mut({"dataset_id": "LEGACY_CSV:FOO", "strategy": "MACrossover"}), res_mut(json.loads(json.dumps(leg_local))), cache=c)
-                store.save_run("ok_leg_local_r24", {"dataset_id": "LEGACY_CSV:FOO", "strategy": "MACrossover"}, leg_local, cache=c)
+                    leg_unk = json.loads(json.dumps(leg_local))
+                    leg_unk["metadata"]["strategy"] = "Unknown"
+                    with self.assertRaises(PersistenceInvariantError):
+                        store.save_run("bad_leg_unk", {"dataset_id": "LEGACY_CSV:FOO", "strategy": "Unknown"}, leg_unk, cache=c)
+                    leg_bad_mp = json.loads(json.dumps(leg_local))
+                    leg_bad_mp["metadata"]["params"] = {"short_window": "x", "long_window": False}
+                    with self.assertRaises(PersistenceInvariantError):
+                        store.save_run("bad_leg_mp", {"dataset_id": "LEGACY_CSV:FOO", "strategy": "MACrossover"}, leg_bad_mp, cache=c)
+                    for label, cfg_mut, res_mut in (
+                        ("meta_edv", lambda g: g, lambda r: r["metadata"].__setitem__("expected_dataset_version", 1)),
+                        ("prov_edv", lambda g: g, lambda r: r["metadata"]["data_provenance"].__setitem__("expected_dataset_version", 1)),
+                        ("prov_empty_canon", lambda g: g, lambda r: r["metadata"]["data_provenance"].__setitem__("canonical_symbol", "")),
+                        ("cfg_canon", lambda g: {**g, "canonical_symbol": "NASDAQ:AAPL"}, lambda r: r),
+                        ("prm_canon", lambda g: {**g, "params": {"canonical_symbol": "NASDAQ:AAPL"}}, lambda r: r),
+                    ):
+                        with self.subTest(leg_tv=label), self.assertRaises(PersistenceInvariantError):
+                            store.save_run(f"bad_ltv_{label}", cfg_mut({"dataset_id": "LEGACY_CSV:FOO", "strategy": "MACrossover"}), res_mut(json.loads(json.dumps(leg_local))), cache=c)
+                    store.save_run("ok_leg_local_r24", {"dataset_id": "LEGACY_CSV:FOO", "strategy": "MACrossover"}, leg_local, cache=c)
 
                 # 10. Explicit None TradingView provenance rejected; manifest effective_session_type=None remains allowed
                 tech_cfg = {"dataset_id": "NASDAQ:AAPL", "strategy": "MACrossover", "adjustment": "splits", "params": {"short_window": 5, "long_window": 15}}
@@ -3696,10 +3696,12 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
                     with self.assertRaises(PersistenceInvariantError):
                         store.upsert_job(job_id="bad_r30_forged_frac_prov", kind="wfa", label="bad", status="completed", created_at=4, config=cfg_frac, result=forged_mid, cache=c)
 
-                    cfg_slash = {**base_leg, "start_date": "2019/02/01 12:00:00", "end_date": "2021-05-03"}
-                    res_slash = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(cfg_slash, cache=c)))
-                    self.assertEqual(res_slash["metadata"]["data_provenance"]["requested_start_utc"], "2019-02-01T12:00:00Z")
-                    store.upsert_job(job_id="ok_r30_slash", kind="wfa", label="slash", status="completed", created_at=5, config=cfg_slash, result=res_slash, cache=c)
+                    cfg_space = {**base_leg, "start_date": "2019-02-01 12:00:00", "end_date": "2021-05-03"}
+                    res_space = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(cfg_space, cache=c)))
+                    self.assertEqual(res_space["metadata"]["data_provenance"]["requested_start_utc"], "2019-02-01T12:00:00Z")
+                    store.upsert_job(job_id="ok_r30_space", kind="wfa", label="space", status="completed", created_at=5, config=cfg_space, result=res_space, cache=c)
+                    with self.assertRaises(ValueError):
+                        walk_forward.run_walk_forward_analysis({**base_leg, "start_date": "2019/02/01 12:00:00", "end_date": "2021-05-03"}, cache=c)
 
                     cfg_ws = {**base_leg, "start_date": "   ", "end_date": "   "}
                     res_ws = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(cfg_ws, cache=c)))
@@ -4085,12 +4087,12 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
                 rp_sw_res = json.loads(json.dumps(sweep.run_parameter_sweep(rp_sw_cfg, cache=c)))
                 self.assertEqual(rp_sw_res["metadata"]["base_params"]["fundamental_lag_days"], 60)
 
-                # 4. TradingView 1D & 1h non-ISO slash datetime & whitespace bounds execute AND persist cleanly
+                # 4. TradingView 1D & 1h space-separated ISO-8601 datetime & whitespace bounds execute AND persist cleanly
                 for tv_label, cache_obj, base_cfg in (
                     (
-                        "tv_1d_slash",
+                        "tv_1d_space",
                         c,
-                        {"dataset_id": "NASDAQ:AAPL", "strategy": "PureMLStrategy", "adjustment": "splits", "start_date": "2018/01/02 12:00:00", "params": {"feature_set": "basic", "model_type": "logistic_regression", "n_epochs": 5}},
+                        {"dataset_id": "NASDAQ:AAPL", "strategy": "PureMLStrategy", "adjustment": "splits", "start_date": "2018-01-02 12:00:00", "params": {"feature_set": "basic", "model_type": "logistic_regression", "n_epochs": 5}},
                     ),
                     (
                         "tv_1d_ws",
@@ -4098,9 +4100,9 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
                         {"dataset_id": "NASDAQ:AAPL", "strategy": "PureMLStrategy", "adjustment": "splits", "start_date": "   ", "end_date": "   ", "params": {"feature_set": "basic", "model_type": "logistic_regression", "n_epochs": 5}},
                     ),
                     (
-                        "tv_1h_slash",
+                        "tv_1h_space",
                         c_1h,
-                        {"dataset_id": "NASDAQ:AAPL", "strategy": "PureMLStrategy", "interval": "1h", "adjustment": "splits", "start_date": "2022/02/01 15:30:00", "params": {"feature_set": "basic", "model_type": "logistic_regression", "n_epochs": 5}},
+                        {"dataset_id": "NASDAQ:AAPL", "strategy": "PureMLStrategy", "interval": "1h", "adjustment": "splits", "start_date": "2022-02-01 15:30:00", "params": {"feature_set": "basic", "model_type": "logistic_regression", "n_epochs": 5}},
                     ),
                     (
                         "tv_1h_ws",
@@ -4603,6 +4605,229 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
                         tampered = copy.deepcopy(res_tv)
                         tampered["metadata"]["data_provenance"]["requested_end_utc"] = bad_val
                         _assert_rejected(f"tv_{kind}_prov_{bad_val!r}", kind, cfg_tv, tampered, cache_obj=c_1m)
+            finally:
+                store.close()
+
+    def test_r35_exact_legacy_and_tv_window_endpoints_and_strict_iso_alignment(self) -> None:
+        import datetime as dt
+        from market_calendar import (
+            CalendarRangeError,
+            MarketCalendar,
+            _parse_iso_date,
+            _parse_iso_datetime_to_utc,
+            _parse_iso_timestamp_to_utc,
+            is_datetime_bound,
+        )
+        from tv_cache import _cal_bounds_half_open, _validate_utc_bounds
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            day = "2022-02-14"
+            o = f"{day}T14:30:00Z"
+            bars = close_schema_mod.TestCloseSchemaInference().bars("2022-02-11", day, interval="1m")
+            c_1m = prior.prior.support.make_stub_cache(root / "cache_1m", {"NASDAQ:AAPL": bars})
+            c_1m.get_ohlcv("NASDAQ:AAPL", interval="1m", adjustment="splits", start_date="2022-02-11", end_date=day)
+            cal = MarketCalendar("XNAS")
+            store = RunHistoryStore(root / "runs.db")
+            try:
+                # 1. Invalid offsets, fractional hours/minutes, sub-ns, and non-ISO strings rejected identically across engine/calendar/cache
+                invalid_iso = (
+                    f"{day}T14:30:00+00:60",
+                    f"{day}T14:30:00+01:99",
+                    f"{day}T14:30:00+00:99",
+                    f"{day}T14:30:00+12:85",
+                    f"{day}T14:30:00-23:61",
+                    f"{day}T14:30:00+24:00",
+                    f"{day}T13.5Z",
+                    f"{day}T13:00.5Z",
+                    f"{day}T13:00,500Z",
+                    f"{day}T14:30:00.0000000001Z",
+                    "2022",
+                    "20220214",
+                    "2022/02/14",
+                    "2019/02/01 12:00:00",
+                    "Feb 14, 2022",
+                    "today",
+                    "now",
+                )
+                for bad in invalid_iso:
+                    with self.subTest(strict_iso=bad):
+                        self.assertFalse(is_datetime_bound(bad))
+                        with self.assertRaises(CalendarRangeError):
+                            _parse_iso_date(bad)
+                        with self.assertRaises(CalendarRangeError):
+                            _parse_iso_datetime_to_utc(bad)
+                        with self.assertRaises(CalendarRangeError):
+                            _parse_iso_timestamp_to_utc(bad)
+                        with self.assertRaises(CalendarRangeError):
+                            _validate_utc_bounds(o, bad)
+                        with self.assertRaises(ValueError):
+                            engine._parse_optional_date(bad, "start_date")
+
+                # 2. One-sided empty string "" normalized consistently to None in _slice_df and get_ohlcv
+                s_left = c_1m._slice_df(bars, cal, "", day, interval="1m")
+                s_right = c_1m._slice_df(bars, cal, o, "", interval="1m")
+                self.assertEqual(len(s_left), len(bars))
+                self.assertEqual(len(s_right), 390)
+                g_left = c_1m.get_ohlcv("NASDAQ:AAPL", interval="1m", adjustment="splits", start_date="", end_date=day)
+                g_right = c_1m.get_ohlcv("NASDAQ:AAPL", interval="1m", adjustment="splits", start_date=o, end_date="")
+                self.assertIsNone(g_left.provenance.requested_start_utc)
+                self.assertIsNone(g_right.provenance.requested_end_utc)
+                self.assertEqual(len(g_left.df), len(bars))
+                self.assertEqual(len(g_right.df), 390)
+
+                # 3. Synthetic calendar double returning tz-naive datetimes works without TypeError
+                class _NaiveWideCal:
+                    def date_range_to_utc_half_open_bounds(self, s: str, e: str) -> tuple[dt.datetime, dt.datetime]:
+                        return (
+                            dt.datetime.fromisoformat(str(s)[:10]),
+                            dt.datetime.fromisoformat(str(e)[:10]) + dt.timedelta(days=1),
+                        )
+
+                ns_s, ns_e = _cal_bounds_half_open(_NaiveWideCal(), "2022-02-20T12:00:00Z", "2022-02-20")
+                self.assertLess(ns_s, ns_e)
+                with self.assertRaises(CalendarRangeError):
+                    _cal_bounds_half_open(_NaiveWideCal(), "2022-02-25T00:00:00Z", "2022-02-20")
+
+                # 4. _slice_window_df validates bound ordering even on an empty DataFrame
+                empty_tz = bars.iloc[:0]
+                empty_naive = pd.DataFrame({"Close": []}, index=pd.DatetimeIndex([]))
+                with self.assertRaises(CalendarRangeError):
+                    engine._slice_window_df(empty_tz, "2022-02-15T05:00:00Z", "2022-02-14", calendar=cal, interval="1m")
+                with self.assertRaises(ValueError):
+                    engine._slice_window_df(empty_naive, "2022-02-15T00:00:00Z", "2022-02-14")
+
+                def _assert_rejected(label: str, kind: str, cfg: dict[str, Any], res: dict[str, Any], *, cache_obj: Any) -> None:
+                    before = tuple(store._conn.iterdump())
+                    if kind == "backtest":
+                        with self.subTest(case=label, path="save_run"), self.assertRaises(PersistenceInvariantError):
+                            store.save_run(f"bad_{label}", cfg, res, cache=cache_obj)
+                    with self.subTest(case=label, path="upsert_job"), self.assertRaises(PersistenceInvariantError):
+                        store.upsert_job(
+                            job_id=f"bad_{label}", kind=kind, label=label, status="completed",
+                            created_at=1.0, config=cfg, result=res, cache=cache_obj,
+                        )
+                    self.assertEqual(before, tuple(store._conn.iterdump()))
+
+                # 5. Legacy CSV & Parquet simultaneous config+prov tampering and endpoint mismatches rejected atomically
+                leg_dir = root / "leg_r35"
+                leg_dir.mkdir()
+                seq = 0
+                with patch.object(engine, "DATA_DIR", leg_dir):
+                    for fmt, tz in (("csv", None), ("parquet", "America/New_York")):
+                        idx = pd.date_range("2020-01-01 15:00", periods=650, freq="B", tz=tz, name="Date")
+                        cl = 100.0 + np.sin(np.arange(len(idx)))
+                        df_leg = pd.DataFrame({"Open": cl, "High": cl + 1.0, "Low": cl - 1.0, "Close": cl, "Volume": 100_000.0}, index=idx)
+                        stem = f"R{seq}"
+                        seq += 1
+                        getattr(df_leg, f"to_{fmt}")(leg_dir / f"{stem}.{fmt}")
+                        ds_id = f"LEGACY_CSV:{stem}"
+                        for strat, extra_p in (
+                            ("MACrossover", {"short_window": 2, "long_window": 4}),
+                            ("PureMLStrategy", {"feature_set": "basic", "model_type": "logistic_regression", "n_epochs": 5, "enable_hpo": False}),
+                            ("MLHybridStrategy", {"feature_set": "basic", "model_type": "logistic_regression", "n_epochs": 5, "enable_hpo": False, "base_strategy": "MACrossover", "short_window": 2, "long_window": 4}),
+                        ):
+                            for kind, runner, opts in (
+                                ("backtest", engine.run_backtest, {}),
+                                ("wfa", walk_forward.run_walk_forward_analysis, {"n_folds": 3, "train_ratio": 0.5, "purge_gap": 5, "mode": "expanding"}),
+                                (
+                                    "sweep",
+                                    sweep.run_parameter_sweep,
+                                    {
+                                        "x_axis": {"name": "short_window", "type": "integer", "min": 2, "max": 3, "steps": 2},
+                                        "y_axis": {"name": "long_window", "type": "integer", "min": 4, "max": 5, "steps": 2},
+                                    }
+                                    if strat == "MACrossover"
+                                    else {
+                                        "x_axis": {"name": "entry_threshold", "type": "number", "min": 0.5, "max": 0.6, "steps": 2},
+                                        "y_axis": {"name": "exit_threshold", "type": "number", "min": 0.2, "max": 0.3, "steps": 2},
+                                    }
+                                    if strat == "PureMLStrategy"
+                                    else {
+                                        "x_axis": {"name": "threshold", "type": "number", "min": 0.4, "max": 0.5, "steps": 2},
+                                        "y_axis": {"name": "smooth_window", "type": "integer", "min": 1, "max": 3, "steps": 2},
+                                    },
+                                ),
+                            ):
+                                cfg_l = {
+                                    "dataset_id": ds_id,
+                                    "strategy": strat,
+                                    "params": extra_p,
+                                    "start_date": "2020-03-02T14:30:00Z",
+                                    "end_date": day,
+                                    **opts,
+                                }
+                                raw_r = runner(cfg_l, cache=c_1m)
+                                res_l = json.loads(json.dumps(raw_r.to_dict() if kind == "backtest" else raw_r))
+                                tag = f"{fmt}_{tz}_{strat}_{kind}"
+                                if kind == "backtest":
+                                    store.save_run(f"ok_{tag}", cfg_l, res_l, cache=c_1m)
+                                store.upsert_job(job_id=f"ok_{tag}", kind=kind, label=tag, status="completed", created_at=1.0, config=cfg_l, result=res_l, cache=c_1m)
+                                # Simultaneous config + provenance tampering (same-day instant, widened, narrowed)
+                                for side, req_k, bad_v in (
+                                    ("start_date", "requested_start_utc", "2020-03-02T23:59:00Z"),
+                                    ("end_date", "requested_end_utc", "2022-02-14T00:00:00Z"),
+                                    ("start_date", "requested_start_utc", "2018-01-01"),
+                                    ("end_date", "requested_end_utc", "2099-01-01"),
+                                    ("start_date", "requested_start_utc", "2021-01-01"),
+                                    ("end_date", "requested_end_utc", "2021-06-01"),
+                                ):
+                                    both_bad = copy.deepcopy(res_l)
+                                    both_bad["metadata"]["data_provenance"][req_k] = bad_v
+                                    _assert_rejected(f"{tag}_both_{side}_{bad_v}", kind, {**cfg_l, side: bad_v}, both_bad, cache_obj=c_1m)
+                                # Non-ISO string rejected through persistence too
+                                _assert_rejected(f"{tag}_non_iso", kind, {**cfg_l, "start_date": "20200302"}, res_l, cache_obj=c_1m)
+                                # Metadata / curve endpoint tampering & nulling
+                                if kind == "backtest":
+                                    for mk in ("requested_start_date", "effective_start_date", "effective_end_date"):
+                                        m_bad = copy.deepcopy(res_l)
+                                        m_bad["metadata"][mk] = "2021-01-05"
+                                        _assert_rejected(f"{tag}_m_{mk}", kind, cfg_l, m_bad, cache_obj=c_1m)
+                                        m_null = copy.deepcopy(res_l)
+                                        m_null["metadata"][mk] = None
+                                        _assert_rejected(f"{tag}_mn_{mk}", kind, cfg_l, m_null, cache_obj=c_1m)
+                                    eq_bad = copy.deepcopy(res_l)
+                                    eq_bad["equity_curve"][0]["date"] = "2021-01-05"
+                                    _assert_rejected(f"{tag}_eq_d", kind, cfg_l, eq_bad, cache_obj=c_1m)
+                                    eq_null = copy.deepcopy(res_l)
+                                    eq_null["equity_curve"][0]["date"] = None
+                                    _assert_rejected(f"{tag}_eq_n", kind, cfg_l, eq_null, cache_obj=c_1m)
+                                    eq_empty = copy.deepcopy(res_l)
+                                    eq_empty["equity_curve"] = []
+                                    _assert_rejected(f"{tag}_eq_e", kind, cfg_l, eq_empty, cache_obj=c_1m)
+                                elif kind == "sweep":
+                                    sm_bad = copy.deepcopy(res_l)
+                                    sm_bad["metadata"]["start_date"] = "2021-01-05"
+                                    _assert_rejected(f"{tag}_sw_sd", kind, cfg_l, sm_bad, cache_obj=c_1m)
+                                    sm_null = copy.deepcopy(res_l)
+                                    sm_null["metadata"]["end_date"] = None
+                                    _assert_rejected(f"{tag}_sw_en", kind, cfg_l, sm_null, cache_obj=c_1m)
+                                else:
+                                    wm_bad = copy.deepcopy(res_l)
+                                    wm_bad["metadata"]["start_date"] = "2021-01-05"
+                                    _assert_rejected(f"{tag}_wfa_sd", kind, cfg_l, wm_bad, cache_obj=c_1m)
+                                    sc_bad = copy.deepcopy(res_l)
+                                    sc_bad["stitched_curve"][0]["date"] = "2021-01-05"
+                                    _assert_rejected(f"{tag}_wfa_sc", kind, cfg_l, sc_bad, cache_obj=c_1m)
+
+                # 6. TradingView edge hardening: omitted-config intraday requested_start_utc, self-manifest null, and endpoint tampering
+                tv_1m_cfg = {"dataset_id": "NASDAQ:AAPL", "interval": "1m", "adjustment": "splits", "strategy": "MACrossover", "params": {"short_window": 2, "long_window": 4}}
+                tv_1m_res = json.loads(json.dumps(engine.run_backtest(tv_1m_cfg, cache=c_1m).to_dict()))
+                store.save_run("ok_tv_1m_omit", tv_1m_cfg, tv_1m_res, cache=c_1m)
+                tamper_1m_req = copy.deepcopy(tv_1m_res)
+                tamper_1m_req["metadata"]["data_provenance"]["requested_start_utc"] = "2022-02-11"
+                _assert_rejected("tv_1m_omit_req_start", "backtest", tv_1m_cfg, tamper_1m_req, cache_obj=c_1m)
+                tamper_1m_eq = copy.deepcopy(tv_1m_res)
+                tamper_1m_eq["equity_curve"][0]["date"] = "2022-02-14"
+                _assert_rejected("tv_1m_eq_tamper", "backtest", tv_1m_cfg, tamper_1m_eq, cache_obj=c_1m)
+
+                c_ml = self.h.cache(root / "cache_ml")
+                ml_self_cfg = {**self.h.cfg, "start_date": "2018-01-02"}
+                ml_self_res = json.loads(json.dumps(engine.run_backtest(ml_self_cfg, cache=c_ml).to_dict()))
+                self_mid = ml_self_res["metadata"]["data_provenance"]["input_manifest_id"]
+                ml_self_null = copy.deepcopy(ml_self_res)
+                ml_self_null["metadata"]["data_provenance"]["requested_start_utc"] = None
+                _assert_rejected("tv_self_im_null_start", "backtest", {**ml_self_cfg, "input_manifest_id": self_mid}, ml_self_null, cache_obj=c_ml)
             finally:
                 store.close()
 
