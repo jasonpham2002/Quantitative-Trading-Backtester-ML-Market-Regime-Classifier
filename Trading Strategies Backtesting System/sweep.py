@@ -134,6 +134,8 @@ def _build_axis_values(
     raw_min = spec.get("min")
     raw_max = spec.get("max")
     raw_steps = spec.get("steps")
+    if any(isinstance(v, int) and not -(2**63) <= v < 2**63 for v in (raw_min, raw_max)):
+        raise ValueError(f"Axis {axis_label} bound outside signed 64-bit range.")
     vmin = _strict_param_float(raw_min, f"Axis {axis_label} min")
     vmax = _strict_param_float(raw_max, f"Axis {axis_label} max")
     if isinstance(raw_steps, bool) or not isinstance(raw_steps, int):
@@ -153,7 +155,7 @@ def _build_axis_values(
         axis_type = "number" if raw_type is None else raw_type
         if not isinstance(axis_type, str) or axis_type not in {"integer", "number"}:
             raise ValueError(f"Invalid Axis {axis_label} type {axis_type!r}. Use 'integer' or 'number'.")
-    if axis_type == "integer" and max(abs(raw_min), abs(raw_max)) >= 2**53:
+    if axis_type == "integer" and max(abs(raw_min), abs(raw_max), vmax - vmin) >= 2**53:
         raise ValueError(f"Axis {axis_label} integer bounds must be within the safe integer range.")
     raw = np.linspace(vmin, vmax, steps)
     if not np.isfinite(raw).all():

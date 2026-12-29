@@ -1658,8 +1658,8 @@ def _prior_scaled_context(
     transform_state: dict[str, Any] | None = None,
 ) -> np.ndarray | None:
     """Returns `seq_len - 1` true immediately preceding feature rows (including purged rows, zero targets)."""
-    if seq_len <= 1:
-        return None
+    if seq_len == 1:
+        return np.empty((0, len(feature_names)))
     if ml_pipe is not None and hasattr(ml_pipe, "get_prior_scaled_context"):
         try:
             if split_name is not None and transform_state is None:
@@ -2462,33 +2462,20 @@ def resolve_effective_ml_params(
         "enable_hpo": run_hpo,
     }
 
-    if kind == "backtest":
-        default_train = 0.65 if uses_val else 0.80
-        tr = _strict_param_float(prm.get("train_ratio", default_train), "train_ratio")
-        vr = _strict_param_float(prm.get("val_ratio", 0.15), "val_ratio")
-        if uses_val and not run_hpo and (tr + vr >= 0.95):
-            if "train_ratio" not in prm or tr >= 0.80:
-                tr = 0.65
-            else:
-                raise ValueError(
-                    f"Train ({tr:.2f}) + Validation ({vr:.2f}) split must be < 0.95 to leave test rows."
-                )
-        out["train_ratio"] = 0.55 if run_hpo else tr
-        if uses_val or run_hpo:
-            out["val_ratio"] = 0.12 if run_hpo else vr
-    elif kind == "sweep":
-        if sweep_eval_split == "test":
-            default_train = 0.65 if uses_val else 0.80
-            tr = _strict_param_float(prm.get("train_ratio", default_train), "train_ratio")
+    if (kind == "backtest" and run_hpo) or (kind == "sweep" and sweep_eval_split == "val_tune"):
+        out.update(train_ratio=0.55, val_ratio=0.12)
+    elif kind in {"backtest", "sweep"}:
+        tr = _strict_param_float(prm.get("train_ratio", 0.65 if uses_val else 0.80), "train_ratio")
+        if uses_val:
             vr = _strict_param_float(prm.get("val_ratio", 0.15), "val_ratio")
-            if uses_val and (tr + vr >= 0.95):
+            if tr + vr >= 0.95:
+                if kind == "backtest" and "train_ratio" in prm and tr < 0.80:
+                    raise ValueError(
+                        f"Train ({tr:.2f}) + Validation ({vr:.2f}) split must be < 0.95 to leave test rows."
+                    )
                 tr = 0.65
-            out["train_ratio"] = tr
-            if uses_val:
-                out["val_ratio"] = vr
-        else:
-            out["train_ratio"] = 0.55
-            out["val_ratio"] = 0.12
+            out["val_ratio"] = vr
+        out["train_ratio"] = tr
 
     if "smooth_window" not in swept:
         out["smooth_window"] = _strict_param_int(prm.get("smooth_window", 3), "smooth_window")
@@ -3095,26 +3082,6 @@ def _fit_predict_fold_ml(
         best_p = {"model_type": m, "members": "+".join(members), "weighting": weighting}
 
     else:  # TORCH_MODELS
-        seq_len = _sequence_length(params) if is_seq else 20
-        if is_seq:
-            if len(X_tr) < seq_len + 1:
-                raise ValueError(f"Fold training split ({len(X_tr)} rows) < seq_len={seq_len}.")
-            X_tr_in, y_tr_in = Pipeline.create_sequences(X_tr, y_tr, seq_len=seq_len)
-            if prior_val_context is not None and len(prior_val_context) >= seq_len - 1:
-                val_ctx = prior_val_context
-            else:
-                val_ctx = X_tr if (X_val is not None and len(X_tr) >= seq_len - 1) else None
-            X_val_in, y_val_in = (
-                Pipeline.create_sequences(X_val, y_val, seq_len=seq_len, prev_features_2d=val_ctx)
-                if X_val is not None else (None, None)
-            )
-            te_ctx = _resolve_te_ctx(seq_len)
-            X_te_in, y_te_in = Pipeline.create_sequences(X_te, y_te, seq_len=seq_len, prev_features_2d=te_ctx)
-        else:
-            X_tr_in, y_tr_in = X_tr, y_tr
-            X_val_in, y_val_in = X_val, y_val
-            X_te_in, y_te_in = X_te, y_te
-
         if enable_hpo and X_val is not None and len(X_tr) >= 35 and len(X_val) >= 12:
             hpo_applied = True
             X_it, y_it, X_iv, y_iv, X_tu, y_tu, iv_ctx, tu_ctx, inner_state = _inner_hpo_purged_split(
@@ -3170,7 +3137,7 @@ def _fit_predict_fold_ml(
                 te_ctx = _resolve_te_ctx(sl_win, eff_state=inner_state)
                 X_te_in, y_te_in = Pipeline.create_sequences(X_te_eval, y_te, seq_len=sl_win, prev_features_2d=te_ctx)
             else:
-                X_tr_in, X_te_in = X_tr_eval, X_te_eval
+                X_tr_in, X_te_in, y_te_in = X_tr_eval, X_te_eval, y_te
             best_p = {
                 "model_type": m,
                 "hidden_dim": int(bp["hidden_dim"]),
@@ -3178,6 +3145,26 @@ def _fit_predict_fold_ml(
                 "seq_len": bp["seq_len"],
             }
         else:
+            seq_len = _sequence_length(params) if is_seq else 20
+            if is_seq:
+                if len(X_tr) < seq_len + 1:
+                    raise ValueError(f"Fold training split ({len(X_tr)} rows) < seq_len={seq_len}.")
+                X_tr_in, y_tr_in = Pipeline.create_sequences(X_tr, y_tr, seq_len=seq_len)
+                if prior_val_context is not None and len(prior_val_context) >= seq_len - 1:
+                    val_ctx = prior_val_context
+                else:
+                    val_ctx = X_tr if (X_val is not None and len(X_tr) >= seq_len - 1) else None
+                X_val_in, y_val_in = (
+                    Pipeline.create_sequences(X_val, y_val, seq_len=seq_len, prev_features_2d=val_ctx)
+                    if X_val is not None else (None, None)
+                )
+                te_ctx = _resolve_te_ctx(seq_len)
+                X_te_in, y_te_in = Pipeline.create_sequences(X_te, y_te, seq_len=seq_len, prev_features_2d=te_ctx)
+            else:
+                X_tr_in, y_tr_in = X_tr, y_tr
+                X_val_in, y_val_in = X_val, y_val
+                X_te_in, y_te_in = X_te, y_te
+
             clf = DeepRegimeClassifier(
                 model_name=m,
                 input_dim=X_tr.shape[1],
@@ -4119,17 +4106,9 @@ def run_backtest(
         hpo_budget = str(params.get("hpo_budget", "quick")).lower()
         hpo_metric = str(params.get("hpo_metric", "roc_auc")).lower()
 
-        default_train = 0.65 if uses_val else 0.80
-        train_ratio = float(params.get("train_ratio", default_train))
-        val_ratio = float(params.get("val_ratio", 0.15))
-
-        if uses_val and not enable_hpo and (train_ratio + val_ratio >= 0.95):
-            if "train_ratio" not in params or train_ratio >= 0.80:
-                train_ratio = 0.65
-            else:
-                raise ValueError(
-                    f"Train ({train_ratio:.2f}) + Validation ({val_ratio:.2f}) split must be < 0.95 to leave test rows."
-                )
+        effective_ml = resolve_effective_ml_params(strategy_id, params)
+        train_ratio = effective_ml["train_ratio"]
+        val_ratio = effective_ml.get("val_ratio", 0.15)
 
         phase4_cfg = phase4_opts
         cal_df, fund_series, split_close, input_meta = _prepare_phase4_ml_inputs(

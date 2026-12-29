@@ -290,7 +290,7 @@ def _configure_app_routes(
         return await api_stream_run_events(run_id)
 
     @fastapi_app.get("/api/history")
-    def api_list_history(limit: int = 100):
+    def api_list_history(limit: int = Query(default=100, ge=1, le=1000)):
         return {"runs": get_store().list_runs(limit=limit)}
 
     @fastapi_app.get("/api/history/{run_id}")
@@ -387,7 +387,7 @@ def _configure_app_routes(
         return {"run_id": run_id}
 
     @fastapi_app.get("/api/jobs")
-    def api_list_jobs(limit: int = 40):
+    def api_list_jobs(limit: int = Query(default=40, ge=1, le=500)):
         return {"jobs": get_jm().list_jobs(limit=limit)}
 
     @fastapi_app.get("/api/jobs/events")

@@ -783,6 +783,7 @@ def _validate_persisted_phase4_settings(
         _parse_optional_date,
         _resolve_input_manifest_pins,
         _sanitize_value,
+        _sequence_length,
         resolve_effective_ml_params,
         validate_strategy_params,
     )
@@ -1202,9 +1203,7 @@ def _validate_persisted_phase4_settings(
                             if "lr" in f_bp:
                                 raise PersistenceInvariantError(f"Unexpected lr on fallback WFA fold {fi + 1}")
                             def_hd = _strict_int(prm.get("hidden_dim", 32), "hidden_dim")
-                            raw_sl_def = prm.get("seq_len")
-                            def_sl = _strict_int(20 if raw_sl_def is None else raw_sl_def, "seq_len")
-                            if f_hd != def_hd or (eff_model in SEQUENTIAL_MODELS and f_sl != def_sl):
+                            if f_hd != def_hd or (eff_model in SEQUENTIAL_MODELS and f_sl != _sequence_length(prm)):
                                 raise PersistenceInvariantError(f"Effective saved WFA fallback torch parameters contradict result fold {fi + 1}")
                 fold_is_bars: list[int] = []
                 fold_oos_bars: list[int] = []
@@ -3632,7 +3631,7 @@ class RunHistoryStore:
         meta = result_dict.get("metadata") or {}
         if not isinstance(meta, dict):
             raise PersistenceInvariantError("Run result metadata must be a JSON object.")
-        _validate_json_values((config, meta), "run config and metadata")
+        _validate_json_values((config, meta, result_dict.get("ml_diagnostics")), "run config, metadata and diagnostics")
         metrics = _validate_metrics_dict(result_dict.get("metrics"), required=True)
         ml_diag = result_dict.get("ml_diagnostics")
         if ml_diag is not None and not isinstance(ml_diag, dict):
@@ -4006,7 +4005,7 @@ class RunHistoryStore:
                 raise PersistenceInvariantError("Completed job result metadata must be a JSON object")
             prov = meta.get("data_provenance")
             cfg_dict = cfg if isinstance(cfg, dict) else {}
-            _validate_json_values((cfg_dict, meta), "completed job config and metadata")
+            _validate_json_values((cfg_dict, meta, res.get("ml_diagnostics")), "completed job config, metadata and diagnostics")
             expected_kind, tv = _validate_persistence_identity_and_provenance(
                 cfg_dict,
                 meta,

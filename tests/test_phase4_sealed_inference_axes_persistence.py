@@ -140,6 +140,62 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sweep._build_axis_values(axis, "x")
 
+    def test_r44_list_limits_and_failed_completion(self):
+        from app import create_app
+        from fastapi.testclient import TestClient
+
+        with tempfile.TemporaryDirectory() as td:
+            store = RunHistoryStore(Path(td) / "jobs.db")
+            self.addCleanup(store.close)
+            app = create_app(history_store=store, cache_root=Path(td) / "cache")
+            manager = app.state.job_manager
+            with TestClient(app) as client:
+                for path in ("/api/jobs", "/api/history"):
+                    for limit in (0, 2**63, 10**400):
+                        self.assertEqual(client.get(path, params={"limit": limit}).status_code, 422)
+                with patch.object(manager._executor, "submit"):
+                    rid = manager.submit({}, kind="monte_carlo")
+                with patch("jobs.run_monte_carlo", return_value={"bad": 2**63}):
+                    manager._execute(rid)
+                self.assertEqual(manager.get_job(rid)["status"], "failed")
+                self.assertIsNone(manager.get_job(rid)["result"])
+                self.assertFalse(manager._jobs[rid].committed)
+                self.assertIsNone(store.get_job_record(rid)["result"])
+
+                def cancel_then_reject(fn, job_id):
+                    manager.cancel(job_id)
+                    raise RuntimeError("shutdown")
+
+                with patch.object(manager._executor, "submit", side_effect=cancel_then_reject):
+                    cancelled = manager.submit({}, kind="monte_carlo")
+                self.assertEqual(store.get_job_record(cancelled)["status"], "cancelled")
+
+    def test_r44_one_bar_and_tuned_sequences(self):
+        with tempfile.TemporaryDirectory() as td:
+            cache = self.h.cache(Path(td))
+            params = {**self.h.cfg["params"], "seq_len": 1, "torch_epochs": 1, "hidden_dim": 4,
+                      "ensemble_members": ["lstm", "logistic_regression"]}
+            for model in ("lstm", "voting_ensemble"):
+                engine.run_backtest({**self.h.cfg, "params": {**params, "model_type": model}}, cache=cache)
+            tuned = {**params, "model_type": "lstm", "enable_hpo": True, "seq_len": 999}
+            result = walk_forward.run_walk_forward_analysis(
+                {**self.h.cfg, "params": tuned, "n_folds": 3, "train_ratio": 0.5}, cache=cache)
+            self.assertTrue(all(f["hpo_applied"] for f in result["folds"]))
+
+    def test_r44_inactive_ratios_and_number_axes(self):
+        from schemas import ParameterSweepRequest
+
+        tuned = {"model_type": "xgboost", "enable_hpo": True, "train_ratio": None, "val_ratio": None}
+        effective = engine.resolve_effective_ml_params("PureMLStrategy", tuned)
+        self.assertEqual((effective["train_ratio"], effective["val_ratio"]), (0.55, 0.12))
+        for kind in ("backtest", "sweep"):
+            engine.validate_strategy_params("PureMLStrategy", {**self.h.cfg["params"], "val_ratio": None},
+                                            kind=kind, sweep_eval_split="test")
+        with self.assertRaises(ValueError):
+            ParameterSweepRequest(**{**self.h.cfg, **self.h.axes, "x_axis": {**self.h.axes["x_axis"], "max": 2**63}})
+        with self.assertRaises(ValueError):
+            sweep._build_axis_values({"name": "smooth_window", "min": -(2**52), "max": 2**52, "steps": 3}, "x")
+
     def setUp(self) -> None:
         self.h = prior.TestDurableReplayDiagnostics()
 
@@ -2534,6 +2590,13 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
                 short_wfa_res = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(short_wfa_cfg, cache=short_c)))
                 self.assertTrue(any(f.get("hpo_applied") is False for f in short_wfa_res["folds"]))
                 store.upsert_job(job_id="ok_short_fb", kind="wfa", label="ok", status="completed", created_at=3, config=short_wfa_cfg, result=short_wfa_res, cache=short_c)
+
+                mlp_cfg = {**short_wfa_cfg, "params": {**short_wfa_cfg["params"], "model_type": "mlp",
+                                                        "seq_len": [], "torch_epochs": 1}}
+                mlp_res = walk_forward.run_walk_forward_analysis(mlp_cfg, cache=short_c)
+                self.assertTrue(all(not fold["hpo_applied"] for fold in mlp_res["folds"]))
+                store.upsert_job(job_id="mlp_fb", kind="wfa", label="ok", status="completed", created_at=4,
+                                 config=mlp_cfg, result=mlp_res, cache=short_c)
 
                 # 5. Current-version fitted states require all 7 Phase 4 settings; archived v1 stays compatible
                 b_cfg = {"dataset_id": "NASDAQ:AAPL", "strategy": "PureMLStrategy", "adjustment": "splits", "params": {"feature_set": "basic", "model_type": "logistic_regression", "n_epochs": 5}}

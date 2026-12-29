@@ -276,6 +276,8 @@ class SweepAxisSpec(BaseModel):
     def validate_strict_bound(cls, value: Any) -> Any:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"Sweep axis bound must be a finite number, got {type(value).__name__}: {value!r}.")
+        if isinstance(value, int) and not _I64_MIN <= value <= _I64_MAX:
+            raise ValueError("Sweep axis bound outside signed 64-bit range.")
         return value
 
     @field_validator("steps", mode="before")

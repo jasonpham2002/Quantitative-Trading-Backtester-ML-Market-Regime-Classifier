@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 import sys
 import threading
@@ -398,13 +398,10 @@ class BacktestJobManager:
                 if job is not None:
                     if cancel_ev.is_set() and not job.committed and history_id is None:
                         raise JobCancelledError("Cancelled by user.")
-                    job.committed = True
-                    job.status = "completed"
-                    job.finished_at = time.time()
-                    job.progress_pct = 100
-                    job.message = "Complete"
-                    job.result = res_dict
-                    self._persist_job(job, include_result=True)
+                    completed = replace(job, committed=True, status="completed", finished_at=time.time(),
+                                        progress_pct=100, message="Complete", result=res_dict)
+                    self._persist_job(completed, include_result=True)
+                    self._jobs[run_id] = completed
 
             self._push_event(
                 run_id,
@@ -431,6 +428,8 @@ class BacktestJobManager:
         with self._lock:
             job = self._jobs.get(run_id)
             if job is not None:
+                if job.status == "cancelled":
+                    return
                 job.status = new_status
                 job.finished_at = time.time()
                 job.progress_pct = 100
