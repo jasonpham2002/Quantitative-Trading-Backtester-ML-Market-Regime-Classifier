@@ -521,9 +521,17 @@ def _validate_persisted_phase4_settings(
         TORCH_MODELS,
         TREE_MODELS,
         VAL_SPLIT_MODELS,
+        _parse_optional_date,
         _resolve_input_manifest_pins,
         resolve_effective_ml_params,
         validate_strategy_params,
+    )
+    from market_calendar import (
+        UTC,
+        _parse_iso_date,
+        _parse_iso_timestamp_to_utc,
+        get_market_calendar,
+        is_datetime_bound,
     )
     from pipeline import (
         PHASE4_FEATURE_SETS,
@@ -534,8 +542,34 @@ def _validate_persisted_phase4_settings(
     )
     from preprocessing_pipeline import FEATURE_SCHEMA_VERSION, SUPPORTED_TRANSFORM_VERSIONS, TRANSFORM_VERSION
     from sweep import STRICT_INTEGER_SWEEP_AXES, validate_sweep_axes, validate_sweep_axis_names
-    from tv_cache import SUPPORTED_FEATURE_SCHEMA_VERSIONS, SUPPORTED_INPUT_MANIFEST_SCHEMA_VERSIONS
+    from tv_cache import SUPPORTED_FEATURE_SCHEMA_VERSIONS, SUPPORTED_INPUT_MANIFEST_SCHEMA_VERSIONS, _validate_utc_bounds
     import pandas as pd
+
+    def _strict_opt_date(
+        val: Any,
+        label: str,
+        *,
+        allow_empty: bool = False,
+        require_canonical: bool = False,
+    ) -> str | None:
+        if val is None:
+            return None
+        if not isinstance(val, str):
+            raise PersistenceInvariantError(f"Invalid non-string {label}: {val!r}")
+        cleaned = val.strip()
+        if not cleaned:
+            if allow_empty:
+                return None
+            raise PersistenceInvariantError(f"Invalid empty {label}: {val!r}")
+        try:
+            canon = _parse_optional_date(cleaned, label)
+        except ValueError as exc:
+            raise PersistenceInvariantError(str(exc)) from exc
+        if canon is None:
+            raise PersistenceInvariantError(f"Invalid empty {label}: {val!r}")
+        if require_canonical and val != canon:
+            raise PersistenceInvariantError(f"Non-canonical {label}: {val!r} (expected {canon!r})")
+        return canon
 
     def _assert_param_match(expected: Any, actual: Any, label: str) -> None:
         if isinstance(expected, bool):
@@ -640,6 +674,91 @@ def _validate_persisted_phase4_settings(
         legacy_exact_df: pd.DataFrame | None = None
         legacy_req_start: str | None = None
         legacy_req_end: str | None = None
+        if not is_tv:
+            legacy_req_start = _strict_opt_date(config.get("start_date"), "config.start_date", allow_empty=True)
+            legacy_req_end = _strict_opt_date(config.get("end_date"), "config.end_date", allow_empty=True)
+            _validate_utc_bounds(legacy_req_start, legacy_req_end)
+            if "requested_start_utc" in provenance:
+                prov_req_start = _strict_opt_date(
+                    provenance["requested_start_utc"],
+                    "data_provenance.requested_start_utc",
+                    allow_empty=False,
+                    require_canonical=True,
+                )
+                if prov_req_start != legacy_req_start:
+                    raise PersistenceInvariantError("Legacy data_provenance.requested_start_utc contradicts config.start_date")
+            elif legacy_req_start is not None:
+                raise PersistenceInvariantError("Legacy data_provenance.requested_start_utc missing for requested config.start_date")
+            if "requested_end_utc" in provenance:
+                prov_req_end = _strict_opt_date(
+                    provenance["requested_end_utc"],
+                    "data_provenance.requested_end_utc",
+                    allow_empty=False,
+                    require_canonical=True,
+                )
+                if prov_req_end != legacy_req_end:
+                    raise PersistenceInvariantError("Legacy data_provenance.requested_end_utc contradicts config.end_date")
+            elif legacy_req_end is not None:
+                raise PersistenceInvariantError("Legacy data_provenance.requested_end_utc missing for requested config.end_date")
+
+            cal_xnys = get_market_calendar("XNYS")
+            min_allowed_d = None
+            if legacy_req_start is not None:
+                if is_datetime_bound(legacy_req_start):
+                    s_utc_leg = _parse_iso_timestamp_to_utc(legacy_req_start, UTC)
+                    min_allowed_d = min(s_utc_leg.date(), _parse_iso_date(cal_xnys.utc_to_session_date(s_utc_leg)))
+                else:
+                    min_allowed_d = _parse_iso_date(legacy_req_start)
+            max_allowed_d = None
+            if legacy_req_end is not None:
+                if is_datetime_bound(legacy_req_end):
+                    e_utc_leg = _parse_iso_timestamp_to_utc(legacy_req_end, UTC)
+                    max_allowed_d = max(e_utc_leg.date(), _parse_iso_date(cal_xnys.utc_to_session_date(e_utc_leg)))
+                else:
+                    max_allowed_d = _parse_iso_date(legacy_req_end)
+
+            def _check_legacy_date_in_window(raw_d: Any, label: str) -> Any:
+                if not isinstance(raw_d, str) or not raw_d.strip():
+                    return None
+                parsed_d = _parse_iso_date(raw_d)
+                if min_allowed_d is not None and parsed_d < min_allowed_d:
+                    raise PersistenceInvariantError(
+                        f"Legacy {label} ({raw_d!r}) precedes requested start_date ({legacy_req_start!r})"
+                    )
+                if max_allowed_d is not None and parsed_d > max_allowed_d:
+                    raise PersistenceInvariantError(
+                        f"Legacy {label} ({raw_d!r}) exceeds requested end_date ({legacy_req_end!r})"
+                    )
+                return parsed_d
+
+            for s_key, e_key in (
+                ("requested_start_date", "requested_end_date"),
+                ("effective_start_date", "effective_end_date"),
+                ("start_date", "end_date"),
+            ):
+                d_s = _check_legacy_date_in_window(meta.get(s_key), f"metadata.{s_key}")
+                d_e = _check_legacy_date_in_window(meta.get(e_key), f"metadata.{e_key}")
+                if d_s is not None and d_e is not None and d_e < d_s:
+                    raise PersistenceInvariantError(
+                        f"Legacy metadata.{e_key} ({meta.get(e_key)!r}) precedes metadata.{s_key} ({meta.get(s_key)!r})"
+                    )
+            for curve_key in ("equity_curve", "stitched_curve"):
+                curve_val = result.get(curve_key)
+                if isinstance(curve_val, list) and curve_val:
+                    first_pt = curve_val[0]
+                    last_pt = curve_val[-1]
+                    c_s = (
+                        _check_legacy_date_in_window(first_pt.get("date"), f"{curve_key}[0].date")
+                        if isinstance(first_pt, dict)
+                        else None
+                    )
+                    c_e = (
+                        _check_legacy_date_in_window(last_pt.get("date"), f"{curve_key}[-1].date")
+                        if isinstance(last_pt, dict)
+                        else None
+                    )
+                    if c_s is not None and c_e is not None and c_e < c_s:
+                        raise PersistenceInvariantError(f"Legacy {curve_key}[-1].date precedes {curve_key}[0].date")
 
         if kind == "wfa":
             eff_mode = str(config.get("mode", "rolling")).lower()
@@ -683,7 +802,7 @@ def _validate_persisted_phase4_settings(
                 eff_ml = resolve_effective_ml_params(eff_strategy, prm, kind="wfa")
                 eff_model = eff_ml["model_type"]
                 if not is_tv:
-                    from engine import _discover_legacy_csv_datasets, _load_legacy_df_from_bytes, _parse_optional_date
+                    from engine import _discover_legacy_csv_datasets, _load_legacy_df_from_bytes
 
                     prov_sha = provenance.get("snapshot_sha256")
                     if not isinstance(prov_sha, str) or not _SHA64_RE.fullmatch(prov_sha):
@@ -725,53 +844,6 @@ def _validate_persisted_phase4_settings(
                         raise PersistenceInvariantError("Legacy WFA data_provenance.effective_first_utc contradicts verified CSV")
                     if not isinstance(raw_eff_last, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_eff_last) or raw_eff_last != exp_last_d:
                         raise PersistenceInvariantError("Legacy WFA data_provenance.effective_last_utc contradicts verified CSV")
-
-                    def _strict_opt_date(
-                        val: Any,
-                        label: str,
-                        *,
-                        allow_empty: bool = False,
-                        require_canonical: bool = False,
-                    ) -> str | None:
-                        if val is None:
-                            return None
-                        if not isinstance(val, str):
-                            raise PersistenceInvariantError(f"Invalid non-string {label}: {val!r}")
-                        cleaned = val.strip()
-                        if not cleaned:
-                            if allow_empty:
-                                return None
-                            raise PersistenceInvariantError(f"Invalid empty {label}: {val!r}")
-                        try:
-                            canon = _parse_optional_date(cleaned, label)
-                        except ValueError as exc:
-                            raise PersistenceInvariantError(str(exc)) from exc
-                        if canon is None:
-                            raise PersistenceInvariantError(f"Invalid empty {label}: {val!r}")
-                        if require_canonical and val != canon:
-                            raise PersistenceInvariantError(f"Non-canonical {label}: {val!r} (expected {canon!r})")
-                        return canon
-
-                    legacy_req_start = _strict_opt_date(config.get("start_date"), "config.start_date", allow_empty=True)
-                    legacy_req_end = _strict_opt_date(config.get("end_date"), "config.end_date", allow_empty=True)
-                    if "requested_start_utc" in provenance:
-                        prov_req_start = _strict_opt_date(
-                            provenance["requested_start_utc"],
-                            "data_provenance.requested_start_utc",
-                            allow_empty=False,
-                            require_canonical=True,
-                        )
-                        if prov_req_start != legacy_req_start:
-                            raise PersistenceInvariantError("Legacy WFA data_provenance.requested_start_utc contradicts config.start_date")
-                    if "requested_end_utc" in provenance:
-                        prov_req_end = _strict_opt_date(
-                            provenance["requested_end_utc"],
-                            "data_provenance.requested_end_utc",
-                            allow_empty=False,
-                            require_canonical=True,
-                        )
-                        if prov_req_end != legacy_req_end:
-                            raise PersistenceInvariantError("Legacy WFA data_provenance.requested_end_utc contradicts config.end_date")
                     if "source_path" in provenance and provenance["source_path"] != leg_path.name:
                         raise PersistenceInvariantError("Legacy WFA data_provenance.source_path contradicts verified CSV filename")
                 if not isinstance(meta.get("base_params"), dict):
@@ -1276,6 +1348,79 @@ def _validate_persisted_phase4_settings(
             for actual, field in ((observed.index.min(), "effective_first_utc"), (observed.index.max(), "effective_last_utc")):
                 if observed.empty or provenance.get(field) is None or pd.to_datetime(actual, utc=True) != pd.to_datetime(provenance[field], utc=True):
                     raise PersistenceInvariantError("Effective saved date window contradicts observed result bounds")
+            prov_req_start = (
+                _strict_opt_date(
+                    provenance["requested_start_utc"],
+                    "data_provenance.requested_start_utc",
+                    allow_empty=False,
+                    require_canonical=True,
+                )
+                if "requested_start_utc" in provenance
+                else None
+            )
+            prov_req_end = (
+                _strict_opt_date(
+                    provenance["requested_end_utc"],
+                    "data_provenance.requested_end_utc",
+                    allow_empty=False,
+                    require_canonical=True,
+                )
+                if "requested_end_utc" in provenance
+                else None
+            )
+            obs_cal = None
+            cal_id_obs = provenance.get("calendar_id")
+            if isinstance(cal_id_obs, str) and cal_id_obs.strip():
+                try:
+                    obs_cal = get_market_calendar(cal_id_obs)
+                except Exception:
+                    obs_cal = None
+            if observed.empty:
+                obs_first_sess = None
+                obs_last_sess = None
+            elif obs_cal is not None:
+                obs_first_sess = obs_cal.utc_to_session_date(observed.index.min())
+                obs_last_sess = obs_cal.utc_to_session_date(observed.index.max())
+            else:
+                obs_first_sess = pd.to_datetime(observed.index.min(), utc=True).strftime("%Y-%m-%d")
+                obs_last_sess = pd.to_datetime(observed.index.max(), utc=True).strftime("%Y-%m-%d")
+            has_source_im = bool(options.get("input_manifest_id"))
+            for bound_name, cfg_val, prov_val, prov_key, obs_edge in (
+                ("start_date", pins["start_date"], prov_req_start, "requested_start_utc", obs_first_sess),
+                ("end_date", pins["end_date"], prov_req_end, "requested_end_utc", obs_last_sess),
+            ):
+                if cfg_val is not None and prov_val is not None:
+                    if cfg_val != prov_val:
+                        raise PersistenceInvariantError(
+                            f"data_provenance.{prov_key} ({prov_val!r}) contradicts effective {bound_name} ({cfg_val!r})"
+                        )
+                elif cfg_val is not None and prov_val is None:
+                    if not has_source_im:
+                        raise PersistenceInvariantError(
+                            f"data_provenance.{prov_key} missing for effective {bound_name} ({cfg_val!r})"
+                        )
+                elif cfg_val is None and prov_val is not None:
+                    if bound_name in config or is_datetime_bound(prov_val) or prov_val != obs_edge:
+                        raise PersistenceInvariantError(
+                            f"data_provenance.{prov_key} ({prov_val!r}) contradicts omitted {bound_name}"
+                        )
+            if (prov_req_start, prov_req_end) != (pins["start_date"], pins["end_date"]):
+                re_obs = cache.get_ohlcv(
+                    pins["dataset_id"],
+                    interval=pins["interval"],
+                    adjustment=pins["adjustment"],
+                    session_type=pins["session_type"],
+                    start_date=prov_req_start,
+                    end_date=prov_req_end,
+                    snapshot_sha256=provenance["snapshot_sha256"],
+                    replay_manifest_id=provenance["replay_manifest_id"],
+                    cache_only=True,
+                    allow_partial_history=bool(config.get("allow_partial_history", False)),
+                    drop_incomplete_last_bar=bool(config.get("drop_incomplete_last_bar", True)),
+                ).df
+                for actual, field in ((re_obs.index.min(), "effective_first_utc"), (re_obs.index.max(), "effective_last_utc")):
+                    if re_obs.empty or provenance.get(field) is None or pd.to_datetime(actual, utc=True) != pd.to_datetime(provenance[field], utc=True):
+                        raise PersistenceInvariantError("Provenance requested date window contradicts observed result bounds")
 
         meta_prm_label = "metadata.params" if kind == "backtest" else "metadata.base_params"
         meta_prm_obj = meta.get("params") if kind == "backtest" else meta.get("base_params")

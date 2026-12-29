@@ -560,8 +560,10 @@ def list_datasets(*, cache: MarketDataCache | None = None) -> list[dict[str, Any
 
 
 def _parse_optional_date(raw: Any, field_name: str) -> str | None:
-    if raw is None or str(raw).strip() == "":
+    if raw is None:
         return None
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid {field_name} '{raw}'. Expected YYYY-MM-DD or ISO-8601 UTC timestamp.")
     if isinstance(raw, pd.Timestamp):
         if pd.isna(raw):
             raise ValueError(f"Invalid {field_name} '{raw}'. Expected YYYY-MM-DD or ISO-8601 UTC timestamp.")
@@ -570,10 +572,22 @@ def _parse_optional_date(raw: Any, field_name: str) -> str | None:
         s = raw.isoformat()
     elif isinstance(raw, dt.date):
         return raw.strftime("%Y-%m-%d")
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None
     else:
-        s = str(raw).strip()
+        raise ValueError(f"Invalid {field_name} '{raw}'. Expected YYYY-MM-DD or ISO-8601 UTC timestamp.")
+    s_norm = s
+    if is_datetime_bound(s):
+        if len(s_norm) > 10 and s_norm[10] == "t":
+            s_norm = s_norm[:10] + "T" + s_norm[11:]
+        if "," in s_norm:
+            s_norm = s_norm.replace(",", ".", 1)
+        if s_norm.endswith(("Z", "z")):
+            s_norm = s_norm[:-1] + "+00:00"
     try:
-        ts = pd.Timestamp(s)
+        ts = pd.Timestamp(s_norm)
         if pd.isna(ts):
             raise ValueError()
         has_time = (

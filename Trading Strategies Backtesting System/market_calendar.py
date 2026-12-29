@@ -46,7 +46,10 @@ INTERVAL_MINUTES: dict[str, int] = {
     "1h": 60,
     "4h": 240,
 }
-_ISO_DATETIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}")
+_ISO_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ISO_DATETIME_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}(?::\d{2}(?::\d{2})?|\d{2}(?:\d{2})?)?(?:[.,]\d+)?(?:[Zz]|[+-]\d{2}(?::?\d{2})?)?$"
+)
 
 # Section 9.3 nominal annualization factors (independent of realized bar counts / early closes)
 _ANNUALIZATION_TABLE: dict[tuple[str, str, str], tuple[float, str]] = {
@@ -158,30 +161,70 @@ def _ensure_utc(ts: dt.datetime | pd.Timestamp | int | float) -> dt.datetime:
     return ts.astimezone(UTC)
 
 
+def _is_na_scalar(value: Any) -> bool:
+    if value is None or value is pd.NaT:
+        return True
+    if isinstance(value, (str, bytes, dict, list, tuple, set)):
+        return False
+    try:
+        return bool(pd.isna(value))
+    except Exception:
+        return False
+
+
+def _normalize_iso_datetime_str(value: str) -> str:
+    s = value.strip()
+    if _ISO_DATE_ONLY_RE.fullmatch(s):
+        return s
+    if not _ISO_DATETIME_RE.fullmatch(s):
+        raise CalendarRangeError(f"Invalid ISO-8601 timestamp bound: {value!r}")
+    if len(s) > 10 and s[10] == "t":
+        s = s[:10] + "T" + s[11:]
+    if "," in s:
+        s = s.replace(",", ".", 1)
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    return s
+
+
 def _parse_iso_date(value: str | dt.date | dt.datetime) -> dt.date:
-    if isinstance(value, dt.datetime):
+    if value is None or isinstance(value, bool) or _is_na_scalar(value):
+        raise CalendarRangeError(f"Invalid date string: {value!r}")
+    if isinstance(value, (dt.datetime, pd.Timestamp)):
         return value.date()
     if isinstance(value, dt.date):
         return value
-    s = str(value).strip()
-    if len(s) >= 10:
-        return dt.date.fromisoformat(s[:10])
+    if not isinstance(value, str):
+        raise CalendarRangeError(f"Invalid date string: {value!r}")
+    s = value.strip()
+    if _ISO_DATE_ONLY_RE.fullmatch(s):
+        try:
+            return dt.date.fromisoformat(s)
+        except ValueError as exc:
+            raise CalendarRangeError(f"Invalid date string: {value!r}") from exc
+    if _ISO_DATETIME_RE.fullmatch(s):
+        try:
+            return dt.datetime.fromisoformat(_normalize_iso_datetime_str(s)).date()
+        except ValueError as exc:
+            raise CalendarRangeError(f"Invalid date string: {value!r}") from exc
     raise CalendarRangeError(f"Invalid date string: {value!r}")
 
 
 def is_datetime_bound(value: str | dt.date | dt.datetime | None) -> bool:
     """True when ``value`` specifies a time-of-day instant (not a date-only ``YYYY-MM-DD``)."""
-    if value is None:
+    if value is None or isinstance(value, bool) or _is_na_scalar(value):
         return False
     if isinstance(value, (dt.datetime, pd.Timestamp)):
         return True
     if isinstance(value, dt.date):
         return False
-    return bool(_ISO_DATETIME_RE.match(str(value).strip()))
+    if not isinstance(value, str):
+        return False
+    return bool(_ISO_DATETIME_RE.fullmatch(value.strip()))
 
 
 def _parse_iso_datetime_to_utc(value: str | dt.datetime | pd.Timestamp, default_tz: ZoneInfo | dt.timezone = UTC) -> dt.datetime:
-    if value is pd.NaT or (not isinstance(value, str) and bool(pd.isna(value))):
+    if value is None or isinstance(value, bool) or _is_na_scalar(value):
         raise CalendarRangeError(f"Invalid ISO-8601 timestamp bound: {value!r}")
     if isinstance(value, pd.Timestamp):
         if value.tzinfo is None:
@@ -191,9 +234,9 @@ def _parse_iso_datetime_to_utc(value: str | dt.datetime | pd.Timestamp, default_
         if value.tzinfo is None:
             return value.replace(tzinfo=default_tz).astimezone(UTC)
         return value.astimezone(UTC)
-    s = str(value).strip()
-    if s.endswith(("Z", "z")):
-        s = s[:-1] + "+00:00"
+    if not isinstance(value, str):
+        raise CalendarRangeError(f"Invalid ISO-8601 timestamp bound: {value!r}")
+    s = _normalize_iso_datetime_str(value)
     try:
         parsed = dt.datetime.fromisoformat(s)
     except Exception as exc:
@@ -204,7 +247,7 @@ def _parse_iso_datetime_to_utc(value: str | dt.datetime | pd.Timestamp, default_
 
 
 def _parse_iso_timestamp_to_utc(value: str | dt.datetime | pd.Timestamp, default_tz: ZoneInfo | dt.timezone = UTC) -> pd.Timestamp:
-    if value is pd.NaT or (not isinstance(value, str) and bool(pd.isna(value))):
+    if value is None or isinstance(value, bool) or _is_na_scalar(value):
         raise CalendarRangeError(f"Invalid ISO-8601 timestamp bound: {value!r}")
     if isinstance(value, pd.Timestamp):
         return value.tz_localize(default_tz).tz_convert("UTC") if value.tzinfo is None else value.tz_convert("UTC")
@@ -213,10 +256,9 @@ def _parse_iso_timestamp_to_utc(value: str | dt.datetime | pd.Timestamp, default
         if pd.isna(ts):
             raise CalendarRangeError(f"Invalid ISO-8601 timestamp bound: {value!r}")
         return ts.tz_localize(default_tz).tz_convert("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
-    s = str(value).strip()
-    if not s:
+    if not isinstance(value, str):
         raise CalendarRangeError(f"Invalid ISO-8601 timestamp bound: {value!r}")
-    s_iso = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+    s_iso = _normalize_iso_datetime_str(value)
     try:
         dt.datetime.fromisoformat(s_iso)
         ts = pd.Timestamp(s_iso)

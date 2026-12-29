@@ -4407,6 +4407,205 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_r34_strict_iso_bounds_and_requested_window_persistence_reconciliation(self) -> None:
+        import datetime as dt
+        from market_calendar import (
+            CalendarRangeError,
+            MarketCalendar,
+            _parse_iso_date,
+            _parse_iso_timestamp_to_utc,
+            is_datetime_bound,
+        )
+        from tv_cache import _cal_bounds_half_open, _validate_utc_bounds
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            day = "2022-02-14"
+            o = f"{day}T14:30:00Z"
+            bars = close_schema_mod.TestCloseSchemaInference().bars("2022-02-11", day, interval="1m")
+            c_1m = prior.prior.support.make_stub_cache(root / "cache_1m", {"NASDAQ:AAPL": bars})
+            c_1m.get_ohlcv("NASDAQ:AAPL", interval="1m", adjustment="splits", start_date="2022-02-11", end_date=day)
+            cal = MarketCalendar("XNAS")
+            store = RunHistoryStore(root / "runs.db")
+            try:
+                # 1. Reversed non-canonical ISO timestamps rejected everywhere
+                for bad_e in (f"{day}t13:00:00Z", f"{day}T13Z", f"{day}T13", f"{day}T130000Z"):
+                    with self.subTest(reversed_iso=bad_e):
+                        self.assertTrue(is_datetime_bound(bad_e))
+                        with self.assertRaises(CalendarRangeError):
+                            cal.validate_bounds(o, bad_e)
+                        with self.assertRaises(CalendarRangeError):
+                            cal.filter_df_by_bounds(bars, o, bad_e, interval="1m")
+                        with self.assertRaises(CalendarRangeError):
+                            c_1m.get_ohlcv("NASDAQ:AAPL", interval="1m", adjustment="splits", start_date=o, end_date=bad_e)
+                        with self.assertRaises(CalendarRangeError):
+                            _validate_utc_bounds(o, bad_e)
+
+                # 2. Malformed suffixes, NaT, and non-string scalars rejected strictly
+                for bad in (f"{day}Tbad", f"{day}Z", f"{day}+00:00", f"{day}abc", f"{day}junk", pd.NaT, "   "):
+                    with self.subTest(malformed=bad):
+                        self.assertFalse(is_datetime_bound(bad))
+                        with self.assertRaises(CalendarRangeError):
+                            _parse_iso_date(bad)
+                        with self.assertRaises(CalendarRangeError):
+                            cal.validate_bounds(o, bad)
+                        with self.assertRaises(CalendarRangeError):
+                            c_1m.get_ohlcv("NASDAQ:AAPL", interval="1m", adjustment="splits", start_date=o, end_date=bad)
+                        with self.assertRaises(CalendarRangeError):
+                            _validate_utc_bounds(o, bad)
+                self.assertFalse(is_datetime_bound(""))
+                with self.assertRaises(CalendarRangeError):
+                    _parse_iso_date("")
+                with self.assertRaises(CalendarRangeError):
+                    cal.validate_bounds(o, "")
+                with self.assertRaises(CalendarRangeError):
+                    _validate_utc_bounds(pd.NaT, day)
+                with self.assertRaises(CalendarRangeError):
+                    _validate_utc_bounds(day, pd.NaT)
+                with self.assertRaises(ValueError):
+                    engine._parse_optional_date(2022, "start_date")
+                with self.assertRaises(ValueError):
+                    engine._parse_optional_date(True, "start_date")
+
+                # 3. Valid lowercase t/z & compact ISO preserve ordering and nanosecond precision
+                for ok_e in (f"{day}T14:31:00z", f"{day}t14:31:00Z", f"{day}T143100Z"):
+                    with self.subTest(valid_iso=ok_e):
+                        got = c_1m.get_ohlcv("NASDAQ:AAPL", interval="1m", adjustment="splits", start_date=o, end_date=ok_e).df
+                        self.assertEqual(len(got), 2)
+                got_rev = c_1m.get_ohlcv("NASDAQ:AAPL", interval="1m", adjustment="splits", start_date=f"{day}t15:00:00Z", end_date=day).df
+                self.assertEqual(len(got_rev), 360)
+                ns_low = f"{day}t14:30:00.123456789z"
+                self.assertEqual(_parse_iso_timestamp_to_utc(ns_low).nanosecond, 789)
+                self.assertEqual(engine._parse_optional_date(ns_low, "start_date"), f"{day}T14:30:00.123456789Z")
+
+                # 4. Synthetic calendar double lacking validate_bounds still rejects reversed mixed bounds
+                class _WideOnlyCal:
+                    def date_range_to_utc_half_open_bounds(self, s: str, e: str) -> tuple[dt.datetime, dt.datetime]:
+                        return (
+                            dt.datetime.fromisoformat(str(s)[:10]).replace(tzinfo=dt.timezone.utc),
+                            dt.datetime.fromisoformat(str(e)[:10]).replace(tzinfo=dt.timezone.utc) + dt.timedelta(days=1),
+                        )
+
+                with self.assertRaises(CalendarRangeError):
+                    _cal_bounds_half_open(_WideOnlyCal(), "2022-02-25T00:00:00Z", "2022-02-20")
+                with self.assertRaises(CalendarRangeError):
+                    _cal_bounds_half_open(_WideOnlyCal(), "2022-02-25", "2022-02-20T12:00:00Z")
+                ok_s, ok_e = _cal_bounds_half_open(_WideOnlyCal(), "2022-02-20T12:00:00Z", "2022-02-20")
+                self.assertLess(ok_s, ok_e)
+
+                def _assert_rejected(label: str, kind: str, cfg: dict[str, Any], res: dict[str, Any], *, cache_obj: Any) -> None:
+                    before = tuple(store._conn.iterdump())
+                    if kind == "backtest":
+                        with self.subTest(case=label, path="save_run"), self.assertRaises(PersistenceInvariantError):
+                            store.save_run(f"bad_{label}", cfg, res, cache=cache_obj)
+                    with self.subTest(case=label, path="upsert_job"), self.assertRaises(PersistenceInvariantError):
+                        store.upsert_job(
+                            job_id=f"bad_{label}", kind=kind, label=label, status="completed",
+                            created_at=1.0, config=cfg, result=res, cache=cache_obj,
+                        )
+                    self.assertEqual(before, tuple(store._conn.iterdump()))
+
+                # 5. Legacy CSV/Parquet requested-bound persistence reconciliation across backtest/sweep/wfa (technical + ML)
+                leg_dir = root / "leg_r34"
+                leg_dir.mkdir()
+                seq = 0
+                with patch.object(engine, "DATA_DIR", leg_dir):
+                    for fmt, tz in (("csv", None), ("parquet", None), ("parquet", "America/New_York")):
+                        idx = pd.date_range("2020-01-01 15:00", periods=650, freq="B", tz=tz, name="Date")
+                        cl = 100.0 + np.sin(np.arange(len(idx)))
+                        df_leg = pd.DataFrame({"Open": cl, "High": cl + 1.0, "Low": cl - 1.0, "Close": cl, "Volume": 100_000.0}, index=idx)
+                        stem = f"L{seq}"
+                        seq += 1
+                        getattr(df_leg, f"to_{fmt}")(leg_dir / f"{stem}.{fmt}")
+                        ds_id = f"LEGACY_CSV:{stem}"
+                        for strat, extra_p in (
+                            ("MACrossover", {"short_window": 2, "long_window": 4}),
+                            ("PureMLStrategy", {"feature_set": "basic", "model_type": "logistic_regression", "n_epochs": 5, "enable_hpo": False}),
+                        ):
+                            for kind, runner, opts in (
+                                ("backtest", engine.run_backtest, {}),
+                                ("wfa", walk_forward.run_walk_forward_analysis, {"n_folds": 3, "train_ratio": 0.5, "purge_gap": 5, "mode": "expanding"}),
+                                (
+                                    "sweep",
+                                    sweep.run_parameter_sweep,
+                                    {
+                                        "x_axis": {"name": "short_window", "type": "integer", "min": 2, "max": 3, "steps": 2},
+                                        "y_axis": {"name": "long_window", "type": "integer", "min": 4, "max": 5, "steps": 2},
+                                    }
+                                    if strat == "MACrossover"
+                                    else {
+                                        "x_axis": {"name": "entry_threshold", "type": "number", "min": 0.5, "max": 0.6, "steps": 2},
+                                        "y_axis": {"name": "exit_threshold", "type": "number", "min": 0.2, "max": 0.3, "steps": 2},
+                                    },
+                                ),
+                            ):
+                                cfg_l = {
+                                    "dataset_id": ds_id,
+                                    "strategy": strat,
+                                    "params": extra_p,
+                                    "start_date": "2020-03-02T14:30:00Z",
+                                    "end_date": day,
+                                    **opts,
+                                }
+                                raw_r = runner(cfg_l, cache=c_1m)
+                                res_l = json.loads(json.dumps(raw_r.to_dict() if kind == "backtest" else raw_r))
+                                tag = f"{fmt}_{tz}_{strat}_{kind}"
+                                if kind == "backtest":
+                                    store.save_run(f"ok_{tag}", cfg_l, res_l, cache=c_1m)
+                                store.upsert_job(
+                                    job_id=f"ok_{tag}", kind=kind, label=tag, status="completed",
+                                    created_at=1.0, config=cfg_l, result=res_l, cache=c_1m,
+                                )
+                                _assert_rejected(f"{tag}_cfg", kind, {**cfg_l, "end_date": "2018-01-01"}, res_l, cache_obj=c_1m)
+                                bad_prov = copy.deepcopy(res_l)
+                                bad_prov["metadata"]["data_provenance"]["requested_end_utc"] = "2018-01-01"
+                                _assert_rejected(f"{tag}_prov", kind, cfg_l, bad_prov, cache_obj=c_1m)
+                                both_bad = copy.deepcopy(res_l)
+                                both_bad["metadata"]["data_provenance"]["requested_end_utc"] = "2020-05-01"
+                                _assert_rejected(f"{tag}_both", kind, {**cfg_l, "end_date": "2020-05-01"}, both_bad, cache_obj=c_1m)
+                                omit_prov = copy.deepcopy(res_l)
+                                omit_prov["metadata"]["data_provenance"].pop("requested_end_utc", None)
+                                _assert_rejected(f"{tag}_omit", kind, cfg_l, omit_prov, cache_obj=c_1m)
+
+                # 6. TradingView NASDAQ:AAPL 1m requested-bound persistence reconciliation across backtest/sweep/wfa
+                tv_bt_cfg = {
+                    "dataset_id": "NASDAQ:AAPL",
+                    "interval": "1m",
+                    "adjustment": "splits",
+                    "strategy": "MACrossover",
+                    "params": {"short_window": 2, "long_window": 4},
+                    "start_date": o,
+                    "end_date": day,
+                }
+                for kind, runner, opts in (
+                    ("backtest", engine.run_backtest, {}),
+                    ("wfa", walk_forward.run_walk_forward_analysis, {"n_folds": 3, "train_ratio": 0.5, "purge_gap": 1, "mode": "expanding"}),
+                    (
+                        "sweep",
+                        sweep.run_parameter_sweep,
+                        {
+                            "x_axis": {"name": "short_window", "type": "integer", "min": 2, "max": 3, "steps": 2},
+                            "y_axis": {"name": "long_window", "type": "integer", "min": 4, "max": 5, "steps": 2},
+                        },
+                    ),
+                ):
+                    cfg_tv = {**tv_bt_cfg, **opts}
+                    raw_tv = runner(cfg_tv, cache=c_1m)
+                    res_tv = json.loads(json.dumps(raw_tv.to_dict() if kind == "backtest" else raw_tv))
+                    if kind == "backtest":
+                        store.save_run(f"ok_tv_{kind}", cfg_tv, res_tv, cache=c_1m)
+                    store.upsert_job(
+                        job_id=f"ok_tv_{kind}", kind=kind, label=kind, status="completed",
+                        created_at=1.0, config=cfg_tv, result=res_tv, cache=c_1m,
+                    )
+                    _assert_rejected(f"tv_{kind}_cfg", kind, {**cfg_tv, "end_date": "2018-01-01"}, res_tv, cache_obj=c_1m)
+                    for bad_val in ("2018-01-01", "2099-01-01", None, "", f"{day}junk"):
+                        tampered = copy.deepcopy(res_tv)
+                        tampered["metadata"]["data_provenance"]["requested_end_utc"] = bad_val
+                        _assert_rejected(f"tv_{kind}_prov_{bad_val!r}", kind, cfg_tv, tampered, cache_obj=c_1m)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
