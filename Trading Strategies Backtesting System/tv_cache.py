@@ -5359,12 +5359,38 @@ class MarketDataCache:
                 raise SnapshotIdentityMismatchError("Input manifest statement currency differs from immutable snapshot metadata")
             out["fundamental_series"][finfo["fund_id"]] = df_f
 
-        cal_parts = (calendar_context or body).get("calendar") or []
+        cal_src = calendar_context or body
+        cal_parts = cal_src.get("calendar") or []
         if cal_parts:
+            cw_s = cal_src.get("calendar_window_start_utc")
+            cw_e = cal_src.get("calendar_window_end_utc")
+            dt_s = (
+                _parse_strict_iso_bound(cw_s, is_end=False)
+                if cw_s
+                else (
+                    _parse_strict_iso_bound(p_info["start_date"], is_end=False) - pd.Timedelta(days=60)
+                    if p_info.get("start_date")
+                    else None
+                )
+            )
+            dt_e = (
+                _parse_strict_iso_bound(cw_e, is_end=True)
+                if cw_e
+                else (
+                    _parse_strict_iso_bound(p_info["end_date"], is_end=True) + pd.Timedelta(days=45)
+                    if p_info.get("end_date")
+                    else None
+                )
+            )
+            active_parts = [
+                cinfo
+                for cinfo in cal_parts
+                if cinfo
+                and cinfo.get("snapshot_sha256")
+                and (dt_s is None or dt_e is None or dt_s.year <= int(cinfo["year"]) <= dt_e.year)
+            ]
             c_dfs: list[pd.DataFrame] = []
-            for cinfo in cal_parts:
-                if not cinfo or not cinfo.get("snapshot_sha256"):
-                    continue
+            for cinfo in active_parts:
                 df_c, _ = self.get_or_fetch_economic_calendar(
                     countries=tuple(cinfo.get("countries") or ("US",)),
                     start_utc=f"{int(cinfo['year'])}-01-01T00:00:00Z",
@@ -5380,27 +5406,6 @@ class MarketDataCache:
                 comb["event_ts_utc"] = pd.to_datetime(comb["event_ts_utc"], utc=True).dt.as_unit("ns")
                 comb = comb.sort_values(["timestamp", "event_id"], kind="mergesort").drop_duplicates(subset=["event_id"], keep="last")
                 # Slice strictly to the recorded calendar window so replay matches initial run event_count bit-for-bit!
-                cal_src = calendar_context or body
-                cw_s = cal_src.get("calendar_window_start_utc")
-                cw_e = cal_src.get("calendar_window_end_utc")
-                dt_s = (
-                    _parse_strict_iso_bound(cw_s, is_end=False)
-                    if cw_s
-                    else (
-                        _parse_strict_iso_bound(p_info["start_date"], is_end=False) - pd.Timedelta(days=60)
-                        if p_info.get("start_date")
-                        else None
-                    )
-                )
-                dt_e = (
-                    _parse_strict_iso_bound(cw_e, is_end=True)
-                    if cw_e
-                    else (
-                        _parse_strict_iso_bound(p_info["end_date"], is_end=True) + pd.Timedelta(days=45)
-                        if p_info.get("end_date")
-                        else None
-                    )
-                )
                 if dt_s is not None and dt_e is not None:
                     comb = comb[(comb["event_ts_utc"] >= dt_s) & (comb["event_ts_utc"] <= dt_e)]
                 out["calendar_df"] = comb.reset_index(drop=True)

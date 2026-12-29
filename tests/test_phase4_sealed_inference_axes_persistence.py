@@ -5549,6 +5549,216 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_r40_calendar_year_filter_exact_int_capital_derived_pct_and_safe_serialization(self) -> None:
+        import math
+        from fastapi.testclient import TestClient
+        import web.backend.app as app_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = RunHistoryStore(root / "runs.db")
+            try:
+                def _reject(label: str, kind: str, cfg: dict, res: dict, *, cache_obj=None) -> None:
+                    before = tuple(store._conn.iterdump())
+                    if kind == "backtest":
+                        with self.subTest(case=label, path="save_run"), self.assertRaises(PersistenceInvariantError):
+                            store.save_run(f"bad_{label}", cfg, res, cache=cache_obj)
+                    with self.subTest(case=label, path="upsert_job"), self.assertRaises(PersistenceInvariantError):
+                        store.upsert_job(
+                            job_id=f"bad_{label}", kind=kind, label=label, status="completed",
+                            created_at=1.0, config=cfg, result=res, cache=cache_obj,
+                        )
+                    self.assertEqual(before, tuple(store._conn.iterdump()))
+
+                # 1. Default & omitted-window replay selects applicable year partitions BEFORE deduplicating events
+                df_full, funds_full, cal_full = prior.prior.TestAstraPhase4().inputs()
+                df_2020 = df_full[df_full.index <= pd.Timestamp("2020-11-10T23:59:59Z")].copy()
+                p_cfg = dict(self.h.cfg)
+                p_start_d = df_2020.index.min().strftime("%Y-%m-%d")
+
+                cal_df = cal_full.copy()
+                tpl = cal_df.iloc[0].to_dict()
+                resched = []
+                for ts_str in ("2020-11-17T13:30:00Z", "2021-01-04T13:30:00Z"):
+                    ts_val = pd.Timestamp(ts_str)
+                    row = dict(tpl)
+                    row["event_id"] = "evt_resched_r40"
+                    row["event_ts_utc"] = ts_val
+                    if "scheduled_release_ts_utc" in row:
+                        row["scheduled_release_ts_utc"] = ts_val
+                    if "timestamp" in row:
+                        row["timestamp"] = int(ts_val.timestamp())
+                    resched.append(row)
+                cal_with_resched = pd.concat([cal_df, pd.DataFrame(resched)], ignore_index=True)
+                c = prior.prior.support.make_stub_cache(
+                    root / "cache_r40",
+                    {"NASDAQ:AAPL": df_2020},
+                    calendar_df=cal_with_resched,
+                    fundamentals={"NASDAQ:AAPL": funds_full},
+                )
+
+                # Fetch full range including 2021 so both 2020 and 2021 calendar partitions exist in cache
+                _, cal_meta_2021 = c.get_or_fetch_economic_calendar(("US",), f"{p_start_d}", "2021-01-15T23:59:59Z")
+                bt_ev = json.loads(json.dumps(engine.run_backtest(p_cfg, cache=c).to_dict()))
+                ev_body = c.read_input_manifest(bt_ev["metadata"]["data_provenance"]["input_manifest_id"])
+                part_2021 = next(p for p in cal_meta_2021["partitions"] if int(p["year"]) == 2021)
+                c_list = list(ev_body["calendar"])
+                if not any(int(p["year"]) == 2021 for p in c_list):
+                    c_list.append({
+                        "kind": "calendar",
+                        "role": f"calendar:{'-'.join(part_2021['countries'])}:2021",
+                        "countries": part_2021["countries"],
+                        "year": 2021,
+                        "min_importance": part_2021["min_importance"],
+                        "snapshot_sha256": part_2021["snapshot_sha256"],
+                    })
+                ref_list = list(ev_body["snapshot_refs"])
+                role_2021 = f"calendar:{'-'.join(part_2021['countries'])}:2021"
+                if not any(r.get("role") == role_2021 for r in ref_list):
+                    ref_list.append({
+                        "kind": "calendar",
+                        "role": role_2021,
+                        "snapshot_sha256": part_2021["snapshot_sha256"],
+                        "replay_manifest_id": None,
+                        "canonical_symbol": "-".join(part_2021["countries"]),
+                        "interval": "2021",
+                    })
+                import tv_cache as _tvc
+                cal_comp = _tvc._sha256_json({
+                    "countries": c_list[0]["countries"],
+                    "min_importance": c_list[0]["min_importance"],
+                    "partitions": [(p["year"], p["snapshot_sha256"]) for p in sorted(c_list, key=lambda x: x["year"])],
+                })
+                body_rec = copy.deepcopy(ev_body)
+                body_rec["calendar"] = c_list
+                body_rec["snapshot_refs"] = ref_list
+                body_rec["calendar_snapshot_sha256"] = cal_comp
+                body_rec["calendar_window_start_utc"] = p_start_d
+                body_rec["calendar_window_end_utc"] = "2020-12-28"
+                mid_rec, _ = c.write_input_manifest(body_rec)
+                rp_def_ids = c.replay_input_manifest(mid_rec)["calendar_df"]["event_id"].tolist()
+                rp_exp_ids = c.replay_input_manifest(mid_rec, calendar_window=(p_start_d, "2020-12-28"))["calendar_df"]["event_id"].tolist()
+                self.assertIn("evt_resched_r40", rp_def_ids)
+                self.assertEqual(rp_def_ids, rp_exp_ids)
+
+                body_omit = copy.deepcopy(body_rec)
+                body_omit.pop("calendar_window_start_utc", None)
+                body_omit.pop("calendar_window_end_utc", None)
+                mid_omit, _ = c.write_input_manifest(body_omit)
+                rp_omit_ids = c.replay_input_manifest(mid_omit)["calendar_df"]["event_id"].tolist()
+                self.assertIn("evt_resched_r40", rp_omit_ids)
+
+                # 2. Exact integer starting_capital precision (2**53 vs 2**53 + 1; int 100000 == float 100000.0)
+                big_cap_cfg = {**p_cfg, "starting_capital": 2**53}
+                big_cap_bt = json.loads(json.dumps(engine.run_backtest(big_cap_cfg, cache=c).to_dict()))
+                for tag, mut_fn in (
+                    ("cap_2p53_metrics", lambda r: r["metrics"].__setitem__("starting_capital", 2**53 + 1)),
+                    ("cap_2p53_meta", lambda r: r["metadata"].__setitem__("starting_capital", 2**53 + 1)),
+                ):
+                    bad = copy.deepcopy(big_cap_bt)
+                    mut_fn(bad)
+                    _reject(tag, "backtest", big_cap_cfg, bad, cache_obj=c)
+
+                int_cap_cfg = {**p_cfg, "starting_capital": 100_000}
+                int_cap_bt = json.loads(json.dumps(engine.run_backtest(int_cap_cfg, cache=c).to_dict()))
+                int_cap_bt["metrics"]["starting_capital"] = 100_000.0
+                int_cap_bt["metadata"]["starting_capital"] = 100_000.0
+                store.save_run("ok_r40_int_cap", int_cap_cfg, int_cap_bt, cache=c)
+
+                # 3. Non-finite derived percentages rejected pre-persistence & handled safely on pre-existing DB rows
+                small_cfg = {**p_cfg, "starting_capital": 5e-10}
+                small_bt = json.loads(json.dumps(engine.run_backtest(small_cfg, cache=c).to_dict()))
+                for tag, mut_fn in (
+                    ("pct_eq_1e308", lambda r: r["equity_curve"][0].__setitem__("equity", 1e308)),
+                    ("pct_dd_neg_1e308", lambda r: r["equity_curve"][0].__setitem__("drawdown", -1e308)),
+                ):
+                    bad = copy.deepcopy(small_bt)
+                    mut_fn(bad)
+                    _reject(tag, "backtest", small_cfg, bad, cache_obj=c)
+
+                wfa_cfg = {**p_cfg, "n_folds": 3, "train_ratio": 0.5, "purge_gap": 5, "mode": "expanding"}
+                wfa_res = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(wfa_cfg, cache=c)))
+                bad_wfa_dd = copy.deepcopy(wfa_res)
+                bad_wfa_dd["stitched_curve"][0]["drawdown"] = -1e308
+                _reject("wfa_dd_neg_1e308", "wfa", wfa_cfg, bad_wfa_dd, cache_obj=c)
+
+                # Direct insert simulating pre-existing legacy DB row with overflowing derived percentages
+                with store._lock:
+                    store._conn.execute(
+                        "INSERT INTO runs (run_id, created_at, label, ticker, dataset_id, strategy, strategy_label, "
+                        "effective_start, effective_end, simulated_days, config_json, metrics_json, metadata_json, "
+                        "ml_summary_json, equity_series_json, provider) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            "legacy_overflow_row",
+                            1.0,
+                            "legacy overflow",
+                            "AAPL",
+                            "NASDAQ:AAPL",
+                            "MACrossover",
+                            "MA",
+                            "2020-01-01",
+                            "2020-01-02",
+                            1,
+                            json.dumps({"starting_capital": 5e-10}),
+                            json.dumps({"starting_capital": 5e-10, "total_return": 0.0, "sharpe_ratio": 0.0, "max_drawdown": 0.0}),
+                            json.dumps({"params": {}}),
+                            None,
+                            json.dumps([{"date": "2020-01-01", "equity": 1e308, "drawdown": -1e308, "benchmark_equity": 1.0}]),
+                            "legacy_unknown",
+                        ),
+                    )
+                    store._conn.commit()
+                cmp_legacy = store.get_runs_for_comparison(["legacy_overflow_row"])
+                pt0 = cmp_legacy["runs"][0]["normalized_series"][0]
+                self.assertTrue(math.isfinite(pt0["return_pct"]))
+                self.assertTrue(math.isfinite(pt0["drawdown_pct"]))
+                test_app = app_mod.create_app(history_store=store, cache=c)
+                with TestClient(test_app) as client:
+                    resp = client.post("/api/history/compare", json={"run_ids": ["legacy_overflow_row", "ok_r40_int_cap"]})
+                    self.assertEqual(resp.status_code, 200, resp.text)
+                    body = resp.json()
+                    self.assertTrue(math.isfinite(body["runs"][0]["normalized_series"][0]["return_pct"]))
+                    self.assertTrue(math.isfinite(body["runs"][0]["normalized_series"][0]["drawdown_pct"]))
+
+                # 4. Retained curve signal validation + bigint serialization error translation
+                huge_4300 = 10**4300
+                for tag, mut_cfg_fn, mut_res_fn in (
+                    ("sig_str", lambda cf: None, lambda r: r["equity_curve"][0].__setitem__("signal", "buy")),
+                    ("sig_4300", lambda cf: None, lambda r: r["equity_curve"][0].__setitem__("signal", huge_4300)),
+                    ("sig_list_4300", lambda cf: None, lambda r: r["equity_curve"][0].__setitem__("signal", [huge_4300])),
+                    ("sig_400", lambda cf: None, lambda r: r["equity_curve"][0].__setitem__("signal", 10**400)),
+                    ("cfg_cv_4300", lambda cf: cf["params"].__setitem__("cv_folds", huge_4300), lambda r: None),
+                    ("cfg_cv_list_4300", lambda cf: cf["params"].__setitem__("cv_folds", [huge_4300]), lambda r: None),
+                    ("cfg_cv_400", lambda cf: cf["params"].__setitem__("cv_folds", 10**400), lambda r: None),
+                    ("cfg_tree_4300", lambda cf: cf["params"].__setitem__("tree_n_estimators", huge_4300), lambda r: None),
+                    ("cfg_tree_list_4300", lambda cf: cf["params"].__setitem__("tree_n_estimators", [huge_4300]), lambda r: None),
+                    ("cfg_tree_400", lambda cf: cf["params"].__setitem__("tree_n_estimators", 10**400), lambda r: None),
+                ):
+                    bad_cf = copy.deepcopy(p_cfg)
+                    bad_cf["params"] = dict(bad_cf.get("params") or {})
+                    bad_r = copy.deepcopy(bt_ev)
+                    mut_cfg_fn(bad_cf)
+                    mut_res_fn(bad_r)
+                    _reject(tag, "backtest", bad_cf, bad_r, cache_obj=c)
+
+                bad_wfa_fold = copy.deepcopy(wfa_res)
+                bad_wfa_fold["folds"][0]["oos_sharpe"] = huge_4300
+                _reject("wfa_fold_4300", "wfa", wfa_cfg, bad_wfa_fold, cache_obj=c)
+
+                before_run_job = tuple(store._conn.iterdump())
+                with self.assertRaises(PersistenceInvariantError):
+                    store.upsert_job(
+                        job_id="bad_running_4300",
+                        kind="backtest",
+                        label="bad_running",
+                        status="running",
+                        created_at=1.0,
+                        config={"params": {"cv_folds": huge_4300}},
+                    )
+                self.assertEqual(before_run_job, tuple(store._conn.iterdump()))
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

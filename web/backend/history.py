@@ -83,6 +83,61 @@ def _safe_val_summary(val: Any) -> str:
     return s if len(s) <= 120 else s[:117] + "..."
 
 
+def _safe_json_dumps(obj: Any, label: str, *, sort_keys: bool = False) -> str:
+    active: set[int] = set()
+    stack: list[tuple[Any, bool]] = [(obj, False)]
+    min_i64 = -(1 << 63)
+    max_i64 = (1 << 63) - 1
+    while stack:
+        cur, exiting = stack.pop()
+        if exiting:
+            active.discard(id(cur))
+            continue
+        if cur is None or isinstance(cur, (bool, str)):
+            continue
+        if isinstance(cur, int):
+            if cur < min_i64 or cur > max_i64:
+                raise PersistenceInvariantError(f"Out-of-range integer in {label}: {_safe_val_summary(cur)}")
+            continue
+        if isinstance(cur, float):
+            if not math.isfinite(cur):
+                raise PersistenceInvariantError(f"Non-finite float in {label}: {_safe_val_summary(cur)}")
+            continue
+        if isinstance(cur, dict):
+            oid = id(cur)
+            if oid in active:
+                raise PersistenceInvariantError(f"Circular reference in {label}")
+            active.add(oid)
+            stack.append((cur, True))
+            for k, v in cur.items():
+                if k is None or isinstance(k, (bool, str)):
+                    pass
+                elif isinstance(k, int):
+                    if k < min_i64 or k > max_i64:
+                        raise PersistenceInvariantError(f"Out-of-range integer key in {label}: {_safe_val_summary(k)}")
+                elif isinstance(k, float):
+                    if not math.isfinite(k):
+                        raise PersistenceInvariantError(f"Non-finite float key in {label}: {_safe_val_summary(k)}")
+                else:
+                    raise PersistenceInvariantError(f"Unsupported dict key type in {label}: <{type(k).__name__}>")
+                stack.append((v, False))
+            continue
+        if isinstance(cur, (list, tuple)):
+            oid = id(cur)
+            if oid in active:
+                raise PersistenceInvariantError(f"Circular reference in {label}")
+            active.add(oid)
+            stack.append((cur, True))
+            for item in cur:
+                stack.append((item, False))
+            continue
+        raise PersistenceInvariantError(f"Unsupported non-JSON value in {label}: <{type(cur).__name__}>")
+    try:
+        return json.dumps(obj, allow_nan=False, sort_keys=sort_keys)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise PersistenceInvariantError(f"Failed to serialize {label}: {exc}") from exc
+
+
 def _strict_float(val: Any, label: str) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise PersistenceInvariantError(f"Invalid numeric setting for {label}: {_safe_val_summary(val)}")
@@ -95,11 +150,29 @@ def _strict_float(val: Any, label: str) -> float:
     return out
 
 
+_CURVE_OPTIONAL_FLOAT_KEYS = (
+    "open",
+    "close",
+    "high",
+    "low",
+    "volume",
+    "benchmark_drawdown",
+    "position",
+    "short_ma",
+    "long_ma",
+    "rsi",
+    "ml_prob",
+    "ml_pred",
+)
+_CURVE_OPTIONAL_INT_OR_FLOAT_KEYS = ("signal", "timestamp")
+
+
 def _validate_curve_points(
     raw_curve: Any,
     *,
     field_name: str = "equity_curve",
     required: bool = False,
+    starting_capital: float | None = None,
 ) -> list[dict[str, Any]]:
     if raw_curve is None:
         if required:
@@ -112,13 +185,33 @@ def _validate_curve_points(
             raise PersistenceInvariantError(f"Persisted result {field_name}[{idx}] must be a JSON object.")
         if "date" not in pt or not isinstance(pt["date"], str) or not pt["date"].strip():
             raise PersistenceInvariantError(f"Persisted result {field_name}[{idx}].date must be a non-empty string.")
+        if "exchange_date" in pt and pt["exchange_date"] is not None:
+            if not isinstance(pt["exchange_date"], str) or not pt["exchange_date"].strip():
+                raise PersistenceInvariantError(f"Persisted result {field_name}[{idx}].exchange_date must be a non-empty string.")
+        vals: dict[str, float] = {}
         for rk in ("equity", "drawdown", "benchmark_equity"):
             if rk not in pt:
                 raise PersistenceInvariantError(f"Persisted result {field_name}[{idx}] missing required field '{rk}'.")
-            _strict_float(pt[rk], f"{field_name}[{idx}].{rk}")
-        for ok in ("open", "close"):
+            vals[rk] = _strict_float(pt[rk], f"{field_name}[{idx}].{rk}")
+        if not math.isfinite(vals["drawdown"] * 100.0):
+            raise PersistenceInvariantError(f"Derived drawdown percentage overflows for {field_name}[{idx}].drawdown")
+        if starting_capital is not None and starting_capital > 0.0:
+            try:
+                ret_pct = ((vals["equity"] - starting_capital) / starting_capital) * 100.0
+            except (OverflowError, ZeroDivisionError, TypeError, ValueError) as exc:
+                raise PersistenceInvariantError(f"Derived return percentage overflows for {field_name}[{idx}].equity") from exc
+            if not math.isfinite(ret_pct):
+                raise PersistenceInvariantError(f"Derived return percentage overflows for {field_name}[{idx}].equity")
+        for ok in _CURVE_OPTIONAL_FLOAT_KEYS:
             if pt.get(ok) is not None:
                 _strict_float(pt[ok], f"{field_name}[{idx}].{ok}")
+        for nk in _CURVE_OPTIONAL_INT_OR_FLOAT_KEYS:
+            if pt.get(nk) is not None:
+                nv = pt[nk]
+                if isinstance(nv, int) and not isinstance(nv, bool):
+                    _strict_int(nv, f"{field_name}[{idx}].{nk}")
+                else:
+                    _strict_float(nv, f"{field_name}[{idx}].{nk}")
     return raw_curve
 
 
@@ -815,23 +908,41 @@ def _validate_persisted_phase4_settings(
             if res_sess is not None and _canon_tv_sess(pins["session_type"]) != _canon_tv_sess(res_sess):
                 raise PersistenceInvariantError("Effective saved session_type contradicts its result provenance")
 
-        eff_starting_capital = _strict_float(config.get("starting_capital", 100_000.0), "starting_capital")
+        raw_cfg_cap = config.get("starting_capital", 100_000.0)
+        eff_starting_capital = _strict_float(raw_cfg_cap, "starting_capital")
         if eff_starting_capital <= 0.0:
             raise PersistenceInvariantError("Effective saved starting_capital must be positive.")
         if kind == "backtest":
-            rec_metrics_cap = _strict_float(raw_metrics["starting_capital"], "metrics.starting_capital")
-            if rec_metrics_cap <= 0.0 or rec_metrics_cap != eff_starting_capital:
+            raw_metrics_cap = raw_metrics["starting_capital"]
+            rec_metrics_cap = _strict_float(raw_metrics_cap, "metrics.starting_capital")
+            if rec_metrics_cap <= 0.0 or raw_metrics_cap != raw_cfg_cap:
                 raise PersistenceInvariantError("Effective saved starting_capital contradicts metrics.starting_capital")
         elif "starting_capital" in raw_metrics and raw_metrics["starting_capital"] is not None:
-            rec_metrics_cap = _strict_float(raw_metrics["starting_capital"], "metrics.starting_capital")
-            if rec_metrics_cap <= 0.0 or rec_metrics_cap != eff_starting_capital:
+            raw_metrics_cap = raw_metrics["starting_capital"]
+            rec_metrics_cap = _strict_float(raw_metrics_cap, "metrics.starting_capital")
+            if rec_metrics_cap <= 0.0 or raw_metrics_cap != raw_cfg_cap:
                 raise PersistenceInvariantError("Effective saved starting_capital contradicts metrics.starting_capital")
         if "starting_capital" in meta:
             if meta["starting_capital"] is None:
                 raise PersistenceInvariantError("Effective saved starting_capital contradicts its result")
-            rec_meta_cap = _strict_float(meta["starting_capital"], "metadata.starting_capital")
-            if rec_meta_cap <= 0.0 or rec_meta_cap != eff_starting_capital:
+            raw_meta_cap = meta["starting_capital"]
+            rec_meta_cap = _strict_float(raw_meta_cap, "metadata.starting_capital")
+            if rec_meta_cap <= 0.0 or raw_meta_cap != raw_cfg_cap:
                 raise PersistenceInvariantError("Effective saved starting_capital contradicts its result")
+        if kind == "backtest":
+            _validate_curve_points(
+                result.get("equity_curve"),
+                field_name="equity_curve",
+                required=True,
+                starting_capital=eff_starting_capital,
+            )
+        elif kind == "wfa":
+            _validate_curve_points(
+                result.get("stitched_curve"),
+                field_name="stitched_curve",
+                required=True,
+                starting_capital=eff_starting_capital,
+            )
         for field, default in (
             ("commission_pct", 0.0),
             ("slippage_bps", 0.0),
@@ -1601,7 +1712,7 @@ def _validate_persisted_phase4_settings(
             if not isinstance(pt.get("date"), str) or pt["date"] != exp_fmt["date"]:
                 raise PersistenceInvariantError(f"{label}.date ({pt.get('date')!r}) contradicts expected {exp_fmt['date']!r}")
             if "timestamp" not in pt or isinstance(pt["timestamp"], bool) or not _strict_eq(pt["timestamp"], exp_fmt["timestamp"]):
-                raise PersistenceInvariantError(f"{label}.timestamp ({pt.get('timestamp')!r}) contradicts expected {exp_fmt['timestamp']!r}")
+                raise PersistenceInvariantError(f"{label}.timestamp ({_safe_val_summary(pt.get('timestamp'))}) contradicts expected {exp_fmt['timestamp']!r}")
             if "exchange_date" not in pt or not isinstance(pt["exchange_date"], str) or pt["exchange_date"] != exp_fmt["exchange_date"]:
                 raise PersistenceInvariantError(
                     f"{label}.exchange_date ({pt.get('exchange_date')!r}) contradicts expected {exp_fmt['exchange_date']!r}"
@@ -1727,7 +1838,7 @@ def _validate_persisted_phase4_settings(
                     raise PersistenceInvariantError("metadata.simulated_days contradicts verified simulation length")
                 if "simulated_bars" in meta and _strict_int(meta["simulated_bars"], "metadata.simulated_bars") != len(exp_sim_df):
                     raise PersistenceInvariantError("metadata.simulated_bars contradicts verified simulation length")
-                eq_curve = _validate_curve_points(result.get("equity_curve"), field_name="equity_curve", required=True)
+                eq_curve = _validate_curve_points(result.get("equity_curve"), field_name="equity_curve", required=True, starting_capital=eff_starting_capital)
                 if len(eq_curve) != len(exp_sim_df):
                     raise PersistenceInvariantError("equity_curve missing or length contradicts verified simulation window")
                 for eq_i, (eq_pt, eq_ts) in enumerate(zip(eq_curve, exp_sim_df.index)):
@@ -1797,7 +1908,7 @@ def _validate_persisted_phase4_settings(
                     raise PersistenceInvariantError("Effective requested technical WFA window cannot produce valid folds")
                 rolling_span = max(30, init_tr - eff_purge)
                 wfa_folds = result.get("folds")
-                wfa_curve = _validate_curve_points(result.get("stitched_curve"), field_name="stitched_curve", required=True)
+                wfa_curve = _validate_curve_points(result.get("stitched_curve"), field_name="stitched_curve", required=True, starting_capital=eff_starting_capital)
                 wfa_bounds = result.get("fold_boundaries")
                 if not isinstance(wfa_folds, list) or len(wfa_folds) != eff_folds:
                     raise PersistenceInvariantError("Technical WFA folds missing or count contradicts n_folds")
@@ -1935,7 +2046,7 @@ def _validate_persisted_phase4_settings(
             )
             if len(exp_folds) != len(result["folds"]):
                 raise PersistenceInvariantError("Recorded WFA fold count contradicts exact Pipeline schedule")
-            stitched_curve = _validate_curve_points(result.get("stitched_curve"), field_name="stitched_curve", required=True)
+            stitched_curve = _validate_curve_points(result.get("stitched_curve"), field_name="stitched_curve", required=True, starting_capital=eff_starting_capital)
             fold_bounds = result["fold_boundaries"]
             curve_idx = 0
             req_count_keys = ("is_bars", "val_bars", "oos_bars", "purged_train_to_val", "purged_val_to_test") if eff_ml.get("enable_hpo") else ("is_bars", "oos_bars", "purged_train_to_val", "purged_val_to_test")
@@ -3327,7 +3438,41 @@ class RunHistoryStore:
         manifest_id = prov.get("replay_manifest_id") if prov else None
         ds_ver = verified_dataset_version if verified_dataset_version is not None else (prov.get("dataset_version") if prov else None)
         fetched_at = prov.get("fetched_at_utc") if prov else None
-        prov_json = json.dumps(prov, allow_nan=False) if prov is not None else None
+        prov_json = _safe_json_dumps(prov, "provenance") if prov is not None else None
+        config_json = _safe_json_dumps(config, "run.config")
+        metrics_json = _safe_json_dumps(metrics, "run.metrics")
+        meta_json = _safe_json_dumps(meta, "run.metadata")
+        ml_summary_json = _safe_json_dumps(ml_summary, "run.ml_summary") if ml_summary is not None else None
+        compact_eq_json = _safe_json_dumps(compact_eq, "run.equity_curve")
+        lk_json = _safe_json_dumps(logical_key, "snapshot_ref.logical_key", sort_keys=True) if logical_key is not None else None
+        in_mid = prov.get("input_manifest_id") if isinstance(prov, dict) else None
+        in_mid_lk_json = (
+            _safe_json_dumps(
+                {"role": "input_manifest", "canonical_symbol": canonical_symbol, "interval": interval},
+                "snapshot_ref.input_manifest_logical_key",
+                sort_keys=True,
+            )
+            if _is_sha64(in_mid)
+            else None
+        )
+        extra_refs_ser = []
+        for er in ((prov.get("snapshot_refs") if isinstance(prov, dict) else None) or []):
+            if not isinstance(er, dict):
+                continue
+            ekind = str(er.get("kind") or "").strip()
+            esha = er.get("snapshot_sha256")
+            if ekind not in {"ohlcv", "ohlcv_splits", "fundamentals", "calendar", "input_manifest"} or not _is_sha64(esha):
+                continue
+            extra_refs_ser.append((
+                ekind,
+                esha,
+                er.get("replay_manifest_id"),
+                _safe_json_dumps(
+                    {"role": er.get("role"), "canonical_symbol": er.get("canonical_symbol"), "interval": er.get("interval")},
+                    f"snapshot_ref.{ekind}_logical_key",
+                    sort_keys=True,
+                ),
+            ))
 
         with self._lock:
             if cancel_event is not None and cancel_event.is_set():
@@ -3355,11 +3500,11 @@ class RunHistoryStore:
                         effective_start,
                         effective_end,
                         simulated_days,
-                        json.dumps(config, allow_nan=False),
-                        json.dumps(metrics, allow_nan=False),
-                        json.dumps(meta, allow_nan=False),
-                        json.dumps(ml_summary, allow_nan=False) if ml_summary is not None else None,
-                        json.dumps(compact_eq, allow_nan=False),
+                        config_json,
+                        metrics_json,
+                        meta_json,
+                        ml_summary_json,
+                        compact_eq_json,
                         provider,
                         canonical_symbol,
                         interval,
@@ -3389,7 +3534,7 @@ class RunHistoryStore:
                             "ohlcv",
                             ref_snap_sha,
                             ref_manifest_id if _is_sha64(ref_manifest_id) else None,
-                            json.dumps(logical_key, sort_keys=True) if logical_key is not None else None,
+                            lk_json,
                             int(ds_ver) if ds_ver is not None else None,
                             _utc_now_iso(),
                         ),
@@ -3398,9 +3543,7 @@ class RunHistoryStore:
                         on_after_ref_insert()
                 # Phase 4: Atomically persist ALL additional multi-input snapshot refs
                 # (ohlcv_splits, fundamentals, calendar, input_manifest) in the same BEGIN IMMEDIATE transaction!
-                extra_refs = (prov.get("snapshot_refs") if isinstance(prov, dict) else None) or []
                 seen_refs: set[tuple[str, str]] = {("ohlcv", ref_snap_sha)} if _is_sha64(ref_snap_sha) else set()
-                in_mid = prov.get("input_manifest_id") if isinstance(prov, dict) else None
                 if _is_sha64(in_mid) and ("input_manifest", in_mid) not in seen_refs:
                     seen_refs.add(("input_manifest", in_mid))
                     self._conn.execute(
@@ -3415,29 +3558,15 @@ class RunHistoryStore:
                             "input_manifest",
                             in_mid,
                             in_mid,
-                            json.dumps(
-                                {
-                                    "role": "input_manifest",
-                                    "canonical_symbol": canonical_symbol,
-                                    "interval": interval,
-                                },
-                                sort_keys=True,
-                            ),
+                            in_mid_lk_json,
                             int(ds_ver) if ds_ver is not None else None,
                             _utc_now_iso(),
                         ),
                     )
-                for er in extra_refs:
-                    if not isinstance(er, dict):
-                        continue
-                    ekind = str(er.get("kind") or "").strip()
-                    esha = er.get("snapshot_sha256")
-                    if ekind not in {"ohlcv", "ohlcv_splits", "fundamentals", "calendar", "input_manifest"} or not _is_sha64(esha):
-                        continue
+                for ekind, esha, emid, er_lk_json in extra_refs_ser:
                     if (ekind, esha) in seen_refs:
                         continue
                     seen_refs.add((ekind, esha))
-                    emid = er.get("replay_manifest_id")
                     self._conn.execute(
                         """
                         INSERT INTO snapshot_refs (
@@ -3450,14 +3579,7 @@ class RunHistoryStore:
                             ekind,
                             esha,
                             emid if _is_sha64(emid) else None,
-                            json.dumps(
-                                {
-                                    "role": er.get("role"),
-                                    "canonical_symbol": er.get("canonical_symbol"),
-                                    "interval": er.get("interval"),
-                                },
-                                sort_keys=True,
-                            ),
+                            er_lk_json,
                             int(ds_ver) if (ekind == "ohlcv" and ds_ver is not None) else None,
                             _utc_now_iso(),
                         ),
@@ -3535,16 +3657,21 @@ class RunHistoryStore:
             ml_summary = {
                 "model_label": ml_diag.get("model_label"),
                 "model_type": ml_diag.get("model_type"),
-                "accuracy": cls.get("accuracy"),
-                "f1_score": cls.get("f1_score"),
-                "roc_auc": cls.get("roc_auc"),
+                "accuracy": _strict_float(cls["accuracy"], "ml_summary.accuracy") if cls.get("accuracy") is not None else None,
+                "f1_score": _strict_float(cls["f1_score"], "ml_summary.f1_score") if cls.get("f1_score") is not None else None,
+                "roc_auc": _strict_float(cls["roc_auc"], "ml_summary.roc_auc") if cls.get("roc_auc") is not None else None,
                 "cv_enabled": bool(cv),
-                "cv_mean_sharpe": (cv_sr or {}).get("mean") if cv else None,
+                "cv_mean_sharpe": _strict_float(cv_sr["mean"], "ml_summary.cv_mean_sharpe") if cv and cv_sr and cv_sr.get("mean") is not None else None,
                 "hpo_enabled": bool(hpo.get("enabled") is True),
-                "hpo_best_score": hpo.get("best_score") if hpo.get("enabled") is True else None,
+                "hpo_best_score": _strict_float(hpo["best_score"], "ml_summary.hpo_best_score") if hpo.get("enabled") is True and hpo.get("best_score") is not None else None,
             }
 
-        raw_eq = _validate_curve_points(result_dict.get("equity_curve"), field_name="equity_curve", required=False)
+        raw_eq = _validate_curve_points(
+            result_dict.get("equity_curve"),
+            field_name="equity_curve",
+            required=False,
+            starting_capital=_strict_float(metrics["starting_capital"], "metrics.starting_capital"),
+        )
         compact_eq: list[dict[str, Any]] = [
             {
                 "date": pt["date"],
@@ -3569,9 +3696,12 @@ class RunHistoryStore:
         effective_start = str(meta.get("effective_start_date") or "")
         effective_end = str(meta.get("effective_end_date") or "")
         raw_sim_days = meta.get("simulated_days")
-        if raw_sim_days is not None and (isinstance(raw_sim_days, bool) or not isinstance(raw_sim_days, int)):
-            raise PersistenceInvariantError("Run metadata.simulated_days must be an integer or null.")
-        simulated_days = int(raw_sim_days or 0)
+        if raw_sim_days is not None:
+            simulated_days = _strict_int(raw_sim_days, "metadata.simulated_days")
+            if simulated_days < 0:
+                raise PersistenceInvariantError("Run metadata.simulated_days must be non-negative.")
+        else:
+            simulated_days = 0
 
         # P2-03A: authoritative source classification & identity parity shared with upsert_job.
         expected_kind, tv = _validate_persistence_identity_and_provenance(
@@ -3748,18 +3878,47 @@ class RunHistoryStore:
             if item is None:
                 raise KeyError(rid)
             eq = item["equity_series"]
-            start_cap = float(item["metrics"].get("starting_capital") or (eq[0]["equity"] if eq else 100_000.0))
-            item["normalized_series"] = [
-                {
-                    "date": pt["date"],
-                    **({"timestamp": pt["timestamp"]} if pt.get("timestamp") is not None else {}),
-                    **({"exchange_date": pt["exchange_date"]} if pt.get("exchange_date") is not None else {}),
-                    "equity": pt["equity"],
-                    "return_pct": ((pt["equity"] - start_cap) / start_cap) * 100.0 if start_cap > 0 else 0.0,
-                    "drawdown_pct": pt["drawdown"] * 100.0,
-                }
-                for pt in eq
-            ]
+            raw_sc = item["metrics"].get("starting_capital") or (eq[0]["equity"] if eq else 100_000.0)
+            try:
+                start_cap = float(raw_sc)
+            except (OverflowError, TypeError, ValueError):
+                start_cap = 0.0
+            if not math.isfinite(start_cap) or start_cap <= 0.0:
+                start_cap = 0.0
+            norm_pts = []
+            for pt in eq:
+                try:
+                    eq_v = float(pt["equity"])
+                    if not math.isfinite(eq_v):
+                        eq_v = 0.0
+                except (OverflowError, TypeError, ValueError):
+                    eq_v = 0.0
+                if start_cap > 0.0:
+                    try:
+                        ret_pct = ((eq_v - start_cap) / start_cap) * 100.0
+                        if not math.isfinite(ret_pct):
+                            ret_pct = 0.0
+                    except (OverflowError, ZeroDivisionError, TypeError, ValueError):
+                        ret_pct = 0.0
+                else:
+                    ret_pct = 0.0
+                try:
+                    dd_pct = float(pt["drawdown"]) * 100.0
+                    if not math.isfinite(dd_pct):
+                        dd_pct = 0.0
+                except (OverflowError, TypeError, ValueError):
+                    dd_pct = 0.0
+                norm_pts.append(
+                    {
+                        "date": pt["date"],
+                        **({"timestamp": pt["timestamp"]} if pt.get("timestamp") is not None else {}),
+                        **({"exchange_date": pt["exchange_date"]} if pt.get("exchange_date") is not None else {}),
+                        "equity": eq_v,
+                        "return_pct": ret_pct,
+                        "drawdown_pct": dd_pct,
+                    }
+                )
+            item["normalized_series"] = norm_pts
             runs.append(item)
 
         param_keys: list[str] = []
@@ -3901,6 +4060,8 @@ class RunHistoryStore:
         require_empty_placeholder: bool = False,
         overwrite_completed: bool = False,
     ) -> None:
+        config_json = _safe_json_dumps(config or {}, "job.config")
+        result_json = _safe_json_dumps(result, "job.result") if result is not None else None
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -3978,8 +4139,8 @@ class RunHistoryStore:
                         int(progress_pct),
                         str(message or ""),
                         error,
-                        json.dumps(config or {}, allow_nan=False),
-                        json.dumps(result, allow_nan=False) if result is not None else None,
+                        config_json,
+                        result_json,
                     ),
                 )
                 self._conn.execute(
