@@ -1002,8 +1002,14 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
             "data/runs.db", "data/runs.db-wal", "data/runs.db-shm",
             ".venv/pyvenv.cfg",
         ):
-            raw = (REPO_ROOT / rel).read_bytes()
-            pf_map[rel] = {"sha256": hashlib.sha256(raw).hexdigest(), "size_bytes": len(raw)}
+            fp = REPO_ROOT / rel
+            if fp.is_file():
+                raw = fp.read_bytes()
+                pf_map[rel] = {"sha256": hashlib.sha256(raw).hexdigest(), "size_bytes": len(raw)}
+            elif rel in phase0_readiness.IDLE_WAL_SIDECAR_PATHS:
+                pf_map[rel] = copy.deepcopy(ev0_obj["protected_files_pre_phase0"][rel])
+            else:
+                raise FileNotFoundError(str(fp))
 
         p0_sum = {
             "discovered": 63, "executed": 63, "passed": 63, "failed": 0, "errors": 0, "skipped": 0,

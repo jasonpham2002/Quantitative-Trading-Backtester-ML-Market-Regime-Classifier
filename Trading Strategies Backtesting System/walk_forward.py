@@ -426,6 +426,7 @@ def run_walk_forward_analysis(
                 train_clean_positions=fold.get("train_clean_positions"),
                 val_clean_positions=fold.get("val_clean_positions"),
                 test_clean_positions=fold.get("test_clean_positions"),
+                val_start_pos=fold.get("val_start_pos"),
                 test_start_pos=fold.get("test_start_pos"),
                 f_train_target_ref_ts=fold.get("train_target_ref_ts"),
             )

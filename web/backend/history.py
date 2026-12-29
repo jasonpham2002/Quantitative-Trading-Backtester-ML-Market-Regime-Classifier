@@ -258,6 +258,19 @@ _WFA_STITCHED_REQUIRED_FLOAT_KEYS = (
 )
 _WFA_STITCHED_REQUIRED_INT_KEYS = ("total_trades",)
 _WFA_STITCHED_NULLABLE_FLOAT_KEYS = ("wfe_sharpe", "wfe_return")
+_ML_CLASSIFICATION_REQUIRED_FLOAT_KEYS = (
+    "accuracy",
+    "baseline_accuracy",
+    "precision",
+    "recall",
+    "f1_score",
+    "roc_auc",
+)
+_ML_CLASSIFICATION_REQUIRED_INT_KEYS = (
+    "bullish_predictions",
+    "bearish_predictions",
+)
+_ML_CONFUSION_MATRIX_KEYS = ("tn", "fp", "fn", "tp")
 
 
 def _validate_metrics_dict(raw_metrics: Any, *, required: bool = False) -> dict[str, Any]:
@@ -724,6 +737,80 @@ def _check_verified_tv_meta(
     return verified_ver
 
 
+def _validate_ml_diagnostics_dict(raw_ml_diag: Any) -> dict[str, Any]:
+    if raw_ml_diag is None:
+        return {}
+    if not isinstance(raw_ml_diag, dict):
+        raise PersistenceInvariantError("ml_diagnostics must be a JSON object.")
+    if not raw_ml_diag:
+        return {}
+    cls = raw_ml_diag.get("classification")
+    if not isinstance(cls, dict) or not cls:
+        raise PersistenceInvariantError(
+            "ml_diagnostics.classification is required and must be a JSON object."
+        )
+    for ck in _ML_CLASSIFICATION_REQUIRED_FLOAT_KEYS:
+        if ck not in cls or cls[ck] is None:
+            raise PersistenceInvariantError(
+                f"ml_diagnostics.classification missing required numeric field '{ck}'."
+            )
+        _strict_float(cls[ck], f"ml_diagnostics.classification.{ck}")
+    for ck in _ML_CLASSIFICATION_REQUIRED_INT_KEYS:
+        if ck not in cls or cls[ck] is None:
+            raise PersistenceInvariantError(
+                f"ml_diagnostics.classification missing required integer field '{ck}'."
+            )
+        if _strict_int(cls[ck], f"ml_diagnostics.classification.{ck}") < 0:
+            raise PersistenceInvariantError(
+                f"ml_diagnostics.classification.{ck} must be non-negative."
+            )
+    cm = raw_ml_diag.get("confusion_matrix")
+    if not isinstance(cm, dict) or not cm:
+        raise PersistenceInvariantError(
+            "ml_diagnostics.confusion_matrix is required and must be a JSON object."
+        )
+    for ck in _ML_CONFUSION_MATRIX_KEYS:
+        if ck not in cm or cm[ck] is None:
+            raise PersistenceInvariantError(
+                f"ml_diagnostics.confusion_matrix missing required integer field '{ck}'."
+            )
+        if _strict_int(cm[ck], f"ml_diagnostics.confusion_matrix.{ck}") < 0:
+            raise PersistenceInvariantError(
+                f"ml_diagnostics.confusion_matrix.{ck} must be non-negative."
+            )
+    pit = raw_ml_diag.get("pit_disclosures")
+    if pit is not None:
+        if not isinstance(pit, list) or any(not isinstance(item, str) for item in pit):
+            raise PersistenceInvariantError(
+                "ml_diagnostics.pit_disclosures must be a list of strings or null."
+            )
+    hpo = raw_ml_diag.get("hpo")
+    if hpo is not None and not isinstance(hpo, dict):
+        raise PersistenceInvariantError("ml_diagnostics.hpo must be a JSON object or null.")
+    if isinstance(hpo, dict) and hpo.get("enabled") is True and hpo.get("best_score") is not None:
+        _strict_float(hpo["best_score"], "ml_diagnostics.hpo.best_score")
+    cv = raw_ml_diag.get("cross_validation")
+    if cv is not None and not isinstance(cv, dict):
+        raise PersistenceInvariantError(
+            "ml_diagnostics.cross_validation must be a JSON object or null."
+        )
+    if isinstance(cv, dict):
+        cv_sum = cv.get("summary")
+        if cv_sum is not None and not isinstance(cv_sum, dict):
+            raise PersistenceInvariantError(
+                "ml_diagnostics.cross_validation.summary must be a JSON object or null."
+            )
+        if isinstance(cv_sum, dict):
+            cv_sr = cv_sum.get("sharpe_ratio")
+            if cv_sr is not None and not isinstance(cv_sr, dict):
+                raise PersistenceInvariantError(
+                    "ml_diagnostics.cross_validation.summary.sharpe_ratio must be a JSON object or null."
+                )
+            if isinstance(cv_sr, dict) and cv_sr.get("mean") is not None:
+                _strict_float(cv_sr["mean"], "ml_diagnostics.cross_validation.summary.sharpe_ratio.mean")
+    return raw_ml_diag
+
+
 def _validate_persisted_phase4_settings(
     config: dict[str, Any],
     provenance: dict[str, Any],
@@ -747,24 +834,13 @@ def _validate_persisted_phase4_settings(
     if raw_summary is not None and not isinstance(raw_summary, dict):
         raise PersistenceInvariantError("fitted_transforms_summary must be a JSON object.")
     summary = raw_summary or {}
-    raw_ml_diag = result.get("ml_diagnostics")
-    if raw_ml_diag is not None and not isinstance(raw_ml_diag, dict):
-        raise PersistenceInvariantError("ml_diagnostics must be a JSON object.")
-    ml_diag_ver = raw_ml_diag or {}
-    if ml_diag_ver:
-        for dkey in ("classification", "hpo", "cross_validation"):
-            dval = ml_diag_ver.get(dkey)
-            if dval is not None and not isinstance(dval, dict):
-                raise PersistenceInvariantError(f"ml_diagnostics.{dkey} must be a JSON object or null")
-        cv_chk = ml_diag_ver.get("cross_validation")
-        if isinstance(cv_chk, dict):
-            cv_sum_chk = cv_chk.get("summary")
-            if cv_sum_chk is not None and not isinstance(cv_sum_chk, dict):
-                raise PersistenceInvariantError("ml_diagnostics.cross_validation.summary must be a JSON object or null")
-            if isinstance(cv_sum_chk, dict):
-                cv_sr_chk = cv_sum_chk.get("sharpe_ratio")
-                if cv_sr_chk is not None and not isinstance(cv_sr_chk, dict):
-                    raise PersistenceInvariantError("ml_diagnostics.cross_validation.summary.sharpe_ratio must be a JSON object or null")
+    prov_pit = provenance.get("pit_disclosures")
+    if prov_pit is not None:
+        if not isinstance(prov_pit, list) or any(not isinstance(item, str) for item in prov_pit):
+            raise PersistenceInvariantError(
+                "data_provenance.pit_disclosures must be a list of strings or null."
+            )
+    ml_diag_ver = _validate_ml_diagnostics_dict(result.get("ml_diagnostics"))
     raw_prm = config.get("params")
     if raw_prm is not None and not isinstance(raw_prm, dict):
         raise PersistenceInvariantError("Persisted config.params must be a JSON object.")
@@ -1165,8 +1241,16 @@ def _validate_persisted_phase4_settings(
                         else:
                             if "tree_lr" in f_bp:
                                 raise PersistenceInvariantError(f"Unexpected tree_lr on fallback WFA fold {fi + 1}")
-                            def_md = _strict_int(prm.get("tree_max_depth", 6 if eff_model == "random_forest" else 4), "tree_max_depth")
-                            def_trees = _strict_int(prm.get("tree_n_estimators", 200), "tree_n_estimators")
+                            raw_md = prm.get("tree_max_depth")
+                            def_md = _strict_int(
+                                (6 if eff_model == "random_forest" else 4) if raw_md is None else raw_md,
+                                "tree_max_depth",
+                            )
+                            raw_trees = prm.get("tree_n_estimators")
+                            def_trees = _strict_int(
+                                200 if raw_trees is None else raw_trees,
+                                "tree_n_estimators",
+                            )
                             if f_md != def_md or f_trees != def_trees:
                                 raise PersistenceInvariantError(f"Effective saved WFA fallback tree parameters contradict result fold {fi + 1}")
                     elif eff_model in ENSEMBLE_MODELS:
@@ -1202,7 +1286,8 @@ def _validate_persisted_phase4_settings(
                         else:
                             if "lr" in f_bp:
                                 raise PersistenceInvariantError(f"Unexpected lr on fallback WFA fold {fi + 1}")
-                            def_hd = _strict_int(prm.get("hidden_dim", 32), "hidden_dim")
+                            raw_hd = prm.get("hidden_dim")
+                            def_hd = _strict_int(32 if raw_hd is None else raw_hd, "hidden_dim")
                             if f_hd != def_hd or (eff_model in SEQUENTIAL_MODELS and f_sl != _sequence_length(prm)):
                                 raise PersistenceInvariantError(f"Effective saved WFA fallback torch parameters contradict result fold {fi + 1}")
                 fold_is_bars: list[int] = []
@@ -3634,33 +3719,19 @@ class RunHistoryStore:
         _validate_json_values((config, meta, result_dict.get("ml_diagnostics")), "run config, metadata and diagnostics")
         metrics = _validate_metrics_dict(result_dict.get("metrics"), required=True)
         ml_diag = result_dict.get("ml_diagnostics")
-        if ml_diag is not None and not isinstance(ml_diag, dict):
-            raise PersistenceInvariantError("Run ml_diagnostics must be a JSON object.")
+        ml_diag_valid = _validate_ml_diagnostics_dict(ml_diag)
         prov = meta.get("data_provenance") if isinstance(meta.get("data_provenance"), dict) else None
 
         ml_summary = None
-        if ml_diag:
-            cls = ml_diag.get("classification")
-            if cls is not None and not isinstance(cls, dict):
-                raise PersistenceInvariantError("ml_diagnostics.classification must be a JSON object or null.")
-            cls = cls or {}
-            cv = ml_diag.get("cross_validation")
-            if cv is not None and not isinstance(cv, dict):
-                raise PersistenceInvariantError("ml_diagnostics.cross_validation must be a JSON object or null.")
-            cv = cv or {}
-            cv_sum = cv.get("summary")
-            if cv_sum is not None and not isinstance(cv_sum, dict):
-                raise PersistenceInvariantError("ml_diagnostics.cross_validation.summary must be a JSON object or null.")
-            cv_sr = (cv_sum or {}).get("sharpe_ratio")
-            if cv_sr is not None and not isinstance(cv_sr, dict):
-                raise PersistenceInvariantError("ml_diagnostics.cross_validation.summary.sharpe_ratio must be a JSON object or null.")
-            hpo = ml_diag.get("hpo")
-            if hpo is not None and not isinstance(hpo, dict):
-                raise PersistenceInvariantError("ml_diagnostics.hpo must be a JSON object or null.")
-            hpo = hpo or {}
+        if ml_diag_valid:
+            cls = ml_diag_valid["classification"]
+            cv = ml_diag_valid.get("cross_validation") or {}
+            cv_sum = cv.get("summary") or {}
+            cv_sr = cv_sum.get("sharpe_ratio") or {}
+            hpo = ml_diag_valid.get("hpo") or {}
             ml_summary = {
-                "model_label": ml_diag.get("model_label"),
-                "model_type": ml_diag.get("model_type"),
+                "model_label": ml_diag_valid.get("model_label"),
+                "model_type": ml_diag_valid.get("model_type"),
                 "accuracy": _strict_float(cls["accuracy"], "ml_summary.accuracy") if cls.get("accuracy") is not None else None,
                 "f1_score": _strict_float(cls["f1_score"], "ml_summary.f1_score") if cls.get("f1_score") is not None else None,
                 "roc_auc": _strict_float(cls["roc_auc"], "ml_summary.roc_auc") if cls.get("roc_auc") is not None else None,
@@ -4083,6 +4154,9 @@ class RunHistoryStore:
                         raise PersistenceInvariantError(
                             f"Cannot downgrade completed job {job_id!r} to status {status!r}"
                         )
+                    if existing["status"] in {"failed", "cancelled"} and status in {"queued", "running"}:
+                        self._conn.execute("COMMIT")
+                        return
                     if require_empty_placeholder:
                         ex_cfg = (existing["config_json"] or "").strip()
                         if ex_cfg not in ("", "{}") or existing["result_json"] is not None:

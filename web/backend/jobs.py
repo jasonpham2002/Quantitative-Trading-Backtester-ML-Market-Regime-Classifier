@@ -289,7 +289,7 @@ class BacktestJobManager:
                 else:
                     job.message = "Cancelling..."
                 summary = job.to_summary()
-                persist_snapshot = job
+                persist_snapshot = replace(job)
 
         if persist_snapshot is not None:
             self._persist_job(persist_snapshot)
@@ -428,7 +428,7 @@ class BacktestJobManager:
         with self._lock:
             job = self._jobs.get(run_id)
             if job is not None:
-                if job.status == "cancelled":
+                if job.status in {"completed", "failed", "cancelled"}:
                     return
                 job.status = new_status
                 job.finished_at = time.time()

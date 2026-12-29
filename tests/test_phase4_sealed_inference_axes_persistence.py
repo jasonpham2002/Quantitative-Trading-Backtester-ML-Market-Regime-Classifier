@@ -196,6 +196,308 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
         with self.assertRaises(ValueError):
             sweep._build_axis_values({"name": "smooth_window", "min": -(2**52), "max": 2**52, "steps": 3}, "x")
 
+    def test_r45_running_cancel_race_preserves_terminal_status(self) -> None:
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cache = self.h.cache(root / "cache")
+            store = RunHistoryStore(root / "jobs.db")
+            self.addCleanup(store.close)
+
+            # 1. Direct upsert monotonicity: stale queued/running never overwrite failed/cancelled;
+            # completed -> non-completed still raises PersistenceInvariantError.
+            store.upsert_job(job_id="term_c", kind="monte_carlo", label="c", status="cancelled",
+                             created_at=1.0, finished_at=2.0, error="Cancelled by user.")
+            for stale_st in ("queued", "running"):
+                store.upsert_job(job_id="term_c", kind="monte_carlo", label="c", status=stale_st,
+                                 created_at=1.0, message="Cancelling...")
+                rec = store.get_job_record("term_c")
+                self.assertEqual(rec["status"], "cancelled")
+                self.assertEqual(rec["finished_at"], 2.0)
+                self.assertEqual(rec["error"], "Cancelled by user.")
+
+            store.upsert_job(job_id="term_f", kind="monte_carlo", label="f", status="failed",
+                             created_at=1.0, finished_at=3.0, error="boom")
+            for stale_st in ("queued", "running"):
+                store.upsert_job(job_id="term_f", kind="monte_carlo", label="f", status=stale_st,
+                                 created_at=1.0, message="late")
+                rec = store.get_job_record("term_f")
+                self.assertEqual(rec["status"], "failed")
+                self.assertEqual(rec["finished_at"], 3.0)
+                self.assertEqual(rec["error"], "boom")
+
+            store.upsert_job(job_id="term_done", kind="monte_carlo", label="d", status="completed",
+                             created_at=1.0, finished_at=4.0)
+            for bad_st in ("running", "cancelled", "failed"):
+                with self.subTest(bad_completed_downgrade=bad_st), self.assertRaises(PersistenceInvariantError):
+                    store.upsert_job(job_id="term_done", kind="monte_carlo", label="d", status=bad_st, created_at=1.0)
+                self.assertEqual(store.get_job_record("term_done")["status"], "completed")
+
+            # 2. Deterministic running-job cancel() vs worker cancellation race for BOTH monte_carlo and PureMLStrategy
+            orig_upsert = store.upsert_job
+            for kind, cfg in (
+                ("monte_carlo", {"seed": 7}),
+                ("backtest", {**self.h.cfg, "save_to_history": False}),
+            ):
+                with self.subTest(race_kind=kind):
+                    started_ev = threading.Event()
+                    delay_entered = threading.Event()
+                    release_cancel_write = threading.Event()
+                    delayed_once = {"flag": False}
+
+                    def delayed_upsert(**kwargs):
+                        if (
+                            not delayed_once["flag"]
+                            and kwargs.get("status") == "running"
+                            and kwargs.get("message") == "Cancelling..."
+                        ):
+                            delayed_once["flag"] = True
+                            delay_entered.set()
+                            release_cancel_write.wait(timeout=10.0)
+                        return orig_upsert(**kwargs)
+
+                    def fake_runner(_cfg, progress_cb=None, cancel_event=None, cache=None):
+                        started_ev.set()
+                        assert cancel_event is not None and cancel_event.wait(timeout=10.0)
+                        raise engine.JobCancelledError("Cancelled by user.")
+
+                    jm = BacktestJobManager(max_workers=2, history_store=store, cache=cache)
+                    try:
+                        with (
+                            patch.object(store, "upsert_job", side_effect=delayed_upsert),
+                            patch("jobs.run_monte_carlo", side_effect=fake_runner),
+                            patch("jobs.run_backtest", side_effect=fake_runner),
+                        ):
+                            rid = jm.submit(cfg, kind=kind)
+                            self.assertTrue(started_ev.wait(timeout=10.0))
+                            cancel_out: dict = {}
+
+                            def do_cancel():
+                                cancel_out["res"] = jm.cancel(rid)
+
+                            t = threading.Thread(target=do_cancel)
+                            t.start()
+                            self.assertTrue(delay_entered.wait(timeout=10.0))
+                            deadline = time.monotonic() + 10.0
+                            while time.monotonic() < deadline:
+                                db_rec = store.get_job_record(rid)
+                                if db_rec and db_rec["status"] == "cancelled":
+                                    break
+                                threading.Event().wait(0.01)
+                            self.assertEqual(store.get_job_record(rid)["status"], "cancelled")
+                            release_cancel_write.set()
+                            t.join(timeout=10.0)
+                            self.assertFalse(t.is_alive())
+                            self.assertTrue(cancel_out["res"]["cancel_accepted"])
+                            self.assertEqual(jm.get_job(rid)["status"], "cancelled")
+                            final_db = store.get_job_record(rid)
+                            self.assertEqual(final_db["status"], "cancelled")
+                            self.assertIsNotNone(final_db["finished_at"])
+                            self.assertEqual(final_db["error"], "Cancelled by user.")
+                    finally:
+                        jm.shutdown(wait=True)
+
+    def test_r45_ml_diagnostics_classification_and_disclosures_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c = self.h.cache(root / "cache")
+            store = RunHistoryStore(root / "runs.db")
+            try:
+                base_res = json.loads(json.dumps(engine.run_backtest(self.h.cfg, cache=c).to_dict()))
+                bad_mutations = (
+                    ("cls_none", lambda r: r["ml_diagnostics"].__setitem__("classification", None)),
+                    ("pit_str", lambda r: r["ml_diagnostics"].__setitem__("pit_disclosures", "bad")),
+                    ("f1_str", lambda r: r["ml_diagnostics"]["classification"].__setitem__("f1_score", "bad")),
+                    ("acc_none", lambda r: r["ml_diagnostics"]["classification"].__setitem__("accuracy", None)),
+                    ("cm_none", lambda r: r["ml_diagnostics"].__setitem__("confusion_matrix", None)),
+                    ("pit_int_item", lambda r: r["ml_diagnostics"].__setitem__("pit_disclosures", [123])),
+                )
+                for label, mut in bad_mutations:
+                    bad = copy.deepcopy(base_res)
+                    mut(bad)
+                    before = tuple(store._conn.iterdump())
+                    with self.subTest(case=label):
+                        with self.assertRaises(PersistenceInvariantError):
+                            store.save_run(f"bad_r45_{label}", self.h.cfg, bad, cache=c)
+                        with self.assertRaises(PersistenceInvariantError):
+                            store.upsert_job(
+                                job_id=f"bad_r45_{label}", kind="backtest", label=label, status="completed",
+                                created_at=1.0, config=self.h.cfg, result=bad, cache=c,
+                            )
+                    self.assertEqual(before, tuple(store._conn.iterdump()))
+
+                # Positive control: nullable / omitted pit_disclosures remains valid (pre-Phase 4 format)
+                pit_none = copy.deepcopy(base_res)
+                pit_none["ml_diagnostics"]["pit_disclosures"] = None
+                store.save_run("ok_r45_pit_none", self.h.cfg, pit_none, cache=c)
+                store.upsert_job(
+                    job_id="ok_r45_pit_none", kind="backtest", label="pit_none", status="completed",
+                    created_at=2.0, config=self.h.cfg, result=pit_none, cache=c,
+                )
+                pit_pop = copy.deepcopy(base_res)
+                pit_pop["ml_diagnostics"].pop("pit_disclosures", None)
+                store.save_run("ok_r45_pit_pop", self.h.cfg, pit_pop, cache=c)
+                store.upsert_job(
+                    job_id="ok_r45_pit_pop", kind="backtest", label="pit_pop", status="completed",
+                    created_at=3.0, config=self.h.cfg, result=pit_pop, cache=c,
+                )
+            finally:
+                store.close()
+
+    def test_r45_long_seq_val_ctx_active_ratios_and_wfa_hpo_fallback(self) -> None:
+        from app import create_app
+        from fastapi.testclient import TestClient
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            df_full, funds_full, cal_full = prior.prior.TestAstraPhase4().inputs()
+            cache = self.h.cache(root / "cache")
+            store = RunHistoryStore(root / "runs.db")
+            try:
+                # 1. purged_v2 WFA with seq_len=65 (> 60-row precomputed prior_val_context cap)
+                # must use contiguous prior rows across the purge gap, never X_tr.
+                orig_create_seq = Pipeline.create_sequences
+                for model in ("lstm", "voting_ensemble"):
+                    with self.subTest(long_seq_model=model):
+                        captured_val_ctxs: list[tuple[np.ndarray, np.ndarray | None]] = []
+
+                        def spy_create_seq(X_arr, y_arr, seq_len=20, prev_features_2d=None):
+                            if prev_features_2d is not None and seq_len == 65:
+                                captured_val_ctxs.append((np.asarray(X_arr), np.asarray(prev_features_2d)))
+                            return orig_create_seq(X_arr, y_arr, seq_len=seq_len, prev_features_2d=prev_features_2d)
+
+                        wfa_cfg = {
+                            **self.h.cfg,
+                            "mode": "expanding",
+                            "n_folds": 3,
+                            "train_ratio": 0.5,
+                            "split_policy": "purged_v2",
+                            "params": {
+                                **self.h.cfg["params"],
+                                "model_type": model,
+                                "seq_len": 65,
+                                "torch_epochs": 1,
+                                "hidden_dim": 4,
+                                "ensemble_members": ["lstm", "logistic_regression"],
+                            },
+                        }
+                        # Build reference Pipeline splits to verify exact contiguous prior rows
+                        ref_pipe = Pipeline(
+                            df_full.copy(),
+                            ticker="NASDAQ:AAPL",
+                            feature_set=self.h.cfg["params"]["feature_set"],
+                            calendar_id="XNYS",
+                            calendar_df=cal_full,
+                            fundamental_series=funds_full,
+                            split_adjusted_close=df_full["Close"],
+                            trading_currency="USD",
+                            statement_currency="USD",
+                        )
+                        ref_pipe.generate_features()
+                        ref_pipe.generate_target(horizon=5)
+                        ref_pipe.clean_and_prepare()
+                        ref_folds = ref_pipe.generate_walk_forward_splits(
+                            n_folds=3, mode="expanding", min_train_ratio=0.5, val_ratio=0.15, split_policy="purged_v2"
+                        )
+                        with patch.object(Pipeline, "create_sequences", side_effect=spy_create_seq):
+                            walk_forward.run_walk_forward_analysis(wfa_cfg, cache=cache)
+                        # Verify at least one validation call (matching fold X_val) used true 64-row contiguous context
+                        val_matches = 0
+                        for x_arr, prev_ctx in captured_val_ctxs:
+                            for rf in ref_folds:
+                                if rf["X_val"] is not None and x_arr.shape == rf["X_val"].shape and np.allclose(x_arr, rf["X_val"]):
+                                    true_ctx = ref_pipe.get_prior_scaled_context(rf["val_start_pos"], 65, rf["transform_state"])
+                                    self.assertGreaterEqual(len(prev_ctx), 64)
+                                    self.assertNotEqual(len(prev_ctx), len(rf["X_train"]))
+                                    np.testing.assert_allclose(prev_ctx[-64:], true_ctx[-64:])
+                                    val_matches += 1
+                                    break
+                        self.assertGreaterEqual(val_matches, len(ref_folds))
+
+                # 2. Active split ratio validation parity across engine & HTTP enqueue endpoints
+                app = create_app(history_store=store, cache=cache)
+                jm = app.state.job_manager
+                with TestClient(app) as client, patch.object(jm._executor, "submit") as submit_mock:
+                    for bad_ratio_params in (
+                        {"model_type": "xgboost", "train_ratio": 0.80, "val_ratio": 0.40},
+                        {"model_type": "logistic_regression", "train_ratio": 0.0},
+                        {"model_type": "logistic_regression", "train_ratio": 1.0},
+                        {"model_type": "xgboost", "train_ratio": 0.65, "val_ratio": 0.0},
+                    ):
+                        with self.subTest(bad_ratio=bad_ratio_params):
+                            with self.assertRaises(ValueError):
+                                engine.resolve_effective_ml_params("PureMLStrategy", bad_ratio_params, kind="backtest")
+                            with self.assertRaises(ValueError):
+                                engine.validate_strategy_params("PureMLStrategy", bad_ratio_params, kind="backtest")
+                            run_cfg = {**self.h.cfg, "params": {**self.h.cfg["params"], **bad_ratio_params}}
+                            self.assertEqual(client.post("/api/runs", json=run_cfg).status_code, 422)
+                            sw_cfg = {**run_cfg, **self.h.axes, "sweep_eval_split": "test"}
+                            self.assertEqual(client.post("/api/sweeps", json=sw_cfg).status_code, 422)
+                    submit_mock.assert_not_called()
+                    self.assertFalse(jm._jobs)
+                    ok_eff = engine.resolve_effective_ml_params(
+                        "PureMLStrategy", {"model_type": "xgboost", "train_ratio": 0.80, "val_ratio": 0.15}
+                    )
+                    self.assertEqual((ok_eff["train_ratio"], ok_eff["val_ratio"]), (0.65, 0.15))
+
+                # 3. Short-fold WFA HPO fallback accepts None optional non-HPO params cleanly (no TypeError)
+                df_180 = df_full.iloc[:180].copy()
+                c_180 = prior.prior.support.make_stub_cache(
+                    root / "cache_180",
+                    {"NASDAQ:AAPL": df_180},
+                    calendar_df=cal_full,
+                    fundamentals={"NASDAQ:AAPL": funds_full},
+                )
+                for idx, fb_params in enumerate((
+                    {"model_type": "mlp", "enable_hpo": True, "hidden_dim": None, "torch_epochs": 1},
+                    {"model_type": "xgboost", "enable_hpo": True, "tree_max_depth": None},
+                )):
+                    with self.subTest(wfa_hpo_fallback=fb_params["model_type"]):
+                        fb_cfg = {
+                            "dataset_id": "NASDAQ:AAPL",
+                            "strategy": "PureMLStrategy",
+                            "adjustment": "splits",
+                            "n_folds": 3,
+                            "train_ratio": 0.45,
+                            "params": {"feature_set": "basic", **fb_params},
+                        }
+                        fb_res = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(fb_cfg, cache=c_180)))
+                        self.assertTrue(all(f["hpo_applied"] is False for f in fb_res["folds"]))
+                        store.upsert_job(
+                            job_id=f"ok_r45_fb_{idx}", kind="wfa", label=fb_params["model_type"],
+                            status="completed", created_at=10.0 + idx, config=fb_cfg, result=fb_res, cache=c_180,
+                        )
+                        self.assertEqual(store.get_job_record(f"ok_r45_fb_{idx}")["status"], "completed")
+
+                # 4. DB integrity reference accepts documented absent idle WAL sidecars only
+                repo_root = Path(__file__).resolve().parent.parent
+                sys.path.insert(0, str(repo_root / "scripts"))
+                import phase0_readiness
+                p0_path = repo_root / "docs" / "tradingview-rs" / "phase-0-evidence.json"
+                prot = json.loads(p0_path.read_text(encoding="utf-8"))["protected_files_pre_phase0"]
+                db_ref_path = repo_root / "docs" / "tradingview-rs" / "phase-2-db-integrity-reference.json"
+                ok_ref, probs_ref, ref_obj = phase0_readiness.validate_accepted_db_integrity_reference(
+                    db_ref_path, prot, repo_root
+                )
+                self.assertTrue(ok_ref, probs_ref)
+                bad_ref_obj = copy.deepcopy(ref_obj)
+                bad_ref_obj["wal_sidecar_clean_close_note"]["allowed_absent_sidecar_paths"] = ["data/runs.db"]
+                bad_ref_p = repo_root / "docs" / "tradingview-rs" / ".tmp_bad_wal_ref_r45.json"
+                try:
+                    bad_ref_p.write_text(json.dumps(bad_ref_obj), encoding="utf-8")
+                    ok_bad, probs_bad, _ = phase0_readiness.validate_accepted_db_integrity_reference(
+                        bad_ref_p, prot, repo_root
+                    )
+                    self.assertFalse(ok_bad)
+                    self.assertTrue(any("allowed_absent_sidecar_paths" in m for m in probs_bad), probs_bad)
+                finally:
+                    if bad_ref_p.exists():
+                        bad_ref_p.unlink()
+            finally:
+                store.close()
+
     def setUp(self) -> None:
         self.h = prior.TestDurableReplayDiagnostics()
 

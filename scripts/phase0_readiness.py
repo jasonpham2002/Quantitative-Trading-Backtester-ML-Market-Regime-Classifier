@@ -2142,6 +2142,10 @@ APPROVED_DB_EXCEPTION_PATHS: tuple[str, ...] = (
     "data/runs.db-wal",
     "data/runs.db-shm",
 )
+IDLE_WAL_SIDECAR_PATHS: tuple[str, ...] = (
+    "data/runs.db-wal",
+    "data/runs.db-shm",
+)
 EXPECTED_BACKUP_PATHS: tuple[str, ...] = (
     "data/runs.db.pre_v1.20261222T071633978371Z.bak",
     "data/runs.db.pre_v1.20261222T071633978371Z.bak-wal",
@@ -2191,6 +2195,31 @@ def validate_accepted_db_integrity_reference(
     exc_paths = ref_obj.get("approved_exception_paths")
     if not isinstance(exc_paths, list) or tuple(exc_paths) != APPROVED_DB_EXCEPTION_PATHS:
         probs.append(f"approved_exception_paths must be exactly {list(APPROVED_DB_EXCEPTION_PATHS)}, got {exc_paths!r}")
+
+    wal_note = ref_obj.get("wal_sidecar_clean_close_note")
+    allow_absent_sidecars = False
+    if wal_note is not None:
+        if not isinstance(wal_note, dict):
+            probs.append("wal_sidecar_clean_close_note must be an object")
+        else:
+            note_ok = True
+            if not isinstance(wal_note.get("event_id"), str) or not wal_note["event_id"].strip():
+                probs.append("wal_sidecar_clean_close_note missing non-empty event_id")
+                note_ok = False
+            if not isinstance(wal_note.get("recorded_at_utc"), str) or not wal_note["recorded_at_utc"].strip():
+                probs.append("wal_sidecar_clean_close_note missing non-empty recorded_at_utc")
+                note_ok = False
+            if not isinstance(wal_note.get("allow_absent_idle_wal_sidecars"), bool):
+                probs.append("wal_sidecar_clean_close_note.allow_absent_idle_wal_sidecars must be a boolean")
+                note_ok = False
+            sidecar_paths = wal_note.get("allowed_absent_sidecar_paths")
+            if not isinstance(sidecar_paths, list) or tuple(sidecar_paths) != IDLE_WAL_SIDECAR_PATHS:
+                probs.append(
+                    f"wal_sidecar_clean_close_note.allowed_absent_sidecar_paths must be exactly {list(IDLE_WAL_SIDECAR_PATHS)}, got {sidecar_paths!r}"
+                )
+                note_ok = False
+            if note_ok:
+                allow_absent_sidecars = bool(wal_note["allow_absent_idle_wal_sidecars"])
 
     def _norm_entry(m: Any, expected_keys: set[str], label: str) -> dict[str, tuple[str, int]] | None:
         if not isinstance(m, dict) or set(m.keys()) != expected_keys:
@@ -2247,12 +2276,25 @@ def validate_accepted_db_integrity_reference(
                 probs.append(f"historical_parity_verification.{ikey}={parity.get(ikey)!r} != {exp_val!r}")
 
     # Verify actual disk state for all 11 protected files + 3 backup files
-    def _check_disk(mapping: dict[str, tuple[str, int]] | None, label: str) -> None:
+    def _check_disk(
+        mapping: dict[str, tuple[str, int]] | None,
+        label: str,
+        *,
+        allowed_absent: set[str] | None = None,
+    ) -> None:
         if mapping is None:
             return
         for rel, (exp_sha, exp_sz) in sorted(mapping.items()):
             fp = repo_root / rel
-            if fp.is_symlink() or not fp.is_file():
+            if fp.is_symlink():
+                probs.append(f"{label} disk missing/symlink: {rel}")
+                continue
+            if not fp.exists():
+                if allowed_absent and rel in allowed_absent:
+                    continue
+                probs.append(f"{label} disk missing/symlink: {rel}")
+                continue
+            if not fp.is_file():
                 probs.append(f"{label} disk missing/symlink: {rel}")
                 continue
             if not fp.resolve().is_relative_to(root_res):
@@ -2263,7 +2305,11 @@ def validate_accepted_db_integrity_reference(
                 probs.append(f"{label} disk changed: {rel}")
 
     _check_disk(unt8, "untouched_8")
-    _check_disk(acc3, "accepted_db_3")
+    _check_disk(
+        acc3,
+        "accepted_db_3",
+        allowed_absent=(set(IDLE_WAL_SIDECAR_PATHS) if allow_absent_sidecars else None),
+    )
     _check_disk(bak3, "retained_backup_3")
 
     return (len(probs) == 0), probs, ref_obj

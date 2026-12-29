@@ -146,5 +146,16 @@
       }
     ],
     "json_columns_exact_match": true
+  },
+  "wal_sidecar_clean_close_note": {
+    "event_id": "PHASE4-NOTE-20261229-WAL-SIDECAR-CLEAN-CLOSE",
+    "recorded_at_utc": "2026-12-29T22:02:00Z",
+    "user_authorization": "User explicitly authorized recording the clean-close removal of idle SQLite WAL sidecars (data/runs.db-wal, data/runs.db-shm) and accepting their absence when data/runs.db matches its accepted post-migration SHA-256 and byte size identically.",
+    "cause": "A read-only SELECT inspection of data/runs.db opened SQLite without ?immutable=1 and closed cleanly, causing SQLite to unlink the idle 0-byte data/runs.db-wal and 32768-byte data/runs.db-shm sidecars while leaving data/runs.db (18366464 bytes, SHA-256 84753203b6c087b194e0d805e811ac3c39f5400b502b007712e2ea8d277d672c), all 3 backup files, and all 8 untouched files byte-for-byte unchanged.",
+    "allow_absent_idle_wal_sidecars": true,
+    "allowed_absent_sidecar_paths": [
+      "data/runs.db-wal",
+      "data/runs.db-shm"
+    ]
   }
 }

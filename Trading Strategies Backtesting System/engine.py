@@ -2466,14 +2466,22 @@ def resolve_effective_ml_params(
         out.update(train_ratio=0.55, val_ratio=0.12)
     elif kind in {"backtest", "sweep"}:
         tr = _strict_param_float(prm.get("train_ratio", 0.65 if uses_val else 0.80), "train_ratio")
+        if not (0.0 < tr < 1.0):
+            raise ValueError(f"train_ratio must be strictly between 0 and 1 (got {tr}).")
         if uses_val:
             vr = _strict_param_float(prm.get("val_ratio", 0.15), "val_ratio")
+            if not (0.0 < vr < 1.0):
+                raise ValueError(f"val_ratio must be strictly between 0 and 1 (got {vr}).")
             if tr + vr >= 0.95:
                 if kind == "backtest" and "train_ratio" in prm and tr < 0.80:
                     raise ValueError(
                         f"Train ({tr:.2f}) + Validation ({vr:.2f}) split must be < 0.95 to leave test rows."
                     )
                 tr = 0.65
+            if tr + vr >= 0.95:
+                raise ValueError(
+                    f"Train ({tr:.2f}) + Validation ({vr:.2f}) split must be < 0.95 to leave test rows."
+                )
             out["val_ratio"] = vr
         out["train_ratio"] = tr
 
@@ -2737,19 +2745,56 @@ def _build_ml_strategy(
     return hyb, {"base_strategy": base_name, **base_resolved}
 
 
+def _fallback_param_int(
+    params: dict[str, Any],
+    key: str,
+    default: int,
+    *,
+    minimum: int | None = None,
+) -> int:
+    raw = params.get(key)
+    val = default if raw is None else _strict_param_int(raw, key)
+    if minimum is not None and val < minimum:
+        raise ValueError(f"{key} must be >= {minimum} (got {val}).")
+    return val
+
+
+def _fallback_param_float(
+    params: dict[str, Any],
+    key: str,
+    default: float,
+    *,
+    min_gt: float | None = None,
+    min_ge: float | None = None,
+    max_lt: float | None = None,
+    max_le: float | None = None,
+) -> float:
+    raw = params.get(key)
+    val = default if raw is None else _strict_param_float(raw, key)
+    if min_gt is not None and not (val > min_gt):
+        raise ValueError(f"{key} must be > {min_gt} (got {val}).")
+    if min_ge is not None and not (val >= min_ge):
+        raise ValueError(f"{key} must be >= {min_ge} (got {val}).")
+    if max_lt is not None and not (val < max_lt):
+        raise ValueError(f"{key} must be < {max_lt} (got {val}).")
+    if max_le is not None and not (val <= max_le):
+        raise ValueError(f"{key} must be <= {max_le} (got {val}).")
+    return val
+
+
 def _tree_instance(model_type: str, params: dict[str, Any]) -> TreeRegimeClassifier:
     default_depth = 6 if model_type == "random_forest" else 4
     return TreeRegimeClassifier(
         model_name=model_type,
-        n_estimators=int(params.get("tree_n_estimators", 200)),
-        max_depth=int(params.get("tree_max_depth", default_depth)),
-        learning_rate=float(params.get("tree_lr", 0.05)),
-        subsample=float(params.get("tree_subsample", 0.85)),
-        colsample_bytree=float(params.get("tree_colsample", 0.85)),
-        num_leaves=int(params.get("lgb_num_leaves", 15)),
-        min_samples_leaf=int(params.get("rf_min_samples_leaf", 5)),
-        patience=int(params.get("tree_patience", 20)),
-        random_state=int(params.get("random_state", 42)),
+        n_estimators=_fallback_param_int(params, "tree_n_estimators", 200, minimum=1),
+        max_depth=_fallback_param_int(params, "tree_max_depth", default_depth, minimum=1),
+        learning_rate=_fallback_param_float(params, "tree_lr", 0.05, min_gt=0.0),
+        subsample=_fallback_param_float(params, "tree_subsample", 0.85, min_gt=0.0, max_le=1.0),
+        colsample_bytree=_fallback_param_float(params, "tree_colsample", 0.85, min_gt=0.0, max_le=1.0),
+        num_leaves=_fallback_param_int(params, "lgb_num_leaves", 15, minimum=2),
+        min_samples_leaf=_fallback_param_int(params, "rf_min_samples_leaf", 5, minimum=1),
+        patience=_fallback_param_int(params, "tree_patience", 20, minimum=1),
+        random_state=_fallback_param_int(params, "random_state", 42),
     )
 
 
@@ -2928,6 +2973,7 @@ def _fit_predict_fold_ml(
     train_clean_positions: list[int] | None = None,
     val_clean_positions: list[int] | None = None,
     test_clean_positions: list[int] | None = None,
+    val_start_pos: int | None = None,
     test_start_pos: int | None = None,
     f_train_target_ref_ts: pd.Series | None = None,
 ) -> dict[str, Any]:
@@ -2949,6 +2995,8 @@ def _fit_predict_fold_ml(
                 test_clean_positions = [int(p) for p in idx_pos]
                 if test_start_pos is None and len(test_clean_positions) > 0:
                     test_start_pos = test_clean_positions[0]
+        if val_start_pos is None and val_clean_positions:
+            val_start_pos = int(val_clean_positions[0])
 
     def _resolve_te_ctx(sl: int, eff_state: dict[str, Any] | None = None) -> np.ndarray | None:
         if eff_state is not None and "standalone_mu" in eff_state:
@@ -2973,6 +3021,24 @@ def _fit_predict_fold_ml(
             return np.vstack([X_tr, X_val]) if X_val is not None else X_tr
         raise ValueError(
             f"purged_v2 requires >= {sl - 1} contiguous prior feature rows before fold test start; "
+            "refusing gap-skipping sequence context fallback."
+        )
+
+    def _resolve_val_ctx(sl: int) -> np.ndarray | None:
+        if X_val is None:
+            return None
+        if sl <= 1:
+            return np.empty((0, X_tr.shape[1]), dtype=float)
+        if prior_val_context is not None and len(prior_val_context) >= sl - 1:
+            return prior_val_context
+        if val_start_pos is not None and ml_pipe.clean_df is not None and transform_state is not None:
+            ctx_pos = ml_pipe.get_prior_scaled_context(int(val_start_pos), sl, transform_state)
+            if ctx_pos is not None and len(ctx_pos) >= sl - 1:
+                return ctx_pos
+        if split_policy == "legacy_v1":
+            return X_tr if len(X_tr) >= sl - 1 else None
+        raise ValueError(
+            f"purged_v2 requires >= {sl - 1} contiguous prior feature rows before fold validation start; "
             "refusing gap-skipping sequence context fallback."
         )
 
@@ -3068,7 +3134,7 @@ def _fit_predict_fold_ml(
         ens_params.setdefault("torch_epochs", 50)
         seq_len = _resolve_ensemble_member_params(members, ens_params, kind="wfa").get("seq_len")
         ens_params["seq_len"] = seq_len or 20
-        val_ctx = prior_val_context if seq_len and prior_val_context is not None and len(prior_val_context) >= seq_len - 1 else None
+        val_ctx = _resolve_val_ctx(seq_len) if (seq_len and X_val is not None) else None
         clf = SoftVotingRegimeEnsemble(member_models=members, weighting=weighting)
         clf.fit_members(X_tr, y_tr, X_val, y_val, params=ens_params, cancel_event=cancel_event, val_prev_ctx=val_ctx)
 
@@ -3150,10 +3216,7 @@ def _fit_predict_fold_ml(
                 if len(X_tr) < seq_len + 1:
                     raise ValueError(f"Fold training split ({len(X_tr)} rows) < seq_len={seq_len}.")
                 X_tr_in, y_tr_in = Pipeline.create_sequences(X_tr, y_tr, seq_len=seq_len)
-                if prior_val_context is not None and len(prior_val_context) >= seq_len - 1:
-                    val_ctx = prior_val_context
-                else:
-                    val_ctx = X_tr if (X_val is not None and len(X_tr) >= seq_len - 1) else None
+                val_ctx = _resolve_val_ctx(seq_len) if X_val is not None else None
                 X_val_in, y_val_in = (
                     Pipeline.create_sequences(X_val, y_val, seq_len=seq_len, prev_features_2d=val_ctx)
                     if X_val is not None else (None, None)
@@ -3165,22 +3228,31 @@ def _fit_predict_fold_ml(
                 X_val_in, y_val_in = X_val, y_val
                 X_te_in, y_te_in = X_te, y_te
 
+            default_layers = 1 if m in {"lstm", "gru", "transformer"} else 2
+            eff_hd = _fallback_param_int(params, "hidden_dim", 32, minimum=1)
+            eff_nl = _fallback_param_int(params, "num_layers", default_layers, minimum=1)
+            eff_drop = _fallback_param_float(params, "dropout", 0.2, min_ge=0.0, max_lt=1.0)
+            tlr_params = params if params.get("torch_lr") is not None else {**params, "torch_lr": params.get("learning_rate")}
+            eff_tlr = _fallback_param_float(tlr_params, "torch_lr", 0.001, min_gt=0.0)
+            eff_ep = _fallback_param_int(params, "torch_epochs", 60, minimum=1)
+            eff_pat = _fallback_param_int(params, "patience", 12, minimum=1)
+            eff_filters = _fallback_param_int(params, "filters", 32, minimum=1)
             clf = DeepRegimeClassifier(
                 model_name=m,
                 input_dim=X_tr.shape[1],
                 seq_len=seq_len,
-                hidden_dim=int(params.get("hidden_dim", 32)),
-                num_layers=int(params.get("num_layers", 1 if m in {"lstm", "gru", "transformer"} else 2)),
-                dropout=float(params.get("dropout", 0.2)),
-                learning_rate=float(params.get("torch_lr", params.get("learning_rate", 0.001))),
-                n_epochs=int(params.get("torch_epochs", 60)),
-                patience=int(params.get("patience", 12)),
-                filters=int(params.get("filters", 32)),
+                hidden_dim=eff_hd,
+                num_layers=eff_nl,
+                dropout=eff_drop,
+                learning_rate=eff_tlr,
+                n_epochs=eff_ep,
+                patience=eff_pat,
+                filters=eff_filters,
                 nhead=4,
                 class_weight="balanced",
             )
             clf.fit(X_tr_in, y_tr_in, X_val=X_val_in, y_val=y_val_in)
-            best_p = {"model_type": m, "hidden_dim": int(params.get("hidden_dim", 32)), "seq_len": seq_len if is_seq else None}
+            best_p = {"model_type": m, "hidden_dim": eff_hd, "seq_len": seq_len if is_seq else None}
 
         is_probs = clf.predict_proba(X_tr_in).ravel()
         is_preds = clf.predict(X_tr_in, threshold=threshold, smooth_window=smooth_window).ravel()
@@ -3423,7 +3495,20 @@ def _fit_regime_model_split(
 
             resolved_extra = _resolve_ensemble_member_params(clf.member_models, params, kind="backtest")
             seq_len = resolved_extra.get("seq_len")
-            val_ctx = ml_pipe.get_partition_prior_context("val", seq_len) if seq_len and hasattr(ml_pipe, "get_partition_prior_context") else None
+            if seq_len and X_val is not None:
+                if seq_len <= 1:
+                    val_ctx = np.empty((0, X_tr.shape[1]), dtype=float)
+                else:
+                    val_ctx = ml_pipe.get_partition_prior_context("val", seq_len) if hasattr(ml_pipe, "get_partition_prior_context") else None
+                    if val_ctx is None:
+                        if getattr(ml_pipe, "split_policy", "purged_v2") == "legacy_v1":
+                            val_ctx = X_tr if len(X_tr) >= seq_len - 1 else None
+                        else:
+                            raise ValueError(
+                                f"purged_v2 requires >= {seq_len - 1} contiguous prior feature rows before validation start."
+                            )
+            else:
+                val_ctx = None
             clf.fit_members(
                 X_tr, y_tr, X_val, y_val, params={**params, "seq_len": seq_len or 20}, progress_callback=_ens_cb,
                 cancel_event=cancel_event, val_prev_ctx=val_ctx,
@@ -3457,13 +3542,21 @@ def _fit_regime_model_split(
                 if len(X_tr) < seq_len + 1:
                     raise ValueError(f"Training split ({len(X_tr)} rows) is too small for sequence length {seq_len}.")
                 X_tr_in, y_tr_in = Pipeline.create_sequences(X_tr, y_tr, seq_len=seq_len)
-                val_ctx = (
-                    ml_pipe.get_partition_prior_context("val", seq_len)
-                    if hasattr(ml_pipe, "get_partition_prior_context")
-                    else None
-                )
-                if val_ctx is None:
-                    val_ctx = X_tr if len(X_tr) >= seq_len - 1 else None
+                if seq_len <= 1:
+                    val_ctx = np.empty((0, X_tr.shape[1]), dtype=float)
+                else:
+                    val_ctx = (
+                        ml_pipe.get_partition_prior_context("val", seq_len)
+                        if hasattr(ml_pipe, "get_partition_prior_context")
+                        else None
+                    )
+                    if val_ctx is None:
+                        if getattr(ml_pipe, "split_policy", "purged_v2") == "legacy_v1":
+                            val_ctx = X_tr if len(X_tr) >= seq_len - 1 else None
+                        else:
+                            raise ValueError(
+                                f"purged_v2 requires >= {seq_len - 1} contiguous prior feature rows before validation start."
+                            )
                 X_val_in, y_val_in = Pipeline.create_sequences(X_val, y_val, seq_len=seq_len, prev_features_2d=val_ctx)
                 test_ctx = _prior_scaled_context(
                     ml_pipe.clean_df, ml_pipe.feature_names, train_df, test_df.index[0], seq_len,
@@ -3800,6 +3893,7 @@ def _run_walk_forward_cv(
                 train_clean_positions=fold.get("train_clean_positions"),
                 val_clean_positions=fold.get("val_clean_positions"),
                 test_clean_positions=fold.get("test_clean_positions"),
+                val_start_pos=fold.get("val_start_pos"),
                 test_start_pos=fold.get("test_start_pos"),
                 f_train_target_ref_ts=fold.get("train_target_ref_ts"),
             )
@@ -3832,6 +3926,7 @@ def _run_walk_forward_cv(
                 train_clean_positions=fold.get("train_clean_positions"),
                 val_clean_positions=fold.get("val_clean_positions"),
                 test_clean_positions=fold.get("test_clean_positions"),
+                val_start_pos=fold.get("val_start_pos"),
                 test_start_pos=fold.get("test_start_pos"),
                 f_train_target_ref_ts=fold.get("train_target_ref_ts"),
             )
