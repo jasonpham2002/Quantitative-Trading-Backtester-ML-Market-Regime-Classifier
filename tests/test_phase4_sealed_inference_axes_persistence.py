@@ -654,6 +654,87 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_r47_cancel_atomic_return_and_eviction_fallback(self) -> None:
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cache = self.h.cache(root / "cache")
+            store = RunHistoryStore(root / "jobs.db")
+            self.addCleanup(store.close)
+
+            for evict_after_cancel in (False, True):
+                with self.subTest(evict_after_cancel=evict_after_cancel):
+                    started_ev = threading.Event()
+                    post_persist_entered = threading.Event()
+                    release_after_finish = threading.Event()
+                    paused_once = {"flag": False}
+
+                    jm = BacktestJobManager(max_workers=2, history_store=store, cache=cache)
+                    orig_persist = jm._persist_job
+                    orig_broadcast_locked = jm._broadcast_global_locked
+                    broadcasts: list[tuple[str, str, str]] = []
+
+                    def spy_broadcast_locked(event_type, summary):
+                        broadcasts.append((event_type, summary.get("status", ""), summary.get("message", "")))
+                        return orig_broadcast_locked(event_type, summary)
+
+                    def pause_after_persist(job, include_result=False):
+                        res = orig_persist(job, include_result=include_result)
+                        if not paused_once["flag"] and job.status == "running" and job.message == "Cancelling...":
+                            paused_once["flag"] = True
+                            post_persist_entered.set()
+                            release_after_finish.wait(timeout=10.0)
+                        return res
+
+                    def fake_runner(_cfg, progress_cb=None, cancel_event=None, cache=None):
+                        started_ev.set()
+                        assert cancel_event is not None and cancel_event.wait(timeout=10.0)
+                        raise engine.JobCancelledError("Cancelled by user.")
+
+                    try:
+                        with (
+                            patch.object(jm, "_persist_job", side_effect=pause_after_persist),
+                            patch.object(jm, "_broadcast_global_locked", side_effect=spy_broadcast_locked),
+                            patch("jobs.run_monte_carlo", side_effect=fake_runner),
+                        ):
+                            rid = jm.submit({"seed": 11}, kind="monte_carlo")
+                            self.assertTrue(started_ev.wait(timeout=10.0))
+                            cancel_out: dict = {}
+
+                            def do_cancel():
+                                cancel_out["res"] = jm.cancel(rid)
+
+                            t = threading.Thread(target=do_cancel)
+                            t.start()
+                            self.assertTrue(post_persist_entered.wait(timeout=10.0))
+                            deadline = time.monotonic() + 10.0
+                            while time.monotonic() < deadline:
+                                db_rec = store.get_job_record(rid)
+                                if db_rec and db_rec["status"] == "cancelled":
+                                    break
+                                threading.Event().wait(0.01)
+                            self.assertEqual(store.get_job_record(rid)["status"], "cancelled")
+                            if evict_after_cancel:
+                                with jm._lock:
+                                    jm._jobs.pop(rid, None)
+                            release_after_finish.set()
+                            t.join(timeout=10.0)
+                            self.assertFalse(t.is_alive())
+                            self.assertTrue(cancel_out["res"]["cancel_accepted"])
+                            self.assertEqual(cancel_out["res"]["status"], "cancelled")
+                            self.assertEqual(cancel_out["res"]["message"], "Cancelled by user.")
+                            statuses = [b[1] for b in broadcasts]
+                            self.assertIn("cancelled", statuses)
+                            first_cancel = statuses.index("cancelled")
+                            self.assertTrue(
+                                all(st == "cancelled" for st in statuses[first_cancel:]),
+                                f"Unexpected post-cancel broadcasts: {broadcasts}",
+                            )
+                    finally:
+                        jm.shutdown(wait=True)
+
     def setUp(self) -> None:
         self.h = prior.TestDurableReplayDiagnostics()
 

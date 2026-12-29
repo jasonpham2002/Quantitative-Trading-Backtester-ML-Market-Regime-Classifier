@@ -118,6 +118,14 @@ export function App() {
     }
   }, []);
 
+  const TERMINAL_JOB_STATUSES = new Set<JobSummary["status"]>(["completed", "failed", "cancelled"]);
+  const mergeJobSummary = (existing: JobSummary, incoming: JobSummary): JobSummary => {
+    if (TERMINAL_JOB_STATUSES.has(existing.status) && !TERMINAL_JOB_STATUSES.has(incoming.status)) {
+      return existing;
+    }
+    return incoming;
+  };
+
   useEffect(() => {
     const unsub = subscribeJobsStream(
       (snap) => setJobs(snap),
@@ -126,7 +134,7 @@ export function App() {
           const idx = prev.findIndex((j) => j.job_id === upd.job_id);
           if (idx === -1) return [upd, ...prev].slice(0, 40);
           const next = [...prev];
-          next[idx] = upd;
+          next[idx] = mergeJobSummary(next[idx], upd);
           return next;
         })
     );
@@ -451,7 +459,7 @@ export function App() {
   const handleCancelJob = async (jobId: string) => {
     try {
       const updated = await cancelJob(jobId);
-      setJobs((prev) => prev.map((j) => (j.job_id === jobId ? updated : j)));
+      setJobs((prev) => prev.map((j) => (j.job_id === jobId ? mergeJobSummary(j, updated) : j)));
     } catch {
       // non-fatal cancel error
     }

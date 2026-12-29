@@ -219,22 +219,25 @@ class BacktestJobManager:
             self._jobs.pop(old_id, None)
             self._subscribers.pop(old_id, None)
 
-    def _broadcast_global(self, event_type: str, summary: dict[str, Any]) -> None:
+    def _broadcast_global_locked(self, event_type: str, summary: dict[str, Any]) -> None:
+        job_id = summary.get("job_id") or summary.get("run_id")
+        cur = self._jobs.get(job_id) if job_id is not None else None
+        if (
+            cur is not None
+            and cur.status in {"completed", "failed", "cancelled"}
+            and summary.get("status") in {"queued", "running"}
+        ):
+            return
         item = {"type": event_type, "job": summary}
+        for loop, queue in list(self._global_subscribers):
+            try:
+                loop.call_soon_threadsafe(queue.put_nowait, item)
+            except Exception:
+                pass
+
+    def _broadcast_global(self, event_type: str, summary: dict[str, Any]) -> None:
         with self._lock:
-            job_id = summary.get("job_id") or summary.get("run_id")
-            cur = self._jobs.get(job_id) if job_id is not None else None
-            if (
-                cur is not None
-                and cur.status in {"completed", "failed", "cancelled"}
-                and summary.get("status") in {"queued", "running"}
-            ):
-                return
-            for loop, queue in list(self._global_subscribers):
-                try:
-                    loop.call_soon_threadsafe(queue.put_nowait, item)
-                except Exception:
-                    pass
+            self._broadcast_global_locked(event_type, summary)
 
     def _push_event(self, run_id: str, event_type: str, payload: dict[str, Any]) -> None:
         item = {"type": event_type, **payload}
@@ -255,6 +258,8 @@ class BacktestJobManager:
                     job._last_global_emit_pct = pct
                     job._last_global_emit_ts = now
                     emit_global = job.to_summary()
+                if emit_global is not None:
+                    self._broadcast_global_locked("job_update", emit_global)
             subs = list(self._subscribers.get(run_id, []))
 
         for loop, queue in subs:
@@ -262,9 +267,6 @@ class BacktestJobManager:
                 loop.call_soon_threadsafe(queue.put_nowait, item)
             except Exception:
                 pass
-
-        if emit_global is not None:
-            self._broadcast_global("job_update", emit_global)
 
     def cancel(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -311,11 +313,26 @@ class BacktestJobManager:
                 cur = self._jobs.get(job_id)
                 if cur is not None:
                     summary = cur.to_summary()
-                    should_broadcast = cur.status in {"queued", "running"}
+                    if cur.status in {"queued", "running"}:
+                        self._broadcast_global_locked("job_update", summary)
                 else:
-                    should_broadcast = False
-            if should_broadcast:
-                self._broadcast_global("job_update", summary)
+                    summary = None
+            if summary is None and self.history_store is not None:
+                persisted = self.history_store.get_job_record(job_id)
+                if persisted is not None:
+                    summary = {
+                        "job_id": persisted["job_id"],
+                        "run_id": persisted["run_id"],
+                        "kind": persisted["kind"],
+                        "label": persisted["label"],
+                        "status": persisted["status"],
+                        "created_at": persisted["created_at"],
+                        "started_at": persisted["started_at"],
+                        "finished_at": persisted["finished_at"],
+                        "progress_pct": persisted["progress_pct"],
+                        "message": persisted["message"],
+                        "error": persisted["error"],
+                    }
         return {"cancel_accepted": accepted, **(summary or {})}
 
     def _execute(self, run_id: str) -> None:
