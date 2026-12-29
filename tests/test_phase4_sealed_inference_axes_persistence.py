@@ -264,6 +264,17 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
                         raise engine.JobCancelledError("Cancelled by user.")
 
                     jm = BacktestJobManager(max_workers=2, history_store=store, cache=cache)
+                    global_events: list[dict] = []
+
+                    class _SyncLoop:
+                        def call_soon_threadsafe(self, fn, *args):
+                            return fn(*args)
+
+                    class _ListQueue:
+                        def put_nowait(self, item):
+                            global_events.append(item)
+
+                    jm._global_subscribers.append((_SyncLoop(), _ListQueue()))
                     try:
                         with (
                             patch.object(store, "upsert_job", side_effect=delayed_upsert),
@@ -291,11 +302,25 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
                             t.join(timeout=10.0)
                             self.assertFalse(t.is_alive())
                             self.assertTrue(cancel_out["res"]["cancel_accepted"])
+                            self.assertEqual(cancel_out["res"]["status"], "cancelled")
+                            self.assertEqual(cancel_out["res"]["message"], "Cancelled by user.")
                             self.assertEqual(jm.get_job(rid)["status"], "cancelled")
                             final_db = store.get_job_record(rid)
                             self.assertEqual(final_db["status"], "cancelled")
                             self.assertIsNotNone(final_db["finished_at"])
                             self.assertEqual(final_db["error"], "Cancelled by user.")
+                            job_ev_statuses = [
+                                ev["job"]["status"]
+                                for ev in global_events
+                                if ev.get("type") == "job_update" and ev.get("job", {}).get("job_id") == rid
+                            ]
+                            self.assertIn("cancelled", job_ev_statuses)
+                            self.assertEqual(job_ev_statuses[-1], "cancelled")
+                            first_cancel_idx = job_ev_statuses.index("cancelled")
+                            self.assertTrue(
+                                all(st == "cancelled" for st in job_ev_statuses[first_cancel_idx:]),
+                                f"Unexpected post-cancel global SSE events: {job_ev_statuses}",
+                            )
                     finally:
                         jm.shutdown(wait=True)
 
@@ -471,30 +496,161 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
                         )
                         self.assertEqual(store.get_job_record(f"ok_r45_fb_{idx}")["status"], "completed")
 
-                # 4. DB integrity reference accepts documented absent idle WAL sidecars only
+                # 4. DB integrity reference accepts documented absent idle WAL sidecars only (disposable fake_repo)
+                import hashlib
                 repo_root = Path(__file__).resolve().parent.parent
                 sys.path.insert(0, str(repo_root / "scripts"))
                 import phase0_readiness
+                fake_repo = root / "fake_repo"
+                (fake_repo / "docs" / "tradingview-rs").mkdir(parents=True, exist_ok=True)
                 p0_path = repo_root / "docs" / "tradingview-rs" / "phase-0-evidence.json"
-                prot = json.loads(p0_path.read_text(encoding="utf-8"))["protected_files_pre_phase0"]
-                db_ref_path = repo_root / "docs" / "tradingview-rs" / "phase-2-db-integrity-reference.json"
-                ok_ref, probs_ref, ref_obj = phase0_readiness.validate_accepted_db_integrity_reference(
-                    db_ref_path, prot, repo_root
+                real_ref = json.loads(
+                    (repo_root / "docs" / "tradingview-rs" / "phase-2-db-integrity-reference.json").read_text(encoding="utf-8")
                 )
-                self.assertTrue(ok_ref, probs_ref)
-                bad_ref_obj = copy.deepcopy(ref_obj)
-                bad_ref_obj["wal_sidecar_clean_close_note"]["allowed_absent_sidecar_paths"] = ["data/runs.db"]
-                bad_ref_p = repo_root / "docs" / "tradingview-rs" / ".tmp_bad_wal_ref_r45.json"
-                try:
-                    bad_ref_p.write_text(json.dumps(bad_ref_obj), encoding="utf-8")
-                    ok_bad, probs_bad, _ = phase0_readiness.validate_accepted_db_integrity_reference(
-                        bad_ref_p, prot, repo_root
-                    )
-                    self.assertFalse(ok_bad)
-                    self.assertTrue(any("allowed_absent_sidecar_paths" in m for m in probs_bad), probs_bad)
-                finally:
-                    if bad_ref_p.exists():
-                        bad_ref_p.unlink()
+                fake_ref = copy.deepcopy(real_ref)
+                fake_prot = copy.deepcopy(json.loads(p0_path.read_text(encoding="utf-8"))["protected_files_pre_phase0"])
+
+                def _write_syn(rel_path: str, payload: bytes) -> dict:
+                    fp = fake_repo / rel_path
+                    fp.parent.mkdir(parents=True, exist_ok=True)
+                    fp.write_bytes(payload)
+                    return {"bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+
+                for rel in sorted(fake_ref["untouched_protected_files_8"]):
+                    meta = _write_syn(rel, f"untouched:{rel}".encode("utf-8"))
+                    fake_ref["untouched_protected_files_8"][rel] = meta
+                    fake_prot[rel] = {"size_bytes": meta["bytes"], "sha256": meta["sha256"]}
+                for rel in sorted(fake_ref["retained_backup_identities"]):
+                    fake_ref["retained_backup_identities"][rel] = _write_syn(rel, f"bak:{rel}".encode("utf-8"))
+                db_meta = _write_syn("data/runs.db", b"sqlite-accepted-db")
+                fake_ref["accepted_post_migration_identities"]["data/runs.db"] = db_meta
+                wal_empty_sha = hashlib.sha256(b"").hexdigest()
+                shm_bytes = b"shm" * 8
+                shm_meta = {"bytes": len(shm_bytes), "sha256": hashlib.sha256(shm_bytes).hexdigest()}
+                fake_ref["accepted_post_migration_identities"]["data/runs.db-wal"] = {"bytes": 0, "sha256": wal_empty_sha}
+                fake_ref["accepted_post_migration_identities"]["data/runs.db-shm"] = shm_meta
+                fake_ref_p = fake_repo / "docs" / "tradingview-rs" / "phase-2-db-integrity-reference.json"
+
+                # (a) Valid clean-close note with absent idle sidecars -> PASS
+                fake_ref_p.write_text(json.dumps(fake_ref), encoding="utf-8")
+                ok_a, probs_a, _ = phase0_readiness.validate_accepted_db_integrity_reference(
+                    fake_ref_p, fake_prot, fake_repo
+                )
+                self.assertTrue(ok_a, probs_a)
+
+                # (b) Broadened allowed_absent_sidecar_paths -> FAIL
+                ref_b = copy.deepcopy(fake_ref)
+                ref_b["wal_sidecar_clean_close_note"]["allowed_absent_sidecar_paths"] = ["data/runs.db"]
+                fake_ref_p.write_text(json.dumps(ref_b), encoding="utf-8")
+                ok_b, probs_b, _ = phase0_readiness.validate_accepted_db_integrity_reference(
+                    fake_ref_p, fake_prot, fake_repo
+                )
+                self.assertFalse(ok_b)
+                self.assertTrue(any("allowed_absent_sidecar_paths" in m for m in probs_b), probs_b)
+
+                # (c) allow_absent_idle_wal_sidecars=False with absent sidecars -> FAIL
+                ref_c = copy.deepcopy(fake_ref)
+                ref_c["wal_sidecar_clean_close_note"]["allow_absent_idle_wal_sidecars"] = False
+                fake_ref_p.write_text(json.dumps(ref_c), encoding="utf-8")
+                ok_c, probs_c, _ = phase0_readiness.validate_accepted_db_integrity_reference(
+                    fake_ref_p, fake_prot, fake_repo
+                )
+                self.assertFalse(ok_c)
+                self.assertTrue(any("data/runs.db-wal" in m for m in probs_c), probs_c)
+
+                # (d) Dirty/modified data/runs.db-wal present on disk -> FAIL
+                fake_ref_p.write_text(json.dumps(fake_ref), encoding="utf-8")
+                (fake_repo / "data" / "runs.db-wal").write_bytes(b"dirty-wal")
+                ok_d, probs_d, _ = phase0_readiness.validate_accepted_db_integrity_reference(
+                    fake_ref_p, fake_prot, fake_repo
+                )
+                self.assertFalse(ok_d)
+                self.assertTrue(any("data/runs.db-wal" in m for m in probs_d), probs_d)
+                (fake_repo / "data" / "runs.db-wal").unlink()
+
+                # (e) Missing data/runs.db even when allow_absent_idle_wal_sidecars=True -> FAIL
+                (fake_repo / "data" / "runs.db").unlink()
+                ok_e, probs_e, _ = phase0_readiness.validate_accepted_db_integrity_reference(
+                    fake_ref_p, fake_prot, fake_repo
+                )
+                self.assertFalse(ok_e)
+                self.assertTrue(any("data/runs.db" in m for m in probs_e), probs_e)
+            finally:
+                store.close()
+
+    def test_r46_hpo_and_cv_diagnostics_persistence_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            c = self.h.cache(root / "cache")
+            store = RunHistoryStore(root / "runs.db")
+            try:
+                cv_cfg = {
+                    **self.h.cfg,
+                    "params": {**self.h.cfg["params"], "enable_cv": True, "cv_folds": 2},
+                }
+                cv_res = json.loads(json.dumps(engine.run_backtest(cv_cfg, cache=c).to_dict()))
+                hpo_cfg = {
+                    **self.h.cfg,
+                    "params": {**self.h.cfg["params"], "model_type": "xgboost", "enable_hpo": True},
+                }
+                hpo_res = json.loads(json.dumps(engine.run_backtest(hpo_cfg, cache=c).to_dict()))
+
+                # Positive controls: unmodified genuine CV and HPO results persist cleanly on both paths
+                store.save_run("ok_r46_cv", cv_cfg, cv_res, cache=c)
+                store.upsert_job(
+                    job_id="ok_r46_cv", kind="backtest", label="cv", status="completed",
+                    created_at=1.0, config=cv_cfg, result=cv_res, cache=c,
+                )
+                store.save_run("ok_r46_hpo", hpo_cfg, hpo_res, cache=c)
+                store.upsert_job(
+                    job_id="ok_r46_hpo", kind="backtest", label="hpo", status="completed",
+                    created_at=2.0, config=hpo_cfg, result=hpo_res, cache=c,
+                )
+
+                cv_mutations = (
+                    ("cv_summary_none", lambda r: r["ml_diagnostics"]["cross_validation"].__setitem__("summary", None)),
+                    ("cv_summary_incomplete", lambda r: r["ml_diagnostics"]["cross_validation"].__setitem__(
+                        "summary", {"accuracy": {"mean": 0.5, "std": 0.1}}
+                    )),
+                    ("cv_summary_std_str", lambda r: r["ml_diagnostics"]["cross_validation"]["summary"]["sharpe_ratio"].__setitem__("std", "bad")),
+                    ("cv_folds_none", lambda r: r["ml_diagnostics"]["cross_validation"].__setitem__("folds", None)),
+                    ("cv_fold_train_start_none", lambda r: r["ml_diagnostics"]["cross_validation"]["folds"][0].__setitem__("train_start", None)),
+                    ("cv_fold_sharpe_str", lambda r: r["ml_diagnostics"]["cross_validation"]["folds"][0].__setitem__("sharpe_ratio", "bad")),
+                )
+                for label, mut in cv_mutations:
+                    bad = copy.deepcopy(cv_res)
+                    mut(bad)
+                    before = tuple(store._conn.iterdump())
+                    with self.subTest(case=label):
+                        with self.assertRaises(PersistenceInvariantError):
+                            store.save_run(f"bad_r46_{label}", cv_cfg, bad, cache=c)
+                        with self.assertRaises(PersistenceInvariantError):
+                            store.upsert_job(
+                                job_id=f"bad_r46_{label}", kind="backtest", label=label, status="completed",
+                                created_at=3.0, config=cv_cfg, result=bad, cache=c,
+                            )
+                    self.assertEqual(before, tuple(store._conn.iterdump()))
+
+                hpo_mutations = (
+                    ("hpo_best_score_none", lambda r: r["ml_diagnostics"]["hpo"].__setitem__("best_score", None)),
+                    ("hpo_trials_none", lambda r: r["ml_diagnostics"]["hpo"].__setitem__("trials", None)),
+                    ("hpo_both_none", lambda r: r["ml_diagnostics"]["hpo"].update({"best_score": None, "trials": None})),
+                    ("hpo_trials_empty", lambda r: r["ml_diagnostics"]["hpo"].__setitem__("trials", [])),
+                    ("hpo_trial_auc_str", lambda r: r["ml_diagnostics"]["hpo"]["trials"][0].__setitem__("tune_roc_auc", "bad")),
+                )
+                for label, mut in hpo_mutations:
+                    bad = copy.deepcopy(hpo_res)
+                    mut(bad)
+                    before = tuple(store._conn.iterdump())
+                    with self.subTest(case=label):
+                        with self.assertRaises(PersistenceInvariantError):
+                            store.save_run(f"bad_r46_{label}", hpo_cfg, bad, cache=c)
+                        with self.assertRaises(PersistenceInvariantError):
+                            store.upsert_job(
+                                job_id=f"bad_r46_{label}", kind="backtest", label=label, status="completed",
+                                created_at=4.0, config=hpo_cfg, result=bad, cache=c,
+                            )
+                    self.assertEqual(before, tuple(store._conn.iterdump()))
             finally:
                 store.close()
 

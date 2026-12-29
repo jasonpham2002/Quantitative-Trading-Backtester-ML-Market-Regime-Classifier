@@ -787,27 +787,134 @@ def _validate_ml_diagnostics_dict(raw_ml_diag: Any) -> dict[str, Any]:
     hpo = raw_ml_diag.get("hpo")
     if hpo is not None and not isinstance(hpo, dict):
         raise PersistenceInvariantError("ml_diagnostics.hpo must be a JSON object or null.")
-    if isinstance(hpo, dict) and hpo.get("enabled") is True and hpo.get("best_score") is not None:
+    if isinstance(hpo, dict) and hpo.get("enabled") is True:
+        if hpo.get("best_score") is None:
+            raise PersistenceInvariantError(
+                "ml_diagnostics.hpo missing required numeric field 'best_score'."
+            )
         _strict_float(hpo["best_score"], "ml_diagnostics.hpo.best_score")
+        if hpo.get("best_trial_id") is None or _strict_int(hpo["best_trial_id"], "ml_diagnostics.hpo.best_trial_id") < 1:
+            raise PersistenceInvariantError(
+                "ml_diagnostics.hpo.best_trial_id must be a positive integer."
+            )
+        if hpo.get("n_trials") is None:
+            raise PersistenceInvariantError(
+                "ml_diagnostics.hpo missing required integer field 'n_trials'."
+            )
+        n_trials = _strict_int(hpo["n_trials"], "ml_diagnostics.hpo.n_trials")
+        if n_trials < 1:
+            raise PersistenceInvariantError(
+                "ml_diagnostics.hpo.n_trials must be a positive integer."
+            )
+        if not isinstance(hpo.get("metric"), str) or not hpo["metric"].strip():
+            raise PersistenceInvariantError(
+                "ml_diagnostics.hpo.metric must be a non-empty string."
+            )
+        if not isinstance(hpo.get("budget"), str) or not hpo["budget"].strip():
+            raise PersistenceInvariantError(
+                "ml_diagnostics.hpo.budget must be a non-empty string."
+            )
+        trials = hpo.get("trials")
+        if not isinstance(trials, list) or not trials or len(trials) != n_trials:
+            raise PersistenceInvariantError(
+                "ml_diagnostics.hpo.trials must be a non-empty list matching n_trials."
+            )
+        for ti, tr in enumerate(trials):
+            if not isinstance(tr, dict):
+                raise PersistenceInvariantError(
+                    f"ml_diagnostics.hpo.trials[{ti}] must be a JSON object."
+                )
+            if _strict_int(tr.get("trial_id"), f"ml_diagnostics.hpo.trials[{ti}].trial_id") < 1:
+                raise PersistenceInvariantError(
+                    f"ml_diagnostics.hpo.trials[{ti}].trial_id must be a positive integer."
+                )
+            if not isinstance(tr.get("is_best"), bool):
+                raise PersistenceInvariantError(
+                    f"ml_diagnostics.hpo.trials[{ti}].is_best must be a boolean."
+                )
+            for tk in ("tune_roc_auc", "tune_f1", "tune_log_loss", "duration_ms"):
+                if tk not in tr or tr[tk] is None:
+                    raise PersistenceInvariantError(
+                        f"ml_diagnostics.hpo.trials[{ti}] missing required numeric field '{tk}'."
+                    )
+                val = _strict_float(tr[tk], f"ml_diagnostics.hpo.trials[{ti}].{tk}")
+                if tk == "duration_ms" and val < 0.0:
+                    raise PersistenceInvariantError(
+                        f"ml_diagnostics.hpo.trials[{ti}].duration_ms must be non-negative."
+                    )
     cv = raw_ml_diag.get("cross_validation")
     if cv is not None and not isinstance(cv, dict):
         raise PersistenceInvariantError(
             "ml_diagnostics.cross_validation must be a JSON object or null."
         )
-    if isinstance(cv, dict):
-        cv_sum = cv.get("summary")
-        if cv_sum is not None and not isinstance(cv_sum, dict):
+    if isinstance(cv, dict) and cv:
+        if not isinstance(cv.get("mode"), str) or not cv["mode"].strip():
             raise PersistenceInvariantError(
-                "ml_diagnostics.cross_validation.summary must be a JSON object or null."
+                "ml_diagnostics.cross_validation.mode must be a non-empty string."
             )
-        if isinstance(cv_sum, dict):
-            cv_sr = cv_sum.get("sharpe_ratio")
-            if cv_sr is not None and not isinstance(cv_sr, dict):
+        if cv.get("n_folds") is None:
+            raise PersistenceInvariantError(
+                "ml_diagnostics.cross_validation missing required integer field 'n_folds'."
+            )
+        n_folds = _strict_int(cv["n_folds"], "ml_diagnostics.cross_validation.n_folds")
+        if n_folds < 1:
+            raise PersistenceInvariantError(
+                "ml_diagnostics.cross_validation.n_folds must be a positive integer."
+            )
+        if cv.get("purge_gap") is None or _strict_int(cv["purge_gap"], "ml_diagnostics.cross_validation.purge_gap") < 0:
+            raise PersistenceInvariantError(
+                "ml_diagnostics.cross_validation.purge_gap must be a non-negative integer."
+            )
+        cv_sum = cv.get("summary")
+        if not isinstance(cv_sum, dict) or not cv_sum:
+            raise PersistenceInvariantError(
+                "ml_diagnostics.cross_validation.summary must be a non-empty JSON object."
+            )
+        for req_sk in ("accuracy", "sharpe_ratio", "total_return"):
+            if req_sk not in cv_sum:
                 raise PersistenceInvariantError(
-                    "ml_diagnostics.cross_validation.summary.sharpe_ratio must be a JSON object or null."
+                    f"ml_diagnostics.cross_validation.summary missing required metric '{req_sk}'."
                 )
-            if isinstance(cv_sr, dict) and cv_sr.get("mean") is not None:
-                _strict_float(cv_sr["mean"], "ml_diagnostics.cross_validation.summary.sharpe_ratio.mean")
+        for sk, sv in cv_sum.items():
+            if not isinstance(sv, dict):
+                raise PersistenceInvariantError(
+                    f"ml_diagnostics.cross_validation.summary.{sk} must be a JSON object."
+                )
+            for stat_k in ("mean", "std"):
+                if stat_k not in sv or sv[stat_k] is None:
+                    raise PersistenceInvariantError(
+                        f"ml_diagnostics.cross_validation.summary.{sk} missing required numeric field '{stat_k}'."
+                    )
+                _strict_float(sv[stat_k], f"ml_diagnostics.cross_validation.summary.{sk}.{stat_k}")
+        folds = cv.get("folds")
+        if not isinstance(folds, list) or not folds or len(folds) != n_folds:
+            raise PersistenceInvariantError(
+                "ml_diagnostics.cross_validation.folds must be a non-empty list matching n_folds."
+            )
+        for fi, fold in enumerate(folds):
+            if not isinstance(fold, dict):
+                raise PersistenceInvariantError(
+                    f"ml_diagnostics.cross_validation.folds[{fi}] must be a JSON object."
+                )
+            if _strict_int(fold.get("fold"), f"ml_diagnostics.cross_validation.folds[{fi}].fold") < 1:
+                raise PersistenceInvariantError(
+                    f"ml_diagnostics.cross_validation.folds[{fi}].fold must be a positive integer."
+                )
+            for dk in ("train_start", "train_end", "test_start", "test_end"):
+                if not isinstance(fold.get(dk), str) or not fold[dk].strip():
+                    raise PersistenceInvariantError(
+                        f"ml_diagnostics.cross_validation.folds[{fi}].{dk} must be a non-empty string."
+                    )
+            for fk in ("accuracy", "baseline_accuracy", "f1_score", "roc_auc", "total_return", "sharpe_ratio", "max_drawdown"):
+                if fk not in fold or fold[fk] is None:
+                    raise PersistenceInvariantError(
+                        f"ml_diagnostics.cross_validation.folds[{fi}] missing required numeric field '{fk}'."
+                    )
+                _strict_float(fold[fk], f"ml_diagnostics.cross_validation.folds[{fi}].{fk}")
+            if fold.get("total_trades") is None or _strict_int(fold["total_trades"], f"ml_diagnostics.cross_validation.folds[{fi}].total_trades") < 0:
+                raise PersistenceInvariantError(
+                    f"ml_diagnostics.cross_validation.folds[{fi}].total_trades must be a non-negative integer."
+                )
     return raw_ml_diag
 
 

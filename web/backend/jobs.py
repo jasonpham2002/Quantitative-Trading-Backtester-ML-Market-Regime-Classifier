@@ -220,14 +220,21 @@ class BacktestJobManager:
             self._subscribers.pop(old_id, None)
 
     def _broadcast_global(self, event_type: str, summary: dict[str, Any]) -> None:
-        with self._lock:
-            subs = list(self._global_subscribers)
         item = {"type": event_type, "job": summary}
-        for loop, queue in subs:
-            try:
-                loop.call_soon_threadsafe(queue.put_nowait, item)
-            except Exception:
-                pass
+        with self._lock:
+            job_id = summary.get("job_id") or summary.get("run_id")
+            cur = self._jobs.get(job_id) if job_id is not None else None
+            if (
+                cur is not None
+                and cur.status in {"completed", "failed", "cancelled"}
+                and summary.get("status") in {"queued", "running"}
+            ):
+                return
+            for loop, queue in list(self._global_subscribers):
+                try:
+                    loop.call_soon_threadsafe(queue.put_nowait, item)
+                except Exception:
+                    pass
 
     def _push_event(self, run_id: str, event_type: str, payload: dict[str, Any]) -> None:
         item = {"type": event_type, **payload}
@@ -300,7 +307,15 @@ class BacktestJobManager:
                 {"stage": "cancelled", "percent": 100, "message": "Cancelled by user.", "error": "Cancelled by user."},
             )
         elif summary is not None:
-            self._broadcast_global("job_update", summary)
+            with self._lock:
+                cur = self._jobs.get(job_id)
+                if cur is not None:
+                    summary = cur.to_summary()
+                    should_broadcast = cur.status in {"queued", "running"}
+                else:
+                    should_broadcast = False
+            if should_broadcast:
+                self._broadcast_global("job_update", summary)
         return {"cancel_accepted": accepted, **(summary or {})}
 
     def _execute(self, run_id: str) -> None:
