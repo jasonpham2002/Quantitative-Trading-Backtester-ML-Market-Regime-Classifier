@@ -21,6 +21,7 @@ import { ParameterSweepView } from "./components/ParameterSweepView";
 import { PortfolioBuilderView } from "./components/PortfolioBuilderView";
 import { TopBar } from "./components/TopBar";
 import { WalkForwardView } from "./components/WalkForwardView";
+import { mergeJobList, mergeJobSummary, mergeJobUpdate } from "./utils/jobState";
 import {
   canReplaySavedRun,
   hasAnyReplayPin,
@@ -118,25 +119,10 @@ export function App() {
     }
   }, []);
 
-  const TERMINAL_JOB_STATUSES = new Set<JobSummary["status"]>(["completed", "failed", "cancelled"]);
-  const mergeJobSummary = (existing: JobSummary, incoming: JobSummary): JobSummary => {
-    if (TERMINAL_JOB_STATUSES.has(existing.status) && !TERMINAL_JOB_STATUSES.has(incoming.status)) {
-      return existing;
-    }
-    return incoming;
-  };
-
   useEffect(() => {
     const unsub = subscribeJobsStream(
-      (snap) => setJobs(snap),
-      (upd) =>
-        setJobs((prev) => {
-          const idx = prev.findIndex((j) => j.job_id === upd.job_id);
-          if (idx === -1) return [upd, ...prev].slice(0, 40);
-          const next = [...prev];
-          next[idx] = mergeJobSummary(next[idx], upd);
-          return next;
-        })
+      (snap) => setJobs((prev) => mergeJobList(prev, snap)),
+      (upd) => setJobs((prev) => mergeJobUpdate(prev, upd))
     );
     return unsub;
   }, []);
@@ -194,7 +180,7 @@ export function App() {
         setStrategies(stratList);
         setSweepSchemas(sweepList);
         setHistoryRuns(histList);
-        setJobs(jobList);
+        setJobs((prev) => mergeJobList(prev, jobList));
         if (healthInfo) setHealth(healthInfo);
 
         const defaultDs =

@@ -675,10 +675,15 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
                     orig_persist = jm._persist_job
                     orig_broadcast_locked = jm._broadcast_global_locked
                     broadcasts: list[tuple[str, str, str]] = []
+                    cancelled_broadcast_ev = threading.Event()
 
                     def spy_broadcast_locked(event_type, summary):
-                        broadcasts.append((event_type, summary.get("status", ""), summary.get("message", "")))
-                        return orig_broadcast_locked(event_type, summary)
+                        st = summary.get("status", "")
+                        broadcasts.append((event_type, st, summary.get("message", "")))
+                        res = orig_broadcast_locked(event_type, summary)
+                        if st == "cancelled":
+                            cancelled_broadcast_ev.set()
+                        return res
 
                     def pause_after_persist(job, include_result=False):
                         res = orig_persist(job, include_result=include_result)
@@ -716,6 +721,7 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
                                     break
                                 threading.Event().wait(0.01)
                             self.assertEqual(store.get_job_record(rid)["status"], "cancelled")
+                            self.assertTrue(cancelled_broadcast_ev.wait(timeout=10.0))
                             if evict_after_cancel:
                                 with jm._lock:
                                     jm._jobs.pop(rid, None)
@@ -734,6 +740,65 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
                             )
                     finally:
                         jm.shutdown(wait=True)
+
+    def test_r48_frontend_job_state_merge_and_app_wiring(self) -> None:
+        import subprocess
+
+        repo_root = Path(__file__).resolve().parent.parent
+        util_path = repo_root / "web" / "frontend" / "src" / "utils" / "jobState.ts"
+        app_text = (repo_root / "web" / "frontend" / "src" / "App.tsx").read_text(encoding="utf-8")
+        self.assertIn("setJobs((prev) => mergeJobList(prev, snap))", app_text)
+        self.assertIn("setJobs((prev) => mergeJobList(prev, jobList))", app_text)
+        self.assertNotIn("setJobs(snap)", app_text)
+        self.assertNotIn("setJobs(jobList)", app_text)
+
+        script = f"""
+import assert from "node:assert/strict";
+import {{ mergeJobList, mergeJobSummary, mergeJobUpdate }} from {json.dumps(util_path.as_uri())};
+
+const mk = (id, status, created_at, msg = "") => ({{
+  job_id: id, run_id: id, kind: "backtest", label: id, status, created_at,
+  started_at: created_at, finished_at: null, progress_pct: 50, message: msg, error: null,
+}});
+
+// mergeJobSummary: block terminal -> non-terminal, allow non-terminal -> terminal
+for (const term of ["cancelled", "completed", "failed"]) {{
+  const kept = mergeJobSummary(mk("j1", term, 10, "done"), mk("j1", "running", 10, "Cancelling..."));
+  assert.equal(kept.status, term);
+  assert.equal(kept.message, "done");
+  const upgraded = mergeJobSummary(mk("j1", "running", 10, "run"), mk("j1", term, 10, "term"));
+  assert.equal(upgraded.status, term);
+}}
+
+// mergeJobUpdate: stale individual event cannot revert terminal job
+const updOut = mergeJobUpdate([mk("a", "cancelled", 20, "Cancelled by user.")], mk("a", "running", 20, "Cancelling..."));
+assert.equal(updOut[0].status, "cancelled");
+assert.equal(updOut[0].message, "Cancelled by user.");
+
+// Delayed SSE jobs_snapshot preserves terminal statuses
+const prev = [
+  mk("c", "cancelled", 30, "Cancelled by user."),
+  mk("d", "completed", 20, "Complete"),
+  mk("f", "failed", 10, "boom"),
+];
+const staleSnap = [
+  mk("c", "running", 30, "Cancelling..."),
+  mk("d", "queued", 20, "Queued"),
+  mk("f", "running", 10, "Running"),
+];
+const snapOut = mergeJobList(prev, staleSnap);
+assert.deepEqual(snapOut.map((j) => [j.job_id, j.status]), [["c", "cancelled"], ["d", "completed"], ["f", "failed"]]);
+
+// Delayed init getJobs(40) preserves already-cancelled job AND newer SSE job missing from init, sorted desc & bounded
+const prevInit = [mk("new", "running", 50, "Running"), mk("c", "cancelled", 30, "Cancelled by user.")];
+const staleInit = [mk("c", "running", 30, "Running"), mk("old", "completed", 10, "Complete")];
+const initOut = mergeJobList(prevInit, staleInit, 2);
+assert.deepEqual(initOut.map((j) => [j.job_id, j.status]), [["new", "running"], ["c", "cancelled"]]);
+console.log("R48_JOB_STATE_OK");
+"""
+        proc = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("R48_JOB_STATE_OK", proc.stdout)
 
     def setUp(self) -> None:
         self.h = prior.TestDurableReplayDiagnostics()
