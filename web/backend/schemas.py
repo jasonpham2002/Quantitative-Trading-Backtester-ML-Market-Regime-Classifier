@@ -19,6 +19,8 @@ from tv_provider import UnsupportedIntervalError
 from tv_symbols import InvalidSymbolError, validate_symbol_input
 
 FiniteFloat = Annotated[float, Field(allow_inf_nan=False)]
+_I64_MIN, _I64_MAX = -(1 << 63), (1 << 63) - 1
+StoredInt = Annotated[int, Field(ge=_I64_MIN, le=_I64_MAX)]
 
 _LEGACY_STEM_RE = re.compile(r"^[A-Z0-9._-]{1,20}$")
 _SHA64_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
@@ -75,6 +77,8 @@ def _assert_finite_nested(obj: Any, path: str = "value") -> None:
             raise ValueError(f"Non-finite floating-point value ({obj!r}) is not allowed at '{path}'.")
         return
     if isinstance(obj, int):
+        if not _I64_MIN <= obj <= _I64_MAX:
+            raise ValueError(f"Integer outside signed 64-bit range at '{path}'.")
         return
     if isinstance(obj, dict):
         for k, v in obj.items():
@@ -97,7 +101,7 @@ class _DailyDataOptionsMixin(BaseModel):
     snapshot_sha256: str | None = None
     replay_manifest_id: str | None = None
     input_manifest_id: str | None = None
-    expected_dataset_version: int | None = Field(default=None, ge=1)
+    expected_dataset_version: int | None = Field(default=None, ge=1, le=_I64_MAX)
     # Phase 4 ML leakage/quant controls
     feature_set: Literal["basic", "extended", "macro", "full_quant"] | None = None
     split_policy: Literal["purged_v2", "legacy_v1"] | None = "purged_v2"
@@ -406,7 +410,7 @@ class MonteCarloRequest(_StressTiming):
     method: Literal["trade_bootstrap", "trade_permutation", "bar_block_bootstrap", "daily_block_bootstrap"] = "bar_block_bootstrap"
     n_simulations: int = Field(default=2000, ge=500, le=10_000)
     block_size: int = Field(default=5, ge=2, le=30)
-    seed: int = 42
+    seed: StoredInt = 42
     starting_capital: FiniteFloat = Field(default=100_000.0, gt=0)
     trade_returns: list[FiniteFloat] = Field(default_factory=list)
     daily_returns: list[FiniteFloat] = Field(default_factory=list)
@@ -417,11 +421,11 @@ class MonteCarloRequest(_StressTiming):
 
 class FrictionPricePoint(BaseModel):
     date: str
-    timestamp: int | None = None
+    timestamp: StoredInt | None = None
     exchange_date: str | None = None
     open: FiniteFloat | None = None
     close: FiniteFloat
-    signal: int = 0
+    signal: StoredInt = 0
 
 
 class FrictionStressRequest(_StressTiming):

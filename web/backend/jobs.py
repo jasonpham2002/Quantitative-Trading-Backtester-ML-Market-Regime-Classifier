@@ -174,10 +174,10 @@ class BacktestJobManager:
             message=f"Queued {kind} job...",
             events=[{"stage": "queued", "percent": 2, "message": f"Queued {kind} job..."}],
         )
+        self._persist_job(job)
         with self._lock:
             self._jobs[run_id] = job
             self._prune_locked()
-        self._persist_job(job)
         self._broadcast_global("job_update", job.to_summary())
         self._executor.submit(self._execute, run_id)
         return run_id

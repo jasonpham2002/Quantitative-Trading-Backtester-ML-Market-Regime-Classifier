@@ -35,6 +35,34 @@ def _write_raw_manifest(cache: tv_cache.MarketDataCache, body: dict) -> str:
 
 
 class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
+    def test_rejected_submissions_never_publish_queued_jobs(self):
+        from app import create_app
+        from fastapi.testclient import TestClient
+
+        with tempfile.TemporaryDirectory() as td:
+            store = RunHistoryStore(Path(td) / "jobs.db")
+            self.addCleanup(store.close)
+            app = create_app(history_store=store, cache_root=Path(td) / "cache")
+            manager = app.state.job_manager
+            config = {"dataset_id": "LEGACY:SPY_5Y", "strategy": "PureMLStrategy"}
+            with TestClient(app, raise_server_exceptions=False) as client, patch.object(manager._executor, "submit") as submit:
+                for path, payload in [
+                    ("/api/runs", {**config, "params": {"cv_folds": 2**63}}),
+                    ("/api/stress/monte-carlo", {"seed": 2**63}),
+                    ("/api/stress/friction", {"price_series": [
+                        {"date": f"2025-01-0{i}", "close": 12, "signal": -(2**63)-1} for i in range(1, 6)
+                    ]}),
+                ]:
+                    with self.subTest(path=path):
+                        self.assertEqual(client.post(path, json=payload).status_code, 422)
+                        self.assertFalse(manager._jobs)
+                with patch.object(store, "upsert_job", side_effect=PersistenceInvariantError("rejected")):
+                    with self.assertRaisesRegex(PersistenceInvariantError, "rejected"):
+                        manager.submit(config)
+                self.assertFalse(manager._jobs)
+                self.assertFalse(store.list_jobs())
+                submit.assert_not_called()
+
     def setUp(self) -> None:
         self.h = prior.TestDurableReplayDiagnostics()
 
