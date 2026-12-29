@@ -2325,7 +2325,10 @@ HPO_CAPABLE_MODELS = TORCH_MODELS | TREE_MODELS
 def _strict_param_float(val: Any, label: str) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"Invalid numeric setting for {label}: {val!r}")
-    out = float(val)
+    try:
+        out = float(val)
+    except OverflowError as exc:
+        raise ValueError(f"Numeric setting out of range for {label}.") from exc
     if not math.isfinite(out):
         raise ValueError(f"Non-finite numeric setting for {label}: {val!r}")
     return out
@@ -4103,11 +4106,7 @@ def run_backtest(
 
         uses_val = model_type in VAL_SPLIT_MODELS
         enable_cv = bool(params.get("enable_cv", False))
-        cv_mode = str(params.get("cv_mode", "expanding")).lower()
-        cv_folds = int(params.get("cv_folds", 4))
-        raw_cv_purge = int(params.get("cv_purge_gap", 5))
         horizon_bars = int(phase4_opts["prediction_horizon_bars"])
-        cv_purge_gap = raw_cv_purge if phase4_opts["split_policy"] == "legacy_v1" else max(raw_cv_purge, horizon_bars)
 
         enable_hpo = bool(params.get("enable_hpo", False)) and (model_type in HPO_CAPABLE_MODELS)
         hpo_budget = str(params.get("hpo_budget", "quick")).lower()
@@ -4208,6 +4207,11 @@ def run_backtest(
         resolved_params["enable_cv"] = enable_cv
 
         if enable_cv and ml_diagnostics is not None:
+            cv_mode = str(params.get("cv_mode", "expanding")).lower()
+            cv_folds = int(params.get("cv_folds", 4))
+            raw_cv_purge = int(params.get("cv_purge_gap", 5))
+            cv_purge_gap = raw_cv_purge if phase4_opts["split_policy"] == "legacy_v1" else max(raw_cv_purge, horizon_bars)
+
             is_legacy_pol = phase4_opts["split_policy"] == "legacy_v1"
             ml_diagnostics["cross_validation"] = _run_walk_forward_cv(
                 ml_pipe=ml_pipe,

@@ -27,7 +27,6 @@ from engine import (
     _slice_window_df,
     _strict_param_float,
     _strict_param_int,
-    _validate_ml_strategy_params,
     load_dataset,
     load_dataset_with_provenance,
     resolve_effective_ml_params,
@@ -135,13 +134,8 @@ def _build_axis_values(
     raw_min = spec.get("min")
     raw_max = spec.get("max")
     raw_steps = spec.get("steps")
-    for bound_name, raw_bound in (("min", raw_min), ("max", raw_max)):
-        if isinstance(raw_bound, bool) or not isinstance(raw_bound, (int, float)):
-            raise ValueError(f"Axis {axis_label} {bound_name} must be a finite number (got {raw_bound!r}).")
-    vmin = float(raw_min)
-    vmax = float(raw_max)
-    if not (np.isfinite(vmin) and np.isfinite(vmax)):
-        raise ValueError(f"Axis {axis_label} min/max must be finite numbers (got min={raw_min!r}, max={raw_max!r}).")
+    vmin = _strict_param_float(raw_min, f"Axis {axis_label} min")
+    vmax = _strict_param_float(raw_max, f"Axis {axis_label} max")
     if isinstance(raw_steps, bool) or not isinstance(raw_steps, int):
         raise ValueError(f"Axis {axis_label} steps must be an integer (got {raw_steps!r}).")
     steps = int(raw_steps)
@@ -245,17 +239,10 @@ def validate_sweep_axes(
 
 
 def _is_valid_cell(strategy_id: str, params: dict[str, Any]) -> bool:
-    if strategy_id == "PureMLStrategy":
-        entry_t = _strict_param_float(params.get("entry_threshold", 0.45), "entry_threshold")
-        exit_t = _strict_param_float(params.get("exit_threshold", 0.35), "exit_threshold")
-        return 0.0 < exit_t <= entry_t < 1.0 and _strict_param_int(params.get("smooth_window", 3), "smooth_window") >= 1
-    base = str(params.get("base_strategy", "MACrossover")) if strategy_id == "MLHybridStrategy" else strategy_id
-    if base == "MACrossover":
-        return _strict_param_int(params.get("short_window", 20), "short_window") < _strict_param_int(params.get("long_window", 50), "long_window")
-    if base == "RSIMeanReversion":
-        os_val = _strict_param_float(params.get("oversold", 30), "oversold")
-        ob_val = _strict_param_float(params.get("overbought", 70), "overbought")
-        return 0 < os_val < ob_val < 100 and _strict_param_int(params.get("time_window", 14), "time_window") >= 2
+    try:
+        validate_strategy_params(strategy_id, params, kind="sweep")
+    except ValueError:
+        return False
     return True
 
 
@@ -381,10 +368,12 @@ def run_parameter_sweep(
         feature_set = phase4_opts["feature_set"] or default_feat
         base_params["feature_set"] = feature_set
         uses_val = model_type in VAL_SPLIT_MODELS
-        train_ratio = float(base_params.get("train_ratio", 0.65 if uses_val else 0.80))
-        val_ratio = float(base_params.get("val_ratio", 0.15))
-        if uses_val and (train_ratio + val_ratio >= 0.95):
-            train_ratio = 0.65
+        effective_ml = resolve_effective_ml_params(
+            strategy_id, base_params, kind="sweep", sweep_eval_split=sweep_eval_split,
+            swept_axes=(x_axis["name"], y_axis["name"]),
+        )
+        seq_len = effective_ml.get("seq_len", 20)
+        check_params["seq_len"] = seq_len
 
         phase4_cfg = phase4_opts
         cal_df, fund_series, split_close, input_meta = _prepare_phase4_ml_inputs(
@@ -452,8 +441,11 @@ def run_parameter_sweep(
             from hpo import SEQUENTIAL_MODELS
 
             tune_df = ml_pipe.get_tune_dataframe().copy()
-            val_ctx = ml_pipe.get_partition_prior_context("val", int(check_params.get("seq_len", 20)))
-            tune_ctx = ml_pipe.get_partition_prior_context("tune", int(check_params.get("seq_len", 20)))
+            if "seq_len" in effective_ml:
+                val_ctx = ml_pipe.get_partition_prior_context("val", seq_len)
+                tune_ctx = ml_pipe.get_partition_prior_context("tune", seq_len)
+            else:
+                val_ctx = tune_ctx = None
 
             if model_type == "logistic_regression":
                 clf = LogisticRegression(
@@ -474,7 +466,6 @@ def run_parameter_sweep(
                 clf.fit_members(X_tr_s, y_tr_s, X_val_s, y_val_s, params=check_params, cancel_event=cancel_event, val_prev_ctx=val_ctx)
                 ml_probs = clf.predict_proba(X_tune_s, prev_ctx_2d=tune_ctx).ravel()
             else:
-                seq_len = int(check_params.get("seq_len", 20))
                 if model_type in SEQUENTIAL_MODELS:
                     X_tr_in, y_tr_in = Pipeline.create_sequences(X_tr_s, y_tr_s, seq_len=seq_len)
                     if val_ctx is not None and len(val_ctx) >= seq_len - 1:
@@ -526,8 +517,8 @@ def run_parameter_sweep(
                 params=check_params,
                 eval_threshold=eval_thr,
                 smooth_window=int(base_params.get("smooth_window", 3)),
-                train_ratio=train_ratio,
-                val_ratio=val_ratio,
+                train_ratio=effective_ml["train_ratio"],
+                val_ratio=effective_ml.get("val_ratio", 0.15),
                 enable_hpo=False,
                 hpo_budget="quick",
                 hpo_metric="roc_auc",
@@ -653,7 +644,10 @@ def run_parameter_sweep(
 
     top_combos = sorted(
         valid_cells,
-        key=lambda c: (c["sharpe_ratio"] or -999.0, c["total_return"] or -999.0),
+        key=lambda c: tuple(
+            c[key] if c[key] is not None and np.isfinite(c[key]) else -np.inf
+            for key in ("sharpe_ratio", "total_return")
+        ),
         reverse=True,
     )[:5]
 
@@ -664,16 +658,7 @@ def run_parameter_sweep(
     e_fmt = format_series_timestamp(sim_df.index.max(), interval=canon_interval, calendar=cal)
     swept_names = (x_axis["name"], y_axis["name"])
     if strategy_id in {"MLHybridStrategy", "PureMLStrategy"}:
-        resolved_base_params = {
-            **base_params,
-            **resolve_effective_ml_params(
-                strategy_id,
-                base_params,
-                kind="sweep",
-                sweep_eval_split=sweep_eval_split,
-                swept_axes=swept_names,
-            ),
-        }
+        resolved_base_params = {**base_params, **effective_ml}
     elif strategy_id == "MACrossover":
         resolved_base_params = dict(base_params)
         for k, d in (("short_window", 20), ("long_window", 50)):

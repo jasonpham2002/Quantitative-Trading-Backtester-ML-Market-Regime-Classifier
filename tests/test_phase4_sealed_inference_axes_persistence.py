@@ -47,6 +47,8 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
             config = {"dataset_id": "LEGACY:SPY_5Y", "strategy": "PureMLStrategy"}
             with TestClient(app, raise_server_exceptions=False) as client, patch.object(manager._executor, "submit") as submit:
                 for path, payload in [
+                    *((path, {**self.h.cfg, **self.h.axes, "params": {"entry_threshold": 10**400}})
+                      for path in ("/api/backtest", "/api/runs", "/api/sweeps", "/api/wfa")),
                     ("/api/runs", {**config, "params": {"cv_folds": 2**63}}),
                     ("/api/stress/monte-carlo", {"seed": 2**63}),
                     ("/api/stress/friction", {"price_series": [
@@ -62,6 +64,54 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
                 self.assertFalse(manager._jobs)
                 self.assertFalse(store.list_jobs())
                 submit.assert_not_called()
+
+    def test_r42_executor_rejection_is_terminal(self):
+        from app import create_app
+        from fastapi.testclient import TestClient
+
+        with tempfile.TemporaryDirectory() as td:
+            store = RunHistoryStore(Path(td) / "jobs.db")
+            self.addCleanup(store.close)
+            app = create_app(history_store=store, cache_root=Path(td) / "cache")
+            manager = app.state.job_manager
+            with TestClient(app) as client:
+                manager.shutdown()
+                path = "/api/stress/monte-carlo"
+                self.assertEqual(client.post(path, json={"seed": -1}).status_code, 422)
+                run_id = client.post(path, json={}).json()["run_id"]
+                self.assertEqual(store.get_job_record(run_id)["status"], "failed")
+                job = manager._jobs[run_id]
+                self.assertEqual(job.status, "failed")
+                self.assertEqual(job.events[-1]["type"], "error")
+
+    def test_r42_hybrid_sweep_validity_and_zero_ranking(self):
+        with self.assertRaises(ValueError):
+            sweep._build_axis_values({"min": -(10**400), "max": 1, "steps": 2}, "x")
+        cfg = {**self.h.cfg, "strategy": "MLHybridStrategy",
+               "params": {**self.h.cfg["params"], "seq_len": None, "train_ratio": None},
+               "x_axis": {"name": "threshold", "min": -0.5, "max": 1.5, "steps": 5},
+               "y_axis": {"name": "smooth_window", "min": 0, "max": 2, "steps": 3}}
+        scores = iter([(-1, -1)] * 4 + [(0, -1), (0, 0)])
+        original = sweep.Backtest.cal_metrics
+
+        def metrics(bt):
+            result = original(bt)
+            result["Sharpe Ratio"], result["Total returns"] = next(scores)
+            return result
+
+        with tempfile.TemporaryDirectory() as td, patch.object(sweep.Backtest, "cal_metrics", metrics):
+            result = sweep.run_parameter_sweep(cfg, cache=self.h.cache(Path(td)))
+        for cell in result["cells"]:
+            self.assertEqual(cell["valid"], 0 <= cell["x_val"] <= 1 and cell["y_val"] >= 1)
+        self.assertEqual([(c["sharpe_ratio"], c["total_return"]) for c in result["top_combos"][:2]],
+                         [(0, 0), (0, -1)])
+
+    def test_r42_disabled_cv_ignores_inactive_settings(self):
+        params = {**self.h.cfg["params"], "enable_cv": False, "cv_folds": None, "cv_purge_gap": []}
+        with tempfile.TemporaryDirectory() as td:
+            engine.run_backtest({**self.h.cfg, "params": params}, cache=self.h.cache(Path(td)))
+        with self.assertRaises(ValueError):
+            engine.validate_strategy_params("PureMLStrategy", {**params, "enable_cv": True})
 
     def setUp(self) -> None:
         self.h = prior.TestDurableReplayDiagnostics()
@@ -5679,7 +5729,14 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
                 # 2. Exact integer starting_capital precision (2**53 vs 2**53 + 1; int 100000 == float 100000.0)
                 big_cap_cfg = {**p_cfg, "starting_capital": 2**53}
                 big_cap_bt = json.loads(json.dumps(engine.run_backtest(big_cap_cfg, cache=c).to_dict()))
+                for key in ("expected_dataset_version", "feature_set"):
+                    _reject(key, "backtest", {**big_cap_cfg, key: 10**4300}, big_cap_bt, cache_obj=c)
+                _reject("oversized_threshold", "backtest",
+                        {**big_cap_cfg, "params": {**p_cfg["params"], "entry_threshold": 10**400}},
+                        big_cap_bt, cache_obj=c)
                 for tag, mut_fn in (
+                    ("huge_ticker", lambda r: r["metadata"].__setitem__("ticker", 10**4300)),
+                    ("huge_version", lambda r: r["metadata"]["data_provenance"].__setitem__("dataset_version", 10**4300)),
                     ("cap_2p53_metrics", lambda r: r["metrics"].__setitem__("starting_capital", 2**53 + 1)),
                     ("cap_2p53_meta", lambda r: r["metadata"].__setitem__("starting_capital", 2**53 + 1)),
                 ):

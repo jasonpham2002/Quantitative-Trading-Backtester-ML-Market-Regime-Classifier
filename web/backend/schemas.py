@@ -410,7 +410,7 @@ class MonteCarloRequest(_StressTiming):
     method: Literal["trade_bootstrap", "trade_permutation", "bar_block_bootstrap", "daily_block_bootstrap"] = "bar_block_bootstrap"
     n_simulations: int = Field(default=2000, ge=500, le=10_000)
     block_size: int = Field(default=5, ge=2, le=30)
-    seed: StoredInt = 42
+    seed: int = Field(default=42, ge=0, le=_I64_MAX)
     starting_capital: FiniteFloat = Field(default=100_000.0, gt=0)
     trade_returns: list[FiniteFloat] = Field(default_factory=list)
     daily_returns: list[FiniteFloat] = Field(default_factory=list)

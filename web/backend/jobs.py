@@ -179,7 +179,10 @@ class BacktestJobManager:
             self._jobs[run_id] = job
             self._prune_locked()
         self._broadcast_global("job_update", job.to_summary())
-        self._executor.submit(self._execute, run_id)
+        try:
+            self._executor.submit(self._execute, run_id)
+        except RuntimeError:
+            self._finish_error(run_id, "failed", "Job executor unavailable.")
         return run_id
 
     def _persist_job(self, job: BacktestJob, include_result: bool = False) -> None:
@@ -422,26 +425,29 @@ class BacktestJobManager:
             err_msg = "Cancelled by user." if is_cancelled else str(exc)
             new_status = "cancelled" if is_cancelled else "failed"
 
-            with self._lock:
-                job = self._jobs.get(run_id)
-                if job is not None:
-                    job.status = new_status
-                    job.finished_at = time.time()
-                    job.progress_pct = 100
-                    job.message = err_msg
-                    job.error = err_msg
-                    self._persist_job(job)
+            self._finish_error(run_id, new_status, err_msg)
 
-            self._push_event(
-                run_id,
-                "error",
-                {
-                    "stage": new_status,
-                    "percent": 100,
-                    "message": err_msg,
-                    "error": err_msg,
-                },
-            )
+    def _finish_error(self, run_id: str, new_status: str, err_msg: str) -> None:
+        with self._lock:
+            job = self._jobs.get(run_id)
+            if job is not None:
+                job.status = new_status
+                job.finished_at = time.time()
+                job.progress_pct = 100
+                job.message = err_msg
+                job.error = err_msg
+                self._persist_job(job)
+
+        self._push_event(
+            run_id,
+            "error",
+            {
+                "stage": new_status,
+                "percent": 100,
+                "message": err_msg,
+                "error": err_msg,
+            },
+        )
 
     def list_jobs(self, limit: int = 40) -> list[dict[str, Any]]:
         merged: dict[str, dict[str, Any]] = {}

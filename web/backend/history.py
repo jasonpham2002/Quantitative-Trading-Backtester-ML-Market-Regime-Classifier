@@ -83,7 +83,7 @@ def _safe_val_summary(val: Any) -> str:
     return s if len(s) <= 120 else s[:117] + "..."
 
 
-def _safe_json_dumps(obj: Any, label: str, *, sort_keys: bool = False) -> str:
+def _validate_json_values(obj: Any, label: str) -> None:
     active: set[int] = set()
     stack: list[tuple[Any, bool]] = [(obj, False)]
     min_i64 = -(1 << 63)
@@ -132,6 +132,10 @@ def _safe_json_dumps(obj: Any, label: str, *, sort_keys: bool = False) -> str:
                 stack.append((item, False))
             continue
         raise PersistenceInvariantError(f"Unsupported non-JSON value in {label}: <{type(cur).__name__}>")
+
+
+def _safe_json_dumps(obj: Any, label: str, *, sort_keys: bool = False) -> str:
+    _validate_json_values(obj, label)
     try:
         return json.dumps(obj, allow_nan=False, sort_keys=sort_keys)
     except (OverflowError, TypeError, ValueError) as exc:
@@ -3628,6 +3632,7 @@ class RunHistoryStore:
         meta = result_dict.get("metadata") or {}
         if not isinstance(meta, dict):
             raise PersistenceInvariantError("Run result metadata must be a JSON object.")
+        _validate_json_values((config, meta), "run config and metadata")
         metrics = _validate_metrics_dict(result_dict.get("metrics"), required=True)
         ml_diag = result_dict.get("ml_diagnostics")
         if ml_diag is not None and not isinstance(ml_diag, dict):
@@ -4001,6 +4006,7 @@ class RunHistoryStore:
                 raise PersistenceInvariantError("Completed job result metadata must be a JSON object")
             prov = meta.get("data_provenance")
             cfg_dict = cfg if isinstance(cfg, dict) else {}
+            _validate_json_values((cfg_dict, meta), "completed job config and metadata")
             expected_kind, tv = _validate_persistence_identity_and_provenance(
                 cfg_dict,
                 meta,
