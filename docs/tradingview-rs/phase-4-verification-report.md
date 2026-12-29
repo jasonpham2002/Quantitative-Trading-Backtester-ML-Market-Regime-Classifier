@@ -3,13 +3,28 @@
 - **Branch:** `codex/tradingview-rs-migration`
 - **Starting commit (Phase 4 base):** `d210f4cf3e3a6196582a1c27598925f35949a1bb` (approved Phase 3 code `07be8d3ef32ae0ccd4a349724afb0000c26293f8`)
 - **Prior Phase 4 submissions:** `4945d506bb71c54d39ba1dc3daafa36f3782974a` (parent source `755273add56b200754c779e1063ceff2d3f4fb76`), `0fb6f0bffd85b83825d9eb0debe00e4f6f827240` (parent code `28622784000b7a9c34d632ba814d64fcedfd2829`)
-- **Candidate code commit (this pass):** `0e4fcdeb5e01fddf1960ab03716eadb2d710d9cc`
+- **Candidate code commit (final approved):** `26207e08f0e82d24681641ac55791bf464940c91`
+- **Prior audited Phase 4 pass:** `0e4fcdeb5e01fddf1960ab03716eadb2d710d9cc` (report/evidence preserved in `historical_0e4fcdeb_verification_summary`)
 - **Frozen `v3`:** `5bd22a699ab1e949c88b849160f8eb82bbf6f612` (unchanged)
 - **Upstream `tradingview-rs`:** `/Users/jasonpham/tradingview-rs/tradingview-rs` at `5794fe4a6f0cfc94383d588f59a389b2ab193389` (binding `0.4.7`, read-only, clean)
 - **Evidence JSON:** [phase-4-evidence.json](phase-4-evidence.json)
-- **Status:** All six Astra findings on `1fb52eb` are corrected and verified on the exact source commit below; awaiting fresh isolated review. Phase 5+ not implemented; nothing pushed.
+- **Status:** **Dual independent review approval achieved** (`Neon High` frozen `NITS ONLY` / `Ship` on `6eb7d1d3f0766b419bd15680b41df6307c1799ad`; `Astra Medium` `NITS ONLY` / `Ship` on `26207e08f0e82d24681641ac55791bf464940c91`). All Round 48 offline, baseline, browser, and isolated regression gates green on `26207e08f0e82d24681641ac55791bf464940c91`. Local only (nothing pushed); Phase 5+ not started.
 
-## Astra Remediation of `1fb52eb`
+## Final Dual-Approved Closeout (Rounds 13–48 through `26207e0`)
+
+### Dual Independent Review Approval (Freeze-on-Pass)
+- **Reviewer 1 — Neon High (`gemini-4-neon`, `thought_level: high`, Round 45, `6eb7d1d`):** **`NITS ONLY`** (`Verdict: Ship.`, 0 Critical, 0 Important, 4 optional Minor nits). Frozen out of subsequent rounds upon passing.
+- **Reviewer 2 — Astra Medium (`gpt-6.3-astra`, `reasoningEffort: medium`, Round 48, `9048cbc..26207e0`):** **`NITS ONLY`** (`Ponytail verdict — Ship.`, Ready to merge, 0 Critical, 0 Important, 1 optional Minor Node portability nit). Verified final follow-up diffs without contradicting Neon's accepted architecture.
+
+### Summary of Hardening Landed Between `0e4fcdeb` and `26207e0`
+- **Persistence, replay & manifest invariants:** Strict JSON/bigint/finite-numeric validation across `save_run`, `upsert_job`, and API schemas; exact integer `starting_capital` equality; calendar-window UTC/ISO/year-filter replay bounds; unconditional legacy SHA verification; full `metrics` and WFA `stitched_metrics` contracts; complete manifest/config/fitted-summary reconciliation.
+- **ML split boundaries, sequences & hyperparameters:** Sealed Test isolation; dynamic `_resolve_val_ctx` for `seq_len >= 62` under `purged_v2` (and single-split guard); `seq_len=1` support; HPO fold sequence isolation; active `train_ratio`/`val_ratio` bounds (`0 < tr < 1`, `0 < vr < 1`, post-clamp `tr + vr < 0.95`); short-fold WFA HPO `None` fallback normalization aligned between `engine.py` and `history.py`; sweep integer/number axis bounds (`< 2^53` span), invalid hybrid cell exclusion, zero-score ranking, and inactive `PureMLStrategy` `threshold` handling; retained strict explicit `None` rejection for all six unconditional ML settings (`enable_hpo`, `enable_cv`, `hpo_budget`, `hpo_metric`, `cv_mode`, `ensemble_weighting`).
+- **Unified `ml_diagnostics` persistence validation:** Shared `_validate_ml_diagnostics_dict` across `save_run` and completed `upsert_job` enforcing required `classification` and `confusion_matrix` fields, nullable `list[str]` `pit_disclosures` (also checked on `data_provenance`), and required nested `hpo` (`best_score`, `best_trial_id`, `n_trials`, `metric`, `budget`, `trials[]`) and `cross_validation` (`mode`, `n_folds`, `purge_gap`, `summary`, `folds[]`) fields.
+- **Job lifecycle concurrency & monotonic frontend state:** Immutable `replace(job)` snapshot on `cancel()`, `_broadcast_global_locked` atomic summary refresh + FIFO broadcast under `self._lock` with SQLite eviction fallback, `_finish_error` terminal guard, SQLite terminal-status monotonicity in `_upsert_job_record` (preserving `PersistenceInvariantError` for `completed` downgrades), and pure monotonic `mergeJobSummary`/`mergeJobUpdate`/`mergeJobList` in `web/frontend/src/utils/jobState.ts` wired across all four `setJobs` sites in `web/frontend/src/App.tsx`.
+- **Clean-close idle WAL sidecar note:** Documented user-authorized `PHASE4-NOTE-20261229-WAL-SIDECAR-CLEAN-CLOSE` in `docs/tradingview-rs/phase-2-db-integrity-reference.json` with narrow `IDLE_WAL_SIDECAR_PATHS` handling in `scripts/phase0_readiness.py` and `tests/test_runner_safety.py`; `data/runs.db`, the 3 backups, and the 8 untouched files remain strictly hashed.
+- **Isolated regression coverage:** Portable `fake_repo` WAL integrity test covering all 5 sidecar cases with zero live-repo writes, deterministic cancel/broadcast/eviction race tests, HPO/CV/classification/disclosure persistence rejection tests, `seq_len=65` `val_ctx` tests, and `test_r48_frontend_job_state_merge_and_app_wiring`.
+
+## Historical Astra Remediation of `1fb52eb`
 
 1. **Composite graphs:** Shared validation binds primary/split acquisition identity, fundamental role/issuer/lag/logical keys, immutable auxiliary ownership, calendar partition identities, composite digests and exact reference lists. Creation, reads/replay, atomic persistence and reference GC use it. Invalid creation preserves payload bytes, persistence invokes no callback, and retained malformed graphs abort GC before deletion.
 2. **CLI calendar context:** Engine and CLI share the prior 60-day/forward 45-day acquisition bounds. CLI caches the adjacent partitions needed by offline backtests while preserving requested export dates/instants. The 2023 fixture exports 18 events; offline and online consume 20 events with equal metrics and no input warning.
@@ -145,8 +160,18 @@ All seven new regression methods fail on a disposable archive of `0b1fc7fa7125b2
 | `1fb52ebeed5ef6a1c5bb515f46823d57b5b5180a` | phase4: preserve release-time decay and validate raw ownership |
 | `238f78196da83f05b79ea314d7751d4a4cd2a2ab` | phase4: validate composite graphs and complete auxiliary CLI contracts |
 | `0e4fcdeb5e01fddf1960ab03716eadb2d710d9cc` | phase4: distinguish missing fundamental values from explicit nulls |
+| `758c13ad344cbed701967fb21b268439baa7b280` | docs(phase4): record composite graph and auxiliary contract verification |
+| `e6cc7bc2fea1dc02a20e7be3813b89f17b21c351` .. `4114f31141f6c4a39d4387f12073777eb59d06c7` | Rounds 13–40: versioned fundamental/replay semantics, strict ISO/UTC/calendar bounds, exact capital/metrics contracts, bigint-safe errors, and persistence parity (full 69-commit list in `phase-4-evidence.json`) |
+| `813150d7c7fba565886b0f1897e373ab4ed6773c` | phase4: persist jobs before publication and bound request integers |
+| `0b051851d3911dbb454b86c83ee82f99cc34ca7d` | Phase 4: close executor failures, validate and rank sweep cells, guard numeric persistence |
+| `38e326030d3b732444be47f07209d386d03eb4ce` | Phase 4: align sequence defaults, ignore inactive hybrid settings and reject unsafe sweep bounds |
+| `6930f754fc17cef77a1a3621cda4d7f1addd31c6` | Phase 4: align tuned and fallback folds, bound queries and publish only persisted results |
+| `6eb7d1d3f0766b419bd15680b41df6307c1799ad` | Phase 4: guard terminal job status, unify diagnostics validation, fix long-seq val_ctx, ratios/fallbacks and document clean-close WAL sidecars (Neon High frozen `NITS ONLY`) |
+| `e8ef7594b4168d244a6e3872ac6da1907179133a` | Phase 4: guard global SSE/cancel responses against stale status, validate HPO/CV diagnostics and isolate WAL sidecar test |
+| `9048cbc54c50a5aa895c82fd348b2cf3ef7b3a7f` | Phase 4: make cancel summary refresh and broadcast atomic under lock and guard frontend terminal job state |
+| `26207e08f0e82d24681641ac55791bf464940c91` | Phase 4: preserve terminal job status across frontend snapshots and init loads and synchronize eviction test (Astra Medium `NITS ONLY` — final approved code commit) |
 
-*(Followed by the latest report/evidence docs commit.)*
+*(Followed by the Round 48 closeout docs commit.)*
 
 ## Targeted Blocker Remediation Pass (On Top of `0fb6f0b`)
 
@@ -183,9 +208,9 @@ All seven new regression methods fail on a disposable archive of `0b1fc7fa7125b2
 - Quarterly fiscal-period reconstruction (`Q2 == Q3` preservation), strict backward `merge_asof(..., allow_exact_matches=False)` with `fundamental_lag_days`, split-only `Close` denominator for `fund_earnings_yield`, currency mismatch & `total_equity <= 0` guards, `tradingview-rs 0.4.7` string-keyed maps, TTM rejection on unsupported IDs, adaptive `<= 60d` calendar chunking.
 - CLI flags in `scripts/fetch_data.py` (`--with-fundamentals`, `--with-calendar`, `--fundamental-lag-days`, `--calendar-countries`, `--calendar-min-importance`), `TradingNotebook.ipynb` explicit `legacy_v1` + offline-safe Phase 4 Appendix.
 
-## Verification Results (Executed Directly on `0e4fcdeb5e01fddf1960ab03716eadb2d710d9cc`)
+## Verification Results (Executed Directly on `26207e08f0e82d24681641ac55791bf464940c91`)
 
-Counts are per gate; overlapping gates are not summed. Every application/test import used disposable `QUANT_RUNS_DB_PATH`, `QUANT_TV_CACHE_ROOT`, and `MPLCONFIGDIR`. Main execution used `.venv-tv-migration/bin/python`; the separately named legacy baseline check also ran in `.venv`. Full commands and timestamps are recorded in `phase-4-evidence.json`; raw logs are at `/private/tmp/quant-phase4-round12`.
+Counts are per gate; overlapping gates are not summed. Every application/test import used disposable `QUANT_RUNS_DB_PATH`, `QUANT_TV_CACHE_ROOT`, and `MPLCONFIGDIR`. Main execution used `.venv-tv-migration/bin/python`; the separately named legacy baseline check also ran in `.venv`. Full commands and timestamps are recorded in `phase-4-evidence.json`; raw logs are at `/private/tmp/quant-phase4-round48`.
 
 | Gate | Result |
 | :--- | :--- |
@@ -193,19 +218,20 @@ Counts are per gate; overlapping gates are not summed. Every application/test im
 | Phase 1 offline | PASS — 47/47 |
 | Phase 2 offline | PASS — 53/53 |
 | Phase 3 intraday/calendar | PASS — 10/10 |
-| Phase 4 offline, including CLI flags and frozen Baseline B parity | PASS — 98/98 (40 original + 50 prior Astra + 8 current regressions), zero failures/errors/skips |
+| Phase 4 offline, including CLI flags and frozen Baseline B parity | PASS — 200/200, zero failures/errors/skips |
 | Baseline A, migration and legacy environments | PASS — 313/313 checks each, zero mismatches |
 | Phase 4 Baseline B no-write safety guard | PASS — expected exit 2; fixture SHA-256 unchanged |
-| Candidate regression, WS-A and WS-B | 245/245 unit/API and 89/89 E2E in each; M1, M3, M4 and stress pass; only the known M2 syntax failure remains |
-| Regression delta | No new regressions, changed signatures or reduced discovery |
+| Archived version & gap replay probes (`compat_v1..v3`, `gap_v1..v3_late`, `v3_identical_state`) | PASS — 8/8 exit 0 |
+| Candidate regression, WS-A and WS-B | 347/347 unit/API and `e2e_4tier` exit 0 in each; M1, M4 and stress pass; only the known M2 syntax failure and M3 GRU ROC-AUC < 0.85 failure remain |
+| Regression delta | No new regressions, changed signatures or reduced discovery (`has_new_regression: false`) |
 | Frontend `npm run build` (`tsc && vite build`) | PASS; existing bundle-size warning retained |
-| Phase 2 browser regression | PASS — 21 scenarios; zero unexpected console/page errors |
-| Phase 3 browser regression | PASS — 9 scenarios; zero unexpected console/page errors |
-| Phase 4 browser | PASS — 15 scenarios; zero unexpected console/page errors; actual edited and derived POST configs retained in JSON evidence |
-| Protected files | PASS — 14/14 reference hashes and sizes match, including three untracked backup files |
+| Phase 2 browser regression | PASS — 21/21 scenarios; zero console/page errors |
+| Phase 3 browser regression | PASS — 9/9 scenarios; zero console/page errors |
+| Phase 4 browser | PASS — 15/15 scenarios; zero console/page errors |
+| Protected files | PASS — `validate_accepted_db_integrity_reference` returned `True []` (`data/runs.db`, 3 backups, and 8 untouched files exact SHA-256/bytes; 2 absent idle WAL sidecars documented under `PHASE4-NOTE-20261229-WAL-SIDECAR-CLEAN-CLOSE`) |
 | Frozen fixtures and refs | All 5 fixture hashes unchanged; `v3` `5bd22a699ab1e949c88b849160f8eb82bbf6f612` and clean upstream `5794fe4a6f0cfc94383d588f59a389b2ab193389` unchanged |
 
-Current gates were run after the local implementation commit with no pending source modifications. The prior f0e7d7c and 1fb52eb results were recovered and retained as historical evidence. Every gate in this table was rerun on the new source commit, including all three archived-version replay probes. The prior pass results remain labeled by their original SHA in JSON evidence, and live results remain historical. Earlier passes corrected non-session synthetic inputs and insufficient valid-session warmup; this pass preserves those generators, assertions, tolerances and frozen fixtures.
+All Round 48 gates were executed on clean committed `26207e08f0e82d24681641ac55791bf464940c91` with zero pending source modifications (`live_tv_integration` remains excluded/skipped in offline CI). Prior `0e4fcdeb` results are preserved under `historical_0e4fcdeb_verification_summary` in `phase-4-evidence.json`.
 
 ## Known Pre-Existing Failures (Kept Strictly Separate)
 
@@ -246,7 +272,8 @@ Current gates were run after the local implementation commit with no pending sou
 - **Macro transform versions:** Exact v1/v2 replay intentionally retains historical computations. Fresh v3 fitting preserves release timestamps and correct session counts; historical metrics must not be relabeled as v3.
 - **Horizon durations:** Native-bar duration is nominal; session gaps and partial bars vary. Session-mode calendar duration varies, and calendar-time targets resolve to the next observed bar at/after the configured UTC duration.
 
-- **Current M3 outcome:** Prior passes observed GRU ROC-AUC 0.8482743164500225 < 0.85. Assertions/harness unchanged; M3 passed in both current workspaces.
+- **Current M3 outcome:** Round 48 observed the known preexisting `GRU_ROC_AUC_LT_0.85` signature in both `workspace_A` and `workspace_B` (classified in `regression_delta.known_preexisting_failures`, `has_new_regression: false`; assertions/harness unchanged).
+- **Node native TS import in tests (Astra Round 48 minor nit):** `test_r48_frontend_job_state_merge_and_app_wiring` executes `web/frontend/src/utils/jobState.ts` via Node native TypeScript type-stripping (verified on Node 26.15.0); older Node 18+ installations require type stripping enabled or compiling via `tsc`.
 
 - **Manifest consistency:** A matching self-hash cannot make a contradictory role graph valid; invalid graphs fail at creation, replay, persistence and reference GC.
 - **CLI acquisition versus export:** The cache stores the macro context needed by offline runs. Calendar exports retain requested bounds, and partial auxiliary failures leave successful exports available.
