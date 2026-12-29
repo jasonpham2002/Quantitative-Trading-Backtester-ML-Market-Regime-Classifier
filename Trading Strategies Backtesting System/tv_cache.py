@@ -50,6 +50,8 @@ from market_calendar import (
     CalendarRangeError,
     INTRADAY_INTERVALS,
     MarketCalendar,
+    _ISO_DATE_ONLY_RE,
+    _ISO_DATETIME_RE,
     _parse_iso_date,
     _parse_iso_timestamp_to_utc,
     get_annualization_factor,
@@ -382,7 +384,7 @@ def _cal_bounds_half_open(cal: Any, start: Any, end: Any) -> tuple[dt.datetime, 
     e_ts = e_parsed if e_is_dt else e_cal_u
     if (e_ts < s_ts) if e_is_dt else (e_ts <= s_ts):
         raise CalendarRangeError(f"end {end!r} precedes start {start!r}")
-    return s_utc, e_excl
+    return s_cal_u.to_pydatetime(), e_cal_u.to_pydatetime()
 
 
 def _cal_filter_df(
@@ -5004,14 +5006,31 @@ class MarketDataCache:
         require(isinstance(primary, dict), "missing primary")
         symbol = primary.get("canonical_symbol")
         require(isinstance(symbol, str) and ":" in symbol, "invalid primary symbol")
+        def _parse_manifest_bound(val: Any, *, is_end: bool) -> pd.Timestamp:
+            if not isinstance(val, str) or not val or val != val.strip():
+                raise SnapshotIdentityMismatchError(f"Input manifest has invalid ISO bound {val!r}")
+            try:
+                if _ISO_DATE_ONLY_RE.fullmatch(val):
+                    d_obj = _parse_iso_date(val)
+                    ts = pd.Timestamp(d_obj, tz="UTC")
+                    if is_end:
+                        ts += pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1)
+                    return ts
+                if _ISO_DATETIME_RE.fullmatch(val):
+                    return _parse_iso_timestamp_to_utc(val, dt.timezone.utc)
+            except (TypeError, ValueError, CalendarRangeError) as exc:
+                raise SnapshotIdentityMismatchError(f"Input manifest has invalid ISO bound {val!r}") from exc
+            raise SnapshotIdentityMismatchError(f"Input manifest has invalid ISO bound {val!r}")
+
         def bounds(entry: dict[str, Any], start: str, end: str) -> tuple[pd.Timestamp, pd.Timestamp]:
             try:
-                first, last = pd.to_datetime(entry[start], utc=True), pd.to_datetime(entry[end], utc=True)
-                if isinstance(entry[end], str) and len(entry[end]) == 10:
-                    last += pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1)
+                first = _parse_manifest_bound(entry[start], is_end=False)
+                last = _parse_manifest_bound(entry[end], is_end=True)
                 require(not pd.isna(first) and not pd.isna(last) and first <= last, "invalid or reversed window")
                 return first, last
-            except (KeyError, TypeError, ValueError) as exc:
+            except SnapshotIdentityMismatchError:
+                raise
+            except (KeyError, TypeError, ValueError, CalendarRangeError) as exc:
                 raise SnapshotIdentityMismatchError("Input manifest has invalid window bounds") from exc
         primary_start, primary_end = bounds(primary, "start_date", "end_date")
         if body.get("calendar_window_start_utc") is not None or body.get("calendar_window_end_utc") is not None:
@@ -5031,6 +5050,14 @@ class MarketDataCache:
                 require(entry.get("adjustment") == "splits", "split role adjustment mismatch")
             require(_is_sha64(entry.get("snapshot_sha256")) and _is_sha64(entry.get("replay_manifest_id")), "invalid OHLCV snapshot binding")
             acquisition = self._read_and_validate_manifest(entry["replay_manifest_id"])
+            try:
+                cal_id_acq = acquisition.get("calendar_id") or (acquisition.get("instrument") or {}).get("calendar_id")
+                if isinstance(cal_id_acq, str) and cal_id_acq.strip():
+                    get_market_calendar(cal_id_acq).validate_bounds(entry["start_date"], entry["end_date"])
+                else:
+                    _validate_utc_bounds(entry["start_date"], entry["end_date"])
+            except (CalendarRangeError, ValueError) as exc:
+                raise SnapshotIdentityMismatchError("Input manifest window bounds failed calendar validation") from exc
             key = acquisition["logical_key"]
             require(acquisition["content_sha256"] == entry["snapshot_sha256"], "OHLCV content binding mismatch")
             require(key["canonical_symbol"] == symbol and key["interval"] == entry["interval"] and key["session_type"] == entry["session_type"], "OHLCV acquisition identity mismatch")

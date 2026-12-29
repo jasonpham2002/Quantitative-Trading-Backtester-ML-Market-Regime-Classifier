@@ -4831,6 +4831,246 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_r36_legacy_strip_manifest_iso_self_null_bt_diag_wfa_fold_and_save_run_invariants(self) -> None:
+        import datetime as dt
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = RunHistoryStore(root / "runs.db")
+            try:
+                def _assert_rejected(label: str, kind: str, cfg: dict, res: dict, *, cache_obj=None) -> None:
+                    before = tuple(store._conn.iterdump())
+                    if kind == "backtest":
+                        with self.subTest(case=label, path="save_run"), self.assertRaises(PersistenceInvariantError):
+                            store.save_run(f"bad_{label}", cfg, res, cache=cache_obj)
+                    with self.subTest(case=label, path="upsert_job"), self.assertRaises(PersistenceInvariantError):
+                        store.upsert_job(
+                            job_id=f"bad_{label}",
+                            kind=kind,
+                            label=label,
+                            status="completed",
+                            created_at=1.0,
+                            config=cfg,
+                            result=res,
+                            cache=cache_obj,
+                        )
+                    self.assertEqual(before, tuple(store._conn.iterdump()))
+
+                # 1. Legacy provenance stripping bypass closed across CSV/Parquet (naive & tz-aware) and all 3 modes
+                leg_dir = root / "leg_r36"
+                leg_dir.mkdir()
+                with patch.object(engine, "DATA_DIR", leg_dir):
+                    for fi, (fmt, tz) in enumerate((("csv", None), ("parquet", "America/New_York"))):
+                        idx = pd.date_range("2020-01-01 15:00", periods=650, freq="B", tz=tz, name="Date")
+                        cl = 100.0 + np.sin(np.arange(len(idx)))
+                        df_leg = pd.DataFrame({"Open": cl, "High": cl + 1.0, "Low": cl - 1.0, "Close": cl, "Volume": 100_000.0}, index=idx)
+                        stem = f"S{fi}"
+                        getattr(df_leg, f"to_{fmt}")(leg_dir / f"{stem}.{fmt}")
+                        ds_id = f"LEGACY_CSV:{stem}"
+                        for strat, extra_p, axes in (
+                            (
+                                "MACrossover",
+                                {"short_window": 2, "long_window": 4},
+                                {
+                                    "x_axis": {"name": "short_window", "type": "integer", "min": 2, "max": 3, "steps": 2},
+                                    "y_axis": {"name": "long_window", "type": "integer", "min": 4, "max": 5, "steps": 2},
+                                },
+                            ),
+                            (
+                                "RSIMeanReversion",
+                                {},
+                                {
+                                    "x_axis": {"name": "oversold", "type": "integer", "min": 20, "max": 30, "steps": 2},
+                                    "y_axis": {"name": "overbought", "type": "integer", "min": 70, "max": 80, "steps": 2},
+                                },
+                            ),
+                        ):
+                            for kind, runner, opts in (
+                                ("backtest", engine.run_backtest, {}),
+                                ("sweep", sweep.run_parameter_sweep, axes),
+                                ("wfa", walk_forward.run_walk_forward_analysis, {"n_folds": 3, "train_ratio": 0.5, "purge_gap": 5, "mode": "expanding"}),
+                            ):
+                                cfg_l = {"dataset_id": ds_id, "strategy": strat, "params": extra_p, **opts}
+                                raw_r = runner(cfg_l)
+                                res_l = json.loads(json.dumps(raw_r.to_dict() if kind == "backtest" else raw_r))
+                                stripped_6 = copy.deepcopy(res_l)
+                                pr6 = stripped_6["metadata"]["data_provenance"]
+                                for k in ("requested_start_utc", "requested_end_utc", "effective_first_utc", "effective_last_utc", "source_path", "row_count"):
+                                    pr6.pop(k, None)
+                                stripped_6["metadata"]["simulated_oos_days" if kind == "wfa" else "simulated_days"] = 1
+                                _assert_rejected(f"strip6_{fmt}_{tz}_{strat}_{kind}", kind, cfg_l, stripped_6)
+
+                                if kind == "backtest":
+                                    stripped_min = copy.deepcopy(res_l)
+                                    stripped_min["metadata"]["data_provenance"] = {
+                                        "provider": "legacy_csv_local",
+                                        "dataset_id": ds_id,
+                                        "canonical_symbol": None,
+                                        "snapshot_sha256": None,
+                                        "replay_manifest_id": None,
+                                    }
+                                    stripped_min["metadata"]["simulated_days"] = 1
+                                    _assert_rejected(f"strip_min_{fmt}_{tz}_{strat}", kind, cfg_l, stripped_min)
+
+                                    # 5. Technical WFA numbering tested below; here test required timestamp/exchange_date & interior equity_curve
+                                    miss_ts = copy.deepcopy(res_l)
+                                    miss_ts["equity_curve"][0].pop("timestamp", None)
+                                    _assert_rejected(f"eq_no_ts_{fmt}_{strat}", kind, cfg_l, miss_ts)
+                                    miss_ex = copy.deepcopy(res_l)
+                                    miss_ex["equity_curve"][-1].pop("exchange_date", None)
+                                    _assert_rejected(f"eq_no_ex_{fmt}_{strat}", kind, cfg_l, miss_ex)
+                                    bad_int = copy.deepcopy(res_l)
+                                    bad_int["equity_curve"][1]["date"] = "1999-01-01"
+                                    _assert_rejected(f"eq_int_{fmt}_{strat}", kind, cfg_l, bad_int)
+                                elif kind == "wfa" and fi == 0 and strat == "MACrossover":
+                                    # Technical WFA fold numbering + required boundary exchange_date
+                                    bad_f = copy.deepcopy(res_l)
+                                    bad_f["folds"][0]["fold"] = 99
+                                    _assert_rejected("tech_wfa_fold_99", kind, cfg_l, bad_f)
+                                    bad_fb = copy.deepcopy(res_l)
+                                    bad_fb["fold_boundaries"][0]["fold"] = 99
+                                    _assert_rejected("tech_wfa_fb_99", kind, cfg_l, bad_fb)
+                                    no_fb_ex = copy.deepcopy(res_l)
+                                    no_fb_ex["fold_boundaries"][0].pop("start_exchange_date", None)
+                                    _assert_rejected("tech_wfa_fb_no_ex", kind, cfg_l, no_fb_ex)
+                                    no_sc_ts = copy.deepcopy(res_l)
+                                    no_sc_ts["stitched_curve"][0].pop("timestamp", None)
+                                    _assert_rejected("tech_wfa_sc_no_ts", kind, cfg_l, no_sc_ts)
+
+                # 2. Invalid ISO bounds rejected across all 4 manifest boundaries with callback never invoked
+                c = self.h.cache(root / "cache_ml")
+                base_cfg = {**self.h.cfg, "start_date": "2018-01-02"}
+                bt_base = json.loads(json.dumps(engine.run_backtest(base_cfg, cache=c).to_dict()))
+                bt_prov = bt_base["metadata"]["data_provenance"]
+                base_body = c.read_input_manifest(bt_prov["input_manifest_id"])
+                bad_manifest_bounds = (
+                    "2020-01-01T12:00:00+00:60",
+                    "2019/02/01 12:00:00",
+                    "2020-01-01T13:00:00.0000000001Z",
+                    "2020-01-01T13:00.5Z",
+                    "2020",
+                )
+                for bad_b in bad_manifest_bounds:
+                    for section, field in (("primary_ohlcv", "start_date"), (None, "calendar_window_start_utc")):
+                        bad_body = copy.deepcopy(base_body)
+                        if section is None:
+                            bad_body[field] = bad_b
+                        else:
+                            bad_body[section][field] = bad_b
+                        raw_mid = _write_raw_manifest(c, bad_body)
+                        called = []
+                        for step_i, fn in enumerate((
+                            lambda bb=bad_body: c.write_input_manifest(bb),
+                            lambda m=raw_mid: c.read_input_manifest(m),
+                            lambda m=raw_mid: c.replay_input_manifest(m),
+                            lambda m=raw_mid, bb=bad_body: c.register_snapshot_reference(
+                                snapshot_sha256=bt_prov["snapshot_sha256"],
+                                replay_manifest_id=bt_prov["replay_manifest_id"],
+                                input_manifest_id=m,
+                                extra_refs=bb["snapshot_refs"],
+                                register_fn=lambda *a: called.append(1),
+                            ),
+                        )):
+                            with self.subTest(bad_bound=bad_b, field=field, step=step_i):
+                                with self.assertRaises((tv_cache.CacheCorruptionError, tv_cache.SnapshotIdentityMismatchError, ValueError)):
+                                    fn()
+                        self.assertEqual(called, [])
+
+                # 3. Omitted-config self-manifest provenance tampering rejected across backtest/sweep/wfa
+                sw_axes = {
+                    "x_axis": {"name": "entry_threshold", "type": "number", "min": 0.5, "max": 0.6, "steps": 2},
+                    "y_axis": {"name": "exit_threshold", "type": "number", "min": 0.2, "max": 0.3, "steps": 2},
+                }
+                for kind, runner, opts in (
+                    ("backtest", engine.run_backtest, {}),
+                    ("sweep", sweep.run_parameter_sweep, sw_axes),
+                    ("wfa", walk_forward.run_walk_forward_analysis, {"n_folds": 3, "train_ratio": 0.5, "purge_gap": 5, "mode": "expanding"}),
+                ):
+                    cfg_s = {**base_cfg, **opts}
+                    raw_s = runner(cfg_s, cache=c)
+                    res_s = json.loads(json.dumps(raw_s.to_dict() if kind == "backtest" else raw_s))
+                    s_mid = res_s["metadata"]["data_provenance"]["input_manifest_id"]
+                    omitted_cfg = {k: v for k, v in cfg_s.items() if k != "start_date"}
+                    omitted_cfg["input_manifest_id"] = s_mid
+                    # Positive control: genuine omitted-config self-manifest replay persists cleanly
+                    rp_raw = runner(omitted_cfg, cache=c)
+                    rp_res = json.loads(json.dumps(rp_raw.to_dict() if kind == "backtest" else rp_raw))
+                    store.upsert_job(
+                        job_id=f"ok_self_omit_{kind}", kind=kind, label=kind, status="completed",
+                        created_at=1.0, config=omitted_cfg, result=rp_res, cache=c,
+                    )
+                    # Negative: nulling requested_start_utc alone OR both requested_start_utc & requested_end_utc
+                    bad_one = copy.deepcopy(rp_res)
+                    bad_one["metadata"]["data_provenance"]["requested_start_utc"] = None
+                    _assert_rejected(f"self_omit_null1_{kind}", kind, omitted_cfg, bad_one, cache_obj=c)
+                    bad_both = copy.deepcopy(rp_res)
+                    bad_both["metadata"]["data_provenance"]["requested_start_utc"] = None
+                    bad_both["metadata"]["data_provenance"]["requested_end_utc"] = None
+                    _assert_rejected(f"self_omit_null2_{kind}", kind, omitted_cfg, bad_both, cache_obj=c)
+                    if kind == "wfa":
+                        no_ex_w = copy.deepcopy(rp_res)
+                        no_ex_w["stitched_curve"][0].pop("exchange_date", None)
+                        _assert_rejected("ml_wfa_sc_no_ex", kind, omitted_cfg, no_ex_w, cache_obj=c)
+                        no_fb_ex_w = copy.deepcopy(rp_res)
+                        no_fb_ex_w["fold_boundaries"][0].pop("end_exchange_date", None)
+                        _assert_rejected("ml_wfa_fb_no_ex", kind, omitted_cfg, no_fb_ex_w, cache_obj=c)
+
+                # 4. ML backtest split diagnostics & interior equity_curve reconciliation (LogReg, val-split XGB, HPO XGB)
+                ml_variants = (
+                    ("logreg", {**self.h.cfg}),
+                    ("xgb_val", {**self.h.cfg, "params": {**self.h.cfg["params"], "model_type": "xgboost", "tree_n_estimators": 10, "enable_hpo": False}}),
+                    ("xgb_hpo", {**self.h.cfg, "params": {**self.h.cfg["params"], "model_type": "xgboost", "enable_hpo": True, "hpo_budget": "quick"}}),
+                )
+                for m_tag, m_cfg in ml_variants:
+                    m_res = json.loads(json.dumps(engine.run_backtest(m_cfg, cache=c).to_dict()))
+                    store.save_run(f"ok_bt_diag_{m_tag}", m_cfg, m_res, cache=c)
+                    bad_p_none = copy.deepcopy(m_res)
+                    bad_p_none["ml_diagnostics"]["purge_summary"] = None
+                    _assert_rejected(f"bt_purge_none_{m_tag}", "backtest", m_cfg, bad_p_none, cache_obj=c)
+                    bad_p_val = copy.deepcopy(m_res)
+                    bad_p_val["ml_diagnostics"]["purge_summary"]["total_purged_rows"] = 999
+                    _assert_rejected(f"bt_purge_999_{m_tag}", "backtest", m_cfg, bad_p_val, cache_obj=c)
+                    bad_sp_ts = copy.deepcopy(m_res)
+                    bad_sp_ts["ml_diagnostics"]["split"]["test_start"] = "1999-01-01"
+                    _assert_rejected(f"bt_split_ts_{m_tag}", "backtest", m_cfg, bad_sp_ts, cache_obj=c)
+                    bad_sp_days = copy.deepcopy(m_res)
+                    bad_sp_days["ml_diagnostics"]["split"]["train_days"] = 1
+                    _assert_rejected(f"bt_split_days_{m_tag}", "backtest", m_cfg, bad_sp_days, cache_obj=c)
+                    bad_eq_int = copy.deepcopy(m_res)
+                    bad_eq_int["equity_curve"][1]["date"] = "1999-01-01"
+                    _assert_rejected(f"bt_eq_int_{m_tag}", "backtest", m_cfg, bad_eq_int, cache_obj=c)
+
+                # 6. save_run raises PersistenceInvariantError (never raw KeyError/TypeError) on malformed equity points
+                before_sr = tuple(store._conn.iterdump())
+                for bad_tag, bad_eq in (
+                    ("missing_date", [{"equity": 100.0, "drawdown": 0.0, "benchmark_equity": 100.0}]),
+                    ("none_pt", [None]),
+                    ("list_pt", [[]]),
+                    ("non_list", {"bad": 1}),
+                ):
+                    bad_r = copy.deepcopy(bt_base)
+                    bad_r["equity_curve"] = bad_eq
+                    with self.subTest(save_run_eq=bad_tag), self.assertRaises(PersistenceInvariantError):
+                        store.save_run(f"sr_bad_{bad_tag}", base_cfg, bad_r, cache=c)
+                bad_sd = copy.deepcopy(bt_base)
+                bad_sd["metadata"]["simulated_days"] = "not-an-int"
+                with self.subTest(save_run_sim="str"), self.assertRaises(PersistenceInvariantError):
+                    store.save_run("sr_bad_sd", base_cfg, bad_sd, cache=c)
+                self.assertEqual(before_sr, tuple(store._conn.iterdump()))
+
+                # 7. _cal_bounds_half_open returns UTC-aware datetimes even on a synthetic naive calendar
+                class _NaiveCal:
+                    def date_range_to_utc_half_open_bounds(self, s, e):
+                        return dt.datetime(2022, 2, 14, 14, 30), dt.datetime(2022, 2, 15, 0, 0)
+
+                s_out, e_out = tv_cache._cal_bounds_half_open(_NaiveCal(), "2022-02-14T14:30:00Z", "2022-02-14")
+                self.assertIsNotNone(s_out.tzinfo)
+                self.assertIsNotNone(e_out.tzinfo)
+                self.assertEqual(s_out.utcoffset(), dt.timedelta(0))
+                self.assertEqual(e_out.utcoffset(), dt.timedelta(0))
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

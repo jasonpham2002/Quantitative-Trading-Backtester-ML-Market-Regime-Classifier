@@ -517,10 +517,12 @@ def _validate_persisted_phase4_settings(
     import numpy as np
     from engine import (
         ENSEMBLE_MODELS,
+        HPO_CAPABLE_MODELS,
         SEQUENTIAL_MODELS,
         TORCH_MODELS,
         TREE_MODELS,
         VAL_SPLIT_MODELS,
+        _ARCHIVED_SUMMARY_VERSIONS,
         _parse_optional_date,
         _resolve_input_manifest_pins,
         _sanitize_value,
@@ -675,6 +677,7 @@ def _validate_persisted_phase4_settings(
         legacy_exact_df: pd.DataFrame | None = None
         legacy_req_start: str | None = None
         legacy_req_end: str | None = None
+        is_phase2_minimal_legacy_local_stub = False
         if not is_tv:
             legacy_req_start = _strict_opt_date(config.get("start_date"), "config.start_date", allow_empty=True)
             legacy_req_end = _strict_opt_date(config.get("end_date"), "config.end_date", allow_empty=True)
@@ -702,6 +705,35 @@ def _validate_persisted_phase4_settings(
             elif legacy_req_end is not None:
                 raise PersistenceInvariantError("Legacy data_provenance.requested_end_utc missing for requested config.end_date")
 
+            has_legacy_result_payload = (
+                kind in {"sweep", "wfa"}
+                or is_ml
+                or any(k in result for k in ("equity_curve", "stitched_curve", "folds", "fold_boundaries", "cells"))
+                or any(
+                    k in meta
+                    for k in (
+                        "requested_start_date",
+                        "requested_end_date",
+                        "effective_start_date",
+                        "effective_end_date",
+                        "start_date",
+                        "end_date",
+                        "simulated_days",
+                        "simulated_bars",
+                        "simulated_oos_days",
+                        "simulated_oos_bars",
+                    )
+                )
+            )
+            is_phase2_minimal_legacy_local_stub = (
+                kind == "backtest"
+                and not is_ml
+                and legacy_req_start is None
+                and legacy_req_end is None
+                and provenance.get("provider") == "legacy_csv_local"
+                and provenance.get("snapshot_sha256") is None
+                and set(provenance.keys()) <= {"provider", "dataset_id", "canonical_symbol", "snapshot_sha256", "replay_manifest_id"}
+            )
             has_legacy_window_evidence = (
                 any(
                     k in provenance
@@ -709,7 +741,7 @@ def _validate_persisted_phase4_settings(
                 )
                 or legacy_req_start is not None
                 or legacy_req_end is not None
-                or is_ml
+                or (has_legacy_result_payload and not is_phase2_minimal_legacy_local_stub)
             )
             if has_legacy_window_evidence:
                 from engine import _discover_legacy_csv_datasets, _load_legacy_df_from_bytes
@@ -1348,16 +1380,30 @@ def _validate_persisted_phase4_settings(
                             f"data_provenance.{prov_key} ({prov_val!r}) contradicts effective {bound_name} ({cfg_val!r})"
                         )
                 elif cfg_val is not None and prov_val is None:
-                    allow_src_override = (
-                        source_im_id is not None
+                    allow_derived_src_override = (
+                        source_im_id != provenance.get("input_manifest_id")
                         and (
                             bound_name not in config
                             or (
-                                source_im_id != provenance.get("input_manifest_id")
-                                and isinstance(source_primary.get(bound_name), str)
+                                isinstance(source_primary.get(bound_name), str)
                                 and source_primary.get(bound_name) != cfg_val
                             )
                         )
+                    )
+                    allow_archived_self_full_1d = (
+                        source_im_id == provenance.get("input_manifest_id")
+                        and "start_date" not in config
+                        and "end_date" not in config
+                        and pins["interval"] == "1D"
+                        and provenance.get("transform_version") in _ARCHIVED_SUMMARY_VERSIONS
+                        and pins["start_date"] == obs_first_sess
+                        and pins["end_date"] == obs_last_sess
+                    )
+                    allow_src_override = (
+                        source_im_id is not None
+                        and prov_req_start is None
+                        and prov_req_end is None
+                        and (allow_derived_src_override or allow_archived_self_full_1d)
                     )
                     if not allow_src_override:
                         raise PersistenceInvariantError(
@@ -1432,9 +1478,9 @@ def _validate_persisted_phase4_settings(
                 raise PersistenceInvariantError(f"Expected JSON object at {label}")
             if not isinstance(pt.get("date"), str) or pt["date"] != exp_fmt["date"]:
                 raise PersistenceInvariantError(f"{label}.date ({pt.get('date')!r}) contradicts expected {exp_fmt['date']!r}")
-            if "timestamp" in pt and (isinstance(pt["timestamp"], bool) or not _strict_eq(pt["timestamp"], exp_fmt["timestamp"])):
+            if "timestamp" not in pt or isinstance(pt["timestamp"], bool) or not _strict_eq(pt["timestamp"], exp_fmt["timestamp"]):
                 raise PersistenceInvariantError(f"{label}.timestamp ({pt.get('timestamp')!r}) contradicts expected {exp_fmt['timestamp']!r}")
-            if "exchange_date" in pt and (not isinstance(pt["exchange_date"], str) or pt["exchange_date"] != exp_fmt["exchange_date"]):
+            if "exchange_date" not in pt or not isinstance(pt["exchange_date"], str) or pt["exchange_date"] != exp_fmt["exchange_date"]:
                 raise PersistenceInvariantError(
                     f"{label}.exchange_date ({pt.get('exchange_date')!r}) contradicts expected {exp_fmt['exchange_date']!r}"
                 )
@@ -1492,18 +1538,63 @@ def _validate_persisted_phase4_settings(
                     bt_pipe.generate_features()
                     bt_pipe.generate_target(horizon=bt_h)
                     bt_pipe.clean_and_prepare()
-                    if eff_ml.get("enable_hpo"):
+                    bt_run_hpo = bool(eff_ml.get("enable_hpo")) and eff_ml["model_type"] in HPO_CAPABLE_MODELS
+                    if bt_run_hpo:
                         bt_pipe.train_val_tune_test_split_scale(
                             train_ratio=0.55,
                             val_ratio=0.12,
                             tune_ratio=0.13,
                             purge_gap=5 if bt_pipe.split_policy == "legacy_v1" else None,
                         )
+                        bt_train_df = bt_pipe.train_df
+                        bt_val_df = bt_pipe.val_df
+                        bt_tune_df = bt_pipe.get_tune_dataframe()
                     elif eff_ml["model_type"] in VAL_SPLIT_MODELS:
                         bt_pipe.train_val_test_split_scale(train_ratio=eff_ml["train_ratio"], val_ratio=eff_ml["val_ratio"])
+                        bt_train_df = bt_pipe.train_df
+                        bt_val_df = bt_pipe.val_df
+                        bt_tune_df = None
                     else:
                         bt_pipe.train_test_split_scale(train_ratio=eff_ml["train_ratio"])
+                        bt_train_df = bt_pipe.train_df
+                        bt_val_df = None
+                        bt_tune_df = None
                     exp_sim_df = bt_pipe.get_test_dataframe()
+                    if not isinstance(ml_diag_ver, dict) or not ml_diag_ver:
+                        raise PersistenceInvariantError("ML backtest missing required ml_diagnostics")
+                    exp_bt_purge = _sanitize_value(dict(bt_pipe.split_diagnostics))
+                    rec_bt_purge = ml_diag_ver.get("purge_summary")
+                    if not isinstance(rec_bt_purge, dict) or set(rec_bt_purge.keys()) != set(exp_bt_purge.keys()):
+                        raise PersistenceInvariantError("ml_diagnostics.purge_summary missing or contradicts verified split diagnostics")
+                    for dk, dv in exp_bt_purge.items():
+                        if not _strict_eq(rec_bt_purge[dk], dv):
+                            raise PersistenceInvariantError(
+                                f"ml_diagnostics.purge_summary[{dk!r}] ({rec_bt_purge[dk]!r}) contradicts verified split diagnostics ({dv!r})"
+                            )
+                    exp_bt_split = _sanitize_value({
+                        "train_days": int(len(bt_train_df)),
+                        "train_start": _sanitize_value(bt_train_df.index.min()),
+                        "train_end": _sanitize_value(bt_train_df.index.max()),
+                        "val_days": int(len(bt_val_df)) if bt_val_df is not None else 0,
+                        "val_start": _sanitize_value(bt_val_df.index.min()) if bt_val_df is not None else None,
+                        "val_end": _sanitize_value(bt_val_df.index.max()) if bt_val_df is not None else None,
+                        "tune_days": int(len(bt_tune_df)) if bt_tune_df is not None else 0,
+                        "tune_start": _sanitize_value(bt_tune_df.index.min()) if bt_tune_df is not None else None,
+                        "tune_end": _sanitize_value(bt_tune_df.index.max()) if bt_tune_df is not None else None,
+                        "purge_gap": int(exp_bt_purge.get("total_purged_rows", 5 if bt_tune_df is not None else 0)),
+                        "split_policy": bt_pipe.split_policy,
+                        "test_days": int(len(exp_sim_df)),
+                        "test_start": _sanitize_value(exp_sim_df.index.min()),
+                        "test_end": _sanitize_value(exp_sim_df.index.max()),
+                    })
+                    rec_bt_split = ml_diag_ver.get("split")
+                    if not isinstance(rec_bt_split, dict) or set(rec_bt_split.keys()) != set(exp_bt_split.keys()):
+                        raise PersistenceInvariantError("ml_diagnostics.split missing or contradicts verified split metadata")
+                    for sk, sv in exp_bt_split.items():
+                        if not _strict_eq(rec_bt_split[sk], sv):
+                            raise PersistenceInvariantError(
+                                f"ml_diagnostics.split[{sk!r}] ({rec_bt_split[sk]!r}) contradicts verified split metadata ({sv!r})"
+                            )
                 exp_eff_s = format_series_timestamp(exp_sim_df.index.min(), interval=w_iv, calendar=w_cal)
                 exp_eff_e = format_series_timestamp(exp_sim_df.index.max(), interval=w_iv, calendar=w_cal)
                 if not isinstance(meta.get("effective_start_date"), str) or meta["effective_start_date"] != exp_eff_s["date"]:
@@ -1517,8 +1608,8 @@ def _validate_persisted_phase4_settings(
                 eq_curve = result.get("equity_curve")
                 if not isinstance(eq_curve, list) or len(eq_curve) != len(exp_sim_df):
                     raise PersistenceInvariantError("equity_curve missing or length contradicts verified simulation window")
-                _assert_point_fmt(eq_curve[0], exp_eff_s, "equity_curve[0]")
-                _assert_point_fmt(eq_curve[-1], exp_eff_e, "equity_curve[-1]")
+                for eq_i, (eq_pt, eq_ts) in enumerate(zip(eq_curve, exp_sim_df.index)):
+                    _assert_point_fmt(eq_pt, format_series_timestamp(eq_ts, interval=w_iv, calendar=w_cal), f"equity_curve[{eq_i}]")
             elif kind == "sweep":
                 if len(w_df) < 10:
                     raise PersistenceInvariantError("Effective requested sweep window has fewer than 10 bars")
@@ -1606,6 +1697,10 @@ def _validate_persisted_phase4_settings(
                     fb_obj = wfa_bounds[k]
                     if not isinstance(fold_obj, dict) or not isinstance(fb_obj, dict):
                         raise PersistenceInvariantError(f"Technical WFA fold/boundary {k + 1} must be JSON objects")
+                    if _strict_int(fold_obj.get("fold"), f"folds[{k}].fold") != k + 1:
+                        raise PersistenceInvariantError(f"Technical WFA folds[{k}].fold index mismatch")
+                    if _strict_int(fb_obj.get("fold"), f"fold_boundaries[{k}].fold") != k + 1:
+                        raise PersistenceInvariantError(f"Technical WFA fold_boundaries[{k}].fold index mismatch")
                     if _strict_int(fold_obj.get("is_days"), f"folds[{k}].is_days") != len(is_slice) or _strict_int(fold_obj.get("is_bars"), f"folds[{k}].is_bars") != len(is_slice):
                         raise PersistenceInvariantError(f"Technical WFA fold {k + 1} IS bar count contradicts verified window")
                     if _strict_int(fold_obj.get("oos_days"), f"folds[{k}].oos_days") != len(oos_slice) or _strict_int(fold_obj.get("oos_bars"), f"folds[{k}].oos_bars") != len(oos_slice):
@@ -1631,8 +1726,8 @@ def _validate_persisted_phase4_settings(
                         or not isinstance(fb_obj.get("end_date"), str) or fb_obj["end_date"] != oos_ef["date"]
                         or not _strict_eq(fb_obj.get("start_timestamp"), oos_sf["timestamp"])
                         or not _strict_eq(fb_obj.get("end_timestamp"), oos_ef["timestamp"])
-                        or ("start_exchange_date" in fb_obj and fb_obj["start_exchange_date"] != oos_sf["exchange_date"])
-                        or ("end_exchange_date" in fb_obj and fb_obj["end_exchange_date"] != oos_ef["exchange_date"])
+                        or not isinstance(fb_obj.get("start_exchange_date"), str) or fb_obj["start_exchange_date"] != oos_sf["exchange_date"]
+                        or not isinstance(fb_obj.get("end_exchange_date"), str) or fb_obj["end_exchange_date"] != oos_ef["exchange_date"]
                     ):
                         raise PersistenceInvariantError(f"Technical WFA fold_boundaries[{k}] contradicts verified window")
                     for oos_ts in oos_slice.index:
@@ -1653,17 +1748,30 @@ def _validate_persisted_phase4_settings(
                     raise PersistenceInvariantError("Technical WFA metadata.simulated_oos_bars contradicts verified window")
         elif not is_tv and legacy_exact_df is None:
             stub_eq = result.get("equity_curve")
-            if isinstance(stub_eq, list) and stub_eq:
-                if "effective_start_date" in meta:
-                    if not isinstance(meta["effective_start_date"], str) or not meta["effective_start_date"].strip():
-                        raise PersistenceInvariantError("Invalid legacy metadata.effective_start_date")
-                    if not isinstance(stub_eq[0], dict) or stub_eq[0].get("date") != meta["effective_start_date"]:
-                        raise PersistenceInvariantError("equity_curve[0].date contradicts metadata.effective_start_date")
-                if "effective_end_date" in meta:
-                    if not isinstance(meta["effective_end_date"], str) or not meta["effective_end_date"].strip():
-                        raise PersistenceInvariantError("Invalid legacy metadata.effective_end_date")
-                    if not isinstance(stub_eq[-1], dict) or stub_eq[-1].get("date") != meta["effective_end_date"]:
-                        raise PersistenceInvariantError("equity_curve[-1].date contradicts metadata.effective_end_date")
+            if is_phase2_minimal_legacy_local_stub or stub_eq is not None:
+                if not isinstance(stub_eq, list) or len(stub_eq) < 10:
+                    raise PersistenceInvariantError("Legacy backtest equity_curve missing or fewer than 10 bars")
+                if _strict_int(meta.get("simulated_days"), "metadata.simulated_days") != len(stub_eq):
+                    raise PersistenceInvariantError("Legacy metadata.simulated_days contradicts equity_curve length")
+                if "simulated_bars" in meta and _strict_int(meta["simulated_bars"], "metadata.simulated_bars") != len(stub_eq):
+                    raise PersistenceInvariantError("Legacy metadata.simulated_bars contradicts equity_curve length")
+                for si_pt, pt in enumerate(stub_eq):
+                    if not isinstance(pt, dict):
+                        raise PersistenceInvariantError(f"Invalid legacy equity_curve[{si_pt}] entry")
+                    if not isinstance(pt.get("date"), str) or not pt["date"].strip():
+                        raise PersistenceInvariantError(f"Invalid date on legacy equity_curve[{si_pt}]")
+                    if isinstance(pt.get("timestamp"), bool) or not isinstance(pt.get("timestamp"), int):
+                        raise PersistenceInvariantError(f"Invalid timestamp on legacy equity_curve[{si_pt}]")
+                    if not isinstance(pt.get("exchange_date"), str) or not pt["exchange_date"].strip():
+                        raise PersistenceInvariantError(f"Invalid exchange_date on legacy equity_curve[{si_pt}]")
+                if meta.get("effective_start_date") != stub_eq[0]["date"]:
+                    raise PersistenceInvariantError("equity_curve[0].date contradicts metadata.effective_start_date")
+                if meta.get("effective_end_date") != stub_eq[-1]["date"]:
+                    raise PersistenceInvariantError("equity_curve[-1].date contradicts metadata.effective_end_date")
+                if "requested_start_date" in meta and meta["requested_start_date"] != stub_eq[0]["date"]:
+                    raise PersistenceInvariantError("equity_curve[0].date contradicts metadata.requested_start_date")
+                if "requested_end_date" in meta and meta["requested_end_date"] != stub_eq[-1]["date"]:
+                    raise PersistenceInvariantError("equity_curve[-1].date contradicts metadata.requested_end_date")
 
         if not is_ml and not provenance.get("input_manifest_id") and not summary:
             return
@@ -1766,9 +1874,9 @@ def _validate_persisted_phase4_settings(
                     or not _strict_eq(fb.get("end_timestamp"), oos_e_fmt["timestamp"])
                 ):
                     raise PersistenceInvariantError(f"WFA fold_boundaries[{fi}] contradicts exact schedule")
-                if "start_exchange_date" in fb and fb["start_exchange_date"] != oos_s_fmt["exchange_date"]:
+                if not isinstance(fb.get("start_exchange_date"), str) or fb["start_exchange_date"] != oos_s_fmt["exchange_date"]:
                     raise PersistenceInvariantError(f"WFA fold_boundaries[{fi}].start_exchange_date contradicts exact schedule")
-                if "end_exchange_date" in fb and fb["end_exchange_date"] != oos_e_fmt["exchange_date"]:
+                if not isinstance(fb.get("end_exchange_date"), str) or fb["end_exchange_date"] != oos_e_fmt["exchange_date"]:
                     raise PersistenceInvariantError(f"WFA fold_boundaries[{fi}].end_exchange_date contradicts exact schedule")
                 if fi == 0 and (not isinstance(meta.get("start_date"), str) or meta["start_date"] != oos_s_fmt["date"]):
                     raise PersistenceInvariantError("WFA metadata.start_date contradicts exact schedule")
@@ -1779,14 +1887,7 @@ def _validate_persisted_phase4_settings(
                         raise PersistenceInvariantError("WFA stitched_curve shorter than exact schedule")
                     pt = stitched_curve[curve_idx]
                     pt_fmt = format_series_timestamp(sched_pipe.clean_df.index[te_pos], interval=sched_interval, calendar=cal)
-                    if (
-                        pt.get("date") != pt_fmt["date"]
-                        or not _strict_eq(pt.get("timestamp"), pt_fmt["timestamp"])
-                        or ("exchange_date" in pt and pt["exchange_date"] != pt_fmt["exchange_date"])
-                    ):
-                        raise PersistenceInvariantError(
-                            f"WFA stitched_curve[{curve_idx}] contradicts exact schedule on fold {fi + 1}"
-                        )
+                    _assert_point_fmt(pt, pt_fmt, f"stitched_curve[{curve_idx}]")
                     curve_idx += 1
                 if eff_ml.get("enable_hpo"):
                     expected_hpo = exp_f["is_bars"] >= 35 and exp_f["val_bars"] >= 12
@@ -3310,7 +3411,10 @@ class RunHistoryStore:
         meta = result_dict.get("metadata") or {}
         if not isinstance(meta, dict):
             raise PersistenceInvariantError("Run result metadata must be a JSON object.")
-        metrics = result_dict.get("metrics") or {}
+        raw_metrics = result_dict.get("metrics")
+        if raw_metrics is not None and not isinstance(raw_metrics, dict):
+            raise PersistenceInvariantError("Run result metrics must be a JSON object or null.")
+        metrics = raw_metrics or {}
         ml_diag = result_dict.get("ml_diagnostics")
         if ml_diag is not None and not isinstance(ml_diag, dict):
             raise PersistenceInvariantError("Run ml_diagnostics must be a JSON object.")
@@ -3348,8 +3452,17 @@ class RunHistoryStore:
                 "hpo_best_score": hpo.get("best_score") if hpo.get("enabled") is True else None,
             }
 
-        compact_eq = [
-            {
+        raw_eq = result_dict.get("equity_curve")
+        if raw_eq is not None and not isinstance(raw_eq, list):
+            raise PersistenceInvariantError("Run result equity_curve must be a list or null.")
+        compact_eq: list[dict[str, Any]] = []
+        for eq_idx, pt in enumerate(raw_eq or []):
+            if not isinstance(pt, dict):
+                raise PersistenceInvariantError(f"Run result equity_curve[{eq_idx}] must be a JSON object.")
+            for rk in ("date", "equity", "drawdown", "benchmark_equity"):
+                if rk not in pt:
+                    raise PersistenceInvariantError(f"Run result equity_curve[{eq_idx}] missing required field '{rk}'.")
+            compact_eq.append({
                 "date": pt["date"],
                 **({"timestamp": pt["timestamp"]} if pt.get("timestamp") is not None else {}),
                 **({"exchange_date": pt["exchange_date"]} if pt.get("exchange_date") is not None else {}),
@@ -3359,9 +3472,7 @@ class RunHistoryStore:
                 **({"open": pt["open"]} if pt.get("open") is not None else {}),
                 "close": pt.get("close"),
                 "signal": pt.get("signal"),
-            }
-            for pt in (result_dict.get("equity_curve") or [])
-        ]
+            })
 
         ticker = str(meta.get("ticker") or config.get("dataset_id", "SPY"))
         dataset_id = str(meta.get("dataset_id") or config.get("dataset_id", ticker))
@@ -3371,7 +3482,10 @@ class RunHistoryStore:
         created_at = time.time()
         effective_start = str(meta.get("effective_start_date") or "")
         effective_end = str(meta.get("effective_end_date") or "")
-        simulated_days = int(meta.get("simulated_days") or 0)
+        raw_sim_days = meta.get("simulated_days")
+        if raw_sim_days is not None and (isinstance(raw_sim_days, bool) or not isinstance(raw_sim_days, int)):
+            raise PersistenceInvariantError("Run metadata.simulated_days must be an integer or null.")
+        simulated_days = int(raw_sim_days or 0)
 
         # P2-03A: authoritative source classification & identity parity shared with upsert_job.
         expected_kind, tv = _validate_persistence_identity_and_provenance(
