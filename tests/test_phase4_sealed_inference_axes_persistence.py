@@ -113,6 +113,33 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
         with self.assertRaises(ValueError):
             engine.validate_strategy_params("PureMLStrategy", {**params, "enable_cv": True})
 
+    def test_r43_sequence_defaults_backtest_and_cv(self):
+        with self.assertRaises(ValueError):
+            engine.validate_strategy_params("PureMLStrategy", {"model_type": "lstm", "seq_len": 0})
+        with tempfile.TemporaryDirectory() as td:
+            cache = self.h.cache(Path(td))
+            for model in ("mlp", "lstm", "voting_ensemble"):
+                with self.subTest(model=model):
+                    params = {**self.h.cfg["params"], "model_type": model, "seq_len": None,
+                              "torch_epochs": 1, "hidden_dim": 4, "tree_n_estimators": 5,
+                              "ensemble_members": ["random_forest", "logistic_regression"],
+                              "enable_cv": model == "voting_ensemble", "cv_folds": 2}
+                    engine.run_backtest({**self.h.cfg, "params": params}, cache=cache)
+
+    def test_r43_pure_sweep_ignores_hybrid_threshold_and_rejects_unsafe_axes(self):
+        from schemas import ParameterSweepRequest
+
+        cfg = {**self.h.cfg, **self.h.axes, "params": {**self.h.cfg["params"], "threshold": []}}
+        with tempfile.TemporaryDirectory() as td:
+            result = sweep.run_parameter_sweep(cfg, cache=self.h.cache(Path(td)))
+            self.assertTrue(result["top_combos"])
+        for bound in (2**53 + 1, 2**63 - 1, 10**400):
+            axis = {"name": "smooth_window", "min": 1, "max": bound, "steps": 2}
+            with self.subTest(bound=bound), self.assertRaises(ValueError):
+                ParameterSweepRequest(**{**cfg, "x_axis": axis})
+            with self.assertRaises(ValueError):
+                sweep._build_axis_values(axis, "x")
+
     def setUp(self) -> None:
         self.h = prior.TestDurableReplayDiagnostics()
 

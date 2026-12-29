@@ -2346,6 +2346,14 @@ def _strict_param_bool(val: Any, label: str) -> bool:
     return val
 
 
+def _sequence_length(params: dict[str, Any]) -> int:
+    raw = params.get("seq_len")
+    length = _strict_param_int(20 if raw is None else raw, "seq_len")
+    if length < 1:
+        raise ValueError("seq_len must be a positive integer.")
+    return length
+
+
 def _resolve_ensemble_member_params(
     members: list[str],
     prm: dict[str, Any],
@@ -2404,8 +2412,7 @@ def _resolve_ensemble_member_params(
             out["num_layers_seq"] = _strict_param_int(prm.get("num_layers", 1), "num_layers")
             out["num_layers_dense"] = _strict_param_int(prm.get("num_layers", 2), "num_layers")
         if any(m in SEQUENTIAL_MODELS for m in torch_members):
-            raw_sl = prm.get("seq_len")
-            out["seq_len"] = _strict_param_int(20 if raw_sl is None else raw_sl, "seq_len")
+            out["seq_len"] = _sequence_length(prm)
     return out
 
 
@@ -2573,8 +2580,7 @@ def resolve_effective_ml_params(
         )
         out["filters"] = _strict_param_int(prm.get("filters", 32), "filters")
         if model_type in SEQUENTIAL_MODELS:
-            raw_sl = prm.get("seq_len")
-            out["seq_len"] = _strict_param_int(20 if raw_sl is None else raw_sl, "seq_len")
+            out["seq_len"] = _sequence_length(prm)
 
     return out
 
@@ -2718,7 +2724,7 @@ def _build_ml_strategy(
     ticker: str,
     params: dict[str, Any],
     probs: np.ndarray,
-    preds: np.ndarray,
+    preds: np.ndarray | None,
 ) -> tuple[Any, dict[str, Any]]:
     """Constructs either MLHybridStrategy or PureMLStrategy uniformly."""
     if strategy_id == "PureMLStrategy":
@@ -3073,12 +3079,13 @@ def _fit_predict_fold_ml(
         ens_params = dict(params)
         ens_params.setdefault("n_epochs", 1500)
         ens_params.setdefault("torch_epochs", 50)
-        seq_len = int(ens_params.get("seq_len", 20))
-        val_ctx = prior_val_context if (prior_val_context is not None and len(prior_val_context) >= seq_len - 1) else None
+        seq_len = _resolve_ensemble_member_params(members, ens_params, kind="wfa").get("seq_len")
+        ens_params["seq_len"] = seq_len or 20
+        val_ctx = prior_val_context if seq_len and prior_val_context is not None and len(prior_val_context) >= seq_len - 1 else None
         clf = SoftVotingRegimeEnsemble(member_models=members, weighting=weighting)
         clf.fit_members(X_tr, y_tr, X_val, y_val, params=ens_params, cancel_event=cancel_event, val_prev_ctx=val_ctx)
 
-        te_ctx = _resolve_te_ctx(seq_len)
+        te_ctx = _resolve_te_ctx(seq_len) if seq_len else None
         is_probs = clf.predict_proba(X_tr).ravel()
         is_preds = clf.predict(X_tr, threshold=threshold, smooth_window=smooth_window).ravel()
         oos_probs = clf.predict_proba(X_te, prev_ctx_2d=te_ctx).ravel()
@@ -3088,7 +3095,7 @@ def _fit_predict_fold_ml(
         best_p = {"model_type": m, "members": "+".join(members), "weighting": weighting}
 
     else:  # TORCH_MODELS
-        seq_len = int(params.get("seq_len") or 20)
+        seq_len = _sequence_length(params) if is_seq else 20
         if is_seq:
             if len(X_tr) < seq_len + 1:
                 raise ValueError(f"Fold training split ({len(X_tr)} rows) < seq_len={seq_len}.")
@@ -3427,17 +3434,18 @@ def _fit_regime_model_split(
                     "message": f"Training Ensemble Member {idx}/{total} · {label}...",
                 })
 
-            seq_len = int(params.get("seq_len", 20))
-            val_ctx = ml_pipe.get_partition_prior_context("val", seq_len) if hasattr(ml_pipe, "get_partition_prior_context") else None
+            resolved_extra = _resolve_ensemble_member_params(clf.member_models, params, kind="backtest")
+            seq_len = resolved_extra.get("seq_len")
+            val_ctx = ml_pipe.get_partition_prior_context("val", seq_len) if seq_len and hasattr(ml_pipe, "get_partition_prior_context") else None
             clf.fit_members(
-                X_tr, y_tr, X_val, y_val, params=params, progress_callback=_ens_cb,
+                X_tr, y_tr, X_val, y_val, params={**params, "seq_len": seq_len or 20}, progress_callback=_ens_cb,
                 cancel_event=cancel_event, val_prev_ctx=val_ctx,
             )
             te_ctx = _prior_scaled_context(
                 ml_pipe.clean_df, ml_pipe.feature_names, train_df, test_df.index[0], seq_len,
                 ml_pipe=ml_pipe, split_name="test",
-            )
-            if te_ctx is None:
+            ) if seq_len else None
+            if seq_len and te_ctx is None:
                 if getattr(ml_pipe, "split_policy", "purged_v2") == "legacy_v1":
                     te_ctx = np.vstack([X_tr, X_val])
                 else:
@@ -3450,13 +3458,12 @@ def _fit_regime_model_split(
             eval_dict = clf.evaluate(y_te_in, preds, y_prob=probs)
             roc_auc = float(eval_dict.get("ROC-AUC", 0.5))
             ensemble_summary = clf.get_member_summary(X_te_in, y_te_in, eval_threshold, smooth_window, prev_ctx_2d=te_ctx)
-            resolved_extra = _resolve_ensemble_member_params(clf.member_models, params, kind="backtest")
 
         else:  # PyTorch
             torch_epochs = int(params.get("torch_epochs", 80))
             torch_lr = float(params.get("torch_lr", 0.001))
             hidden_dim = int(params.get("hidden_dim", 32))
-            seq_len = int(params.get("seq_len", 20))
+            seq_len = _sequence_length(params) if is_seq else 20
             patience = int(params.get("patience", 15))
 
             if is_seq:

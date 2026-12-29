@@ -267,8 +267,8 @@ class SweepAxisSpec(BaseModel):
     name: str
     label: str | None = None
     type: Literal["integer", "number"] | None = None
-    min: FiniteFloat
-    max: FiniteFloat
+    min: int | FiniteFloat
+    max: int | FiniteFloat
     steps: int = Field(default=6, ge=2, le=12)
 
     @field_validator("min", "max", mode="before")
