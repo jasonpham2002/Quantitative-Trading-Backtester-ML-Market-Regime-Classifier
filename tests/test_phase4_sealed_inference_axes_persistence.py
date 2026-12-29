@@ -5379,6 +5379,176 @@ class TestPhase4SealedInferenceAxesPersistence(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_r39_calendar_replay_bounds_metrics_contracts_capital_and_bigint_invariants(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = RunHistoryStore(root / "runs.db")
+            try:
+                def _reject(label: str, kind: str, cfg: dict, res: dict, *, cache_obj=None, job_id: str | None = None) -> None:
+                    before = tuple(store._conn.iterdump())
+                    jid = job_id or f"bad_{label}"
+                    if kind == "backtest" and job_id is None:
+                        with self.subTest(case=label, path="save_run"), self.assertRaises(PersistenceInvariantError):
+                            store.save_run(jid, cfg, res, cache=cache_obj)
+                    with self.subTest(case=label, path="upsert_job"), self.assertRaises(PersistenceInvariantError):
+                        store.upsert_job(
+                            job_id=jid, kind=kind, label=label, status="completed",
+                            created_at=1.0, config=cfg, result=res, cache=cache_obj,
+                        )
+                    self.assertEqual(before, tuple(store._conn.iterdump()))
+
+                # 1. Default & fallback calendar slicing in replay_input_manifest expands date-only end bounds to EOD
+                c_probe = self.h.cache(root / "cache_r39_probe")
+                bt_probe = json.loads(json.dumps(engine.run_backtest(self.h.cfg, cache=c_probe).to_dict()))
+                orig_body = c_probe.read_input_manifest(bt_probe["metadata"]["data_provenance"]["input_manifest_id"])
+                p_start_d = str(orig_body["primary_ohlcv"]["start_date"])[:10]
+                p_end_ts = pd.Timestamp(str(orig_body["primary_ohlcv"]["end_date"])[:10])
+                p_end_d = p_end_ts.strftime("%Y-%m-%d")
+                plus45_d = (p_end_ts + pd.Timedelta(days=45)).strftime("%Y-%m-%d")
+                if (p_end_ts + pd.Timedelta(days=45)).year != p_end_ts.year:
+                    plus45_d = p_end_d
+
+                c = self.h.cache(root / "cache_r39")
+                cal_df = c.provider.calendar_df.copy()
+                tpl = cal_df.iloc[0].to_dict()
+                extra_rows = []
+                for eid, ts_str in (
+                    ("evt_r39_end_1330", f"{p_end_d}T13:30:00Z"),
+                    ("evt_r39_p45_1330", f"{plus45_d}T13:30:00Z"),
+                ):
+                    ts_val = pd.Timestamp(ts_str)
+                    row = dict(tpl)
+                    row["event_id"] = eid
+                    row["event_ts_utc"] = ts_val
+                    if "scheduled_release_ts_utc" in row:
+                        row["scheduled_release_ts_utc"] = ts_val
+                    if "timestamp" in row:
+                        row["timestamp"] = int(ts_val.timestamp())
+                    extra_rows.append(row)
+                c.provider.calendar_df = pd.concat([cal_df, pd.DataFrame(extra_rows)], ignore_index=True)
+
+                bt_ev = json.loads(json.dumps(engine.run_backtest(self.h.cfg, cache=c).to_dict()))
+                ev_body = c.read_input_manifest(bt_ev["metadata"]["data_provenance"]["input_manifest_id"])
+
+                body_date_only = copy.deepcopy(ev_body)
+                body_date_only["calendar_window_start_utc"] = p_start_d
+                body_date_only["calendar_window_end_utc"] = p_end_d
+                mid_date_only, _ = c.write_input_manifest(body_date_only)
+                rp_default = c.replay_input_manifest(mid_date_only)["calendar_df"]["event_id"].tolist()
+                rp_explicit = c.replay_input_manifest(mid_date_only, calendar_window=(p_start_d, p_end_d))["calendar_df"]["event_id"].tolist()
+                self.assertIn("evt_r39_end_1330", rp_default)
+                self.assertEqual(rp_default, rp_explicit)
+
+                body_omitted = copy.deepcopy(ev_body)
+                body_omitted.pop("calendar_window_start_utc", None)
+                body_omitted.pop("calendar_window_end_utc", None)
+                mid_omitted, _ = c.write_input_manifest(body_omitted)
+                rp_omitted = c.replay_input_manifest(mid_omitted)["calendar_df"]["event_id"].tolist()
+                self.assertIn("evt_r39_end_1330", rp_omitted)
+                self.assertIn("evt_r39_p45_1330", rp_omitted)
+
+                # 2. Empty/null/omitted metrics & small starting_capital exact reconciliation
+                for tag, mut_fn in (
+                    ("metrics_empty", lambda r: r.__setitem__("metrics", {})),
+                    ("metrics_none", lambda r: r.__setitem__("metrics", None)),
+                    ("metrics_del", lambda r: r.pop("metrics", None)),
+                    ("metrics_empty_eq1", lambda r: (r.__setitem__("metrics", {}), r["equity_curve"][0].__setitem__("equity", 1.0))),
+                ):
+                    bad = copy.deepcopy(bt_ev)
+                    mut_fn(bad)
+                    _reject(tag, "backtest", self.h.cfg, bad, cache_obj=c)
+
+                small_cfg = {**self.h.cfg, "starting_capital": 5e-10}
+                small_bt = json.loads(json.dumps(engine.run_backtest(small_cfg, cache=c).to_dict()))
+                store.save_run("ok_r39_small_cap", small_cfg, small_bt, cache=c)
+                cmp_small = store.get_runs_for_comparison(["ok_r39_small_cap"])
+                self.assertAlmostEqual(cmp_small["runs"][0]["normalized_series"][0]["return_pct"], 0.0, places=9)
+                for tag, mut_fn in (
+                    ("small_m_cap_1e12", lambda r: r["metrics"].__setitem__("starting_capital", 1e-12)),
+                    ("small_m_cap_neg", lambda r: r["metrics"].__setitem__("starting_capital", -1e-10)),
+                    ("small_meta_cap_1e12", lambda r: r["metadata"].__setitem__("starting_capital", 1e-12)),
+                    ("small_meta_cap_none", lambda r: r["metadata"].__setitem__("starting_capital", None)),
+                ):
+                    bad = copy.deepcopy(small_bt)
+                    mut_fn(bad)
+                    _reject(tag, "backtest", small_cfg, bad, cache_obj=c)
+
+                # 3. Full backtest metrics contract
+                for tag, mut_fn in (
+                    ("m_final_eq_huge", lambda r: r["metrics"].__setitem__("final_equity", 10**400)),
+                    ("m_sharpe_str", lambda r: r["metrics"].__setitem__("sharpe_ratio", "bogus")),
+                    ("m_sharpe_nan", lambda r: r["metrics"].__setitem__("sharpe_ratio", float("nan"))),
+                    ("m_sharpe_list", lambda r: r["metrics"].__setitem__("sharpe_ratio", [])),
+                    ("m_trades_neg", lambda r: r["metrics"].__setitem__("total_trades", -1)),
+                    ("m_trades_float", lambda r: r["metrics"].__setitem__("total_trades", 1.5)),
+                    ("m_pfi_str", lambda r: r["metrics"].__setitem__("profit_factor_infinite", "yes")),
+                    ("m_pf_val_when_inf", lambda r: r["metrics"].update({"profit_factor_infinite": True, "profit_factor": 1.5})),
+                    ("m_pf_none_when_fin", lambda r: r["metrics"].update({"profit_factor_infinite": False, "profit_factor": None})),
+                    ("m_missing_sharpe", lambda r: r["metrics"].pop("sharpe_ratio", None)),
+                    ("m_extra_huge", lambda r: r["metrics"].__setitem__("extra", 10**400)),
+                ):
+                    bad = copy.deepcopy(bt_ev)
+                    mut_fn(bad)
+                    _reject(tag, "backtest", self.h.cfg, bad, cache_obj=c)
+
+                ok_nullable_bt = copy.deepcopy(bt_ev)
+                ok_nullable_bt["metrics"].update({"annualized_return": None, "profit_factor_infinite": True, "profit_factor": None})
+                store.save_run("ok_r39_nullable_bt", self.h.cfg, ok_nullable_bt, cache=c)
+                store.upsert_job(
+                    job_id="ok_r39_nullable_bt", kind="backtest", label="nullable_bt", status="completed",
+                    created_at=1.0, config=self.h.cfg, result=ok_nullable_bt, cache=c,
+                )
+
+                # 4. Full WFA stitched_metrics contract (fresh insert & overwriting valid completed job)
+                wfa_cfg = {**self.h.cfg, "n_folds": 3, "train_ratio": 0.5, "purge_gap": 5, "mode": "expanding"}
+                wfa_res = json.loads(json.dumps(walk_forward.run_walk_forward_analysis(wfa_cfg, cache=c)))
+                store.upsert_job(
+                    job_id="ok_r39_wfa", kind="wfa", label="wfa", status="completed",
+                    created_at=1.0, config=wfa_cfg, result=wfa_res, cache=c,
+                )
+                for tag, mut_fn in (
+                    ("sm_empty", lambda r: r.__setitem__("stitched_metrics", {})),
+                    ("sm_miss_sharpe", lambda r: r["stitched_metrics"].pop("sharpe_ratio", None)),
+                    ("sm_null_sharpe", lambda r: r["stitched_metrics"].__setitem__("sharpe_ratio", None)),
+                    ("sm_str_sharpe", lambda r: r["stitched_metrics"].__setitem__("sharpe_ratio", "bogus")),
+                    ("sm_huge_final_eq", lambda r: r["stitched_metrics"].__setitem__("final_equity", 10**400)),
+                    ("sm_neg_trades", lambda r: r["stitched_metrics"].__setitem__("total_trades", -1)),
+                    ("sm_miss_wfe_sharpe", lambda r: r["stitched_metrics"].pop("wfe_sharpe", None)),
+                ):
+                    bad_wfa = copy.deepcopy(wfa_res)
+                    mut_fn(bad_wfa)
+                    _reject(f"{tag}_new", "wfa", wfa_cfg, bad_wfa, cache_obj=c)
+                    _reject(f"{tag}_overwrite", "wfa", wfa_cfg, bad_wfa, cache_obj=c, job_id="ok_r39_wfa")
+
+                ok_nullable_wfa = copy.deepcopy(wfa_res)
+                ok_nullable_wfa["stitched_metrics"].update({"wfe_sharpe": None, "wfe_return": None, "annualized_return": None})
+                store.upsert_job(
+                    job_id="ok_r39_nullable_wfa", kind="wfa", label="nullable_wfa", status="completed",
+                    created_at=2.0, config=wfa_cfg, result=ok_nullable_wfa, cache=c,
+                )
+
+                # 5. Huge integer 10**4300 raises PersistenceInvariantError (never raw ValueError/OverflowError)
+                huge_4300 = 10**4300
+                for tag, mut_fn in (
+                    ("h4300_eq", lambda r: r["equity_curve"][0].__setitem__("equity", huge_4300)),
+                    ("h4300_m_cap", lambda r: r["metrics"].__setitem__("starting_capital", huge_4300)),
+                    ("h4300_m_final", lambda r: r["metrics"].__setitem__("final_equity", huge_4300)),
+                    ("h4300_m_trades", lambda r: r["metrics"].__setitem__("total_trades", huge_4300)),
+                    ("h4300_m_sharpe_list", lambda r: r["metrics"].__setitem__("sharpe_ratio", [huge_4300])),
+                ):
+                    bad = copy.deepcopy(bt_ev)
+                    mut_fn(bad)
+                    _reject(tag, "backtest", self.h.cfg, bad, cache_obj=c)
+                for tag, mut_fn in (
+                    ("h4300_sm_sharpe", lambda r: r["stitched_metrics"].__setitem__("sharpe_ratio", huge_4300)),
+                    ("h4300_sm_trades", lambda r: r["stitched_metrics"].__setitem__("total_trades", huge_4300)),
+                ):
+                    bad_wfa = copy.deepcopy(wfa_res)
+                    mut_fn(bad_wfa)
+                    _reject(tag, "wfa", wfa_cfg, bad_wfa, cache_obj=c)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

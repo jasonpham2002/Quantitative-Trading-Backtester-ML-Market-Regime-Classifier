@@ -71,15 +71,27 @@ def _is_pos_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool) and val >= 1
 
 
+def _safe_val_summary(val: Any) -> str:
+    if isinstance(val, int) and not isinstance(val, bool):
+        if val.bit_length() > 256:
+            return f"<int bit_length={val.bit_length()}>"
+        return repr(val)
+    try:
+        s = repr(val)
+    except ValueError:
+        return f"<{type(val).__name__}>"
+    return s if len(s) <= 120 else s[:117] + "..."
+
+
 def _strict_float(val: Any, label: str) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
-        raise PersistenceInvariantError(f"Invalid numeric setting for {label}: {val!r}")
+        raise PersistenceInvariantError(f"Invalid numeric setting for {label}: {_safe_val_summary(val)}")
     try:
         out = float(val)
     except (OverflowError, TypeError, ValueError) as exc:
-        raise PersistenceInvariantError(f"Invalid or out-of-range numeric value for {label}: {val!r}") from exc
+        raise PersistenceInvariantError(f"Invalid or out-of-range numeric value for {label}: {_safe_val_summary(val)}") from exc
     if not math.isfinite(out):
-        raise PersistenceInvariantError(f"Non-finite numeric setting for {label}: {val!r}")
+        raise PersistenceInvariantError(f"Non-finite numeric setting for {label}: {_safe_val_summary(val)}")
     return out
 
 
@@ -110,14 +122,117 @@ def _validate_curve_points(
     return raw_curve
 
 
-def _validate_metrics_dict(raw_metrics: Any) -> dict[str, Any]:
+_BACKTEST_METRICS_REQUIRED_FLOAT_KEYS = (
+    "total_return",
+    "sharpe_ratio",
+    "max_drawdown",
+    "win_rate",
+    "starting_capital",
+    "final_equity",
+    "net_profit",
+    "total_fees",
+    "benchmark_return",
+    "benchmark_sharpe",
+    "benchmark_max_drawdown",
+    "alpha",
+    "avg_trade_pnl",
+    "best_trade_pnl",
+    "worst_trade_pnl",
+)
+_BACKTEST_METRICS_REQUIRED_INT_KEYS = (
+    "total_trades",
+    "closed_trades",
+    "open_positions",
+    "winning_trades",
+    "losing_trades",
+)
+_BACKTEST_METRICS_BOOL_KEYS = frozenset({"profit_factor_infinite"})
+_WFA_STITCHED_REQUIRED_FLOAT_KEYS = (
+    "total_return",
+    "sharpe_ratio",
+    "max_drawdown",
+    "win_rate",
+    "benchmark_return",
+    "benchmark_sharpe",
+    "alpha",
+    "is_mean_sharpe",
+    "oos_mean_sharpe",
+    "final_equity",
+)
+_WFA_STITCHED_REQUIRED_INT_KEYS = ("total_trades",)
+_WFA_STITCHED_NULLABLE_FLOAT_KEYS = ("wfe_sharpe", "wfe_return")
+
+
+def _validate_metrics_dict(raw_metrics: Any, *, required: bool = False) -> dict[str, Any]:
     if raw_metrics is None:
+        if required:
+            raise PersistenceInvariantError("Persisted result metrics is required.")
         return {}
     if not isinstance(raw_metrics, dict):
         raise PersistenceInvariantError("Persisted result metrics must be a JSON object or null.")
-    if raw_metrics.get("starting_capital") is not None:
-        _strict_float(raw_metrics["starting_capital"], "metrics.starting_capital")
+    if required:
+        for mk in _BACKTEST_METRICS_REQUIRED_FLOAT_KEYS:
+            if mk not in raw_metrics or raw_metrics[mk] is None:
+                raise PersistenceInvariantError(f"Persisted result metrics missing required numeric field '{mk}'.")
+            _strict_float(raw_metrics[mk], f"metrics.{mk}")
+        for mk in _BACKTEST_METRICS_REQUIRED_INT_KEYS:
+            if mk not in raw_metrics or raw_metrics[mk] is None:
+                raise PersistenceInvariantError(f"Persisted result metrics missing required integer field '{mk}'.")
+            if _strict_int(raw_metrics[mk], f"metrics.{mk}") < 0:
+                raise PersistenceInvariantError(f"Persisted result metrics.{mk} must be non-negative.")
+        if "profit_factor_infinite" not in raw_metrics or not isinstance(raw_metrics["profit_factor_infinite"], bool):
+            raise PersistenceInvariantError("Persisted result metrics.profit_factor_infinite must be a boolean.")
+        if "profit_factor" not in raw_metrics:
+            raise PersistenceInvariantError("Persisted result metrics missing required field 'profit_factor'.")
+        if raw_metrics["profit_factor_infinite"]:
+            if raw_metrics["profit_factor"] is not None:
+                raise PersistenceInvariantError("Persisted result metrics.profit_factor must be null when profit_factor_infinite is true.")
+        else:
+            if raw_metrics["profit_factor"] is None:
+                raise PersistenceInvariantError("Persisted result metrics.profit_factor must be numeric when profit_factor_infinite is false.")
+            _strict_float(raw_metrics["profit_factor"], "metrics.profit_factor")
+    for mk, mv in raw_metrics.items():
+        if not isinstance(mk, str) or not mk.strip():
+            raise PersistenceInvariantError("Persisted result metrics keys must be non-empty strings.")
+        if mk in _BACKTEST_METRICS_BOOL_KEYS:
+            if not isinstance(mv, bool):
+                raise PersistenceInvariantError(f"Persisted result metrics.{mk} must be a boolean.")
+        elif mv is not None:
+            if mk in _BACKTEST_METRICS_REQUIRED_INT_KEYS:
+                if _strict_int(mv, f"metrics.{mk}") < 0:
+                    raise PersistenceInvariantError(f"Persisted result metrics.{mk} must be non-negative.")
+            else:
+                _strict_float(mv, f"metrics.{mk}")
     return raw_metrics
+
+
+def _validate_stitched_metrics_dict(raw_stitched: Any) -> dict[str, Any]:
+    if not isinstance(raw_stitched, dict) or not raw_stitched:
+        raise PersistenceInvariantError("WFA result stitched_metrics must be a non-empty JSON object.")
+    for mk in _WFA_STITCHED_REQUIRED_FLOAT_KEYS:
+        if mk not in raw_stitched or raw_stitched[mk] is None:
+            raise PersistenceInvariantError(f"WFA result stitched_metrics missing required numeric field '{mk}'.")
+        _strict_float(raw_stitched[mk], f"stitched_metrics.{mk}")
+    for mk in _WFA_STITCHED_REQUIRED_INT_KEYS:
+        if mk not in raw_stitched or raw_stitched[mk] is None:
+            raise PersistenceInvariantError(f"WFA result stitched_metrics missing required integer field '{mk}'.")
+        if _strict_int(raw_stitched[mk], f"stitched_metrics.{mk}") < 0:
+            raise PersistenceInvariantError(f"WFA result stitched_metrics.{mk} must be non-negative.")
+    for mk in _WFA_STITCHED_NULLABLE_FLOAT_KEYS:
+        if mk not in raw_stitched:
+            raise PersistenceInvariantError(f"WFA result stitched_metrics missing required field '{mk}'.")
+        if raw_stitched[mk] is not None:
+            _strict_float(raw_stitched[mk], f"stitched_metrics.{mk}")
+    for mk, mv in raw_stitched.items():
+        if not isinstance(mk, str) or not mk.strip():
+            raise PersistenceInvariantError("WFA result stitched_metrics keys must be non-empty strings.")
+        if mv is not None:
+            if mk in _WFA_STITCHED_REQUIRED_INT_KEYS:
+                if _strict_int(mv, f"stitched_metrics.{mk}") < 0:
+                    raise PersistenceInvariantError(f"WFA result stitched_metrics.{mk} must be non-negative.")
+            else:
+                _strict_float(mv, f"stitched_metrics.{mk}")
+    return raw_stitched
 
 
 class PersistenceInvariantError(ValueError):
@@ -172,7 +287,9 @@ def _strict_eq(a: Any, b: Any) -> bool:
 
 def _strict_int(val: Any, label: str) -> int:
     if isinstance(val, bool) or not isinstance(val, int):
-        raise PersistenceInvariantError(f"Invalid integer setting for {label}: {val!r}")
+        raise PersistenceInvariantError(f"Invalid integer setting for {label}: {_safe_val_summary(val)}")
+    if val < -(1 << 63) or val > (1 << 63) - 1:
+        raise PersistenceInvariantError(f"Out-of-range integer setting for {label}: {_safe_val_summary(val)}")
     return val
 
 
@@ -526,14 +643,9 @@ def _validate_persisted_phase4_settings(
     meta = result.get("metadata") or {}
     if not isinstance(meta, dict):
         raise PersistenceInvariantError("Persisted result metadata must be a JSON object.")
-    raw_metrics = _validate_metrics_dict(result.get("metrics"))
+    raw_metrics = _validate_metrics_dict(result.get("metrics"), required=(kind == "backtest"))
     if kind == "wfa":
-        stitched_metrics = result.get("stitched_metrics")
-        if not isinstance(stitched_metrics, dict):
-            raise PersistenceInvariantError("WFA result stitched_metrics must be a JSON object.")
-        for mk, mv in stitched_metrics.items():
-            if mv is not None:
-                _strict_float(mv, f"stitched_metrics.{mk}")
+        _validate_stitched_metrics_dict(result.get("stitched_metrics"))
     raw_summary = provenance.get("fitted_transforms_summary")
     if raw_summary is not None and not isinstance(raw_summary, dict):
         raise PersistenceInvariantError("fitted_transforms_summary must be a JSON object.")
@@ -706,16 +818,21 @@ def _validate_persisted_phase4_settings(
         eff_starting_capital = _strict_float(config.get("starting_capital", 100_000.0), "starting_capital")
         if eff_starting_capital <= 0.0:
             raise PersistenceInvariantError("Effective saved starting_capital must be positive.")
-        if kind == "backtest" and raw_metrics:
-            if "starting_capital" not in raw_metrics or raw_metrics["starting_capital"] is None:
-                raise PersistenceInvariantError("Effective saved starting_capital missing from metrics.starting_capital")
-            if not math.isclose(eff_starting_capital, _strict_float(raw_metrics["starting_capital"], "metrics.starting_capital"), rel_tol=0.0, abs_tol=1e-9):
+        if kind == "backtest":
+            rec_metrics_cap = _strict_float(raw_metrics["starting_capital"], "metrics.starting_capital")
+            if rec_metrics_cap <= 0.0 or rec_metrics_cap != eff_starting_capital:
                 raise PersistenceInvariantError("Effective saved starting_capital contradicts metrics.starting_capital")
         elif "starting_capital" in raw_metrics and raw_metrics["starting_capital"] is not None:
-            if not math.isclose(eff_starting_capital, _strict_float(raw_metrics["starting_capital"], "metrics.starting_capital"), rel_tol=0.0, abs_tol=1e-9):
+            rec_metrics_cap = _strict_float(raw_metrics["starting_capital"], "metrics.starting_capital")
+            if rec_metrics_cap <= 0.0 or rec_metrics_cap != eff_starting_capital:
                 raise PersistenceInvariantError("Effective saved starting_capital contradicts metrics.starting_capital")
+        if "starting_capital" in meta:
+            if meta["starting_capital"] is None:
+                raise PersistenceInvariantError("Effective saved starting_capital contradicts its result")
+            rec_meta_cap = _strict_float(meta["starting_capital"], "metadata.starting_capital")
+            if rec_meta_cap <= 0.0 or rec_meta_cap != eff_starting_capital:
+                raise PersistenceInvariantError("Effective saved starting_capital contradicts its result")
         for field, default in (
-            ("starting_capital", 100_000.0),
             ("commission_pct", 0.0),
             ("slippage_bps", 0.0),
             ("qty_step", 1.0),
@@ -3389,7 +3506,7 @@ class RunHistoryStore:
         meta = result_dict.get("metadata") or {}
         if not isinstance(meta, dict):
             raise PersistenceInvariantError("Run result metadata must be a JSON object.")
-        metrics = _validate_metrics_dict(result_dict.get("metrics"))
+        metrics = _validate_metrics_dict(result_dict.get("metrics"), required=True)
         ml_diag = result_dict.get("ml_diagnostics")
         if ml_diag is not None and not isinstance(ml_diag, dict):
             raise PersistenceInvariantError("Run ml_diagnostics must be a JSON object.")

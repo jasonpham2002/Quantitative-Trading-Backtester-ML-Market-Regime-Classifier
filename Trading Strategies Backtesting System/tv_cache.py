@@ -5380,19 +5380,28 @@ class MarketDataCache:
                 comb["event_ts_utc"] = pd.to_datetime(comb["event_ts_utc"], utc=True).dt.as_unit("ns")
                 comb = comb.sort_values(["timestamp", "event_id"], kind="mergesort").drop_duplicates(subset=["event_id"], keep="last")
                 # Slice strictly to the recorded calendar window so replay matches initial run event_count bit-for-bit!
-                cw_s = (calendar_context or body).get("calendar_window_start_utc")
-                cw_e = (calendar_context or body).get("calendar_window_end_utc")
-                if not cw_s and p_info.get("start_date"):
-                    ts_s = pd.Timestamp(p_info["start_date"])
-                    cw_s = ((ts_s.tz_localize("UTC") if ts_s.tzinfo is None else ts_s.tz_convert("UTC")) - pd.Timedelta(days=60)).isoformat()
-                if not cw_e and p_info.get("end_date"):
-                    ts_e = pd.Timestamp(p_info["end_date"])
-                    cw_e = ((ts_e.tz_localize("UTC") if ts_e.tzinfo is None else ts_e.tz_convert("UTC")) + pd.Timedelta(days=45)).isoformat()
-                if cw_s and cw_e:
-                    dt_s = pd.Timestamp(cw_s)
-                    dt_s = dt_s.tz_localize("UTC") if dt_s.tzinfo is None else dt_s.tz_convert("UTC")
-                    dt_e = pd.Timestamp(cw_e)
-                    dt_e = dt_e.tz_localize("UTC") if dt_e.tzinfo is None else dt_e.tz_convert("UTC")
+                cal_src = calendar_context or body
+                cw_s = cal_src.get("calendar_window_start_utc")
+                cw_e = cal_src.get("calendar_window_end_utc")
+                dt_s = (
+                    _parse_strict_iso_bound(cw_s, is_end=False)
+                    if cw_s
+                    else (
+                        _parse_strict_iso_bound(p_info["start_date"], is_end=False) - pd.Timedelta(days=60)
+                        if p_info.get("start_date")
+                        else None
+                    )
+                )
+                dt_e = (
+                    _parse_strict_iso_bound(cw_e, is_end=True)
+                    if cw_e
+                    else (
+                        _parse_strict_iso_bound(p_info["end_date"], is_end=True) + pd.Timedelta(days=45)
+                        if p_info.get("end_date")
+                        else None
+                    )
+                )
+                if dt_s is not None and dt_e is not None:
                     comb = comb[(comb["event_ts_utc"] >= dt_s) & (comb["event_ts_utc"] <= dt_e)]
                 out["calendar_df"] = comb.reset_index(drop=True)
             else:
@@ -5507,8 +5516,16 @@ class MarketDataCache:
                 feature_set = result_body.get("requested_feature_set")
                 if isinstance(feature_set, str) and feature_set in {"macro", "full_quant"}:
                     primary = result_body["primary_ohlcv"]
-                    start = pd.Timestamp(result_body["calendar_window_start_utc"]) if result_body.get("calendar_window_start_utc") else pd.Timestamp(primary["start_date"]) - pd.Timedelta(days=60)
-                    end = pd.Timestamp(result_body["calendar_window_end_utc"]) if result_body.get("calendar_window_end_utc") else pd.Timestamp(primary["end_date"]) + pd.Timedelta(days=45)
+                    start = (
+                        _parse_strict_iso_bound(result_body["calendar_window_start_utc"], is_end=False)
+                        if result_body.get("calendar_window_start_utc")
+                        else _parse_strict_iso_bound(primary["start_date"], is_end=False) - pd.Timedelta(days=60)
+                    )
+                    end = (
+                        _parse_strict_iso_bound(result_body["calendar_window_end_utc"], is_end=True)
+                        if result_body.get("calendar_window_end_utc")
+                        else _parse_strict_iso_bound(primary["end_date"], is_end=True) + pd.Timedelta(days=45)
+                    )
                     for key, ref in source_refs.items():
                         required = (ref["kind"] == "calendar" and start.year <= int(ref["interval"]) <= end.year
                                     or feature_set == "full_quant" and ref["kind"] in {"fundamentals", "ohlcv_splits"})
