@@ -44,6 +44,12 @@ def _number(value, *, positive=False):
     return result
 
 
+def _feed_delay(event):
+    # Unknown delay grants no extra time to an old quote.
+    value = event.get("feed_delay_sec")
+    return 0 if value is None else max(0, _number(value))
+
+
 def _timestamp(value):
     if isinstance(value, str):
         parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -646,7 +652,7 @@ class PaperTradingEngine:
                 if signal not in {0, 1}:
                     raise ValueError("Paper strategy must return long/flat signal")
                 close_ts = calendar.bar_close_utc(ts, row["interval"], row["session_type"], provider_hint=ident.provider_exchange).timestamp()
-                delay = max(0, _number(event.get("feed_delay_sec", 0)))
+                delay = _feed_delay(event)
                 decision = max(time.time(), close_ts + delay)
                 if decision > time.time() + 1:
                     raise ValueError("Finalized bar closes in the future")
@@ -680,7 +686,7 @@ class PaperTradingEngine:
             now = time.time()
             received = _timestamp(quote["received_at_utc"])
             market_ts = _timestamp(quote["timestamp"])
-            delay = max(0, _number(quote.get("feed_delay_sec", 0)))
+            delay = _feed_delay(quote)
             age = now - received
             max_age = config["max_quote_age_secs"]
             if not 0 <= age <= max_age or received < pending["decision_ts"]:

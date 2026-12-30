@@ -312,6 +312,14 @@ class PaperTests(unittest.IsolatedAsyncioTestCase):
         await self.quote(sid)
         self.assertEqual(len(self.engine.detail(sid)["fills"]), 1)
 
+    async def test_unknown_feed_delay_grants_no_time_allowance(self):
+        sid = await self.create()
+        await self.close_bar(sid, feed_delay_sec=None)
+        await self.quote(sid, timestamp=NOW - 900, feed_delay_sec=None)
+        self.assertFalse(self.engine.detail(sid)["fills"])
+        await self.quote(sid, feed_delay_sec=None)
+        self.assertEqual(len(self.engine.detail(sid)["fills"]), 1)
+
     async def test_delayed_clock_and_proven_activity(self):
         sid = await self.create()
         self.clock = NOW + 900
