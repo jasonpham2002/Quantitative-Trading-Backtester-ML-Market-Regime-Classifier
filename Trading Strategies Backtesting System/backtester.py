@@ -44,6 +44,8 @@ class Backtest:
         q_step = float(qty_step)
         if not math.isfinite(q_step) or q_step <= 0:
             raise ValueError(f"qty_step must be finite and > 0 (got {qty_step!r})")
+        if not fractional_qty_allowed and not q_step.is_integer():
+            raise ValueError("qty_step must be a whole number when fractional_qty_allowed is false")
         min_notional = float(min_order_notional)
         if not math.isfinite(min_notional) or min_notional < 0:
             raise ValueError(f"min_order_notional must be finite and >= 0 (got {min_order_notional!r})")
@@ -55,6 +57,15 @@ class Backtest:
         self.starting_cash = starting_cash
         self.commission = float(commission)
         self.slippage = float(slippage)
+        if not math.isfinite(float(starting_cash)) or starting_cash <= 0:
+            raise ValueError("starting_cash must be finite and > 0")
+        if not math.isfinite(self.commission) or self.commission < 0:
+            raise ValueError("commission must be finite and >= 0")
+        if not math.isfinite(self.slippage) or self.slippage < 0:
+            raise ValueError("slippage must be finite and >= 0")
+        effective_spread = half_spread if execution_mode == "next_bar_open" else 0.0
+        if self.slippage + effective_spread >= 1:
+            raise ValueError("slippage plus applied half-spread must be less than 100%")
         self.annualization_factor = ann
         self.annualization_basis = annualization_basis or f"nominal {ann:g} bars/yr"
         self.execution_mode = execution_mode
@@ -111,8 +122,11 @@ class Backtest:
             steps = math.floor(raw_max / self.qty_step)
             qty = float(steps * self.qty_step)
             return qty
-        steps = math.floor((raw_max + 1e-12) / self.qty_step)
-        return max(0.0, round(steps * self.qty_step, 10))
+        steps = math.floor(raw_max / self.qty_step)
+        qty = steps * self.qty_step
+        if qty * unit_cost > self.current_cash:
+            qty = max(0.0, (steps - 1) * self.qty_step)
+        return qty
 
     def _compute_elapsed_years(self) -> float | None:
         if not isinstance(self.tot_net_worth, pd.Series) or len(self.tot_net_worth) < 2:
@@ -159,15 +173,20 @@ class Backtest:
             if len(open_vals) > 0 and (not np.all(np.isfinite(open_vals)) or np.any(open_vals <= 0)):
                 raise ValueError("execution_mode='next_bar_open' requires finite positive Open prices on every bar.")
 
+        close_vals = pd.to_numeric(self.data["Close"], errors="coerce").to_numpy(dtype=float)
+        if not np.all(np.isfinite(close_vals)) or np.any(close_vals <= 0):
+            raise ValueError("Backtest requires finite positive Close prices on every bar.")
+
+        applied_spread = self.fallback_half_spread if self.execution_mode == "next_bar_open" else 0.0
         zero_cost = (
             self.commission == 0.0
             and self.slippage == 0.0
-            and self.fallback_half_spread == 0.0
+            and applied_spread == 0.0
             and not self.fractional_qty_allowed
             and self.qty_step == 1.0
             and self.min_order_notional == 0.0
         )
-        eff_slip = self.slippage + self.fallback_half_spread
+        eff_slip = self.slippage + applied_spread
 
         pending_pos = 0
         pending_signal_meta = None

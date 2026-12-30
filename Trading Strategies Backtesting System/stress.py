@@ -63,6 +63,9 @@ def run_monte_carlo(
         raise RuntimeError("Job cancelled by user.")
 
     raw_method = str(config.get("method", "bar_block_bootstrap")).lower()
+    execution_mode = str(config.get("execution_mode", "same_bar_close_legacy"))
+    if execution_mode not in VALID_EXECUTION_MODES:
+        raise ValueError(f"Unsupported execution_mode {execution_mode!r}")
     interval = str(config.get("interval") or "1D")
     ann_factor = _stress_factor(config, interval)
     ann_basis = config.get("annualization_basis")
@@ -220,6 +223,7 @@ def run_monte_carlo(
     return _clean_val({
         "metadata": {
             "method": raw_method,
+            "execution_mode": execution_mode,
             "method_canonical": "bar_block_bootstrap" if is_block_method else raw_method,
             "recommended_method": recommended_method,
             "recommended_method_canonical": rec_canonical,
@@ -365,6 +369,7 @@ def run_friction_stress(
             "max_drawdown": float(m["Max drawdown"]),
             "total_fees": float(bt.total_fees),
             "alpha": ret - bench,
+            **({"pending_unfilled_final_signal": bt.pending_unfilled_final_signal} if execution_mode == "next_bar_open" else {}),
         }
 
     bps_grid = np.linspace(0.0, max_bps, steps)

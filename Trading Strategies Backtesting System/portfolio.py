@@ -221,6 +221,11 @@ def run_portfolio_simulation(
 
     run_ids = list(returns_df.columns)
     n_sleeves = len(run_ids)
+    sleeve_execution_modes = {
+        str(s["run_id"]): str(s.get("execution_mode") or "same_bar_close_legacy")
+        for s in sleeves
+    }
+    execution_modes = set(sleeve_execution_modes.values())
 
     if weighting == "equal":
         w = np.full(n_sleeves, 1.0 / n_sleeves, dtype=float)
@@ -328,6 +333,7 @@ def run_portfolio_simulation(
             "strategy_label": s.get("strategy_label", ""),
             "interval": recon_meta["sleeve_intervals"][str(s["run_id"])],
             "calendar_id": recon_meta["sleeve_calendars"][str(s["run_id"])],
+            "execution_mode": sleeve_execution_modes[str(s["run_id"])],
             "weight": float(w[i]),
             "total_return": s_ret,
             "sharpe_ratio": s_sr,
@@ -373,6 +379,8 @@ def run_portfolio_simulation(
             "effective_interval": out_interval,
             "sleeve_intervals": recon_meta["sleeve_intervals"],
             "sleeve_calendars": recon_meta["sleeve_calendars"],
+            "sleeve_execution_modes": sleeve_execution_modes,
+            "execution_mode": next(iter(execution_modes)) if len(execution_modes) == 1 else "mixed",
             "aligned_points": int(n_bars),
             "starting_capital": starting_capital,
             "start_date": start_fmt["date"],

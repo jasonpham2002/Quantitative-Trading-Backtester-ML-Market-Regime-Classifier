@@ -285,6 +285,10 @@ def run_parameter_sweep(
     canon_interval = normalize_supported_interval(config.get("interval") or "1D")
     canon_sess = normalize_phase2_session(config.get("session_type") or "regular")
     execution_mode = str(config.get("execution_mode", "same_bar_close_legacy"))
+    fractional_qty_allowed = bool(config.get("fractional_qty_allowed", False))
+    qty_step = float(config.get("qty_step", 1.0))
+    min_order_notional = float(config.get("min_order_notional", 0.0))
+    fallback_half_spread_bps = float(config.get("fallback_half_spread_bps", 0.0))
     raw_params = config.get("params")
     if raw_params is not None and not isinstance(raw_params, dict):
         raise ValueError("Sweep params must be a JSON object.")
@@ -608,6 +612,10 @@ def run_parameter_sweep(
                 annualization_factor=ann_factor,
                 annualization_basis=ann_basis,
                 execution_mode=execution_mode,
+                fractional_qty_allowed=fractional_qty_allowed,
+                qty_step=qty_step,
+                min_order_notional=min_order_notional,
+                fallback_half_spread_bps=fallback_half_spread_bps,
             )
             bt.run()
             m = bt.cal_metrics()
@@ -627,6 +635,7 @@ def run_parameter_sweep(
                 "profit_factor": None if pf_inf else pf_raw,
                 "profit_factor_infinite": pf_inf,
                 "total_trades": int(len(bt.get_trades_dataframe())),
+                **({"pending_unfilled_final_signal": bt.pending_unfilled_final_signal} if execution_mode == "next_bar_open" else {}),
             }
             cells.append(cell)
             valid_cells.append(cell)
@@ -695,6 +704,10 @@ def run_parameter_sweep(
             "annualization_factor": float(ann_factor),
             "annualization_basis": ann_basis,
             "execution_mode": execution_mode,
+            "fractional_qty_allowed": fractional_qty_allowed,
+            "qty_step": qty_step,
+            "min_order_notional": min_order_notional,
+            "fallback_half_spread_bps": fallback_half_spread_bps,
             "starting_capital": starting_capital,
             "commission_pct": commission_pct,
             "slippage_bps": slippage_bps,

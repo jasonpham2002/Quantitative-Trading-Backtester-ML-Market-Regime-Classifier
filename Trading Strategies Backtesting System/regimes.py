@@ -143,6 +143,7 @@ def compute_regime_breakdown(
     annualization_basis: str | None = None,
     interval: str = "1D",
     calendar: Any | None = None,
+    execution_mode: str = "same_bar_close_legacy",
 ) -> dict[str, Any] | None:
     """
     Tags each simulated bar by Volatility (Low/High vs median) and Trend (Bull/Bear/Choppy)
@@ -238,6 +239,7 @@ def compute_regime_breakdown(
         "total_bars": n_bars,
         "unit_label": unit_label,
         "interval": interval,
+        "execution_mode": execution_mode,
         "annualization_factor": ann_factor,
         "annualization_basis": annualization_basis or f"nominal {ann_factor:g} bars/yr (A/N non-contiguous slice convention)",
         "volatility": volatility_rows,

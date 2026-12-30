@@ -3837,6 +3837,10 @@ def _run_walk_forward_cv(
     annualization_factor: float | None = None,
     annualization_basis: str | None = None,
     execution_mode: str = "same_bar_close_legacy",
+    fractional_qty_allowed: bool = False,
+    qty_step: float = 1.0,
+    min_order_notional: float = 0.0,
+    fallback_half_spread_bps: float = 0.0,
     enable_hpo: bool = False,
     progress_cb: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
@@ -3949,6 +3953,10 @@ def _run_walk_forward_cv(
             annualization_factor=annualization_factor,
             annualization_basis=annualization_basis,
             execution_mode=execution_mode,
+            fractional_qty_allowed=fractional_qty_allowed,
+            qty_step=qty_step,
+            min_order_notional=min_order_notional,
+            fallback_half_spread_bps=fallback_half_spread_bps,
         )
         f_bt.run()
         f_metrics = f_bt.cal_metrics()
@@ -3993,6 +4001,7 @@ def _run_walk_forward_cv(
             "max_drawdown": float(f_metrics["Max drawdown"]),
             "win_rate": float(f_metrics["Win rate"]),
             "total_trades": int(len(f_trades)),
+            **({"pending_unfilled_final_signal": f_bt.pending_unfilled_final_signal} if execution_mode == "next_bar_open" else {}),
         })
 
     def _agg(key: str) -> dict[str, float]:
@@ -4002,6 +4011,11 @@ def _run_walk_forward_cv(
     eff_top_purge = int(max([cv_purge_gap] + [r["purge_gap"] for r in fold_rows]))
     return {
         "mode": cv_mode,
+        "execution_mode": execution_mode,
+        "fractional_qty_allowed": fractional_qty_allowed,
+        "qty_step": qty_step,
+        "min_order_notional": min_order_notional,
+        "fallback_half_spread_bps": fallback_half_spread_bps,
         "n_folds": len(fold_rows),
         "purge_gap": eff_top_purge,
         "min_purge_gap": int(cv_purge_gap),
@@ -4313,6 +4327,10 @@ def run_backtest(
                 annualization_factor=ann_factor,
                 annualization_basis=ann_basis,
                 execution_mode=execution_mode,
+                fractional_qty_allowed=fractional_qty_allowed,
+                qty_step=qty_step,
+                min_order_notional=min_order_notional,
+                fallback_half_spread_bps=fallback_half_spread_bps,
                 enable_hpo=False if is_legacy_pol else enable_hpo,
                 progress_cb=progress_cb,
                 cancel_event=cancel_event,
@@ -4370,6 +4388,7 @@ def run_backtest(
         annualization_basis=ann_basis,
         interval=canon_interval,
         calendar=cal,
+        execution_mode=execution_mode,
     )
 
     # Attach indicator columns for the Price & Trade Signals chart

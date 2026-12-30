@@ -80,6 +80,10 @@ def _evaluate_technical_slice(
     annualization_factor: float | None = None,
     annualization_basis: str | None = None,
     execution_mode: str = "same_bar_close_legacy",
+    fractional_qty_allowed: bool = False,
+    qty_step: float = 1.0,
+    min_order_notional: float = 0.0,
+    fallback_half_spread_bps: float = 0.0,
 ) -> tuple[dict[str, Any], Backtest]:
     strat, _ = _build_base_strategy(strategy_id, target_df, warmup_df, ticker, params)
     bt = Backtest(
@@ -91,6 +95,10 @@ def _evaluate_technical_slice(
         annualization_factor=annualization_factor,
         annualization_basis=annualization_basis,
         execution_mode=execution_mode,
+        fractional_qty_allowed=fractional_qty_allowed,
+        qty_step=qty_step,
+        min_order_notional=min_order_notional,
+        fallback_half_spread_bps=fallback_half_spread_bps,
     )
     bt.run()
     return bt.cal_metrics(), bt
@@ -121,6 +129,10 @@ def run_walk_forward_analysis(
     canon_interval = normalize_supported_interval(config.get("interval") or "1D")
     canon_sess = normalize_phase2_session(config.get("session_type") or "regular")
     execution_mode = str(config.get("execution_mode", "same_bar_close_legacy"))
+    fractional_qty_allowed = bool(config.get("fractional_qty_allowed", False))
+    qty_step = float(config.get("qty_step", 1.0))
+    min_order_notional = float(config.get("min_order_notional", 0.0))
+    fallback_half_spread_bps = float(config.get("fallback_half_spread_bps", 0.0))
     mode = str(config.get("mode", "rolling")).lower()
     n_folds = int(config.get("n_folds", 5))
     train_ratio = float(config.get("train_ratio", 0.55))
@@ -249,6 +261,10 @@ def run_walk_forward_analysis(
                 m_is, bt_is = _evaluate_technical_slice(
                     strategy_id, is_df, warmup_is, ticker, cand, starting_capital, commission_frac, slippage_frac,
                     annualization_factor=ann_factor, annualization_basis=ann_basis, execution_mode=execution_mode,
+                    fractional_qty_allowed=fractional_qty_allowed,
+                    qty_step=qty_step,
+                    min_order_notional=min_order_notional,
+                    fallback_half_spread_bps=fallback_half_spread_bps,
                 )
                 primary = float(m_is["Sharpe Ratio"] if optimize_metric == "sharpe_ratio" else m_is["Total returns"])
                 trades_is = len(bt_is.get_trades_dataframe())
@@ -270,6 +286,10 @@ def run_walk_forward_analysis(
             m_oos, bt_oos = _evaluate_technical_slice(
                 strategy_id, oos_df, warmup_oos, ticker, best_cand, starting_capital, commission_frac, slippage_frac,
                 annualization_factor=ann_factor, annualization_basis=ann_basis, execution_mode=execution_mode,
+                fractional_qty_allowed=fractional_qty_allowed,
+                qty_step=qty_step,
+                min_order_notional=min_order_notional,
+                fallback_half_spread_bps=fallback_half_spread_bps,
             )
             eq_oos = bt_oos.get_equity_dataframe()
             trades_oos_df = bt_oos.get_trades_dataframe()
@@ -303,6 +323,7 @@ def run_walk_forward_analysis(
             })
             fold_rows.append({
                 "fold": k + 1,
+                **({"pending_unfilled_final_signal": bt_oos.pending_unfilled_final_signal} if execution_mode == "next_bar_open" else {}),
                 "is_start": is_s_fmt["date"],
                 "is_end": is_e_fmt["date"],
                 "oos_start": oos_s_fmt["date"],
@@ -460,6 +481,10 @@ def run_walk_forward_analysis(
             bt_is = Backtest(
                 f_train_df.copy(), strat_is, starting_cash=starting_capital, commission=commission_frac, slippage=slippage_frac,
                 annualization_factor=ann_factor, annualization_basis=ann_basis, execution_mode=execution_mode,
+                fractional_qty_allowed=fractional_qty_allowed,
+                qty_step=qty_step,
+                min_order_notional=min_order_notional,
+                fallback_half_spread_bps=fallback_half_spread_bps,
             )
             bt_is.run()
             m_is = bt_is.cal_metrics()
@@ -471,6 +496,10 @@ def run_walk_forward_analysis(
             bt_oos = Backtest(
                 f_test_df.copy(), strat_oos, starting_cash=starting_capital, commission=commission_frac, slippage=slippage_frac,
                 annualization_factor=ann_factor, annualization_basis=ann_basis, execution_mode=execution_mode,
+                fractional_qty_allowed=fractional_qty_allowed,
+                qty_step=qty_step,
+                min_order_notional=min_order_notional,
+                fallback_half_spread_bps=fallback_half_spread_bps,
             )
             bt_oos.run()
             m_oos = bt_oos.cal_metrics()
@@ -510,6 +539,7 @@ def run_walk_forward_analysis(
                     )
             fold_rows.append({
                 "fold": idx,
+                **({"pending_unfilled_final_signal": bt_oos.pending_unfilled_final_signal} if execution_mode == "next_bar_open" else {}),
                 "is_start": is_s_fmt["date"],
                 "is_end": is_e_fmt["date"],
                 "oos_start": oos_s_fmt["date"],
@@ -642,6 +672,10 @@ def run_walk_forward_analysis(
             "annualization_factor": float(ann_factor),
             "annualization_basis": ann_basis,
             "execution_mode": execution_mode,
+            "fractional_qty_allowed": fractional_qty_allowed,
+            "qty_step": qty_step,
+            "min_order_notional": min_order_notional,
+            "fallback_half_spread_bps": fallback_half_spread_bps,
             "mode": mode,
             "n_folds": n_folds,
             "train_ratio": train_ratio,
