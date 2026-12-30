@@ -21,6 +21,7 @@ const DEFAULT_UNSUBSCRIBE_GRACE_MS = 150;
 const DEFAULT_BACKOFF_BASE_MS = 500;
 const DEFAULT_BACKOFF_MAX_MS = 15000;
 const DEFAULT_JITTER_MS = 250;
+const QUALIFIED_SYMBOL_RE = /^[A-Z0-9._-]{1,20}:[A-Z0-9._!&^-]{1,24}$/;
 
 export class LiveWsClient {
   private ws: WebSocket | null = null;
@@ -72,7 +73,7 @@ export class LiveWsClient {
   subscribeQuotes(symbol: string, listener: QuoteListener): () => void {
     const sym = symbol.trim().toUpperCase();
     if (!sym) return () => {};
-    if (!sym.includes(":")) {
+    if (sym.includes("..") || !QUALIFIED_SYMBOL_RE.test(sym)) {
       this.emitStatus({
         type: "error",
         code: "INVALID_SYMBOL",
@@ -134,7 +135,7 @@ export class LiveWsClient {
     const iv = interval.trim();
     const sess = sessionType.trim().toLowerCase();
     if (!sym) return () => {};
-    if (!sym.includes(":")) {
+    if (sym.includes("..") || !QUALIFIED_SYMBOL_RE.test(sym)) {
       this.emitStatus({
         type: "error",
         code: "INVALID_SYMBOL",

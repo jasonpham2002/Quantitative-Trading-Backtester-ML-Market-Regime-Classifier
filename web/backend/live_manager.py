@@ -555,6 +555,7 @@ class _BarStreamEntry:
     watchdog_task: asyncio.Task[Any] | None = None
     verify_task: asyncio.Task[Any] | None = None
     verify_target_ts: int | None = None
+    verify_gen: int | None = None
     reconnect_task: asyncio.Task[Any] | None = None
     poll_task: asyncio.Task[Any] | None = None
     grace_task: asyncio.Task[Any] | None = None
@@ -1399,7 +1400,8 @@ class LiveMarketHub:
                             self._bar_entries.pop(key, None)
                         await self._teardown_bar_entry(entry)
                     elif entry.grace_task is None:
-                        entry.state = "GRACE_IDLE"
+                        if entry.state not in ("BACKFILLING", "CONNECTING", "RECONNECTING"):
+                            entry.state = "GRACE_IDLE"
                         entry.idle_since_mono = self._mono_fn()
                         entry.grace_task = asyncio.create_task(self._bar_grace_expire(entry))
                 raise rollback_err
@@ -1436,7 +1438,8 @@ class LiveMarketHub:
             return False
         removed = entry.subscribers.pop(subscriber_id, None) is not None
         if not entry.subscribers and entry.grace_task is None and not entry.stopping:
-            entry.state = "GRACE_IDLE"
+            if entry.state not in ("BACKFILLING", "CONNECTING", "RECONNECTING"):
+                entry.state = "GRACE_IDLE"
             entry.idle_since_mono = self._mono_fn()
             entry.grace_task = asyncio.create_task(self._bar_grace_expire(entry))
         return removed
@@ -1459,7 +1462,8 @@ class LiveMarketHub:
             if entry is not None:
                 entry.subscribers.pop(subscriber_id, None)
                 if not entry.subscribers and entry.grace_task is None and not entry.stopping:
-                    entry.state = "GRACE_IDLE"
+                    if entry.state not in ("BACKFILLING", "CONNECTING", "RECONNECTING"):
+                        entry.state = "GRACE_IDLE"
                     entry.idle_since_mono = self._mono_fn()
                     entry.grace_task = asyncio.create_task(self._bar_grace_expire(entry))
 
@@ -1619,6 +1623,10 @@ class LiveMarketHub:
                 if schedule_on_error and not entry.stopping and not self._shutting_down and entry.subscribers:
                     self._schedule_bar_reconnect(entry, entry.generation)
                 return False
+            await _cancel_and_await(entry.verify_task, timeout_sec=0.2)
+            entry.verify_task = None
+            entry.verify_target_ts = None
+            entry.verify_gen = None
             entry.generation += 1
             gen = entry.generation
             entry.state = "BACKFILLING" if is_reconnect else "CONNECTING"
@@ -1715,24 +1723,25 @@ class LiveMarketHub:
             entry.last_event_mono = self._mono_fn()
             entry.drain_task = asyncio.create_task(self._drain_bar_iterator(entry, sub, gen))
 
-            if is_reconnect:
-                ok = await self._run_reconnect_backfill(entry, gen)
-                if ok:
-                    # Yield once so an EOF queued on the replacement iterator surfaces on drain_task.
-                    await asyncio.sleep(0)
-                drain_dead = entry.drain_task is None or entry.drain_task.done()
-                if not ok or drain_dead:
-                    if entry.generation == gen:
-                        entry.generation += 1
-                        old_sub, old_drain, old_lease = entry.sub, entry.drain_task, entry.lease
-                        entry.sub, entry.drain_task, entry.lease = None, None, None
-                        await self._stop_upstream_handle(old_sub, old_drain, old_lease, f"bar:{entry.canonical_symbol}:bf_retry")
-                    if schedule_on_error and not entry.stopping and not self._shutting_down and entry.subscribers:
-                        self._schedule_bar_reconnect(entry, entry.generation)
-                    return False
-                entry.backoff_attempt = 0
-            else:
-                entry.backoff_attempt = 0
+            ok = await self._run_reconnect_backfill(entry, gen) if is_reconnect else True
+            if ok:
+                # Yield once so an EOF or pending_overflow queued on the subscription surfaces before returning.
+                await asyncio.sleep(0)
+            drain_dead = entry.drain_task is None or entry.drain_task.done()
+            if not ok or drain_dead or entry.pending_overflow:
+                if entry.generation == gen:
+                    entry.generation += 1
+                    old_sub, old_drain, old_lease = entry.sub, entry.drain_task, entry.lease
+                    entry.sub, entry.drain_task, entry.lease = None, None, None
+                    await _cancel_and_await(entry.verify_task, timeout_sec=0.2)
+                    entry.verify_task = None
+                    entry.verify_target_ts = None
+                    entry.verify_gen = None
+                    await self._stop_upstream_handle(old_sub, old_drain, old_lease, f"bar:{entry.canonical_symbol}:bf_retry")
+                if schedule_on_error and not entry.stopping and not self._shutting_down and entry.subscribers:
+                    self._schedule_bar_reconnect(entry, entry.generation)
+                return False
+            entry.backoff_attempt = 0
             if entry.watchdog_task is None or entry.watchdog_task.done():
                 entry.watchdog_task = asyncio.create_task(self._bar_watchdog_loop(entry))
             return True
@@ -1787,6 +1796,7 @@ class LiveMarketHub:
                         await _cancel_and_await(entry.verify_task, timeout_sec=0.2)
                         entry.verify_task = None
                         entry.verify_target_ts = None
+                        entry.verify_gen = None
                     self._broadcast_bar_entry(
                         entry,
                         self._build_bar_event(
@@ -1857,9 +1867,11 @@ class LiveMarketHub:
             and not entry.stopping
             and not self._shutting_down
             and entry.generation == gen
-            and (entry.verify_task is None or entry.verify_task.done())
+            and (entry.verify_task is None or entry.verify_task.done() or entry.verify_gen != gen)
         ):
             self._schedule_verify_timer(entry, int(entry.current_forming_bar["timestamp"]))
+        if not entry.subscribers and entry.grace_task is not None and not entry.grace_task.done() and not entry.stopping:
+            entry.state = "GRACE_IDLE"
         return True
 
     async def _drain_bar_iterator(self, entry: _BarStreamEntry, sub: Any, gen: int) -> None:
@@ -1894,6 +1906,7 @@ class LiveMarketHub:
                 await _cancel_and_await(entry.consumer_task, timeout_sec=0.5)
                 entry.verify_task = None
                 entry.verify_target_ts = None
+                entry.verify_gen = None
                 entry.watchdog_task = None
                 entry.consumer_task = None
                 entry.state = "DISCONNECTED"
@@ -2009,7 +2022,7 @@ class LiveMarketHub:
 
         cur_ts = int(cur["timestamp"])
         if ts_int == cur_ts:
-            if entry.verify_task is None or entry.verify_task.done():
+            if entry.verify_task is None or entry.verify_task.done() or entry.verify_gen != entry.generation:
                 self._schedule_verify_timer(entry, cur_ts)
             if _ohlcv_equal(cur, bar):
                 entry.duplicate_events += 1
@@ -2027,6 +2040,7 @@ class LiveMarketHub:
             entry.verify_task.cancel()
         entry.verify_task = None
         entry.verify_target_ts = None
+        entry.verify_gen = None
         if entry.state == "VERIFY_RETRY":
             entry.state = "STREAMING"
         self._record_finalized(entry, cur)
@@ -2044,12 +2058,18 @@ class LiveMarketHub:
         )
 
     def _schedule_verify_timer(self, entry: _BarStreamEntry, bar_ts: int) -> None:
-        if entry.verify_task is not None and entry.verify_target_ts == bar_ts and not entry.verify_task.done():
+        if (
+            entry.verify_task is not None
+            and entry.verify_target_ts == bar_ts
+            and entry.verify_gen == entry.generation
+            and not entry.verify_task.done()
+        ):
             return
         if entry.verify_task is not None and not entry.verify_task.done():
             entry.verify_task.cancel()
         entry.verify_target_ts = bar_ts
         gen = entry.generation
+        entry.verify_gen = gen
         entry.verify_task = asyncio.create_task(self._verify_bar_close(entry, bar_ts, gen))
 
     async def _verify_bar_close(self, entry: _BarStreamEntry, bar_ts: int, gen: int) -> None:
@@ -2073,7 +2093,7 @@ class LiveMarketHub:
                     return
                 if entry.last_finalized_bar_ts is not None and bar_ts <= entry.last_finalized_bar_ts:
                     return
-                if entry.subscribers and entry.state != "GRACE_IDLE":
+                if entry.subscribers and entry.state == "STREAMING":
                     entry.state = "VERIFY_RETRY"
                 try:
                     ver_res = await self.provider.async_get_historical(
@@ -2146,6 +2166,7 @@ class LiveMarketHub:
             if entry.verify_target_ts == bar_ts and entry.verify_task is asyncio.current_task():
                 entry.verify_task = None
                 entry.verify_target_ts = None
+                entry.verify_gen = None
             if (
                 entry.state == "VERIFY_RETRY"
                 and not entry.stopping
@@ -2202,6 +2223,7 @@ class LiveMarketHub:
             await _cancel_and_await(entry.verify_task, timeout_sec=0.3)
             entry.verify_task = None
             entry.verify_target_ts = None
+            entry.verify_gen = None
             entry.state = "RECONNECTING"
             entry.reconnect_count += 1
             self._total_reconnects += 1
@@ -2403,6 +2425,7 @@ class LiveMarketHub:
         entry.watchdog_task = None
         entry.verify_task = None
         entry.verify_target_ts = None
+        entry.verify_gen = None
         entry.reconnect_task = None
         entry.poll_task = None
         entry.consumer_task = None
