@@ -1241,6 +1241,202 @@ class TestLiveStreamingHub(unittest.TestCase):
                     with self.assertRaises(WebSocketDisconnect):
                         ws.receive_text()
 
+    def test_19_sync_bootstrap_callback_during_subscribe_bars_setup(self) -> None:
+        cutoff = 1_750_000_000
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                def _on_bar(_sym: str, _iv: str, sub: _FakeChannelSub, _cb: Any) -> None:
+                    # Emit 5 snapshot bars synchronously before async_subscribe_bars returns.
+                    for k in range(5):
+                        ts = cutoff - (4 - k) * 60
+                        sub.push_sync_callback_only(_FakeCandle("AMEX:SPY", ts, 500, 501, 499, 500.5))
+
+                prov = _FakeLiveProvider(
+                    on_bar_sub=_on_bar,
+                    hist_fn=lambda ident, kw: _make_hist_result(
+                        ident, [(cutoff, 500, 501, 499, 500.5, 10)], last_bar_complete=True
+                    ),
+                )
+                hub = LiveMarketHub(prov, lock_path=self._tmp_lock(td), stale_check_interval_sec=10.0)
+                await hub.start()
+                s = hub.register_subscriber(kind="ws")
+                try:
+                    await hub.subscribe_bars(s.subscriber_id, "AMEX:SPY", interval="1m")
+                    evs = await _drain_events(s, lambda e: len(e) >= 5, timeout=2.0)
+                    self.assertEqual(len(evs), 5)
+                    self.assertTrue(all(e.get("event_kind") == "bootstrap" and not e.get("is_finalized") for e in evs))
+                    self.assertEqual(hub.get_status()["late_correction_events"], 0)
+                finally:
+                    await hub.shutdown()
+
+        asyncio.run(_run())
+
+    def test_20_initial_bootstrap_prefetch_failure_retries_without_false_finalized(self) -> None:
+        cutoff = 1_750_000_000
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                calls = {"n": 0}
+
+                def _hist(ident: InstrumentIdentity, kw: dict[str, Any]) -> HistoricalFetchResult:
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        raise ProviderConnectionError("transient bootstrap failure")
+                    rows = [(cutoff - (4 - k) * 60, 500, 501, 499, 500 + k * 0.1, 10) for k in range(5)]
+                    return _make_hist_result(ident, rows, last_bar_complete=True)
+
+                prov = _FakeLiveProvider(hist_fn=_hist)
+                hub = LiveMarketHub(
+                    prov,
+                    lock_path=self._tmp_lock(td),
+                    backoff_base_sec=0.01,
+                    backoff_jitter_sec=0.0,
+                    stale_check_interval_sec=10.0,
+                )
+                await hub.start()
+                s = hub.register_subscriber(kind="ws")
+                try:
+                    await hub.subscribe_bars(s.subscriber_id, "AMEX:SPY", interval="1m")
+                    for _ in range(50):
+                        if prov.bar_subs:
+                            break
+                        await asyncio.sleep(0.01)
+                    self.assertEqual(len(prov.bar_subs), 1)
+                    chan = prov.bar_subs[0][2]
+                    # Push the historical cutoff bar; it must classify as bootstrap, not finalized/late_correction.
+                    await chan.push(_FakeCandle("AMEX:SPY", cutoff, 500, 501, 499, 500.4))
+                    evs = await _drain_events(s, lambda e: any(x.get("type") == "bar" for x in e), timeout=2.0)
+                    bar_evs = [x for x in evs if x.get("type") == "bar"]
+                    self.assertEqual(len(bar_evs), 1)
+                    self.assertEqual(bar_evs[0]["event_kind"], "bootstrap")
+                    self.assertFalse(bar_evs[0]["is_finalized"])
+                    self.assertFalse(any(x.get("is_finalized") for x in bar_evs))
+                finally:
+                    await hub.shutdown()
+
+        asyncio.run(_run())
+
+    def test_21_reconnect_snapshot_burst_no_false_overflow_or_late_correction(self) -> None:
+        base_ts = 1_750_000_000
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                bf_gate = asyncio.Event()
+                bf_started = asyncio.Event()
+                mode = {"reconnect": False}
+
+                async def _hist(ident: InstrumentIdentity, kw: dict[str, Any]) -> HistoricalFetchResult:
+                    if kw.get("start_utc") is None:
+                        return _make_hist_result(ident, [(base_ts, 100, 101, 99, 100, 10)], last_bar_complete=True)
+                    if mode["reconnect"] and not bf_started.is_set():
+                        bf_started.set()
+                        await bf_gate.wait()
+                    return _make_hist_result(
+                        ident,
+                        [(base_ts + 60, 100, 101, 99, 100.5, 10)],
+                        last_bar_complete=True,
+                    )
+
+                prov = _FakeLiveProvider(hist_fn=_hist)
+                hub = LiveMarketHub(
+                    prov,
+                    lock_path=self._tmp_lock(td),
+                    backoff_base_sec=0.005,
+                    backoff_jitter_sec=0.0,
+                    reconcile_buffer_maxlen=3,
+                    stale_check_interval_sec=10.0,
+                )
+                await hub.start()
+                s = hub.register_subscriber(kind="ws")
+                try:
+                    await hub.subscribe_bars(s.subscriber_id, "AMEX:SPY", interval="1m")
+                    chan0 = prov.bar_subs[0][2]
+                    await chan0.push(_FakeCandle("AMEX:SPY", base_ts + 60, 100, 101, 99, 100.5))
+                    await chan0.push(_FakeCandle("AMEX:SPY", base_ts + 120, 100, 101, 99, 101.0))
+
+                    mode["reconnect"] = True
+                    chan0.trigger_eof()
+                    await asyncio.wait_for(bf_started.wait(), timeout=3.0)
+                    chan1 = prov.bar_subs[1][2]
+                    # 100 snapshot bars <= last_finalized_bar_ts (base_ts + 60) during BACKFILLING.
+                    for k in range(100):
+                        ts = base_ts + 60 - (99 - k) * 60
+                        chan1.push_sync_callback_only(_FakeCandle("AMEX:SPY", ts, 100, 101, 99, 100.5))
+                    bf_gate.set()
+                    await asyncio.sleep(0.05)
+
+                    # Late snapshot bar <= cutoff after backfill must classify as bootstrap (not late_correction).
+                    await chan1.push(_FakeCandle("AMEX:SPY", base_ts - 60, 100, 101, 99, 100.0))
+                    # Next two live bars transition BOOTSTRAPPING -> STREAMING and finalize cleanly.
+                    await chan1.push(_FakeCandle("AMEX:SPY", base_ts + 120, 100, 102, 99, 101.2))
+                    await chan1.push(_FakeCandle("AMEX:SPY", base_ts + 180, 101, 103, 100, 102.0))
+
+                    evs = await _drain_events(
+                        s,
+                        lambda e: any(x.get("timestamp") == base_ts + 120 and x.get("is_finalized") for x in e),
+                        timeout=3.0,
+                    )
+                    st = hub.get_status()
+                    self.assertEqual(st["reconcile_overflow_count"], 0)
+                    self.assertEqual(st["late_correction_events"], 0)
+                    self.assertTrue(any(x.get("timestamp") == base_ts - 60 and x.get("event_kind") == "bootstrap" for x in evs))
+                    self.assertTrue(any(x.get("timestamp") == base_ts + 120 and x.get("is_finalized") for x in evs))
+                finally:
+                    await hub.shutdown()
+
+        asyncio.run(_run())
+
+    def test_22_extended_poll_survives_idle_grace_and_reports_grace_state(self) -> None:
+        base_ts = int(dt.datetime(2025, 7, 2, 12, 0, 0, tzinfo=UTC).timestamp())
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                state = {"new_bar": False}
+
+                def _hist(ident: InstrumentIdentity, kw: dict[str, Any]) -> HistoricalFetchResult:
+                    if not state["new_bar"]:
+                        return _make_hist_result(ident, [(base_ts, 500, 501, 499, 500, 10)], session_type="extended", last_bar_complete=True)
+                    return _make_hist_result(ident, [(base_ts + 60, 500, 502, 499, 501.5, 20)], session_type="extended", last_bar_complete=True)
+
+                prov = _FakeLiveProvider(hist_fn=_hist)
+                hub = LiveMarketHub(
+                    prov,
+                    lock_path=self._tmp_lock(td),
+                    idle_grace_sec=0.5,
+                    poll_interval_override_sec=0.04,
+                )
+                await hub.start()
+                s1 = hub.register_subscriber(kind="ws")
+                s2 = hub.register_subscriber(kind="ws")
+                try:
+                    await hub.subscribe_bars(s1.subscriber_id, "AMEX:SPY", interval="1m", session_type="extended")
+                    calls_after_boot = len(prov.hist_calls)
+                    await hub.unsubscribe_bars(s1.subscriber_id, "AMEX:SPY", interval="1m", session_type="extended")
+                    st_grace = hub.get_status()["bar_streams"][0]
+                    self.assertEqual(st_grace["state"], "GRACE_IDLE")
+                    self.assertTrue(st_grace["idle_grace_active"])
+
+                    # Wait past >2 poll cycles while idle: task stays alive and does not poll or re-bootstrap.
+                    await asyncio.sleep(0.14)
+                    self.assertEqual(len(prov.hist_calls), calls_after_boot)
+
+                    # Re-attach within grace window: restores POLL_STREAMING without re-bootstrapping.
+                    info = await hub.subscribe_bars(s2.subscriber_id, "AMEX:SPY", interval="1m", session_type="extended")
+                    self.assertEqual(info["state"], "POLL_STREAMING")
+                    self.assertEqual(len(prov.hist_calls), calls_after_boot)
+
+                    state["new_bar"] = True
+                    evs = await _drain_events(s2, lambda e: any(x.get("is_finalized") for x in e), timeout=3.0)
+                    finals = [x for x in evs if x.get("is_finalized")]
+                    self.assertEqual(len(finals), 1)
+                    self.assertEqual(finals[0]["timestamp"], base_ts + 60)
+                    self.assertEqual(finals[0]["close"], 501.5)
+                finally:
+                    await hub.shutdown()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

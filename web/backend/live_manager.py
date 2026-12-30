@@ -531,6 +531,7 @@ class _BarStreamEntry:
     reconcile_buffer: deque[dict[str, Any]] = field(init=False)
     reconcile_overflow: bool = False
     pending_overflow: bool = False
+    bootstrapped: bool = False
     bootstrap_cutoff_ts: int | None = None
     last_finalized_bar_ts: int | None = None
     current_forming_bar: dict[str, Any] | None = None
@@ -807,6 +808,8 @@ class LiveMarketHub:
             if entry.grace_task is not None:
                 await _cancel_and_await(entry.grace_task, timeout_sec=0.5)
                 entry.grace_task = None
+                if entry.sub is not None and entry.state == "GRACE_IDLE":
+                    entry.state = "STREAMING"
             entry.idle_since_mono = None
             is_new_for_sub = subscriber_id not in entry.subscribers
             entry.subscribers[subscriber_id] = subscriber
@@ -848,6 +851,7 @@ class LiveMarketHub:
             if entry.subscribers.pop(subscriber_id, None) is not None:
                 removed.append(canon)
             if not entry.subscribers and entry.grace_task is None and not entry.stopping:
+                entry.state = "GRACE_IDLE"
                 entry.idle_since_mono = self._mono_fn()
                 entry.grace_task = asyncio.create_task(self._quote_grace_expire(entry))
         return removed
@@ -1124,17 +1128,26 @@ class LiveMarketHub:
         if entry.grace_task is not None:
             await _cancel_and_await(entry.grace_task, timeout_sec=0.5)
             entry.grace_task = None
+            if entry.state == "GRACE_IDLE":
+                if entry.live_transport == "poll_historical":
+                    entry.state = "POLL_STREAMING"
+                elif entry.sub is not None:
+                    entry.state = (
+                        "BOOTSTRAPPING"
+                        if (entry.current_forming_bar is None and entry.bootstrap_cutoff_ts is not None)
+                        else "STREAMING"
+                    )
         entry.idle_since_mono = None
         entry.subscribers[subscriber_id] = subscriber
         subscriber.bar_keys.add(key)
 
         async with entry.start_lock:
             if entry.live_transport == "poll_historical":
-                if entry.poll_task is None and not entry.stopping and not self._shutting_down:
+                if (entry.poll_task is None or entry.poll_task.done()) and not entry.stopping and not self._shutting_down:
                     await self._start_poll_bar_entry(entry)
             else:
                 if entry.sub is None and entry.reconnect_task is None and not entry.stopping and not self._shutting_down:
-                    await self._connect_bar_entry(entry, is_reconnect=False)
+                    await self._connect_bar_entry(entry, is_reconnect=entry.bootstrapped)
 
         return {
             "symbol": entry.canonical_symbol,
@@ -1168,6 +1181,7 @@ class LiveMarketHub:
             return False
         removed = entry.subscribers.pop(subscriber_id, None) is not None
         if not entry.subscribers and entry.grace_task is None and not entry.stopping:
+            entry.state = "GRACE_IDLE"
             entry.idle_since_mono = self._mono_fn()
             entry.grace_task = asyncio.create_task(self._bar_grace_expire(entry))
         return removed
@@ -1182,6 +1196,7 @@ class LiveMarketHub:
             if entry is not None:
                 entry.subscribers.pop(subscriber_id, None)
                 if not entry.subscribers and entry.grace_task is None and not entry.stopping:
+                    entry.state = "GRACE_IDLE"
                     entry.idle_since_mono = self._mono_fn()
                     entry.grace_task = asyncio.create_task(self._quote_grace_expire(entry))
         for key in list(subscriber.bar_keys):
@@ -1189,6 +1204,7 @@ class LiveMarketHub:
             if entry is not None:
                 entry.subscribers.pop(subscriber_id, None)
                 if not entry.subscribers and entry.grace_task is None and not entry.stopping:
+                    entry.state = "GRACE_IDLE"
                     entry.idle_since_mono = self._mono_fn()
                     entry.grace_task = asyncio.create_task(self._bar_grace_expire(entry))
 
@@ -1266,6 +1282,10 @@ class LiveMarketHub:
         if entry.stopping or self._shutting_down or entry.generation != gen:
             return
         if entry.state == "BACKFILLING":
+            raw_ts_bf = _strict_int_ts(raw.get("timestamp"))
+            # Ignore reconnect create_series snapshot bars already finalized so they cannot trigger false overflow.
+            if raw_ts_bf is not None and entry.last_finalized_bar_ts is not None and raw_ts_bf <= entry.last_finalized_bar_ts:
+                return
             if len(entry.reconcile_buffer) >= entry.reconcile_buffer.maxlen:
                 entry.reconcile_overflow = True
                 entry.reconcile_overflow_count += 1
@@ -1355,9 +1375,12 @@ class LiveMarketHub:
             if entry.last_finalized_bar_ts is not None:
                 cutoff = max(cutoff, entry.last_finalized_bar_ts)
             entry.bootstrap_cutoff_ts = cutoff
+            entry.bootstrapped = True
             for cbar in confirmed:
                 if entry.last_finalized_bar_ts is None or cbar["timestamp"] > entry.last_finalized_bar_ts:
                     self._record_finalized(entry, cbar)
+            # Enter BOOTSTRAPPING before subscribe_bars so synchronous setup callbacks classify as bootstrap.
+            entry.state = "BOOTSTRAPPING"
 
         on_cb = self._make_bar_callback(entry, gen)
         try:
@@ -1403,10 +1426,8 @@ class LiveMarketHub:
             ok = await self._run_reconnect_backfill(entry, gen)
             if not ok:
                 return
-            entry.state = "STREAMING"
             entry.backoff_attempt = 0
         else:
-            entry.state = "BOOTSTRAPPING"
             entry.backoff_attempt = 0
         if entry.watchdog_task is None or entry.watchdog_task.done():
             entry.watchdog_task = asyncio.create_task(self._bar_watchdog_loop(entry))
@@ -1486,12 +1507,15 @@ class LiveMarketHub:
                 self._schedule_bar_reconnect(entry, gen)
             return False
 
-        # Replay buffered live callbacks strictly above the backfill high-water mark.
+        # Replay buffered live callbacks strictly above the backfill high-water mark; keep
+        # BOOTSTRAPPING until a bar strictly above cutoff arrives so late reconnect snapshots stay bootstrap.
         buffered = list(entry.reconcile_buffer)
         entry.reconcile_buffer.clear()
         entry.reconcile_overflow = False
         hwm = entry.last_finalized_bar_ts
-        entry.state = "STREAMING"
+        if hwm is not None:
+            entry.bootstrap_cutoff_ts = max(entry.bootstrap_cutoff_ts or 0, hwm)
+        entry.state = "BOOTSTRAPPING"
         for raw in buffered:
             raw_ts = _strict_int_ts(raw.get("timestamp"))
             if hwm is not None and raw_ts is not None and raw_ts <= hwm:
@@ -1581,14 +1605,8 @@ class LiveMarketHub:
                     self._build_bar_event(entry, bar, event_kind="bootstrap", is_finalized=False),
                 )
                 return
+            # Fall through into STREAMING so any pre-disconnect forming bar is finalized or updated cleanly.
             entry.state = "STREAMING"
-            entry.current_forming_bar = bar
-            self._schedule_verify_timer(entry, ts_int)
-            self._broadcast_bar_entry(
-                entry,
-                self._build_bar_event(entry, bar, event_kind="forming", is_finalized=False),
-            )
-            return
 
         # STREAMING classification
         if (entry.last_finalized_bar_ts is not None and ts_int <= entry.last_finalized_bar_ts) or (
@@ -1813,7 +1831,7 @@ class LiveMarketHub:
         entry.reconnect_task = None
         if entry.stopping or self._shutting_down or not entry.subscribers:
             return
-        await self._connect_bar_entry(entry, is_reconnect=True)
+        await self._connect_bar_entry(entry, is_reconnect=entry.bootstrapped)
 
     # ── Calendar-aligned historical polling for Extended / PreMarket / PostMarket ──
 
@@ -1860,8 +1878,10 @@ class LiveMarketHub:
                     wait_sec = max(0.0, (target - self._clock_fn().astimezone(UTC)).total_seconds())
                 if wait_sec > 0:
                     await self._sleep_async(wait_sec)
-                if entry.stopping or self._shutting_down or entry.generation != gen or not entry.subscribers:
+                if entry.stopping or self._shutting_down or entry.generation != gen:
                     return
+                if not entry.subscribers:
+                    continue
                 try:
                     res = await self.provider.async_get_historical(
                         entry.canonical_symbol,

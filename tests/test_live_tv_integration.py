@@ -342,13 +342,13 @@ class TestLivePhase5StreamingHub(unittest.TestCase):
 
     def test_phase5_five_second_live_quote_and_bar_hub_smoke(self) -> None:
         import tempfile
-        from live_manager import LiveMarketHub
-        from tv_provider import ProviderConfig, TradingViewProvider
-        from tv_symbols import SymbolResolver
-
         backend_dir = REPO_ROOT / "web" / "backend"
         if str(backend_dir) not in sys.path:
             sys.path.insert(0, str(backend_dir))
+
+        from live_manager import LiveMarketHub
+        from tv_provider import ProviderConfig, TradingViewProvider
+        from tv_symbols import SymbolResolver
 
         async def _run() -> None:
             with tempfile.TemporaryDirectory(prefix="qb_phase5_live_") as td:
