@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 import importlib.metadata
 import json
@@ -16,12 +17,13 @@ from urllib.parse import unquote
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 import math
+from pydantic import ValidationError
 import torch
 
 BACKEND_DIR = Path(__file__).resolve().parent
@@ -36,11 +38,13 @@ for _p in (str(BACKEND_DIR), str(BACKTEST_DIR)):
 from engine import get_strategy_schemas, list_datasets, run_backtest  # noqa: E402
 from history import RunHistoryStore  # noqa: E402
 from jobs import BacktestJobManager  # noqa: E402
+from live_manager import LiveDisabledError, LiveMarketHub, is_live_disabled  # noqa: E402
 from pipeline import get_shared_cache, get_shared_resolver  # noqa: E402
 from schemas import (  # noqa: E402
     BacktestConfigRequest,
     CompareRunsRequest,
     FrictionStressRequest,
+    LiveWsCommand,
     MonteCarloRequest,
     ParameterSweepRequest,
     PortfolioBuildRequest,
@@ -55,8 +59,20 @@ from tv_cache import (  # noqa: E402
     SnapshotIdentityMismatchError,
     SnapshotNotFoundError,
 )
-from tv_provider import ProviderConfig, ProviderError, redact_secrets  # noqa: E402
-from tv_symbols import InvalidSymbolError, SymbolResolver, SymbolResolutionError  # noqa: E402
+from tv_provider import (  # noqa: E402
+    ProviderConfig,
+    ProviderError,
+    ProviderTimeoutError,
+    UnsupportedIntervalError,
+    redact_secrets,
+)
+from tv_symbols import (  # noqa: E402
+    AmbiguousSymbolError,
+    InvalidSymbolError,
+    SymbolResolver,
+    SymbolResolutionError,
+    validate_symbol_input,
+)
 
 _SEARCH_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _SEARCH_HTML_RE = re.compile(r"<[^>]+>")
@@ -138,6 +154,7 @@ def _configure_app_routes(
     get_jm,
     get_cache,
     get_resolver,
+    get_live_mgr,
     dist_dir: Path,
 ) -> None:
     @fastapi_app.exception_handler(RequestValidationError)
@@ -151,6 +168,7 @@ def _configure_app_routes(
         device = "mps" if (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()) else "cpu"
         cfg = ProviderConfig.from_env()
         auth_mode = cfg.auth_mode
+        disabled, _reason = is_live_disabled()
         feed_note = (
             "Anonymous TradingView mode may serve delayed exchange quotes (typically 15m for select equities); "
             "daily settled historical bars are unaffected after session close."
@@ -165,6 +183,7 @@ def _configure_app_routes(
             "auth_mode": auth_mode,
             "data_server": cfg.data_server,
             "feed_delay_note": feed_note,
+            "live_enabled": not disabled,
         }
 
     @fastapi_app.get("/api/symbols/search")
@@ -422,6 +441,225 @@ def _configure_app_routes(
             raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
         return summary
 
+    # ── Phase 5: Live Streaming (quotes & bars only; paper reserved for Phase 6) ──
+
+    @fastapi_app.get("/api/live/status")
+    def api_live_status():
+        return get_live_mgr().get_status()
+
+    @fastapi_app.get("/api/live/quotes/events")
+    async def api_live_quotes_sse(
+        request: Request,
+        symbols: str = Query(..., min_length=1, max_length=512),
+    ):
+        lm: LiveMarketHub = get_live_mgr()
+        if not lm.live_enabled:
+            raise HTTPException(status_code=503, detail=lm.disabled_reason or "Live streaming is disabled.")
+        raw_parts = [s.strip() for s in symbols.split(",") if s.strip()]
+        if not raw_parts or len(raw_parts) > 20:
+            raise HTTPException(status_code=422, detail="Provide between 1 and 20 comma-separated symbols.")
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for part in raw_parts:
+            try:
+                norm = validate_symbol_input(part)
+            except InvalidSymbolError as exc:
+                raise HTTPException(status_code=422, detail=redact_secrets(str(exc))) from exc
+            if norm not in seen:
+                seen.add(norm)
+                cleaned.append(norm)
+
+        await lm.start()
+        sub = lm.register_subscriber(kind="sse")
+        try:
+            canons = await lm.subscribe_quotes(sub.subscriber_id, cleaned)
+        except AmbiguousSymbolError as exc:
+            await lm.unsubscribe_all(sub.subscriber_id)
+            raise HTTPException(
+                status_code=422,
+                detail={"message": redact_secrets(str(exc)), "candidates": exc.candidates},
+            ) from exc
+        except (InvalidSymbolError, ValueError) as exc:
+            await lm.unsubscribe_all(sub.subscriber_id)
+            raise HTTPException(status_code=422, detail=redact_secrets(str(exc))) from exc
+        except LiveDisabledError as exc:
+            await lm.unsubscribe_all(sub.subscriber_id)
+            raise HTTPException(status_code=503, detail=redact_secrets(str(exc))) from exc
+        except Exception as exc:
+            await lm.unsubscribe_all(sub.subscriber_id)
+            raise HTTPException(status_code=502, detail=redact_secrets(f"{type(exc).__name__}: {exc}")) from exc
+
+        async def _event_gen():
+            try:
+                init_json = json.dumps({"type": "subscribed", "stream": "quotes", "symbols": canons}, allow_nan=False)
+                yield f"event: subscribed\ndata: {init_json}\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        item = await asyncio.wait_for(sub.queue.get(), timeout=15.0)
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+                        continue
+                    if item is None:
+                        break
+                    ev_name = str(item.get("type") or "message")
+                    yield f"event: {ev_name}\ndata: {json.dumps(item, allow_nan=False)}\n\n"
+            finally:
+                await lm.unsubscribe_all(sub.subscriber_id)
+
+        return StreamingResponse(
+            _event_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @fastapi_app.websocket("/api/live/ws")
+    async def api_live_ws(websocket: WebSocket):
+        await websocket.accept()
+        lm: LiveMarketHub = get_live_mgr()
+        if not lm.live_enabled:
+            await websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "error",
+                        "code": "LIVE_DISABLED",
+                        "detail": lm.disabled_reason or "Live streaming is disabled.",
+                    },
+                    allow_nan=False,
+                )
+            )
+            await websocket.close(code=1008)
+            return
+
+        await lm.start()
+        sub = lm.register_subscriber(kind="ws")
+
+        async def _sender_loop() -> None:
+            while True:
+                item = await sub.queue.get()
+                if item is None:
+                    try:
+                        await websocket.close(code=1012)
+                    except Exception:
+                        pass
+                    return
+                await websocket.send_text(json.dumps(item, allow_nan=False))
+
+        sender_task = asyncio.create_task(_sender_loop())
+        try:
+            while True:
+                raw_text = await websocket.receive_text()
+                try:
+                    payload = json.loads(raw_text)
+                except ValueError:
+                    sub.deliver({"type": "error", "code": "INVALID_JSON", "detail": "WebSocket frame must be valid JSON."})
+                    continue
+                if not isinstance(payload, dict):
+                    sub.deliver({"type": "error", "code": "INVALID_COMMAND", "detail": "Command payload must be a JSON object."})
+                    continue
+                try:
+                    cmd = LiveWsCommand.model_validate(payload)
+                except ValidationError as exc:
+                    sub.deliver(
+                        {
+                            "type": "error",
+                            "code": "VALIDATION_ERROR",
+                            "detail": _sanitize_validation_errors(exc.errors()),
+                        }
+                    )
+                    continue
+
+                action = cmd.action
+                if action == "ping":
+                    sub.deliver({"type": "pong"})
+                    continue
+                if action in ("subscribe_paper", "unsubscribe_paper"):
+                    sub.deliver(
+                        {
+                            "type": "error",
+                            "code": "NOT_IMPLEMENTED_PHASE6",
+                            "action": action,
+                            "detail": "Paper trading live subscriptions are reserved for Phase 6.",
+                        }
+                    )
+                    continue
+
+                try:
+                    if action == "subscribe_quotes":
+                        if not cmd.symbols:
+                            sub.deliver({"type": "error", "code": "VALIDATION_ERROR", "detail": "symbols must be a non-empty list."})
+                            continue
+                        canons = await lm.subscribe_quotes(sub.subscriber_id, cmd.symbols)
+                        sub.deliver({"type": "subscribed", "stream": "quotes", "symbols": canons})
+                    elif action == "unsubscribe_quotes":
+                        removed = await lm.unsubscribe_quotes(sub.subscriber_id, cmd.symbols)
+                        sub.deliver({"type": "unsubscribed", "stream": "quotes", "symbols": removed})
+                    elif action == "subscribe_bars":
+                        if not cmd.symbol:
+                            sub.deliver({"type": "error", "code": "VALIDATION_ERROR", "detail": "symbol is required for subscribe_bars."})
+                            continue
+                        info = await lm.subscribe_bars(
+                            sub.subscriber_id,
+                            cmd.symbol,
+                            interval=cmd.interval or "1m",
+                            session_type=cmd.session_type or "regular",
+                        )
+                        sub.deliver({"type": "subscribed", "stream": "bars", **info})
+                    elif action == "unsubscribe_bars":
+                        if not cmd.symbol:
+                            sub.deliver({"type": "error", "code": "VALIDATION_ERROR", "detail": "symbol is required for unsubscribe_bars."})
+                            continue
+                        removed_ok = await lm.unsubscribe_bars(
+                            sub.subscriber_id,
+                            cmd.symbol,
+                            interval=cmd.interval or "1m",
+                            session_type=cmd.session_type or "regular",
+                        )
+                        sub.deliver(
+                            {
+                                "type": "unsubscribed",
+                                "stream": "bars",
+                                "symbol": cmd.symbol,
+                                "interval": cmd.interval or "1m",
+                                "session_type": cmd.session_type or "regular",
+                                "removed": removed_ok,
+                            }
+                        )
+                except AmbiguousSymbolError as exc:
+                    sub.deliver(
+                        {
+                            "type": "error",
+                            "code": "AMBIGUOUS_SYMBOL",
+                            "action": action,
+                            "detail": redact_secrets(str(exc)),
+                            "candidates": exc.candidates,
+                        }
+                    )
+                except (InvalidSymbolError, UnsupportedIntervalError, ValueError) as exc:
+                    sub.deliver({"type": "error", "code": "VALIDATION_ERROR", "action": action, "detail": redact_secrets(str(exc))})
+                except ProviderTimeoutError as exc:
+                    sub.deliver({"type": "error", "code": "PROVIDER_TIMEOUT", "action": action, "detail": redact_secrets(str(exc))})
+                except (ProviderError, SymbolResolutionError) as exc:
+                    sub.deliver({"type": "error", "code": "PROVIDER_ERROR", "action": action, "detail": redact_secrets(str(exc))})
+                except LiveDisabledError as exc:
+                    sub.deliver({"type": "error", "code": "LIVE_DISABLED", "action": action, "detail": redact_secrets(str(exc))})
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            await lm.unsubscribe_all(sub.subscriber_id)
+            sender_task.cancel()
+            try:
+                await sender_task
+            except (asyncio.CancelledError, Exception):
+                pass
+
     if dist_dir.exists() and (dist_dir / "index.html").exists():
         assets_dir = dist_dir / "assets"
         if assets_dir.exists():
@@ -445,6 +683,19 @@ def _configure_app_routes(
             return FileResponse(str(dist_dir / "index.html"))
 
 
+def _resolve_default_live_lock_path() -> Path:
+    env_lock = os.environ.get("QUANT_LIVE_LOCK_PATH", "").strip()
+    if env_lock:
+        return Path(env_lock).expanduser().resolve()
+    env_cache = os.environ.get("QUANT_TV_CACHE_ROOT", "").strip()
+    if env_cache:
+        return Path(env_cache).expanduser().resolve() / "locks" / "live_owner.lock"
+    env_db = os.environ.get("QUANT_RUNS_DB_PATH", "").strip()
+    if env_db:
+        return Path(env_db).expanduser().resolve().parent / "locks" / "live_owner.lock"
+    return REPO_ROOT / "data" / "locks" / "live_owner.lock"
+
+
 def create_app(
     *,
     db_path: Path | str | None = None,
@@ -453,6 +704,10 @@ def create_app(
     resolver: SymbolResolver | None = None,
     history_store: RunHistoryStore | None = None,
     job_manager: BacktestJobManager | None = None,
+    live_manager: LiveMarketHub | None = None,
+    live_provider: Any = None,
+    live_lock_path: Path | str | None = None,
+    live_kwargs: dict[str, Any] | None = None,
     frontend_dist: Path | str | None = None,
 ) -> FastAPI:
     """Factory creating a FastAPI app instance with consistent resource resolution and ownership.
@@ -500,7 +755,19 @@ def create_app(
 
     runtime_lock = threading.RLock()
     explicit_mode = any(
-        v is not None for v in (db_path, cache_root, cache, resolver, history_store, job_manager)
+        v is not None
+        for v in (
+            db_path,
+            cache_root,
+            cache,
+            resolver,
+            history_store,
+            job_manager,
+            live_manager,
+            live_provider,
+            live_lock_path,
+            live_kwargs,
+        )
     )
     dist_dir = Path(frontend_dist).resolve() if frontend_dist is not None else FRONTEND_DIST
     iso_holder: dict[str, Any] = {"td": None}
@@ -529,13 +796,24 @@ def create_app(
             return _iso_dir() / "runs.db"
         return None
 
+    def _effective_live_lock_path() -> Path:
+        if live_lock_path is not None:
+            return Path(live_lock_path).expanduser().resolve()
+        if explicit_mode:
+            eff_cr = _effective_cache_root()
+            assert eff_cr is not None
+            return eff_cr / "locks" / "live_owner.lock"
+        return _resolve_default_live_lock_path()
+
     state_rt: dict[str, Any] = {
         "cache": eff_cache,
         "resolver": resolver,
         "store": eff_store,
         "jm": job_manager,
+        "live_mgr": live_manager,
         "owns_store": False,
         "owns_jm": False,
+        "owns_live": False,
     }
 
     def _publish() -> None:
@@ -543,18 +821,23 @@ def create_app(
         new_app.state.job_manager = state_rt["jm"]
         new_app.state.tv_cache = state_rt["cache"]
         new_app.state.tv_resolver = state_rt["resolver"]
+        new_app.state.live_manager = state_rt["live_mgr"]
 
     def _ensure_rt() -> dict[str, Any]:
         with runtime_lock:
             created_store = None
             created_jm = None
+            created_live = None
             try:
                 if state_rt["cache"] is None:
                     state_rt["cache"] = get_shared_cache(_effective_cache_root())
                 if state_rt["resolver"] is None:
                     prov_resolver = getattr(getattr(state_rt["cache"], "provider", None), "resolver", None)
+                    live_prov_resolver = getattr(live_provider, "resolver", None)
                     if eff_cache is not None and prov_resolver is not None:
                         state_rt["resolver"] = prov_resolver
+                    elif live_prov_resolver is not None:
+                        state_rt["resolver"] = live_prov_resolver
                     else:
                         state_rt["resolver"] = get_shared_resolver(_effective_cache_root())
                 st = state_rt["store"]
@@ -572,7 +855,20 @@ def create_app(
                     created_jm = BacktestJobManager(history_store=state_rt["store"], cache=state_rt["cache"])
                     state_rt["jm"] = created_jm
                     state_rt["owns_jm"] = True
+                if state_rt["live_mgr"] is None:
+                    prov = live_provider if live_provider is not None else getattr(state_rt["cache"], "provider", None)
+                    created_live = LiveMarketHub(
+                        prov,
+                        resolver=state_rt["resolver"],
+                        lock_path=_effective_live_lock_path(),
+                        **(dict(live_kwargs) if live_kwargs else {}),
+                    )
+                    state_rt["live_mgr"] = created_live
+                    state_rt["owns_live"] = True
             except Exception:
+                if created_live is not None:
+                    state_rt["live_mgr"] = None
+                    state_rt["owns_live"] = False
                 if created_jm is not None:
                     try:
                         created_jm.shutdown(wait=True)
@@ -592,13 +888,40 @@ def create_app(
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
-        _ensure_rt()
+        rt = _ensure_rt()
+        live_ref = rt["live_mgr"]
+        try:
+            if live_ref is not None:
+                await live_ref.start()
+        except Exception:
+            with runtime_lock:
+                if state_rt["live_mgr"] is not None and state_rt["owns_live"]:
+                    state_rt["live_mgr"] = None
+                    state_rt["owns_live"] = False
+                if state_rt["jm"] is not None and state_rt["owns_jm"]:
+                    state_rt["jm"].shutdown(wait=True)
+                    state_rt["jm"] = None
+                    state_rt["owns_jm"] = False
+                if state_rt["store"] is not None and state_rt["owns_store"]:
+                    state_rt["store"].close()
+                    state_rt["store"] = None
+                    state_rt["owns_store"] = False
+                _publish()
+            raise
         try:
             yield
         finally:
             with runtime_lock:
+                live_ref = state_rt["live_mgr"]
                 jm_ref = state_rt["jm"]
                 st_ref = state_rt["store"]
+                owns_live = state_rt["owns_live"]
+            if live_ref is not None and owns_live:
+                await live_ref.shutdown()
+            with runtime_lock:
+                if owns_live and state_rt["live_mgr"] is live_ref:
+                    state_rt["live_mgr"] = None
+                    state_rt["owns_live"] = False
                 if jm_ref is not None and state_rt["owns_jm"]:
                     jm_ref.shutdown(wait=True)
                     state_rt["jm"] = None
@@ -640,6 +963,7 @@ def create_app(
         get_jm=lambda: _get("jm"),
         get_cache=lambda: _get("cache"),
         get_resolver=lambda: _get("resolver"),
+        get_live_mgr=lambda: _get("live_mgr"),
         dist_dir=dist_dir,
     )
     # Callers that pass a DB location, store, or job manager expect consistent app.state immediately.
@@ -654,10 +978,11 @@ tv_cache: Any = None
 tv_resolver: Any = None
 history_store: Any = None
 job_manager: Any = None
+live_manager: Any = None
 
 
 def _ensure_default_runtime() -> None:
-    global tv_cache, tv_resolver, history_store, job_manager
+    global tv_cache, tv_resolver, history_store, job_manager, live_manager
     with _DEFAULT_RUNTIME_LOCK:
         if tv_cache is None:
             tv_cache = get_shared_cache()
@@ -667,6 +992,12 @@ def _ensure_default_runtime() -> None:
             history_store = RunHistoryStore()
         if job_manager is None:
             job_manager = BacktestJobManager(history_store=history_store, cache=tv_cache)
+        if live_manager is None:
+            live_manager = LiveMarketHub(
+                getattr(tv_cache, "provider", None),
+                resolver=tv_resolver,
+                lock_path=_resolve_default_live_lock_path(),
+            )
 
 
 def _get_default_store():
@@ -697,13 +1028,38 @@ def _get_default_resolver():
     return tv_resolver
 
 
+def _get_default_live_mgr():
+    if live_manager is not None:
+        return live_manager
+    _ensure_default_runtime()
+    return live_manager
+
+
 @asynccontextmanager
 async def _default_lifespan(_app: FastAPI):
+    global history_store, job_manager, live_manager
     _ensure_default_runtime()
+    try:
+        if live_manager is not None:
+            await live_manager.start()
+    except Exception:
+        with _DEFAULT_RUNTIME_LOCK:
+            live_manager = None
+            if job_manager is not None:
+                job_manager.shutdown(wait=True)
+                job_manager = None
+            if history_store is not None:
+                history_store.close()
+                history_store = None
+        raise
     try:
         yield
     finally:
-        global history_store, job_manager
+        with _DEFAULT_RUNTIME_LOCK:
+            lm_ref = live_manager
+            live_manager = None
+        if lm_ref is not None:
+            await lm_ref.shutdown()
         with _DEFAULT_RUNTIME_LOCK:
             if job_manager is not None:
                 job_manager.shutdown(wait=True)
@@ -736,5 +1092,6 @@ _configure_app_routes(
     get_jm=_get_default_jm,
     get_cache=_get_default_cache,
     get_resolver=_get_default_resolver,
+    get_live_mgr=_get_default_live_mgr,
     dist_dir=FRONTEND_DIST,
 )

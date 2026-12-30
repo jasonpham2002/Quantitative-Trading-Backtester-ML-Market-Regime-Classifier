@@ -9,9 +9,10 @@ import {
   Loader2,
   Moon,
   PanelLeft,
+  Radio,
   Sun,
 } from "lucide-react";
-import type { AppMode, BacktestMetadata, HealthInfo, ThemeMode } from "../types/backtest";
+import type { AppMode, BacktestMetadata, HealthInfo, LiveConnectionState, ThemeMode } from "../types/backtest";
 
 interface TopBarProps {
   theme: ThemeMode;
@@ -24,6 +25,8 @@ interface TopBarProps {
   onOpenJobs: () => void;
   metadata: BacktestMetadata | null;
   health?: HealthInfo | null;
+  liveState?: LiveConnectionState;
+  liveTransport?: "ws" | "sse" | "idle";
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
 }
@@ -39,6 +42,8 @@ export function TopBar({
   onOpenJobs,
   metadata,
   health,
+  liveState = "idle",
+  liveTransport = "idle",
   sidebarOpen,
   onToggleSidebar,
 }: TopBarProps) {
@@ -150,6 +155,21 @@ export function TopBar({
       </div>
 
       <div className="topbar__right" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+        {liveState !== "idle" && (
+          <span
+            className="meta-pill meta-pill--hide-md"
+            title={health?.feed_delay_note || "Live market data stream status"}
+          >
+            <Radio size={12} style={{ color: liveState === "connected" ? "var(--pos)" : liveState === "disabled" ? "var(--muted)" : "var(--warn)" }} />
+            <span className="mono">
+              {liveState === "connected"
+                ? (liveTransport === "sse" ? "SSE" : "WS")
+                : liveState === "disabled"
+                  ? "Off"
+                  : liveState}
+            </span>
+          </span>
+        )}
         <button
           type="button"
           className="icon-btn"

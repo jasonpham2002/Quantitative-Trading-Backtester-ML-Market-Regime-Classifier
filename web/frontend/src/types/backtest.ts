@@ -81,6 +81,92 @@ export interface HealthInfo {
   auth_mode: string;
   data_server: string;
   feed_delay_note: string;
+  live_enabled?: boolean;
+}
+
+export type LiveConnectionState =
+  | "idle"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "disconnected"
+  | "disabled";
+
+export interface LiveQuoteEvent {
+  type: "quote";
+  symbol: string;
+  timestamp: number;
+  date: string;
+  received_at_utc: string;
+  price: number;
+  volume: number | null;
+  bid: number | null;
+  ask: number | null;
+  change: number | null;
+  change_percent: number | null;
+  is_stale: boolean;
+  feed_delay_sec: number | null;
+  data_server?: string | null;
+}
+
+export interface LiveBarEvent {
+  type: "bar";
+  symbol: string;
+  interval: string;
+  session_type: string;
+  live_transport: "ws_stream" | "poll_historical";
+  event_kind: "bootstrap" | "forming" | "finalized" | "late_correction";
+  is_finalized: boolean;
+  confirmation_tier?: string | null;
+  date: string;
+  timestamp: number;
+  exchange_date: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number | null;
+  feed_delay_sec: number | null;
+  data_server?: string | null;
+}
+
+export interface LiveStreamStatusEvent {
+  type: "stream_status" | "bar_warning" | "error";
+  stream?: string;
+  symbol?: string;
+  interval?: string;
+  session_type?: string;
+  state?: string;
+  code?: string;
+  is_stale?: boolean;
+  detail?: unknown;
+}
+
+export interface LiveStatusResponse {
+  live_enabled: boolean;
+  disabled_reason: string | null;
+  worker_lock: { path: string; acquired: boolean; pid: number | null };
+  active_ws_clients: number;
+  active_sse_clients: number;
+  total_subscribers: number;
+  active_quote_subscriptions: number;
+  active_bar_subscriptions: number;
+  active_upstream_subscriptions: number;
+  pending_drain_tasks: number;
+  reconnect_count: number;
+  drained_events: number;
+  invalid_quote_events: number;
+  duplicate_quote_events: number;
+  invalid_bar_events: number;
+  duplicate_bar_events: number;
+  late_correction_events: number;
+  unconfirmed_bars_skipped: number;
+  reconcile_overflow_count: number;
+  dropped_slow_subscriber_events: number;
+  callback_errors: number;
+  auth_mode: string;
+  feed_delay_sec: number | null;
+  feed_delay_note: string;
 }
 
 export type AdjustmentMode = "dividends" | "splits" | "unadjusted";

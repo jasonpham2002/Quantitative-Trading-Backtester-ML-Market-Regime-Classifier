@@ -9,6 +9,9 @@ import type {
   InstrumentIdentity,
   JobDetail,
   JobSummary,
+  LiveQuoteEvent,
+  LiveStatusResponse,
+  LiveStreamStatusEvent,
   MonteCarloRequest,
   MonteCarloResultPayload,
   PortfolioBuildRequest,
@@ -269,5 +272,55 @@ export function subscribeJobsStream(
       // ignore malformed update
     }
   });
+  return () => es.close();
+}
+
+export async function getLiveStatus(): Promise<LiveStatusResponse> {
+  return fetchJson<LiveStatusResponse>("/api/live/status");
+}
+
+export function subscribeLiveQuotesSse(
+  symbols: string[],
+  handlers: {
+    onQuote: (quote: LiveQuoteEvent) => void;
+    onStatus?: (ev: LiveStreamStatusEvent) => void;
+    onError?: (message: string) => void;
+    onOpen?: () => void;
+  }
+): () => void {
+  const clean = Array.from(new Set(symbols.map((s) => s.trim().toUpperCase()).filter(Boolean)));
+  if (clean.length === 0) {
+    return () => {};
+  }
+  const params = new URLSearchParams({ symbols: clean.join(",") });
+  const es = new EventSource(`/api/live/quotes/events?${params.toString()}`);
+
+  es.onopen = () => {
+    handlers.onOpen?.();
+  };
+
+  es.addEventListener("quote", (ev: MessageEvent) => {
+    try {
+      const q = JSON.parse(ev.data) as LiveQuoteEvent;
+      if (q && typeof q.price === "number" && Number.isFinite(q.price) && q.price > 0) {
+        handlers.onQuote(q);
+      }
+    } catch {
+      // ignore malformed quote frame
+    }
+  });
+
+  es.addEventListener("stream_status", (ev: MessageEvent) => {
+    try {
+      handlers.onStatus?.(JSON.parse(ev.data) as LiveStreamStatusEvent);
+    } catch {
+      // ignore malformed status frame
+    }
+  });
+
+  es.onerror = () => {
+    handlers.onError?.("SSE quote stream interrupted; retrying...");
+  };
+
   return () => es.close();
 }

@@ -85,6 +85,9 @@ PHASE4_OFFLINE_TESTS: tuple[str, ...] = (
     "test_phase4_derived_context.py",
     "test_phase4_sealed_inference_axes_persistence.py",
 )
+PHASE5_OFFLINE_TESTS: tuple[str, ...] = (
+    "test_live_streaming.py",
+)
 LIVE_TESTS: tuple[str, ...] = ("test_live_tv_integration.py",)
 STANDALONE_HARNESSES: tuple[str, ...] = (
     "tests/challenge_m1_harness.py",
@@ -769,7 +772,13 @@ def _discover_existing_unit_patterns(cwd: Path) -> list[str]:
     tests_dir = cwd / "tests"
     if not tests_dir.exists():
         return []
-    excluded = set(PHASE0_OFFLINE_TESTS) | set(PHASE1_OFFLINE_TESTS) | set(PHASE2_OFFLINE_TESTS) | set(LIVE_TESTS)
+    excluded = (
+        set(PHASE0_OFFLINE_TESTS)
+        | set(PHASE1_OFFLINE_TESTS)
+        | set(PHASE2_OFFLINE_TESTS)
+        | set(PHASE5_OFFLINE_TESTS)
+        | set(LIVE_TESTS)
+    )
     return sorted(
         p.name
         for p in tests_dir.glob("test_*.py")
@@ -1103,6 +1112,7 @@ def main() -> int:
     parser.add_argument("--cwd", type=Path, default=REPO_ROOT, help="Repository root containing source/tests")
     parser.add_argument("--phase2-only", action="store_true", help="Run only Phase 2 offline daily migration & SQLite tests")
     parser.add_argument("--phase4-only", action="store_true", help="Run only Phase 4 offline ML leakage, quant features & replay tests")
+    parser.add_argument("--phase5-only", action="store_true", help="Run only Phase 5 offline live streaming tests")
     parser.add_argument("--phase1-only", action="store_true", help="Run only Phase 1 offline provider/cache/calendar/concurrency tests")
     parser.add_argument("--phase0-only", action="store_true", help="Run only Phase 0 offline contract & baseline suites")
     parser.add_argument("--live-only", action="store_true", help="Run only opt-in LIVE_TV_TESTS=1 integration tests")
@@ -1141,6 +1151,12 @@ def main() -> int:
     if args.phase0_only and args.evaluate_phase1_readiness:
         print("ERROR: --phase0-only cannot be combined with --evaluate-phase1-readiness.", file=sys.stderr)
         return 2
+    if args.phase5_only and (args.phase0_only or args.phase1_only or args.phase2_only or args.phase4_only or args.existing_only):
+        print("ERROR: --phase5-only is mutually exclusive with other --phase*-only and --existing-only flags.", file=sys.stderr)
+        return 2
+    if args.phase5_only and (args.strict_phase0 or args.include_live or args.evaluate_readiness or args.evaluate_phase1_readiness):
+        print("ERROR: --phase5-only cannot be combined with --strict-phase0, --include-live, or readiness flags.", file=sys.stderr)
+        return 2
     if args.evaluate_readiness and args.evaluate_phase1_readiness:
         print("ERROR: --evaluate-readiness and --evaluate-phase1-readiness are mutually exclusive.", file=sys.stderr)
         return 2
@@ -1174,11 +1190,12 @@ def main() -> int:
     # --evaluate-phase1-readiness runs Phase 0 + Phase 1 deterministic offline suites fresh
     # while skipping the ~120s isolated existing regression suites (verified via manifest).
     eval_p1_standalone = bool(args.evaluate_phase1_readiness)
-    run_existing = not args.phase0_only and not args.phase1_only and not args.phase2_only and not args.phase4_only and not args.live_only and not eval_p1_standalone
-    run_phase0 = not args.existing_only and not args.phase1_only and not args.phase2_only and not args.phase4_only and not args.live_only
+    run_existing = not args.phase0_only and not args.phase1_only and not args.phase2_only and not args.phase4_only and not args.phase5_only and not args.live_only and not eval_p1_standalone
+    run_phase0 = not args.existing_only and not args.phase1_only and not args.phase2_only and not args.phase4_only and not args.phase5_only and not args.live_only
     run_phase1 = args.phase1_only
     run_phase2 = args.phase2_only
     run_phase4 = args.phase4_only
+    run_phase5 = args.phase5_only
     live_env_enabled = os.environ.get("LIVE_TV_TESTS") == "1"
     run_live = bool(args.include_live and live_env_enabled)
 
@@ -1339,6 +1356,17 @@ def main() -> int:
             results["suites"]["phase4_offline_contracts"] = _run_unittest_group(
                 "phase4_offline_contracts",
                 list(PHASE4_OFFLINE_TESTS),
+                cwd,
+                timeout=args.timeout,
+                tmpdir=Path(tmp_s),
+            )
+
+    if run_phase5:
+        print(f"[Phase 5] Live streaming hub, channel drain, confirmation & reconnect ({len(PHASE5_OFFLINE_TESTS)} file)...", flush=True)
+        with tempfile.TemporaryDirectory(prefix="qb_phase5_tmp_") as tmp_s:
+            results["suites"]["phase5_offline_contracts"] = _run_unittest_group(
+                "phase5_offline_contracts",
+                list(PHASE5_OFFLINE_TESTS),
                 cwd,
                 timeout=args.timeout,
                 tmpdir=Path(tmp_s),

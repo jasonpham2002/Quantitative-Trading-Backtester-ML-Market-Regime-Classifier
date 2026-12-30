@@ -16,6 +16,7 @@ import { EquityDrawdownCharts } from "./components/EquityDrawdownCharts";
 import { HistoryCompareView } from "./components/HistoryCompareView";
 import { JobsDrawer } from "./components/JobsDrawer";
 import { KpiStrip } from "./components/KpiStrip";
+import { LiveWatchlistBar } from "./components/LiveWatchlistBar";
 import { LowerWorkbench, type WorkbenchTabKey } from "./components/LowerWorkbench";
 import { ParameterSweepView } from "./components/ParameterSweepView";
 import { PortfolioBuilderView } from "./components/PortfolioBuilderView";
@@ -37,6 +38,7 @@ import type {
   FrictionStressResultPayload,
   HealthInfo,
   JobSummary,
+  LiveConnectionState,
   MonteCarloResultPayload,
   ParamValue,
   PortfolioResultPayload,
@@ -99,6 +101,15 @@ export function App() {
 
   const [jobs, setJobs] = useState<JobSummary[]>([]);
   const [jobsOpen, setJobsOpen] = useState(false);
+  const [liveState, setLiveState] = useState<LiveConnectionState>("idle");
+  const [liveTransport, setLiveTransport] = useState<"ws" | "sse" | "idle">("idle");
+  const handleLiveStatusChange = useCallback(
+    (st: LiveConnectionState, tr: "ws" | "sse" | "idle") => {
+      setLiveState(st);
+      setLiveTransport(tr);
+    },
+    []
+  );
   const [pendingUnknownDatasetRun, setPendingUnknownDatasetRun] = useState<SavedRunSummary | null>(null);
   const [unknownSelectionBlocked, setUnknownSelectionBlocked] = useState(false);
 
@@ -496,9 +507,13 @@ export function App() {
         onOpenJobs={() => setJobsOpen(true)}
         metadata={result ? result.metadata : null}
         health={health}
+        liveState={liveState}
+        liveTransport={liveTransport}
         sidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen((v) => !v)}
       />
+
+      <LiveWatchlistBar health={health} onStatusChange={handleLiveStatusChange} />
 
       {activeMode === "backtest" && (
         <div className="workspace-body">

@@ -2434,3 +2434,158 @@ class TradingViewProvider:
                 **kwargs,
             )
         )
+
+    # ── Phase 5: Live Streaming Bridge (callback-at-creation, stream leases) ──
+
+    async def _async_subscribe_stream(
+        self,
+        symbol: str,
+        *,
+        kind: str,
+        callback: Callable[[Any], None],
+        interval: str | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[Any, SlotLease, str, InstrumentIdentity]:
+        """Opens a single-symbol WS subscription with ``callback`` bound at creation time.
+
+        Returns ``(subscription, lease, active_server, identity)``. The caller owns ``lease``
+        and must release it only after ``await subscription.stop()`` finishes.
+        """
+        if not callable(callback):
+            raise ValueError("Live stream callback must be callable")
+        norm_iv = self._validate_supported_interval(interval) if kind == "bars" and interval is not None else None
+        if cancel_event is not None and cancel_event.is_set():
+            raise ProviderCancelledError("Cancelled before live stream resolution")
+
+        identity = await self.resolver.async_resolve(symbol)
+        canonical = identity.canonical_symbol
+        mod = _tv_module(self._tv_mod)
+        iv_enum = _interval_to_enum(norm_iv, mod) if norm_iv is not None else None
+
+        servers = self._server_candidates()
+        max_outer = self.config.max_outer_retries
+        outer_retries_used = 0
+        refreshed_once = False
+        srv_idx = 0
+        last_err: ProviderError | None = None
+
+        while srv_idx < len(servers):
+            srv_name = servers[srv_idx]
+            if cancel_event is not None and cancel_event.is_set():
+                raise ProviderCancelledError("Cancelled before live stream dispatch")
+            if self.config.cookies_json and not self._active_token and not refreshed_once:
+                refreshed_once = True
+                await self._refresh_token_from_cookies(srv_name, cancel_event=cancel_event)
+
+            tok_ver_used = self._token_version
+            lease: SlotLease | None = None
+            op_task: asyncio.Future[Any] | None = None
+            deferred_release = False
+            try:
+                await self.token_bucket.async_acquire(
+                    1.0, timeout=self.config.request_timeout_sec, cancel_event=cancel_event
+                )
+                lease = await self.budget.async_acquire_slots(
+                    1, category="stream", timeout=self.config.request_timeout_sec, cancel_event=cancel_event
+                )
+                self.request_count += 1
+                client = self._make_client(srv_name)
+                srv_enum = _server_to_enum(srv_name, mod)
+                if kind == "quotes":
+                    coro = client.subscribe_quotes([canonical], callback=callback, server=srv_enum)
+                else:
+                    coro = client.subscribe_bars([canonical], interval=iv_enum, callback=callback, server=srv_enum)
+                op_task = asyncio.ensure_future(coro)
+                sub = await asyncio.wait_for(asyncio.shield(op_task), timeout=self.config.request_timeout_sec)
+                return sub, lease, srv_name, identity
+            except (ProviderCancelledError, asyncio.CancelledError):
+                if op_task is not None and not op_task.done():
+                    op_task.cancel()
+                    deferred_release = True
+                    _attach_orphan_stream_cleanup(op_task, lease)
+                elif lease is not None:
+                    lease.release()
+                raise
+            except Exception as exc:
+                if op_task is not None and not op_task.done():
+                    op_task.cancel()
+                    deferred_release = True
+                    _attach_orphan_stream_cleanup(op_task, lease)
+                elif lease is not None:
+                    lease.release()
+                mapped = _map_binding_error(exc, mod, self._secrets())
+                last_err = mapped
+                if isinstance(mapped, ExpiredCredentialsError) and self.config.cookies_json and not refreshed_once:
+                    refreshed_once = True
+                    await self._refresh_token_from_cookies(
+                        srv_name, failed_token_version=tok_ver_used, cancel_event=cancel_event
+                    )
+                    continue
+                if isinstance(mapped, (ProviderAuthError, ProviderSymbolNotFoundError, UnsupportedIntervalError)):
+                    raise mapped from None
+                if outer_retries_used < max_outer:
+                    if srv_idx + 1 < len(servers) and _is_fallback_eligible(mapped):
+                        outer_retries_used += 1
+                        srv_idx += 1
+                        logger.warning(
+                            "TradingView live %s %s failed (%s); falling back to %s (auth_mode=%s)",
+                            kind, srv_name, type(mapped).__name__, servers[srv_idx], self.config.auth_mode,
+                        )
+                        continue
+                    if _is_retryable_transient(mapped):
+                        outer_retries_used += 1
+                        backoff = min(self.config.retry_max_backoff_sec, self.config.retry_base_backoff_sec)
+                        await self._sleep_async(backoff + random.uniform(0.0, 0.05))
+                        continue
+                raise mapped from None
+
+        assert last_err is not None
+        raise last_err from None
+
+    async def async_subscribe_quotes(
+        self,
+        symbol: str,
+        *,
+        callback: Callable[[Any], None],
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[Any, SlotLease, str, InstrumentIdentity]:
+        return await self._async_subscribe_stream(
+            symbol, kind="quotes", callback=callback, cancel_event=cancel_event
+        )
+
+    async def async_subscribe_bars(
+        self,
+        symbol: str,
+        *,
+        interval: str = "1m",
+        callback: Callable[[Any], None],
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[Any, SlotLease, str, InstrumentIdentity]:
+        return await self._async_subscribe_stream(
+            symbol, kind="bars", callback=callback, interval=interval, cancel_event=cancel_event
+        )
+
+
+def _attach_orphan_stream_cleanup(op_task: asyncio.Future[Any], lease: SlotLease | None) -> None:
+    """Stops any late-completed subscription and releases its stream lease after cancel/timeout."""
+    def _on_done(t: asyncio.Future[Any]) -> None:
+        late_sub = None
+        try:
+            if not t.cancelled() and t.exception() is None:
+                late_sub = t.result()
+        except BaseException:
+            late_sub = None
+        if late_sub is not None and callable(getattr(late_sub, "stop", None)):
+            try:
+                loop = t.get_loop()
+                if not loop.is_closed():
+                    stop_task = loop.create_task(late_sub.stop())
+                    if lease is not None:
+                        stop_task.add_done_callback(lambda _st: lease.release())
+                    return
+            except BaseException:
+                pass
+        if lease is not None:
+            lease.release()
+
+    op_task.add_done_callback(_on_done)

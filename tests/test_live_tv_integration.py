@@ -330,5 +330,68 @@ class TestLivePhase1ProviderAndCache(unittest.TestCase):
                 pd.testing.assert_frame_equal(fri_r.df, rep_fri, check_freq=False)
 
 
+@unittest.skipUnless(LIVE_ENABLED, "Set LIVE_TV_TESTS=1 to run live TradingView integration tests.")
+class TestLivePhase5StreamingHub(unittest.TestCase):
+    """Phase 5 opt-in 5-second live quote & bar smoke through LiveMarketHub."""
+
+    def setUp(self) -> None:
+        if TV_IMPORT_STATUS == "broken_native_binding":
+            self.fail(f"Broken native tradingview binding: {TV_IMPORT_ERROR}")
+        if TV_IMPORT_STATUS != "installed_ok":
+            self.skipTest(f"BLOCKED: tradingview-rs 0.4.7 not installed ({TV_IMPORT_ERROR})")
+
+    def test_phase5_five_second_live_quote_and_bar_hub_smoke(self) -> None:
+        import tempfile
+        from live_manager import LiveMarketHub
+        from tv_provider import ProviderConfig, TradingViewProvider
+        from tv_symbols import SymbolResolver
+
+        backend_dir = REPO_ROOT / "web" / "backend"
+        if str(backend_dir) not in sys.path:
+            sys.path.insert(0, str(backend_dir))
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory(prefix="qb_phase5_live_") as td:
+                resolver = SymbolResolver(cache_root=td)
+                provider = TradingViewProvider(ProviderConfig(data_server="prodata"), resolver=resolver)
+                hub = LiveMarketHub(
+                    provider,
+                    resolver=resolver,
+                    lock_path=Path(td) / "locks" / "live_owner.lock",
+                    idle_grace_sec=0.1,
+                )
+                await hub.start()
+                sub = hub.register_subscriber(kind="ws")
+                quotes_seen: list[dict] = []
+                bars_seen: list[dict] = []
+                try:
+                    await hub.subscribe_quotes(sub.subscriber_id, ["BINANCE:BTCUSDT"])
+                    await hub.subscribe_bars(sub.subscriber_id, "BINANCE:BTCUSDT", interval="1m", session_type="regular")
+                    deadline = asyncio.get_running_loop().time() + 5.0
+                    while asyncio.get_running_loop().time() < deadline:
+                        rem = max(0.05, deadline - asyncio.get_running_loop().time())
+                        try:
+                            item = await asyncio.wait_for(sub.queue.get(), timeout=rem)
+                        except asyncio.TimeoutError:
+                            break
+                        if item is None:
+                            break
+                        if item.get("type") == "quote":
+                            quotes_seen.append(item)
+                        elif item.get("type") == "bar":
+                            bars_seen.append(item)
+                    status_live = hub.get_status()
+                    self.assertGreater(len(quotes_seen), 0, f"Expected live quotes, status={status_live}")
+                    self.assertGreater(len(bars_seen), 0, f"Expected live bars, status={status_live}")
+                    self.assertGreater(status_live["drained_events"], 0)
+                finally:
+                    await hub.shutdown()
+                status_after = hub.get_status()
+                self.assertEqual(status_after["active_upstream_subscriptions"], 0)
+                self.assertEqual(status_after["pending_drain_tasks"], 0)
+
+        asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main()

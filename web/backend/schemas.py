@@ -472,3 +472,93 @@ class PortfolioBuildRequest(BaseModel):
         if len(set(cleaned)) != len(cleaned):
             raise ValueError("Duplicate run_ids are not allowed in a portfolio build request.")
         return cleaned
+
+
+class LiveWsCommand(BaseModel):
+    """Inbound command frame accepted on ``WS /api/live/ws`` (Phase 5)."""
+
+    action: Literal[
+        "subscribe_quotes",
+        "unsubscribe_quotes",
+        "subscribe_bars",
+        "unsubscribe_bars",
+        "subscribe_paper",
+        "unsubscribe_paper",
+        "ping",
+    ]
+    symbols: list[str] | None = Field(default=None, max_length=20)
+    symbol: str | None = None
+    interval: str | None = None
+    session_type: Literal["regular", "extended", "premarket", "postmarket", "pre_market", "post_market"] | None = None
+    session_id: str | None = None
+
+    @field_validator("symbols")
+    @classmethod
+    def validate_symbols_list(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        out: list[str] = []
+        for raw in value:
+            if not isinstance(raw, str):
+                raise ValueError("Symbol entries must be strings.")
+            out.append(validate_symbol_input(raw))
+        return out
+
+    @field_validator("symbol")
+    @classmethod
+    def validate_single_symbol(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_symbol_input(value)
+
+    @field_validator("interval")
+    @classmethod
+    def validate_live_interval(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _check_interval(value)
+
+    @field_validator("session_type")
+    @classmethod
+    def validate_live_session(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _check_session(value)
+
+
+class LiveQuoteEvent(BaseModel):
+    type: Literal["quote"] = "quote"
+    symbol: str
+    timestamp: StoredInt
+    date: str
+    received_at_utc: str
+    price: FiniteFloat = Field(gt=0)
+    volume: FiniteFloat | None = Field(default=None, ge=0)
+    bid: FiniteFloat | None = Field(default=None, gt=0)
+    ask: FiniteFloat | None = Field(default=None, gt=0)
+    change: FiniteFloat | None = None
+    change_percent: FiniteFloat | None = None
+    is_stale: bool = False
+    feed_delay_sec: StoredInt | None = None
+    data_server: str | None = None
+
+
+class LiveBarEvent(BaseModel):
+    type: Literal["bar"] = "bar"
+    symbol: str
+    interval: str
+    session_type: str
+    live_transport: Literal["ws_stream", "poll_historical"]
+    event_kind: Literal["bootstrap", "forming", "finalized", "late_correction"]
+    is_finalized: bool
+    confirmation_tier: str | None = None
+    date: str
+    timestamp: StoredInt
+    exchange_date: str
+    open: FiniteFloat = Field(gt=0)
+    high: FiniteFloat = Field(gt=0)
+    low: FiniteFloat = Field(gt=0)
+    close: FiniteFloat = Field(gt=0)
+    volume: FiniteFloat | None = Field(default=None, ge=0)
+    feed_delay_sec: StoredInt | None = None
+    data_server: str | None = None
