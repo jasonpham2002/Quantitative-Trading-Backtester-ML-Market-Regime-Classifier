@@ -9,8 +9,13 @@ import type {
 } from "../types/backtest";
 
 const STORAGE_KEY = "qb-live-watchlist";
-const SYMBOL_RE = /^[A-Z0-9._-]{1,20}(:[A-Z0-9._!&^-]{1,24})?$/;
+const SYMBOL_RE = /^[A-Z0-9._-]{1,20}:[A-Z0-9._!&^-]{1,24}$/;
 const QUICK_SYMBOLS = ["AMEX:SPY", "NASDAQ:AAPL", "COINBASE:BTCUSD"];
+
+interface SymbolStreamStatus {
+  state: string;
+  detail?: string;
+}
 
 interface LiveWatchlistBarProps {
   health: HealthInfo | null;
@@ -45,12 +50,14 @@ export function LiveWatchlistBar({ health, onStatusChange }: LiveWatchlistBarPro
   const [symbols, setSymbols] = useState<string[]>(loadInitialSymbols);
   const [inputValue, setInputValue] = useState("");
   const [quotes, setQuotes] = useState<Record<string, LiveQuoteEvent>>({});
+  const [symbolStatus, setSymbolStatus] = useState<Record<string, SymbolStreamStatus>>({});
   const [wsState, setWsState] = useState<LiveConnectionState>(() =>
     health?.live_enabled === false ? "disabled" : liveWsClient.getState()
   );
   const [useSseFallback, setUseSseFallback] = useState(false);
   const [sseConnected, setSseConnected] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const maxStreamSlots = Math.max(1, Math.min(12, health?.max_stream_slots ?? 3));
 
   useEffect(() => {
     try {
@@ -94,7 +101,47 @@ export function LiveWatchlistBar({ health, onStatusChange }: LiveWatchlistBarPro
 
     const applyQuote = (q: LiveQuoteEvent) => {
       if (typeof q.price !== "number" || !Number.isFinite(q.price) || q.price <= 0) return;
-      setQuotes((prev) => ({ ...prev, [q.symbol.toUpperCase()]: q }));
+      const key = q.symbol.toUpperCase();
+      setQuotes((prev) => ({ ...prev, [key]: q }));
+      if (!q.is_stale) {
+        setSymbolStatus((prev) => {
+          if (!(key in prev)) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      }
+    };
+
+    const handleStatusEvent = (ev: {
+      type?: string;
+      symbol?: string;
+      state?: string;
+      code?: string;
+      detail?: unknown;
+    }) => {
+      const sym = typeof ev.symbol === "string" ? ev.symbol.trim().toUpperCase() : "";
+      const detail = typeof ev.detail === "string" && ev.detail.trim() ? ev.detail.trim() : undefined;
+      if (ev.type === "stream_status") {
+        const st = typeof ev.state === "string" && ev.state ? ev.state : "reconnecting";
+        if (sym) {
+          setSymbolStatus((prev) => ({ ...prev, [sym]: { state: st, detail } }));
+        }
+        if (detail && (st === "reconnecting" || st === "stale" || st === "capacity_exceeded")) {
+          setNotice(detail);
+        }
+        return;
+      }
+      if (ev.type === "error") {
+        if (ev.code === "STREAM_CAPACITY_EXCEEDED" && sym) {
+          setSymbolStatus((prev) => ({ ...prev, [sym]: { state: "capacity", detail } }));
+        }
+        setNotice(detail || (ev.code ? `Live notice: ${ev.code}` : "Live stream error"));
+        return;
+      }
+      if (ev.type === "bar_warning") {
+        setNotice(detail || (ev.code ? `Live notice: ${ev.code}` : "Live stream notice"));
+      }
     };
 
     if (useSseFallback) {
@@ -102,9 +149,7 @@ export function LiveWatchlistBar({ health, onStatusChange }: LiveWatchlistBarPro
       const stopSse = subscribeLiveQuotesSse(symbols, {
         onOpen: () => setSseConnected(true),
         onQuote: applyQuote,
-        onStatus: (ev) => {
-          if (typeof ev.detail === "string" && ev.detail) setNotice(ev.detail);
-        },
+        onStatus: handleStatusEvent,
         onError: (msg) => {
           setSseConnected(false);
           setNotice(msg);
@@ -128,17 +173,7 @@ export function LiveWatchlistBar({ health, onStatusChange }: LiveWatchlistBarPro
       }
     });
 
-    const unsubStatus = liveWsClient.onStatus((ev) => {
-      if (ev.type === "error" || ev.type === "bar_warning") {
-        const msg =
-          typeof ev.detail === "string"
-            ? ev.detail
-            : ev.code
-              ? `Live notice: ${ev.code}`
-              : "Live stream notice";
-        setNotice(msg);
-      }
-    });
+    const unsubStatus = liveWsClient.onStatus(handleStatusEvent);
 
     const unsubs = symbols.map((sym) => liveWsClient.subscribeQuotes(sym, applyQuote));
     return () => {
@@ -159,8 +194,10 @@ export function LiveWatchlistBar({ health, onStatusChange }: LiveWatchlistBarPro
       setInputValue("");
       return;
     }
-    if (symbols.length >= 12) {
-      setNotice("Watchlist limit reached (12 symbols).");
+    if (symbols.length >= maxStreamSlots) {
+      setNotice(
+        `Live stream limit reached (${maxStreamSlots} active streams; 1 slot reserved for historical/backfill). Remove a symbol first.`
+      );
       return;
     }
     setNotice(null);
@@ -176,6 +213,12 @@ export function LiveWatchlistBar({ health, onStatusChange }: LiveWatchlistBarPro
   const removeSymbol = (sym: string) => {
     setSymbols((prev) => prev.filter((s) => s !== sym));
     setQuotes((prev) => {
+      const next = { ...prev };
+      delete next[sym];
+      return next;
+    });
+    setSymbolStatus((prev) => {
+      if (!(sym in prev)) return prev;
       const next = { ...prev };
       delete next[sym];
       return next;
@@ -251,6 +294,15 @@ export function LiveWatchlistBar({ health, onStatusChange }: LiveWatchlistBarPro
         ) : (
           symbols.map((sym) => {
             const q = quotes[sym];
+            const symSt = symbolStatus[sym];
+            const statusTag =
+              symSt?.state === "capacity" || symSt?.state === "capacity_exceeded"
+                ? "Limit"
+                : symSt?.state === "reconnecting"
+                  ? "Retry"
+                  : symSt?.state === "stale" && !q?.is_stale
+                    ? "Stale"
+                    : null;
             const pct = q?.change_percent;
             const pctCls =
               typeof pct === "number" && Number.isFinite(pct)
@@ -260,11 +312,13 @@ export function LiveWatchlistBar({ health, onStatusChange }: LiveWatchlistBarPro
                     ? "watchlist-chg--neg"
                     : ""
                 : "";
+            const hasWarn = Boolean(q?.is_stale || statusTag);
             return (
               <div
                 key={sym}
-                className={`watchlist-pill ${q?.is_stale ? "watchlist-pill--stale" : ""}`}
+                className={`watchlist-pill ${hasWarn ? "watchlist-pill--warn" : ""}`}
                 data-testid={`watchlist-pill-${sym}`}
+                title={symSt?.detail}
               >
                 <span className="watchlist-pill__sym mono">{sym}</span>
                 <span className="watchlist-pill__price mono">
@@ -276,6 +330,7 @@ export function LiveWatchlistBar({ health, onStatusChange }: LiveWatchlistBarPro
                   </span>
                 )}
                 {q?.is_stale && <span className="watchlist-pill__stale">Stale</span>}
+                {statusTag && <span className="watchlist-pill__status">{statusTag}</span>}
                 <button
                   type="button"
                   className="watchlist-pill__rm"

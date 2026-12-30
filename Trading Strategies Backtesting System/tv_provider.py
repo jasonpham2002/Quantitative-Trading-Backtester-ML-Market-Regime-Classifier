@@ -2480,7 +2480,6 @@ class TradingViewProvider:
             tok_ver_used = self._token_version
             lease: SlotLease | None = None
             op_task: asyncio.Future[Any] | None = None
-            deferred_release = False
             try:
                 await self.token_bucket.async_acquire(
                     1.0, timeout=self.config.request_timeout_sec, cancel_event=cancel_event
@@ -2499,17 +2498,17 @@ class TradingViewProvider:
                 sub = await asyncio.wait_for(asyncio.shield(op_task), timeout=self.config.request_timeout_sec)
                 return sub, lease, srv_name, identity
             except (ProviderCancelledError, asyncio.CancelledError):
-                if op_task is not None and not op_task.done():
-                    op_task.cancel()
-                    deferred_release = True
+                if op_task is not None:
+                    if not op_task.done():
+                        op_task.cancel()
                     _attach_orphan_stream_cleanup(op_task, lease)
                 elif lease is not None:
                     lease.release()
                 raise
             except Exception as exc:
-                if op_task is not None and not op_task.done():
-                    op_task.cancel()
-                    deferred_release = True
+                if op_task is not None:
+                    if not op_task.done():
+                        op_task.cancel()
                     _attach_orphan_stream_cleanup(op_task, lease)
                 elif lease is not None:
                     lease.release()
@@ -2567,7 +2566,7 @@ class TradingViewProvider:
 
 
 def _attach_orphan_stream_cleanup(op_task: asyncio.Future[Any], lease: SlotLease | None) -> None:
-    """Stops any late-completed subscription and releases its stream lease after cancel/timeout."""
+    """Stops any late- or just-completed subscription and releases its lease after cancel/timeout."""
     def _on_done(t: asyncio.Future[Any]) -> None:
         late_sub = None
         try:
@@ -2579,13 +2578,26 @@ def _attach_orphan_stream_cleanup(op_task: asyncio.Future[Any], lease: SlotLease
             try:
                 loop = t.get_loop()
                 if not loop.is_closed():
-                    stop_task = loop.create_task(late_sub.stop())
-                    if lease is not None:
-                        stop_task.add_done_callback(lambda _st: lease.release())
+                    stop_fut = asyncio.ensure_future(late_sub.stop(), loop=loop)
+
+                    def _on_stop_done(st: asyncio.Future[Any]) -> None:
+                        try:
+                            if not st.cancelled():
+                                _ = st.exception()
+                        except BaseException:
+                            pass
+                        finally:
+                            if lease is not None:
+                                lease.release()
+
+                    stop_fut.add_done_callback(_on_stop_done)
                     return
             except BaseException:
                 pass
         if lease is not None:
             lease.release()
 
-    op_task.add_done_callback(_on_done)
+    if op_task.done():
+        _on_done(op_task)
+    else:
+        op_task.add_done_callback(_on_done)

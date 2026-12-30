@@ -89,6 +89,23 @@ class LiveDisabledError(RuntimeError):
     """Raised when live streaming operations are requested while disabled."""
 
 
+class LiveCapacityExceededError(RuntimeError):
+    """Raised when persistent live stream capacity is exhausted with no idle stream to evict."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        max_stream_slots: int,
+        in_use_stream_slots: int,
+        symbol: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.max_stream_slots = int(max_stream_slots)
+        self.in_use_stream_slots = int(in_use_stream_slots)
+        self.symbol = symbol
+
+
 class LiveOwnerLock:
     """Exclusive non-blocking flock guard enforcing single-worker live ownership."""
 
@@ -99,6 +116,10 @@ class LiveOwnerLock:
         self.acquired = False
 
     def _validate_path(self) -> Path:
+        if self.lock_path.name in ("", ".", ".."):
+            raise LiveWorkerLockConflictError(
+                f"Invalid live owner lock path (missing final filename): {self.lock_path}"
+            )
         if self.lock_path.is_symlink():
             raise LiveWorkerLockConflictError(
                 f"Refusing symlinked live owner lock file: {self.lock_path}"
@@ -415,6 +436,7 @@ class LiveSubscriber:
             self.queue.put_nowait(event)
             return True
         except asyncio.QueueFull:
+            incoming_is_final_bar = event.get("type") == "bar" and bool(event.get("is_finalized"))
             # Prefer evicting the oldest non-finalized event so closed bars survive slow clients.
             drained: list[dict[str, Any] | None] = []
             evicted = False
@@ -431,6 +453,14 @@ class LiveSubscriber:
                     evicted = True
                     continue
                 drained.append(item)
+            if not evicted and not incoming_is_final_bar:
+                for item in drained:
+                    try:
+                        self.queue.put_nowait(item)
+                    except asyncio.QueueFull:
+                        break
+                self.dropped_slow_events += 1
+                return False
             if not evicted and drained:
                 for idx, item in enumerate(drained):
                     if item is not None:
@@ -486,6 +516,7 @@ class _QuoteStreamEntry:
     idle_since_mono: float | None = None
     pending_queue: asyncio.Queue[dict[str, Any]] = field(default_factory=lambda: asyncio.Queue(maxsize=512))
     last_dedup_key: tuple[Any, ...] | None = None
+    last_quote_ts: int | None = None
     last_quote_event: dict[str, Any] | None = None
     last_valid_quote_mono: float | None = None
     is_stale: bool = False
@@ -721,32 +752,51 @@ class LiveMarketHub:
 
     # ── Capacity-pressure idle grace eviction ──
 
-    async def _evict_idle_stream_if_needed(self) -> None:
+    def _stream_capacity_snapshot(self) -> tuple[int, int] | None:
         budget = getattr(self.provider, "budget", None)
         if budget is None or not hasattr(budget, "snapshot"):
-            return
+            return None
         snap = budget.snapshot()
         in_use_stream = int((snap.get("in_use_by_category") or {}).get("stream", 0))
-        max_stream = int(getattr(budget, "_max_stream_slots", snap.get("max_connections", 4)))
-        if in_use_stream < max_stream:
-            return
-        candidates: list[tuple[float, str, Any]] = []
-        for k, qe in self._quote_entries.items():
-            if not qe.subscribers and qe.sub is not None and qe.idle_since_mono is not None:
-                candidates.append((qe.idle_since_mono, f"q:{k}", qe))
-        for k, be in self._bar_entries.items():
-            if not be.subscribers and be.sub is not None and be.idle_since_mono is not None:
-                candidates.append((be.idle_since_mono, f"b:{k}", be))
-        if not candidates:
-            return
-        candidates.sort(key=lambda item: item[0])
-        _ts, tag, victim = candidates[0]
-        if tag.startswith("q:"):
-            self._quote_entries.pop(victim.canonical_symbol, None)
-            await self._teardown_quote_entry(victim)
-        else:
-            self._bar_entries.pop(victim.key, None)
-            await self._teardown_bar_entry(victim)
+        max_conn = int(snap.get("max_connections", 4))
+        default_max_stream = max(1, max_conn - 1) if max_conn >= 2 else 1
+        max_stream = int(getattr(budget, "_max_stream_slots", default_max_stream))
+        return in_use_stream, max_stream
+
+    async def _evict_idle_streams_for_slots(self, needed: int = 1) -> tuple[bool, int, int]:
+        snap = self._stream_capacity_snapshot()
+        if snap is None:
+            return True, 0, 0
+        in_use_stream, max_stream = snap
+        need = max(1, int(needed))
+        while in_use_stream + need > max_stream:
+            candidates: list[tuple[float, str, Any]] = []
+            for k, qe in self._quote_entries.items():
+                if not qe.subscribers and qe.sub is not None and qe.idle_since_mono is not None:
+                    candidates.append((qe.idle_since_mono, f"q:{k}", qe))
+            for k, be in self._bar_entries.items():
+                if not be.subscribers and be.sub is not None and be.idle_since_mono is not None:
+                    candidates.append((be.idle_since_mono, f"b:{k}", be))
+            if not candidates:
+                return False, in_use_stream, max_stream
+            candidates.sort(key=lambda item: item[0])
+            _ts, tag, victim = candidates[0]
+            if tag.startswith("q:"):
+                if self._quote_entries.get(victim.canonical_symbol) is victim:
+                    self._quote_entries.pop(victim.canonical_symbol, None)
+                await self._teardown_quote_entry(victim)
+            else:
+                if self._bar_entries.get(victim.key) is victim:
+                    self._bar_entries.pop(victim.key, None)
+                await self._teardown_bar_entry(victim)
+            snap = self._stream_capacity_snapshot()
+            if snap is None:
+                return True, 0, 0
+            in_use_stream, max_stream = snap
+        return True, in_use_stream, max_stream
+
+    async def _evict_idle_stream_if_needed(self) -> None:
+        await self._evict_idle_streams_for_slots(1)
 
     # ── Shared upstream teardown helpers ──
 
@@ -783,19 +833,58 @@ class LiveMarketHub:
 
     # ── Quote subscriptions ──
 
+    def _capacity_error(self, in_use: int, max_stream: int, symbol: str | None) -> LiveCapacityExceededError:
+        return LiveCapacityExceededError(
+            f"Live stream capacity reached ({in_use}/{max_stream} active streams; "
+            "1 slot reserved for historical/backfill). Unsubscribe a symbol first.",
+            max_stream_slots=max_stream,
+            in_use_stream_slots=in_use,
+            symbol=symbol,
+        )
+
+    def _entry_needs_new_stream(self, entry: Any) -> bool:
+        if entry is None:
+            return True
+        if entry.reconnect_task is not None and not entry.reconnect_task.done():
+            return False
+        return entry.sub is None or entry.drain_task is None or entry.drain_task.done()
+
     async def subscribe_quotes(self, subscriber_id: str, symbols: Sequence[str]) -> list[str]:
         self._ensure_enabled()
         subscriber = self._subscribers.get(subscriber_id)
         if subscriber is None:
             raise KeyError(f"Unknown subscriber '{subscriber_id}'")
+        # Resolve the entire batch before mutating hub state so errors cannot leak partial subscriptions.
+        resolved_idents: list[InstrumentIdentity] = []
         resolved_canons: list[str] = []
+        seen_canons: set[str] = set()
         for raw in symbols:
             ident = await self._resolve_symbol(raw)
             canon = ident.canonical_symbol
-            if canon in resolved_canons:
+            if canon in seen_canons:
                 continue
+            seen_canons.add(canon)
+            resolved_idents.append(ident)
             resolved_canons.append(canon)
+
+        needed_new = 0
+        first_new_sym: str | None = None
+        for ident in resolved_idents:
+            existing = self._quote_entries.get(ident.canonical_symbol)
+            if self._entry_needs_new_stream(existing):
+                needed_new += 1
+                if first_new_sym is None:
+                    first_new_sym = ident.canonical_symbol
+        if needed_new > 0:
+            ok_cap, in_use, max_stream = await self._evict_idle_streams_for_slots(needed_new)
+            if not ok_cap:
+                raise self._capacity_error(in_use, max_stream, first_new_sym)
+
+        attached: list[tuple[_QuoteStreamEntry, bool]] = []
+        for ident in resolved_idents:
+            canon = ident.canonical_symbol
             entry = self._quote_entries.get(canon)
+            created_here = entry is None
             if entry is None:
                 entry = _QuoteStreamEntry(
                     canonical_symbol=canon,
@@ -805,19 +894,42 @@ class LiveMarketHub:
                     feed_delay_sec=ident.feed_delay_sec,
                 )
                 self._quote_entries[canon] = entry
-            if entry.grace_task is not None:
-                await _cancel_and_await(entry.grace_task, timeout_sec=0.5)
-                entry.grace_task = None
-                if entry.sub is not None and entry.state == "GRACE_IDLE":
-                    entry.state = "STREAMING"
-            entry.idle_since_mono = None
             is_new_for_sub = subscriber_id not in entry.subscribers
             entry.subscribers[subscriber_id] = subscriber
             subscriber.quote_keys.add(canon)
+            entry.idle_since_mono = None
+            if entry.grace_task is not None:
+                await _cancel_and_await(entry.grace_task, timeout_sec=0.5)
+                entry.grace_task = None
+            attached.append((entry, created_here))
 
-            async with entry.start_lock:
-                if entry.sub is None and entry.reconnect_task is None and not entry.stopping and not self._shutting_down:
-                    await self._connect_quote_entry(entry, initial=True)
+            # Avoid blocking on a slow in-flight reconnect setup that already owns this entry.
+            if entry.reconnect_task is not None and not entry.reconnect_task.done() and entry.start_lock.locked():
+                pass
+            else:
+                async with entry.start_lock:
+                    if entry.sub is not None and (entry.drain_task is None or entry.drain_task.done()):
+                        dead_sub, dead_drain, dead_lease = entry.sub, entry.drain_task, entry.lease
+                        entry.sub, entry.drain_task, entry.lease = None, None, None
+                        await self._stop_upstream_handle(dead_sub, dead_drain, dead_lease, f"quote:{canon}:dead")
+                    if entry.sub is not None:
+                        if entry.state == "GRACE_IDLE":
+                            entry.state = "STREAMING"
+                    elif (entry.reconnect_task is None or entry.reconnect_task.done()) and not entry.stopping and not self._shutting_down:
+                        ok_cap, in_use, max_stream = await self._evict_idle_streams_for_slots(1)
+                        if not ok_cap:
+                            for att_entry, _ in attached:
+                                att_entry.subscribers.pop(subscriber_id, None)
+                                subscriber.quote_keys.discard(att_entry.canonical_symbol)
+                                if (
+                                    not att_entry.subscribers
+                                    and att_entry.sub is None
+                                    and (att_entry.reconnect_task is None or att_entry.reconnect_task.done())
+                                ):
+                                    if self._quote_entries.get(att_entry.canonical_symbol) is att_entry:
+                                        self._quote_entries.pop(att_entry.canonical_symbol, None)
+                            raise self._capacity_error(in_use, max_stream, canon)
+                        await self._connect_quote_entry(entry, initial=True)
             if is_new_for_sub and entry.last_quote_event is not None:
                 before = subscriber.dropped_slow_events
                 subscriber.deliver(dict(entry.last_quote_event))
@@ -868,8 +980,31 @@ class LiveMarketHub:
             self._quote_entries.pop(entry.canonical_symbol, None)
         await self._teardown_quote_entry(entry)
 
-    async def _connect_quote_entry(self, entry: _QuoteStreamEntry, *, initial: bool = False) -> None:
-        await self._evict_idle_stream_if_needed()
+    async def _connect_quote_entry(
+        self,
+        entry: _QuoteStreamEntry,
+        *,
+        initial: bool = False,
+        schedule_on_error: bool = True,
+    ) -> bool:
+        ok_cap, in_use, max_stream = await self._evict_idle_streams_for_slots(1)
+        if not ok_cap:
+            entry.state = "BACKOFF_WAIT"
+            self._broadcast_quote_entry(
+                entry,
+                {
+                    "type": "stream_status",
+                    "stream": "quotes",
+                    "symbol": entry.canonical_symbol,
+                    "state": "capacity_exceeded",
+                    "max_stream_slots": max_stream,
+                    "in_use_stream_slots": in_use,
+                    "detail": f"Stream capacity reached ({in_use}/{max_stream} active streams); waiting for free slot.",
+                },
+            )
+            if schedule_on_error and not entry.stopping and not self._shutting_down and entry.subscribers:
+                self._schedule_quote_reconnect(entry, entry.generation)
+            return False
         entry.generation += 1
         gen = entry.generation
         entry.state = "CONNECTING" if initial else "RECONNECTING"
@@ -904,13 +1039,13 @@ class LiveMarketHub:
                     "detail": redact_secrets(f"{type(exc).__name__}: {exc}"),
                 },
             )
-            if not entry.stopping and not self._shutting_down and entry.subscribers:
+            if schedule_on_error and not entry.stopping and not self._shutting_down and entry.subscribers:
                 self._schedule_quote_reconnect(entry, gen)
-            return
+            return False
 
         if entry.stopping or self._shutting_down or entry.generation != gen:
             await self._stop_upstream_handle(sub, None, lease, f"quote:{entry.canonical_symbol}:stale")
-            return
+            return False
 
         entry.sub = sub
         entry.lease = lease
@@ -924,6 +1059,7 @@ class LiveMarketHub:
         entry.drain_task = asyncio.create_task(self._drain_quote_iterator(entry, sub, gen))
         if entry.watchdog_task is None or entry.watchdog_task.done():
             entry.watchdog_task = asyncio.create_task(self._quote_watchdog_loop(entry))
+        return True
 
     def _enqueue_quote_raw(self, entry: _QuoteStreamEntry, raw: dict[str, Any], gen: int) -> None:
         if entry.stopping or self._shutting_down or entry.generation != gen:
@@ -949,8 +1085,26 @@ class LiveMarketHub:
             return
         except Exception as exc:
             logger.warning("Quote iterator error for %s: %s", entry.canonical_symbol, redact_secrets(str(exc)))
-        if not entry.stopping and not self._shutting_down and entry.generation == gen and entry.subscribers:
+        if entry.stopping or self._shutting_down or entry.generation != gen:
+            return
+        if entry.subscribers:
             self._schedule_quote_reconnect(entry, gen)
+            return
+        # Clean up dead idle handles immediately so grace-window resubscribers never attach to an EOF socket.
+        async with entry.start_lock:
+            if entry.stopping or self._shutting_down or entry.generation != gen:
+                return
+            if entry.subscribers:
+                self._schedule_quote_reconnect(entry, gen)
+                return
+            if entry.sub is sub:
+                old_lease = entry.lease
+                entry.sub = None
+                entry.lease = None
+                if entry.drain_task is asyncio.current_task():
+                    entry.drain_task = None
+                entry.state = "DISCONNECTED"
+                await self._stop_upstream_handle(sub, None, old_lease, f"quote:{entry.canonical_symbol}:eof_idle")
 
     async def _quote_consumer_loop(self, entry: _QuoteStreamEntry) -> None:
         try:
@@ -971,6 +1125,11 @@ class LiveMarketHub:
             entry.invalid_events += 1
             self._total_invalid_quotes += 1
             return
+        # Reject older quote timestamps before mutating freshness or cached price (non-monotonic upstream guard).
+        if entry.last_quote_ts is not None and ts_int < entry.last_quote_ts:
+            entry.invalid_events += 1
+            self._total_invalid_quotes += 1
+            return
         bid_raw = _finite_float(raw.get("bid"))
         ask_raw = _finite_float(raw.get("ask"))
         bid = bid_raw if (bid_raw is not None and bid_raw > 0.0) else None
@@ -986,6 +1145,7 @@ class LiveMarketHub:
             self._total_dup_quotes += 1
             return
         entry.last_dedup_key = dedup_key
+        entry.last_quote_ts = ts_int
         entry.last_valid_quote_mono = self._mono_fn()
         entry.is_stale = False
 
@@ -1050,39 +1210,48 @@ class LiveMarketHub:
         entry.reconnect_task = asyncio.create_task(self._reconnect_quote_entry(entry, expected_gen))
 
     async def _reconnect_quote_entry(self, entry: _QuoteStreamEntry, failed_gen: int) -> None:
-        if entry.stopping or self._shutting_down or entry.generation != failed_gen:
-            return
-        entry.generation += 1
-        old_sub, old_drain, old_lease = entry.sub, entry.drain_task, entry.lease
-        entry.sub, entry.drain_task, entry.lease = None, None, None
-        entry.state = "RECONNECTING"
-        entry.reconnect_count += 1
-        self._total_reconnects += 1
-        await self._stop_upstream_handle(old_sub, old_drain, old_lease, f"quote:{entry.canonical_symbol}")
-        if entry.stopping or self._shutting_down or not entry.subscribers:
-            entry.reconnect_task = None
-            return
-        delay = self._compute_backoff(entry.backoff_attempt)
-        entry.backoff_attempt += 1
-        entry.state = "BACKOFF_WAIT"
+        current = asyncio.current_task()
         try:
-            await self._sleep_async(delay)
+            if entry.stopping or self._shutting_down or entry.generation != failed_gen:
+                return
+            entry.generation += 1
+            old_sub, old_drain, old_lease = entry.sub, entry.drain_task, entry.lease
+            entry.sub, entry.drain_task, entry.lease = None, None, None
+            entry.state = "RECONNECTING"
+            entry.reconnect_count += 1
+            self._total_reconnects += 1
+            await self._stop_upstream_handle(old_sub, old_drain, old_lease, f"quote:{entry.canonical_symbol}")
+            while not entry.stopping and not self._shutting_down and entry.subscribers:
+                delay = self._compute_backoff(entry.backoff_attempt)
+                entry.backoff_attempt += 1
+                entry.state = "BACKOFF_WAIT"
+                await self._sleep_async(delay)
+                if entry.stopping or self._shutting_down or not entry.subscribers:
+                    return
+                async with entry.start_lock:
+                    if entry.stopping or self._shutting_down or not entry.subscribers:
+                        return
+                    if entry.sub is not None and entry.drain_task is not None and not entry.drain_task.done():
+                        return
+                    ok = await self._connect_quote_entry(entry, initial=False, schedule_on_error=False)
+                if ok:
+                    return
+                entry.reconnect_count += 1
+                self._total_reconnects += 1
         except asyncio.CancelledError:
-            entry.reconnect_task = None
             return
-        entry.reconnect_task = None
-        if entry.stopping or self._shutting_down or not entry.subscribers:
-            return
-        await self._connect_quote_entry(entry, initial=False)
+        finally:
+            if entry.reconnect_task is current:
+                entry.reconnect_task = None
 
     async def _teardown_quote_entry(self, entry: _QuoteStreamEntry) -> None:
         entry.stopping = True
         entry.generation += 1
-        old_sub, old_drain, old_lease = entry.sub, entry.drain_task, entry.lease
-        entry.sub, entry.drain_task, entry.lease = None, None, None
         await _cancel_and_await(entry.grace_task, timeout_sec=0.5)
         await _cancel_and_await(entry.watchdog_task, timeout_sec=0.5)
-        await _cancel_and_await(entry.reconnect_task, timeout_sec=0.5)
+        await _cancel_and_await(entry.reconnect_task, timeout_sec=self.stop_timeout_sec + self.drain_cancel_timeout_sec)
+        old_sub, old_drain, old_lease = entry.sub, entry.drain_task, entry.lease
+        entry.sub, entry.drain_task, entry.lease = None, None, None
         await self._stop_upstream_handle(old_sub, old_drain, old_lease, f"quote:{entry.canonical_symbol}")
         await _cancel_and_await(entry.consumer_task, timeout_sec=0.5)
         entry.grace_task = None
@@ -1125,29 +1294,54 @@ class LiveMarketHub:
                 feed_delay_sec=ident.feed_delay_sec,
             )
             self._bar_entries[key] = entry
+        entry.subscribers[subscriber_id] = subscriber
+        subscriber.bar_keys.add(key)
+        entry.idle_since_mono = None
         if entry.grace_task is not None:
             await _cancel_and_await(entry.grace_task, timeout_sec=0.5)
             entry.grace_task = None
-            if entry.state == "GRACE_IDLE":
-                if entry.live_transport == "poll_historical":
-                    entry.state = "POLL_STREAMING"
-                elif entry.sub is not None:
-                    entry.state = (
-                        "BOOTSTRAPPING"
-                        if (entry.current_forming_bar is None and entry.bootstrap_cutoff_ts is not None)
-                        else "STREAMING"
-                    )
-        entry.idle_since_mono = None
-        entry.subscribers[subscriber_id] = subscriber
-        subscriber.bar_keys.add(key)
 
-        async with entry.start_lock:
-            if entry.live_transport == "poll_historical":
-                if (entry.poll_task is None or entry.poll_task.done()) and not entry.stopping and not self._shutting_down:
-                    await self._start_poll_bar_entry(entry)
-            else:
-                if entry.sub is None and entry.reconnect_task is None and not entry.stopping and not self._shutting_down:
-                    await self._connect_bar_entry(entry, is_reconnect=entry.bootstrapped)
+        # Avoid blocking on a slow in-flight reconnect setup that already owns this entry.
+        if (
+            entry.live_transport != "poll_historical"
+            and entry.reconnect_task is not None
+            and not entry.reconnect_task.done()
+            and entry.start_lock.locked()
+        ):
+            pass
+        else:
+            async with entry.start_lock:
+                if entry.live_transport == "poll_historical":
+                    if entry.state == "GRACE_IDLE":
+                        entry.state = "POLL_STREAMING"
+                    if (entry.poll_task is None or entry.poll_task.done()) and not entry.stopping and not self._shutting_down:
+                        await self._start_poll_bar_entry(entry)
+                else:
+                    if entry.sub is not None and (entry.drain_task is None or entry.drain_task.done()):
+                        dead_sub, dead_drain, dead_lease = entry.sub, entry.drain_task, entry.lease
+                        entry.sub, entry.drain_task, entry.lease = None, None, None
+                        await self._stop_upstream_handle(dead_sub, dead_drain, dead_lease, f"bar:{entry.canonical_symbol}:dead")
+                    if entry.sub is not None:
+                        if entry.state == "GRACE_IDLE":
+                            entry.state = (
+                                "BOOTSTRAPPING"
+                                if (entry.current_forming_bar is None and entry.bootstrap_cutoff_ts is not None)
+                                else "STREAMING"
+                            )
+                    elif (entry.reconnect_task is None or entry.reconnect_task.done()) and not entry.stopping and not self._shutting_down:
+                        ok_cap, in_use, max_stream = await self._evict_idle_streams_for_slots(1)
+                        if not ok_cap:
+                            entry.subscribers.pop(subscriber_id, None)
+                            subscriber.bar_keys.discard(key)
+                            if (
+                                not entry.subscribers
+                                and entry.sub is None
+                                and (entry.reconnect_task is None or entry.reconnect_task.done())
+                            ):
+                                if self._bar_entries.get(key) is entry:
+                                    self._bar_entries.pop(key, None)
+                            raise self._capacity_error(in_use, max_stream, entry.canonical_symbol)
+                        await self._connect_bar_entry(entry, is_reconnect=entry.bootstrapped)
 
         return {
             "symbol": entry.canonical_symbol,
@@ -1286,11 +1480,19 @@ class LiveMarketHub:
             # Ignore reconnect create_series snapshot bars already finalized so they cannot trigger false overflow.
             if raw_ts_bf is not None and entry.last_finalized_bar_ts is not None and raw_ts_bf <= entry.last_finalized_bar_ts:
                 return
+            validated_bf = self._validate_bar_raw(entry, raw)
+            if validated_bf is None:
+                return
+            bf_ts = int(validated_bf["timestamp"])
+            if entry.reconcile_buffer and int(entry.reconcile_buffer[-1]["timestamp"]) == bf_ts:
+                # Coalesce volatile single-bar forming updates during slow backfill to avoid false overflow.
+                entry.reconcile_buffer[-1] = validated_bf
+                return
             if len(entry.reconcile_buffer) >= entry.reconcile_buffer.maxlen:
                 entry.reconcile_overflow = True
                 entry.reconcile_overflow_count += 1
                 self._total_reconcile_overflows += 1
-            entry.reconcile_buffer.append(raw)
+            entry.reconcile_buffer.append(validated_bf)
             return
         validated = self._validate_bar_raw(entry, raw)
         if validated is None:
@@ -1324,8 +1526,33 @@ class LiveMarketHub:
         entry.pending_bars.append(validated)
         entry.pending_event.set()
 
-    async def _connect_bar_entry(self, entry: _BarStreamEntry, *, is_reconnect: bool) -> None:
-        await self._evict_idle_stream_if_needed()
+    async def _connect_bar_entry(
+        self,
+        entry: _BarStreamEntry,
+        *,
+        is_reconnect: bool,
+        schedule_on_error: bool = True,
+    ) -> bool:
+        ok_cap, in_use, max_stream = await self._evict_idle_streams_for_slots(1)
+        if not ok_cap:
+            entry.state = "BACKOFF_WAIT"
+            self._broadcast_bar_entry(
+                entry,
+                {
+                    "type": "stream_status",
+                    "stream": "bars",
+                    "symbol": entry.canonical_symbol,
+                    "interval": entry.interval,
+                    "session_type": entry.session_type,
+                    "state": "capacity_exceeded",
+                    "max_stream_slots": max_stream,
+                    "in_use_stream_slots": in_use,
+                    "detail": f"Stream capacity reached ({in_use}/{max_stream} active streams); waiting for free slot.",
+                },
+            )
+            if schedule_on_error and not entry.stopping and not self._shutting_down and entry.subscribers:
+                self._schedule_bar_reconnect(entry, entry.generation)
+            return False
         entry.generation += 1
         gen = entry.generation
         entry.state = "BACKFILLING" if is_reconnect else "CONNECTING"
@@ -1362,11 +1589,11 @@ class LiveMarketHub:
                         "detail": redact_secrets(f"Bootstrap prefetch failed: {type(exc).__name__}: {exc}"),
                     },
                 )
-                if not entry.stopping and not self._shutting_down and entry.subscribers:
+                if schedule_on_error and not entry.stopping and not self._shutting_down and entry.subscribers:
                     self._schedule_bar_reconnect(entry, gen)
-                return
+                return False
             if entry.stopping or self._shutting_down or entry.generation != gen:
-                return
+                return False
             confirmed, _newest_ts, _last_ok = _extract_confirmed_bars(boot_res)
             entry.data_server = getattr(boot_res, "data_server", entry.data_server)
             if getattr(boot_res, "feed_delay_sec", None) is not None:
@@ -1405,13 +1632,13 @@ class LiveMarketHub:
                     "detail": redact_secrets(f"{type(exc).__name__}: {exc}"),
                 },
             )
-            if not entry.stopping and not self._shutting_down and entry.subscribers:
+            if schedule_on_error and not entry.stopping and not self._shutting_down and entry.subscribers:
                 self._schedule_bar_reconnect(entry, gen)
-            return
+            return False
 
         if entry.stopping or self._shutting_down or entry.generation != gen:
             await self._stop_upstream_handle(sub, None, lease, f"bar:{entry.canonical_symbol}:stale")
-            return
+            return False
 
         entry.sub = sub
         entry.lease = lease
@@ -1425,19 +1652,42 @@ class LiveMarketHub:
         if is_reconnect:
             ok = await self._run_reconnect_backfill(entry, gen)
             if not ok:
-                return
+                if entry.generation == gen:
+                    entry.generation += 1
+                    old_sub, old_drain, old_lease = entry.sub, entry.drain_task, entry.lease
+                    entry.sub, entry.drain_task, entry.lease = None, None, None
+                    await self._stop_upstream_handle(old_sub, old_drain, old_lease, f"bar:{entry.canonical_symbol}:bf_retry")
+                if schedule_on_error and not entry.stopping and not self._shutting_down and entry.subscribers:
+                    self._schedule_bar_reconnect(entry, entry.generation)
+                return False
             entry.backoff_attempt = 0
         else:
             entry.backoff_attempt = 0
         if entry.watchdog_task is None or entry.watchdog_task.done():
             entry.watchdog_task = asyncio.create_task(self._bar_watchdog_loop(entry))
+        return True
 
     async def _run_reconnect_backfill(self, entry: _BarStreamEntry, gen: int) -> bool:
+        emitted_overflow_warning = False
+        resolved = False
         try:
             passes = 0
             while passes < 3:
                 passes += 1
                 had_overflow = entry.reconcile_overflow
+                if had_overflow and not emitted_overflow_warning:
+                    emitted_overflow_warning = True
+                    self._broadcast_bar_entry(
+                        entry,
+                        {
+                            "type": "bar_warning",
+                            "code": "RECONCILE_OVERFLOW",
+                            "symbol": entry.canonical_symbol,
+                            "interval": entry.interval,
+                            "session_type": entry.session_type,
+                            "detail": "Reconciliation buffer overflowed; running full gap recovery from last finalized bar.",
+                        },
+                    )
                 entry.reconcile_overflow = False
                 kwargs: dict[str, Any] = {
                     "interval": entry.interval,
@@ -1453,7 +1703,7 @@ class LiveMarketHub:
                 if entry.stopping or self._shutting_down or entry.generation != gen:
                     return False
                 confirmed, _newest_ts, _last_ok = _extract_confirmed_bars(bf_res)
-                tier = "reconnect_backfill_overflow" if had_overflow else "reconnect_backfill"
+                tier = "reconnect_backfill_overflow" if (had_overflow or emitted_overflow_warning) else "reconnect_backfill"
                 for cbar in confirmed:
                     ts_int = cbar["timestamp"]
                     if entry.last_finalized_bar_ts is not None and ts_int <= entry.last_finalized_bar_ts:
@@ -1472,7 +1722,8 @@ class LiveMarketHub:
                         ),
                     )
                 if entry.reconcile_overflow:
-                    if not had_overflow:
+                    if not emitted_overflow_warning:
+                        emitted_overflow_warning = True
                         self._broadcast_bar_entry(
                             entry,
                             {
@@ -1485,26 +1736,33 @@ class LiveMarketHub:
                             },
                         )
                     continue
-                if had_overflow:
-                    self._broadcast_bar_entry(
-                        entry,
-                        {
-                            "type": "bar_warning",
-                            "code": "RECONCILE_OVERFLOW",
-                            "symbol": entry.canonical_symbol,
-                            "interval": entry.interval,
-                            "session_type": entry.session_type,
-                            "detail": "Reconciliation buffer overflowed; recovered full gap from last finalized bar.",
-                        },
-                    )
+                resolved = True
                 break
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             entry.state = "BACKOFF_WAIT"
             logger.warning("Bar backfill failed for %s: %s", entry.canonical_symbol, redact_secrets(str(exc)))
-            if not entry.stopping and not self._shutting_down and entry.subscribers:
-                self._schedule_bar_reconnect(entry, gen)
+            return False
+
+        # Never resume replay while overflow remains unresolved; retain recovery requirement for next attempt.
+        if not resolved or entry.reconcile_overflow:
+            if not emitted_overflow_warning:
+                self._broadcast_bar_entry(
+                    entry,
+                    {
+                        "type": "bar_warning",
+                        "code": "RECONCILE_OVERFLOW",
+                        "symbol": entry.canonical_symbol,
+                        "interval": entry.interval,
+                        "session_type": entry.session_type,
+                        "detail": "Reconciliation buffer overflowed repeatedly; retaining full gap recovery.",
+                    },
+                )
+            entry.reconcile_buffer.clear()
+            entry.reconcile_overflow = True
+            entry.pending_overflow = True
+            entry.state = "BACKOFF_WAIT"
             return False
 
         # Replay buffered live callbacks strictly above the backfill high-water mark; keep
@@ -1520,7 +1778,16 @@ class LiveMarketHub:
             raw_ts = _strict_int_ts(raw.get("timestamp"))
             if hwm is not None and raw_ts is not None and raw_ts <= hwm:
                 continue
-            self._process_bar_raw(entry, raw)
+            self._process_bar_raw(entry, raw, already_validated=True)
+        # Restore verification timer for any surviving forming bar after reconnect reconciliation.
+        if (
+            entry.current_forming_bar is not None
+            and not entry.stopping
+            and not self._shutting_down
+            and entry.generation == gen
+            and (entry.verify_task is None or entry.verify_task.done())
+        ):
+            self._schedule_verify_timer(entry, int(entry.current_forming_bar["timestamp"]))
         return True
 
     async def _drain_bar_iterator(self, entry: _BarStreamEntry, sub: Any, gen: int) -> None:
@@ -1532,8 +1799,29 @@ class LiveMarketHub:
             return
         except Exception as exc:
             logger.warning("Bar iterator error for %s: %s", entry.canonical_symbol, redact_secrets(str(exc)))
-        if not entry.stopping and not self._shutting_down and entry.generation == gen and entry.subscribers:
+        if entry.stopping or self._shutting_down or entry.generation != gen:
+            return
+        if entry.subscribers:
             self._schedule_bar_reconnect(entry, gen)
+            return
+        # Clean up dead idle handles immediately so grace-window resubscribers never attach to an EOF socket.
+        async with entry.start_lock:
+            if entry.stopping or self._shutting_down or entry.generation != gen:
+                return
+            if entry.subscribers:
+                self._schedule_bar_reconnect(entry, gen)
+                return
+            if entry.sub is sub:
+                old_lease = entry.lease
+                entry.sub = None
+                entry.lease = None
+                if entry.drain_task is asyncio.current_task():
+                    entry.drain_task = None
+                await _cancel_and_await(entry.verify_task, timeout_sec=0.2)
+                entry.verify_task = None
+                entry.verify_target_ts = None
+                entry.state = "DISCONNECTED"
+                await self._stop_upstream_handle(sub, None, old_lease, f"bar:{entry.canonical_symbol}:eof_idle")
 
     async def _bar_consumer_loop(self, entry: _BarStreamEntry) -> None:
         try:
@@ -1637,6 +1925,8 @@ class LiveMarketHub:
 
         cur_ts = int(cur["timestamp"])
         if ts_int == cur_ts:
+            if entry.verify_task is None or entry.verify_task.done():
+                self._schedule_verify_timer(entry, cur_ts)
             if _ohlcv_equal(cur, bar):
                 entry.duplicate_events += 1
                 self._total_dup_bars += 1
@@ -1653,6 +1943,8 @@ class LiveMarketHub:
             entry.verify_task.cancel()
         entry.verify_task = None
         entry.verify_target_ts = None
+        if entry.state == "VERIFY_RETRY":
+            entry.state = "STREAMING"
         self._record_finalized(entry, cur)
         self._broadcast_bar_entry(
             entry,
@@ -1767,6 +2059,14 @@ class LiveMarketHub:
             if entry.verify_target_ts == bar_ts and entry.verify_task is asyncio.current_task():
                 entry.verify_task = None
                 entry.verify_target_ts = None
+            if (
+                entry.state == "VERIFY_RETRY"
+                and not entry.stopping
+                and not self._shutting_down
+                and entry.generation == gen
+                and (entry.verify_task is None or entry.verify_task is asyncio.current_task())
+            ):
+                entry.state = "STREAMING"
 
     async def _bar_watchdog_loop(self, entry: _BarStreamEntry) -> None:
         try:
@@ -1805,33 +2105,46 @@ class LiveMarketHub:
         entry.reconnect_task = asyncio.create_task(self._reconnect_bar_entry(entry, expected_gen))
 
     async def _reconnect_bar_entry(self, entry: _BarStreamEntry, failed_gen: int) -> None:
-        if entry.stopping or self._shutting_down or entry.generation != failed_gen:
-            return
-        entry.generation += 1
-        old_sub, old_drain, old_lease = entry.sub, entry.drain_task, entry.lease
-        entry.sub, entry.drain_task, entry.lease = None, None, None
-        await _cancel_and_await(entry.verify_task, timeout_sec=0.3)
-        entry.verify_task = None
-        entry.verify_target_ts = None
-        entry.state = "RECONNECTING"
-        entry.reconnect_count += 1
-        self._total_reconnects += 1
-        await self._stop_upstream_handle(old_sub, old_drain, old_lease, f"bar:{entry.canonical_symbol}")
-        if entry.stopping or self._shutting_down or not entry.subscribers:
-            entry.reconnect_task = None
-            return
-        delay = self._compute_backoff(entry.backoff_attempt)
-        entry.backoff_attempt += 1
-        entry.state = "BACKOFF_WAIT"
+        current = asyncio.current_task()
         try:
-            await self._sleep_async(delay)
+            if entry.stopping or self._shutting_down or entry.generation != failed_gen:
+                return
+            entry.generation += 1
+            old_sub, old_drain, old_lease = entry.sub, entry.drain_task, entry.lease
+            entry.sub, entry.drain_task, entry.lease = None, None, None
+            await _cancel_and_await(entry.verify_task, timeout_sec=0.3)
+            entry.verify_task = None
+            entry.verify_target_ts = None
+            entry.state = "RECONNECTING"
+            entry.reconnect_count += 1
+            self._total_reconnects += 1
+            await self._stop_upstream_handle(old_sub, old_drain, old_lease, f"bar:{entry.canonical_symbol}")
+            while not entry.stopping and not self._shutting_down and entry.subscribers:
+                delay = self._compute_backoff(entry.backoff_attempt)
+                entry.backoff_attempt += 1
+                entry.state = "BACKOFF_WAIT"
+                await self._sleep_async(delay)
+                if entry.stopping or self._shutting_down or not entry.subscribers:
+                    return
+                async with entry.start_lock:
+                    if entry.stopping or self._shutting_down or not entry.subscribers:
+                        return
+                    if entry.sub is not None and entry.drain_task is not None and not entry.drain_task.done():
+                        return
+                    ok = await self._connect_bar_entry(
+                        entry,
+                        is_reconnect=entry.bootstrapped,
+                        schedule_on_error=False,
+                    )
+                if ok:
+                    return
+                entry.reconnect_count += 1
+                self._total_reconnects += 1
         except asyncio.CancelledError:
-            entry.reconnect_task = None
             return
-        entry.reconnect_task = None
-        if entry.stopping or self._shutting_down or not entry.subscribers:
-            return
-        await self._connect_bar_entry(entry, is_reconnect=entry.bootstrapped)
+        finally:
+            if entry.reconnect_task is current:
+                entry.reconnect_task = None
 
     # ── Calendar-aligned historical polling for Extended / PreMarket / PostMarket ──
 
@@ -1856,6 +2169,7 @@ class LiveMarketHub:
                 entry.bootstrap_cutoff_ts = confirmed[-1]["timestamp"]
                 for cbar in confirmed:
                     self._record_finalized(entry, cbar)
+            entry.bootstrapped = True
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -1863,9 +2177,13 @@ class LiveMarketHub:
         entry.poll_task = asyncio.create_task(self._poll_bar_loop(entry, gen))
 
     async def _poll_bar_loop(self, entry: _BarStreamEntry, gen: int) -> None:
+        retry_wait_sec: float | None = None
         try:
             while not entry.stopping and not self._shutting_down and entry.generation == gen:
-                if self.poll_interval_override_sec is not None:
+                if retry_wait_sec is not None:
+                    wait_sec = retry_wait_sec
+                    retry_wait_sec = None
+                elif self.poll_interval_override_sec is not None:
                     wait_sec = max(0.0, float(self.poll_interval_override_sec))
                 else:
                     target = _next_poll_target_utc(
@@ -1882,15 +2200,18 @@ class LiveMarketHub:
                     return
                 if not entry.subscribers:
                     continue
+                poll_kwargs: dict[str, Any] = {
+                    "interval": entry.interval,
+                    "session_type": entry.session_type,
+                    "drop_incomplete_last_bar": True,
+                    "category": "historical",
+                }
+                if entry.bootstrapped and entry.last_finalized_bar_ts is not None:
+                    poll_kwargs["start_utc"] = dt.datetime.fromtimestamp(entry.last_finalized_bar_ts, tz=UTC)
+                else:
+                    poll_kwargs["n_bars"] = 5
                 try:
-                    res = await self.provider.async_get_historical(
-                        entry.canonical_symbol,
-                        interval=entry.interval,
-                        n_bars=5,
-                        session_type=entry.session_type,
-                        drop_incomplete_last_bar=True,
-                        category="historical",
-                    )
+                    res = await self.provider.async_get_historical(entry.canonical_symbol, **poll_kwargs)
                 except asyncio.CancelledError:
                     return
                 except Exception as exc:
@@ -1919,6 +2240,14 @@ class LiveMarketHub:
                 if getattr(res, "feed_delay_sec", None) is not None:
                     entry.feed_delay_sec = res.feed_delay_sec
                 confirmed, newest_ts, last_ok = _extract_confirmed_bars(res)
+                if not entry.bootstrapped:
+                    if confirmed:
+                        entry.bootstrap_cutoff_ts = confirmed[-1]["timestamp"]
+                        for cbar in confirmed:
+                            self._record_finalized(entry, cbar)
+                    entry.bootstrapped = True
+                    continue
+                advanced = False
                 for cbar in confirmed:
                     ts_int = cbar["timestamp"]
                     if entry.last_finalized_bar_ts is not None and ts_int <= entry.last_finalized_bar_ts:
@@ -1926,6 +2255,8 @@ class LiveMarketHub:
                     self._record_finalized(entry, cbar)
                     entry.poll_unconfirmed_ts = None
                     entry.poll_unconfirmed_attempts = 0
+                    retry_wait_sec = None
+                    advanced = True
                     self._broadcast_bar_entry(
                         entry,
                         self._build_bar_event(
@@ -1936,7 +2267,7 @@ class LiveMarketHub:
                             confirmation_tier="poll_historical_verified",
                         ),
                     )
-                if newest_ts is not None and last_ok is None:
+                if not advanced and newest_ts is not None and last_ok is None:
                     if entry.last_finalized_bar_ts is None or newest_ts > entry.last_finalized_bar_ts:
                         if newest_ts not in entry.poll_skipped_ts:
                             if entry.poll_unconfirmed_ts != newest_ts:
@@ -1948,6 +2279,9 @@ class LiveMarketHub:
                                 entry.poll_skipped_ts.add(newest_ts)
                                 entry.unconfirmed_bars_skipped += 1
                                 self._total_unconfirmed_skipped += 1
+                                entry.poll_unconfirmed_ts = None
+                                entry.poll_unconfirmed_attempts = 0
+                                retry_wait_sec = None
                                 self._broadcast_bar_entry(
                                     entry,
                                     {
@@ -1960,19 +2294,23 @@ class LiveMarketHub:
                                         "detail": "Extended-session polled bar returned unknown completeness; skipped without finalizing on elapsed time.",
                                     },
                                 )
+                            else:
+                                retry_wait_sec = max(
+                                    0.0, float(self.verify_retry_delays[entry.poll_unconfirmed_attempts - 1])
+                                )
         except asyncio.CancelledError:
             return
 
     async def _teardown_bar_entry(self, entry: _BarStreamEntry) -> None:
         entry.stopping = True
         entry.generation += 1
-        old_sub, old_drain, old_lease = entry.sub, entry.drain_task, entry.lease
-        entry.sub, entry.drain_task, entry.lease = None, None, None
         await _cancel_and_await(entry.grace_task, timeout_sec=0.5)
         await _cancel_and_await(entry.watchdog_task, timeout_sec=0.5)
         await _cancel_and_await(entry.verify_task, timeout_sec=0.5)
-        await _cancel_and_await(entry.reconnect_task, timeout_sec=0.5)
+        await _cancel_and_await(entry.reconnect_task, timeout_sec=self.stop_timeout_sec + self.drain_cancel_timeout_sec)
         await _cancel_and_await(entry.poll_task, timeout_sec=0.5)
+        old_sub, old_drain, old_lease = entry.sub, entry.drain_task, entry.lease
+        entry.sub, entry.drain_task, entry.lease = None, None, None
         await self._stop_upstream_handle(old_sub, old_drain, old_lease, f"bar:{entry.canonical_symbol}")
         await _cancel_and_await(entry.consumer_task, timeout_sec=0.5)
         entry.grace_task = None
@@ -2050,10 +2388,12 @@ class LiveMarketHub:
         auth_mode, feed_delay_note = self._auth_mode_and_delay_note()
         budget = getattr(self.provider, "budget", None)
         budget_snap = budget.snapshot() if (budget is not None and hasattr(budget, "snapshot")) else None
+        cap_snap = self._stream_capacity_snapshot()
         return {
             "live_enabled": self.live_enabled,
             "disabled_reason": self.disabled_reason,
             "worker_lock": self._owner_lock.status_dict(),
+            "max_stream_slots": cap_snap[1] if cap_snap is not None else None,
             "active_ws_clients": active_ws,
             "active_sse_clients": active_sse,
             "total_subscribers": len(self._subscribers),

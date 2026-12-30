@@ -82,6 +82,7 @@ export interface HealthInfo {
   data_server: string;
   feed_delay_note: string;
   live_enabled?: boolean;
+  max_stream_slots?: number;
 }
 
 export type LiveConnectionState =
@@ -139,6 +140,8 @@ export interface LiveStreamStatusEvent {
   state?: string;
   code?: string;
   is_stale?: boolean;
+  max_stream_slots?: number;
+  in_use_stream_slots?: number;
   detail?: unknown;
 }
 

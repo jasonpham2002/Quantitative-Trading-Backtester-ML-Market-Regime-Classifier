@@ -38,7 +38,12 @@ for _p in (str(BACKEND_DIR), str(BACKTEST_DIR)):
 from engine import get_strategy_schemas, list_datasets, run_backtest  # noqa: E402
 from history import RunHistoryStore  # noqa: E402
 from jobs import BacktestJobManager  # noqa: E402
-from live_manager import LiveDisabledError, LiveMarketHub, is_live_disabled  # noqa: E402
+from live_manager import (  # noqa: E402
+    LiveCapacityExceededError,
+    LiveDisabledError,
+    LiveMarketHub,
+    is_live_disabled,
+)
 from pipeline import get_shared_cache, get_shared_resolver  # noqa: E402
 from schemas import (  # noqa: E402
     BacktestConfigRequest,
@@ -155,6 +160,7 @@ def _configure_app_routes(
     get_cache,
     get_resolver,
     get_live_mgr,
+    get_max_stream_slots,
     dist_dir: Path,
 ) -> None:
     @fastapi_app.exception_handler(RequestValidationError)
@@ -184,6 +190,7 @@ def _configure_app_routes(
             "data_server": cfg.data_server,
             "feed_delay_note": feed_note,
             "live_enabled": not disabled,
+            "max_stream_slots": get_max_stream_slots(),
         }
 
     @fastapi_app.get("/api/symbols/search")
@@ -482,6 +489,9 @@ def _configure_app_routes(
         except (InvalidSymbolError, ValueError) as exc:
             await lm.unsubscribe_all(sub.subscriber_id)
             raise HTTPException(status_code=422, detail=redact_secrets(str(exc))) from exc
+        except LiveCapacityExceededError as exc:
+            await lm.unsubscribe_all(sub.subscriber_id)
+            raise HTTPException(status_code=429, detail=redact_secrets(str(exc))) from exc
         except LiveDisabledError as exc:
             await lm.unsubscribe_all(sub.subscriber_id)
             raise HTTPException(status_code=503, detail=redact_secrets(str(exc))) from exc
@@ -646,6 +656,18 @@ def _configure_app_routes(
                     sub.deliver({"type": "error", "code": "PROVIDER_TIMEOUT", "action": action, "detail": redact_secrets(str(exc))})
                 except (ProviderError, SymbolResolutionError) as exc:
                     sub.deliver({"type": "error", "code": "PROVIDER_ERROR", "action": action, "detail": redact_secrets(str(exc))})
+                except LiveCapacityExceededError as exc:
+                    sub.deliver(
+                        {
+                            "type": "error",
+                            "code": "STREAM_CAPACITY_EXCEEDED",
+                            "action": action,
+                            "symbol": exc.symbol,
+                            "max_stream_slots": exc.max_stream_slots,
+                            "in_use_stream_slots": exc.in_use_stream_slots,
+                            "detail": redact_secrets(str(exc)),
+                        }
+                    )
                 except LiveDisabledError as exc:
                     sub.deliver({"type": "error", "code": "LIVE_DISABLED", "action": action, "detail": redact_secrets(str(exc))})
         except WebSocketDisconnect:
@@ -683,10 +705,38 @@ def _configure_app_routes(
             return FileResponse(str(dist_dir / "index.html"))
 
 
+def _compute_max_stream_slots_from_budget(budget: Any) -> int | None:
+    if budget is None:
+        return None
+    val = getattr(budget, "_max_stream_slots", None)
+    if val is not None:
+        return max(1, int(val))
+    mc = getattr(budget, "max_connections", None)
+    if mc is not None:
+        clamped = max(1, min(4, int(mc)))
+        return max(1, clamped - 1) if clamped >= 2 else 1
+    return None
+
+
+def _default_max_stream_slots(live_mgr: Any = None, live_provider: Any = None) -> int:
+    if live_mgr is not None:
+        val = _compute_max_stream_slots_from_budget(getattr(getattr(live_mgr, "provider", None), "budget", None))
+        if val is not None:
+            return val
+    if live_provider is not None:
+        val = _compute_max_stream_slots_from_budget(getattr(live_provider, "budget", None))
+        if val is not None:
+            return val
+    cfg = ProviderConfig.from_env()
+    clamped = max(1, min(4, int(cfg.max_concurrency)))
+    return max(1, clamped - 1) if clamped >= 2 else 1
+
+
 def _resolve_default_live_lock_path() -> Path:
     env_lock = os.environ.get("QUANT_LIVE_LOCK_PATH", "").strip()
     if env_lock:
-        return Path(env_lock).expanduser().resolve()
+        # Preserve final path component so LiveOwnerLock's symlink/O_NOFOLLOW checks cannot be bypassed.
+        return Path(env_lock).expanduser()
     env_cache = os.environ.get("QUANT_TV_CACHE_ROOT", "").strip()
     if env_cache:
         return Path(env_cache).expanduser().resolve() / "locks" / "live_owner.lock"
@@ -798,7 +848,8 @@ def create_app(
 
     def _effective_live_lock_path() -> Path:
         if live_lock_path is not None:
-            return Path(live_lock_path).expanduser().resolve()
+            # Preserve final path component so LiveOwnerLock rejects symlinked lock files.
+            return Path(live_lock_path).expanduser()
         if explicit_mode:
             eff_cr = _effective_cache_root()
             assert eff_cr is not None
@@ -964,6 +1015,7 @@ def create_app(
         get_cache=lambda: _get("cache"),
         get_resolver=lambda: _get("resolver"),
         get_live_mgr=lambda: _get("live_mgr"),
+        get_max_stream_slots=lambda: _default_max_stream_slots(state_rt["live_mgr"], live_provider),
         dist_dir=dist_dir,
     )
     # Callers that pass a DB location, store, or job manager expect consistent app.state immediately.
@@ -1093,5 +1145,6 @@ _configure_app_routes(
     get_cache=_get_default_cache,
     get_resolver=_get_default_resolver,
     get_live_mgr=_get_default_live_mgr,
+    get_max_stream_slots=lambda: _default_max_stream_slots(live_manager, getattr(tv_cache, "provider", None)),
     dist_dir=FRONTEND_DIST,
 )

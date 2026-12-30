@@ -1151,10 +1151,10 @@ def main() -> int:
     if args.phase0_only and args.evaluate_phase1_readiness:
         print("ERROR: --phase0-only cannot be combined with --evaluate-phase1-readiness.", file=sys.stderr)
         return 2
-    if args.phase5_only and (args.phase0_only or args.phase1_only or args.phase2_only or args.phase4_only or args.existing_only):
-        print("ERROR: --phase5-only is mutually exclusive with other --phase*-only and --existing-only flags.", file=sys.stderr)
+    if args.phase5_only and (args.phase0_only or args.phase1_only or args.phase2_only or args.phase4_only or args.existing_only or args.live_only):
+        print("ERROR: --phase5-only is mutually exclusive with other --phase*-only, --existing-only, and --live-only flags.", file=sys.stderr)
         return 2
-    if args.phase5_only and (args.strict_phase0 or args.include_live or args.evaluate_readiness or args.evaluate_phase1_readiness):
+    if args.phase5_only and (args.strict_phase0 or args.include_live or args.evaluate_readiness or args.evaluate_phase1_readiness or args.evaluate_phase2_readiness):
         print("ERROR: --phase5-only cannot be combined with --strict-phase0, --include-live, or readiness flags.", file=sys.stderr)
         return 2
     if args.evaluate_readiness and args.evaluate_phase1_readiness:
@@ -1227,6 +1227,7 @@ def main() -> int:
         "flags": {
             "phase1_only": args.phase1_only,
             "phase0_only": args.phase0_only,
+            "phase5_only": args.phase5_only,
             "existing_only": args.existing_only,
             "include_live": args.include_live,
             "strict_phase0": args.strict_phase0,

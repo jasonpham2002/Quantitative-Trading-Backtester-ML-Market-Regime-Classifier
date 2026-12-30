@@ -52,17 +52,22 @@ for _p in (str(BT_DIR), str(BACKEND_DIR)):
 
 import app as web_app  # noqa: E402
 from live_manager import (  # noqa: E402
+    LiveCapacityExceededError,
     LiveMarketHub,
     LiveOwnerLock,
+    LiveSubscriber,
     LiveWorkerLockConflictError,
     is_live_disabled,
 )
+from schemas import LiveBarEvent, LiveQuoteEvent  # noqa: E402
 from tv_provider import (  # noqa: E402
     ConnectionBudget,
+    ExpiredCredentialsError,
     HistoricalFetchResult,
     ProviderConfig,
     ProviderConnectionError,
     TradingViewProvider,
+    UnsupportedIntervalError,
 )
 from tv_symbols import CURATED_SYMBOLS, InstrumentIdentity, SymbolResolver  # noqa: E402
 
@@ -280,7 +285,7 @@ class _FakeLiveProvider:
     ) -> None:
         self.resolver = _FakeLiveResolver()
         self.budget = ConnectionBudget(max_connections=max_connections)
-        self.config = ProviderConfig(data_server="prodata", max_connections=max_connections) if False else ProviderConfig(data_server="prodata", max_concurrency=max_connections)
+        self.config = ProviderConfig(data_server="prodata", max_concurrency=max_connections)
         self.double_dispatch_quotes = double_dispatch_quotes
         self.hist_fn = hist_fn
         self.on_quote_sub = on_quote_sub
@@ -620,6 +625,8 @@ class TestLiveStreamingHub(unittest.TestCase):
                     evs = await _drain_events(s, lambda e: any(x.get("type") == "quote" for x in e), timeout=2.0)
                     q_evs = [e for e in evs if e.get("type") == "quote"]
                     self.assertEqual(len(q_evs), 1)
+                    validated_q = LiveQuoteEvent.model_validate(q_evs[0])
+                    self.assertEqual(validated_q.price, 510.0)
                     self.assertIsNone(q_evs[0]["bid"])
                     self.assertIsNone(q_evs[0]["ask"])
                     self.assertGreaterEqual(hub.get_status()["duplicate_quote_events"], 1)
@@ -719,6 +726,8 @@ class TestLiveStreamingHub(unittest.TestCase):
                     evs2 = await _drain_events(s2, lambda e: any(x.get("is_finalized") for x in e), timeout=3.0)
                     finals = [x for x in evs2 if x.get("is_finalized")]
                     self.assertEqual(len(finals), 1)
+                    validated_b = LiveBarEvent.model_validate(finals[0])
+                    self.assertEqual(validated_b.confirmation_tier, "tier3_historical_verified")
                     self.assertEqual(finals[0]["confirmation_tier"], "tier3_historical_verified")
                     self.assertEqual(finals[0]["close"], 101.5)
                 finally:
@@ -889,6 +898,8 @@ class TestLiveStreamingHub(unittest.TestCase):
                     # Bars 1..7 must ALL be recovered with zero gaps!
                     for k in range(1, 8):
                         self.assertIn(base_ts + k * 60, finals)
+                    self.assertTrue(any(x.get("timestamp") == base_ts + 60 and x.get("is_finalized") for x in evs))
+                    self.assertEqual(sum(1 for x in evs if x.get("code") == "RECONCILE_OVERFLOW"), 1)
                     self.assertGreaterEqual(hub.get_status()["reconcile_overflow_count"], 1)
                 finally:
                     await hub.shutdown()
@@ -1436,6 +1447,759 @@ class TestLiveStreamingHub(unittest.TestCase):
                     await hub.shutdown()
 
         asyncio.run(_run())
+
+    def test_23_lock_path_symlink_rejected_in_env_and_factory(self) -> None:
+        """Both QUANT_LIVE_LOCK_PATH and create_app(live_lock_path=...) reject symlink targets intact."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            sentinel = tdp / "important.txt"
+            sentinel.write_text("DO_NOT_TRUNCATE", encoding="utf-8")
+            link_env = tdp / "env_live.lock"
+            link_arg = tdp / "arg_live.lock"
+            os.symlink(sentinel, link_env)
+            os.symlink(sentinel, link_arg)
+
+            # A. create_app(live_lock_path=symlink)
+            prov = _FakeLiveProvider()
+            app_arg = web_app.create_app(
+                db_path=tdp / "arg.db",
+                cache_root=tdp / "arg_cache",
+                live_provider=prov,
+                live_lock_path=link_arg,
+            )
+            with self.assertRaises(LiveWorkerLockConflictError):
+                with TestClient(app_arg):
+                    pass
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "DO_NOT_TRUNCATE")
+
+            # B. _resolve_default_live_lock_path() with QUANT_LIVE_LOCK_PATH=symlink
+            old_val = os.environ.get("QUANT_LIVE_LOCK_PATH")
+            os.environ["QUANT_LIVE_LOCK_PATH"] = str(link_env)
+            try:
+                resolved = web_app._resolve_default_live_lock_path()
+                self.assertTrue(resolved.is_symlink(), f"Expected symlink preserved, got {resolved}")
+                with self.assertRaises(LiveWorkerLockConflictError):
+                    LiveOwnerLock(resolved).acquire()
+            finally:
+                if old_val is None:
+                    os.environ.pop("QUANT_LIVE_LOCK_PATH", None)
+                else:
+                    os.environ["QUANT_LIVE_LOCK_PATH"] = old_val
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "DO_NOT_TRUNCATE")
+
+    def test_24_verify_retry_superseded_by_tier1_restores_watchdog(self) -> None:
+        """Tier 1 arrival cancelling VERIFY_RETRY restores STREAMING so stall watchdog still fires."""
+        bar_ts = int(dt.datetime(2025, 7, 2, 15, 0, 0, tzinfo=UTC).timestamp())
+        prev_ts = bar_ts - 60
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                mono = {"t": 100.0}
+                clock = {"now": dt.datetime(2025, 7, 2, 15, 2, 0, tzinfo=UTC)}
+                verify_started = asyncio.Event()
+                verify_gate = asyncio.Event()
+
+                async def _hist(ident: InstrumentIdentity, kw: dict[str, Any]) -> HistoricalFetchResult:
+                    if len(prov.hist_calls) == 1:
+                        return _make_hist_result(ident, [(prev_ts, 100, 101, 99, 100, 10)], last_bar_complete=True)
+                    verify_started.set()
+                    await verify_gate.wait()
+                    return _make_hist_result(ident, [(bar_ts, 100, 102, 99, 101, 20)], last_bar_complete=None)
+
+                prov = _FakeLiveProvider(hist_fn=_hist)
+                hub = LiveMarketHub(
+                    prov,
+                    lock_path=self._tmp_lock(td),
+                    confirm_grace_sec=0.0,
+                    verify_retry_delays=(0.5, 0.5),
+                    stale_threshold_sec=0.2,
+                    stale_check_interval_sec=0.03,
+                    backoff_base_sec=0.01,
+                    backoff_jitter_sec=0.0,
+                    clock_fn=lambda: clock["now"],
+                    mono_fn=lambda: mono["t"],
+                )
+                await hub.start()
+                s = hub.register_subscriber(kind="ws")
+                try:
+                    await hub.subscribe_bars(s.subscriber_id, "AMEX:SPY", interval="1m")
+                    chan = prov.bar_subs[0][2]
+                    await chan.push(_FakeCandle("AMEX:SPY", bar_ts, 100, 102, 99, 101))
+                    await asyncio.wait_for(verify_started.wait(), timeout=2.0)
+                    self.assertEqual(hub.get_status()["bar_streams"][0]["state"], "VERIFY_RETRY")
+
+                    # Next bar (15:02:00Z, still forming at clock=15:02:00Z) arrives while verification is paused in VERIFY_RETRY.
+                    await chan.push(_FakeCandle("AMEX:SPY", bar_ts + 120, 101, 103, 100, 102))
+                    evs = await _drain_events(s, lambda e: any(x.get("is_finalized") for x in e), timeout=2.0)
+                    self.assertTrue(any(x.get("timestamp") == bar_ts and x.get("is_finalized") for x in evs))
+                    self.assertEqual(hub.get_status()["bar_streams"][0]["state"], "STREAMING")
+
+                    # Advance monotonic clock past stale_threshold -> watchdog must reconnect.
+                    mono["t"] += 100.0
+                    for _ in range(40):
+                        if hub.get_status()["reconnect_count"] >= 1:
+                            break
+                        await asyncio.sleep(0.02)
+                    self.assertGreaterEqual(hub.get_status()["reconnect_count"], 1)
+                finally:
+                    verify_gate.set()
+                    await hub.shutdown()
+
+        asyncio.run(_run())
+
+    def test_25_eof_during_idle_grace_cleans_handle_and_resubscribe_reconnects(self) -> None:
+        """EOF during 15s grace immediately releases lease so resubscribers get a fresh socket."""
+        base_ts = 1_750_000_000
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                prov = _FakeLiveProvider(
+                    hist_fn=lambda ident, kw: _make_hist_result(
+                        ident, [(base_ts, 500, 501, 499, 500, 10)], last_bar_complete=True
+                    )
+                )
+                hub = LiveMarketHub(prov, lock_path=self._tmp_lock(td), idle_grace_sec=5.0, stale_check_interval_sec=10.0)
+                await hub.start()
+                s1 = hub.register_subscriber(kind="ws")
+                s2 = hub.register_subscriber(kind="ws")
+                try:
+                    # Quote EOF during grace
+                    await hub.subscribe_quotes(s1.subscriber_id, ["AMEX:SPY"])
+                    await hub.unsubscribe_quotes(s1.subscriber_id, ["AMEX:SPY"])
+                    prov.quote_subs[0][1].trigger_eof()
+                    for _ in range(40):
+                        if prov.budget.snapshot()["in_use_total"] == 0:
+                            break
+                        await asyncio.sleep(0.01)
+                    self.assertEqual(prov.budget.snapshot()["in_use_total"], 0)
+                    await hub.subscribe_quotes(s2.subscriber_id, ["AMEX:SPY"])
+                    self.assertEqual(len(prov.quote_subs), 2)
+                    await prov.quote_subs[1][1].push(_FakeQuoteTick("AMEX:SPY", base_ts + 1, 515.0))
+                    evs_q = await _drain_events(s2, lambda e: any(x.get("price") == 515.0 for x in e), timeout=2.0)
+                    self.assertTrue(any(x.get("price") == 515.0 for x in evs_q))
+
+                    # Bar EOF during grace
+                    await hub.subscribe_bars(s1.subscriber_id, "AMEX:SPY", interval="1m")
+                    await hub.unsubscribe_bars(s1.subscriber_id, "AMEX:SPY", interval="1m")
+                    prov.bar_subs[0][2].trigger_eof()
+                    for _ in range(40):
+                        if hub.get_status()["active_upstream_subscriptions"] == 1:
+                            break
+                        await asyncio.sleep(0.01)
+                    self.assertEqual(hub.get_status()["active_upstream_subscriptions"], 1)
+                    await hub.subscribe_bars(s2.subscriber_id, "AMEX:SPY", interval="1m")
+                    self.assertEqual(len(prov.bar_subs), 2)
+                finally:
+                    await hub.shutdown()
+
+        asyncio.run(_run())
+
+    def test_26_extended_poll_bootstrap_failure_bounded_retries_and_gap_recovery(self) -> None:
+        """Extended poll guards bootstrap failure, retries on verify_retry_delays, and recovers 7 missed 1m bars."""
+        # A. Bootstrap failure must NOT emit stale historical bars as finalized.
+        base_ts = int(dt.datetime(2025, 7, 2, 12, 0, 0, tzinfo=UTC).timestamp())
+
+        async def _run_boot_fail() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                calls = {"n": 0}
+
+                def _hist(ident: InstrumentIdentity, kw: dict[str, Any]) -> HistoricalFetchResult:
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        raise ProviderConnectionError("boot failed")
+                    if calls["n"] == 2:
+                        rows = [(base_ts - (4 - k) * 60, 500, 501, 499, 500 + k * 0.1, 10) for k in range(5)]
+                        return _make_hist_result(ident, rows, session_type="extended", last_bar_complete=True)
+                    # Subsequent poll after 7 missed 1m boundaries must request start_utc from last finalized bar.
+                    self.assertIn("start_utc", kw)
+                    self.assertEqual(int(kw["start_utc"].timestamp()), base_ts)
+                    rows = [(base_ts + k * 60, 500, 502, 499, 501 + k * 0.1, 15) for k in range(0, 8)]
+                    return _make_hist_result(ident, rows, session_type="extended", last_bar_complete=True)
+
+                prov = _FakeLiveProvider(hist_fn=_hist)
+                hub = LiveMarketHub(
+                    prov,
+                    lock_path=self._tmp_lock(td),
+                    poll_interval_override_sec=0.02,
+                    verify_retry_delays=(0.01, 0.01),
+                )
+                await hub.start()
+                s = hub.register_subscriber(kind="ws")
+                try:
+                    await hub.subscribe_bars(s.subscriber_id, "AMEX:SPY", interval="1m", session_type="extended")
+                    evs = await _drain_events(
+                        s,
+                        lambda e: sum(1 for x in e if x.get("is_finalized")) >= 7,
+                        timeout=3.0,
+                    )
+                    finals = [x["timestamp"] for x in evs if x.get("is_finalized")]
+                    self.assertEqual(finals, [base_ts + k * 60 for k in range(1, 8)])
+                finally:
+                    await hub.shutdown()
+
+        # B. Real calendar postmarket 19:00 ET bar retries via verify_retry_delays (not overnight).
+        async def _run_real_calendar_retries() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                recorded_sleeps: list[float] = []
+                # 2025-07-02 23:00:00Z = 19:00 ET (1h postmarket boundary).
+                pm_ts = int(dt.datetime(2025, 7, 2, 23, 0, 0, tzinfo=UTC).timestamp())
+                clock_now = dt.datetime(2025, 7, 2, 23, 59, 59, tzinfo=UTC)
+                calls = {"n": 0}
+
+                async def _fake_sleep(secs: float) -> None:
+                    recorded_sleeps.append(secs)
+                    await asyncio.sleep(0.001)
+
+                def _hist(ident: InstrumentIdentity, kw: dict[str, Any]) -> HistoricalFetchResult:
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        return _make_hist_result(ident, [(pm_ts - 3600, 500, 501, 499, 500, 10)], interval="1h", session_type="postmarket", last_bar_complete=True)
+                    if calls["n"] <= 4:
+                        return _make_hist_result(ident, [(pm_ts, 500, 502, 499, 501, 15)], interval="1h", session_type="postmarket", last_bar_complete=None)
+                    return _make_hist_result(ident, [(pm_ts, 500, 502, 499, 501, 15)], interval="1h", session_type="postmarket", last_bar_complete=None)
+
+                prov = _FakeLiveProvider(hist_fn=_hist)
+                hub = LiveMarketHub(
+                    prov,
+                    lock_path=self._tmp_lock(td),
+                    verify_retry_delays=(5.0, 15.0, 30.0),
+                    clock_fn=lambda: clock_now,
+                    sleep_async=_fake_sleep,
+                )
+                await hub.start()
+                s = hub.register_subscriber(kind="ws")
+                try:
+                    await hub.subscribe_bars(s.subscriber_id, "AMEX:SPY", interval="1h", session_type="postmarket")
+                    evs = await _drain_events(
+                        s,
+                        lambda e: any(x.get("code") == "UNCONFIRMED_BAR_SKIPPED" for x in e),
+                        timeout=3.0,
+                    )
+                    self.assertTrue(any(x.get("code") == "UNCONFIRMED_BAR_SKIPPED" for x in evs))
+                    self.assertIn(5.0, recorded_sleeps)
+                    self.assertIn(15.0, recorded_sleeps)
+                    self.assertIn(30.0, recorded_sleeps)
+                finally:
+                    await hub.shutdown()
+
+        asyncio.run(_run_boot_fail())
+        asyncio.run(_run_real_calendar_retries())
+
+    def test_27_surviving_forming_bar_timer_restored_after_reconnect(self) -> None:
+        """Unchanged reconnect snapshot with no later candle still verifies surviving forming bar."""
+        bar_ts = int(dt.datetime(2025, 7, 2, 19, 59, 0, tzinfo=UTC).timestamp())
+        prev_ts = bar_ts - 60
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                clock = {"now": dt.datetime(2025, 7, 2, 19, 59, 10, tzinfo=UTC)}
+                state = {"after_reconnect": False}
+
+                def _hist(ident: InstrumentIdentity, kw: dict[str, Any]) -> HistoricalFetchResult:
+                    if not state["after_reconnect"]:
+                        return _make_hist_result(ident, [(prev_ts, 500, 501, 499, 500, 10)], last_bar_complete=True)
+                    # First reconnect backfill only knows prev_ts; subsequent Tier 3 verify confirms bar_ts!
+                    if kw.get("n_bars") == 5:
+                        return _make_hist_result(ident, [(bar_ts, 500, 502, 499, 501.25, 20)], last_bar_complete=True)
+                    return _make_hist_result(ident, [(prev_ts, 500, 501, 499, 500, 10)], last_bar_complete=True)
+
+                prov = _FakeLiveProvider(hist_fn=_hist)
+                hub = LiveMarketHub(
+                    prov,
+                    lock_path=self._tmp_lock(td),
+                    confirm_grace_sec=0.0,
+                    verify_retry_delays=(0.01, 0.01),
+                    backoff_base_sec=0.005,
+                    backoff_jitter_sec=0.0,
+                    clock_fn=lambda: clock["now"],
+                    stale_check_interval_sec=10.0,
+                )
+                await hub.start()
+                s = hub.register_subscriber(kind="ws")
+                try:
+                    await hub.subscribe_bars(s.subscriber_id, "AMEX:SPY", interval="1m")
+                    chan0 = prov.bar_subs[0][2]
+                    await chan0.push(_FakeCandle("AMEX:SPY", bar_ts, 500, 502, 499, 501.0))
+                    # Wait for forming event so current_forming_bar is set.
+                    await _drain_events(s, lambda e: any(x.get("event_kind") == "forming" for x in e), timeout=2.0)
+
+                    # Disconnect and reconnect past bar close with unchanged snapshot.
+                    state["after_reconnect"] = True
+                    clock["now"] = dt.datetime(2025, 7, 2, 20, 0, 5, tzinfo=UTC)
+                    chan0.trigger_eof()
+                    for _ in range(50):
+                        if len(prov.bar_subs) >= 2:
+                            break
+                        await asyncio.sleep(0.01)
+                    evs = await _drain_events(
+                        s,
+                        lambda e: any(x.get("is_finalized") and x.get("timestamp") == bar_ts for x in e),
+                        timeout=3.0,
+                    )
+                    finals = [x for x in evs if x.get("is_finalized") and x.get("timestamp") == bar_ts]
+                    self.assertEqual(len(finals), 1)
+                    self.assertEqual(finals[0]["confirmation_tier"], "tier3_historical_verified")
+                    self.assertEqual(finals[0]["close"], 501.25)
+                finally:
+                    await hub.shutdown()
+
+        asyncio.run(_run())
+
+    def test_28_repeated_overflow_exhaustion_and_reconcile_buffer_coalescing(self) -> None:
+        """Repeated >3 overflowing backfill passes keep recovering; single-bar burst coalesces."""
+        base_ts = 1_750_000_000
+
+        async def _run_repeated_overflow() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                bf_calls = {"n": 0}
+                bf_events = [asyncio.Event() for _ in range(4)]
+                bf_gates = [asyncio.Event() for _ in range(4)]
+
+                async def _hist(ident: InstrumentIdentity, kw: dict[str, Any]) -> HistoricalFetchResult:
+                    if kw.get("start_utc") is None:
+                        return _make_hist_result(ident, [(base_ts, 100, 101, 99, 100, 10)], last_bar_complete=True)
+                    idx = bf_calls["n"]
+                    bf_calls["n"] += 1
+                    if idx < 4:
+                        bf_events[idx].set()
+                        await bf_gates[idx].wait()
+                        if idx < 3:
+                            return _make_hist_result(ident, [(base_ts + 60, 100, 101, 99, 100.5, 10)], last_bar_complete=True)
+                    # 4th pass (on follow-up reconnect) recovers bars 1..5 cleanly!
+                    return _make_hist_result(
+                        ident,
+                        [(base_ts + k * 60, 100, 120, 99, 100.0 + k, 10) for k in range(1, 6)],
+                        last_bar_complete=True,
+                    )
+
+                prov = _FakeLiveProvider(hist_fn=_hist)
+                hub = LiveMarketHub(
+                    prov,
+                    lock_path=self._tmp_lock(td),
+                    backoff_base_sec=0.005,
+                    backoff_jitter_sec=0.0,
+                    reconcile_buffer_maxlen=2,
+                    stale_check_interval_sec=10.0,
+                )
+                await hub.start()
+                s = hub.register_subscriber(kind="ws")
+                try:
+                    await hub.subscribe_bars(s.subscriber_id, "AMEX:SPY", interval="1m")
+                    chan0 = prov.bar_subs[0][2]
+                    await chan0.push(_FakeCandle("AMEX:SPY", base_ts + 60, 100, 101, 99, 100.5))
+                    await chan0.push(_FakeCandle("AMEX:SPY", base_ts + 120, 100, 101, 99, 101.0))
+
+                    # Trigger reconnect; overflow all 3 passes on chan1.
+                    chan0.trigger_eof()
+                    for pass_idx in range(3):
+                        await asyncio.wait_for(bf_events[pass_idx].wait(), timeout=3.0)
+                        chan_cur = prov.bar_subs[-1][2]
+                        for k in range(2, 6):
+                            chan_cur.push_sync_callback_only(_FakeCandle("AMEX:SPY", base_ts + k * 60, 100, 120, 99, 100.0 + k))
+                        bf_gates[pass_idx].set()
+
+                    # Hub must NOT resume normal replay after 3rd overflow; it must open chan2 and run pass 4.
+                    await asyncio.wait_for(bf_events[3].wait(), timeout=3.0)
+                    self.assertGreaterEqual(len(prov.bar_subs), 3)
+                    bf_gates[3].set()
+
+                    evs = await _drain_events(
+                        s,
+                        lambda e: any(x.get("timestamp") == base_ts + 5 * 60 and x.get("is_finalized") for x in e),
+                        timeout=3.0,
+                    )
+                    finals = sorted({x["timestamp"] for x in evs if x.get("is_finalized")})
+                    for k in range(1, 6):
+                        self.assertIn(base_ts + k * 60, finals)
+                finally:
+                    for g in bf_gates:
+                        g.set()
+                    await hub.shutdown()
+
+        async def _run_reconcile_coalesce() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                bf_started = asyncio.Event()
+                bf_gate = asyncio.Event()
+                mode = {"reconnect": False}
+
+                async def _hist(ident: InstrumentIdentity, kw: dict[str, Any]) -> HistoricalFetchResult:
+                    if kw.get("start_utc") is None:
+                        return _make_hist_result(ident, [(base_ts, 100, 101, 99, 100, 10)], last_bar_complete=True)
+                    if mode["reconnect"] and not bf_started.is_set():
+                        bf_started.set()
+                        await bf_gate.wait()
+                    return _make_hist_result(ident, [(base_ts + 60, 100, 101, 99, 100.5, 10)], last_bar_complete=True)
+
+                prov = _FakeLiveProvider(hist_fn=_hist)
+                hub = LiveMarketHub(
+                    prov,
+                    lock_path=self._tmp_lock(td),
+                    backoff_base_sec=0.005,
+                    backoff_jitter_sec=0.0,
+                    reconcile_buffer_maxlen=2,
+                    stale_check_interval_sec=10.0,
+                )
+                await hub.start()
+                s = hub.register_subscriber(kind="ws")
+                try:
+                    await hub.subscribe_bars(s.subscriber_id, "AMEX:SPY", interval="1m")
+                    chan0 = prov.bar_subs[0][2]
+                    await chan0.push(_FakeCandle("AMEX:SPY", base_ts + 60, 100, 101, 99, 100.5))
+                    await chan0.push(_FakeCandle("AMEX:SPY", base_ts + 120, 100, 101, 99, 101.0))
+
+                    mode["reconnect"] = True
+                    chan0.trigger_eof()
+                    await asyncio.wait_for(bf_started.wait(), timeout=3.0)
+                    chan1 = prov.bar_subs[1][2]
+                    # 20 forming ticks on ONE timestamp into maxlen=2 must coalesce -> zero overflow!
+                    for i in range(20):
+                        chan1.push_sync_callback_only(_FakeCandle("AMEX:SPY", base_ts + 120, 100, 105, 99, 100.0 + i * 0.1))
+                    bf_gate.set()
+                    await asyncio.sleep(0.05)
+                    self.assertEqual(hub.get_status()["reconcile_overflow_count"], 0)
+                finally:
+                    bf_gate.set()
+                    await hub.shutdown()
+
+        asyncio.run(_run_repeated_overflow())
+        asyncio.run(_run_reconcile_coalesce())
+
+    def test_29_out_of_order_quote_rejected_without_clearing_staleness(self) -> None:
+        """Older quote timestamp T-60 cannot replace newer T or clear is_stale; same-ts updates allowed."""
+        base_ts = 1_750_000_000
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                mono = {"t": 100.0}
+                clock = {"now": dt.datetime(2025, 7, 2, 15, 0, 0, tzinfo=UTC)}
+                prov = _FakeLiveProvider()
+                hub = LiveMarketHub(
+                    prov,
+                    lock_path=self._tmp_lock(td),
+                    stale_threshold_sec=0.2,
+                    stale_check_interval_sec=0.04,
+                    backoff_base_sec=10.0,
+                    clock_fn=lambda: clock["now"],
+                    mono_fn=lambda: mono["t"],
+                )
+                await hub.start()
+                s = hub.register_subscriber(kind="ws")
+                try:
+                    await hub.subscribe_quotes(s.subscriber_id, ["AMEX:SPY"])
+                    chan = prov.quote_subs[0][1]
+                    await chan.push(_FakeQuoteTick("AMEX:SPY", base_ts, 510.0))
+                    # Distinct update at SAME timestamp T is accepted.
+                    await chan.push(_FakeQuoteTick("AMEX:SPY", base_ts, 510.5))
+                    evs = await _drain_events(s, lambda e: any(x.get("price") == 510.5 for x in e), timeout=2.0)
+                    self.assertTrue(any(x.get("price") == 510.5 for x in evs))
+
+                    # Become stale during open market.
+                    mono["t"] += 10.0
+                    await _drain_events(
+                        s,
+                        lambda e: any(x.get("type") == "stream_status" and x.get("state") == "stale" for x in e),
+                        timeout=2.0,
+                    )
+                    # Deliver older quote T-60 directly into entry -> must be rejected without clearing stale!
+                    entry = hub._quote_entries["AMEX:SPY"]
+                    before_invalid = entry.invalid_events
+                    hub._process_quote_raw(
+                        entry,
+                        {"symbol": "AMEX:SPY", "timestamp": base_ts - 60, "price": 499.0},
+                    )
+                    self.assertEqual(entry.invalid_events, before_invalid + 1)
+                    self.assertTrue(entry.is_stale)
+                    self.assertEqual(entry.last_quote_event["price"], 510.5)
+                    self.assertTrue(entry.last_quote_event["is_stale"])
+                finally:
+                    await hub.shutdown()
+
+        asyncio.run(_run())
+
+    def test_30_provider_orphan_cleanup_future_stop_fallback_and_refresh(self) -> None:
+        """Covers already-done cancel race, PyO3 Future stop(), ProData->Data fallback, cookie refresh, 3h reject."""
+        class _FakeMod:
+            class DataServer:
+                ProData = "prodata"
+                Data = "data"
+                WidgetData = "widgetdata"
+                MobileData = "mobile-data"
+            class Interval:
+                OneMinute = "1"
+                FiveMinutes = "5"
+                FifteenMinutes = "15"
+                OneHour = "60"
+                FourHours = "240"
+                OneDay = "1D"
+                OneWeek = "1W"
+            class AuthenticationError(Exception): pass
+            class RateLimitError(Exception): pass
+            class SymbolNotFoundError(Exception): pass
+            class TimeoutError(Exception): pass
+            class ConnectionError(Exception): pass
+            class ProtocolError(Exception): pass
+            class IncompleteHistoryError(Exception): pass
+            class TradingViewError(Exception): pass
+
+        # A. Already-completed op_task on cancel still stops subscription before releasing lease.
+        async def _run_already_done_cancel() -> None:
+            from tv_provider import _attach_orphan_stream_cleanup
+            budget = ConnectionBudget(max_connections=2)
+            lease = await budget.async_acquire_slots(1, category="stream", timeout=2.0)
+            stopped = {"ok": False}
+
+            class _Sub:
+                def stop(self):
+                    fut = asyncio.get_running_loop().create_future()
+                    async def _finish():
+                        await asyncio.sleep(0.01)
+                        stopped["ok"] = True
+                        fut.set_result(None)
+                    asyncio.create_task(_finish())
+                    return fut
+
+            done_fut = asyncio.get_running_loop().create_future()
+            done_fut.set_result(_Sub())
+            _attach_orphan_stream_cleanup(done_fut, lease)
+            self.assertEqual(budget.snapshot()["in_use_total"], 1, "Lease must stay held until Future stop finishes")
+            await asyncio.sleep(0.05)
+            self.assertTrue(stopped["ok"])
+            self.assertEqual(budget.snapshot()["in_use_total"], 0)
+
+        # B. Late-completing op_task whose Future stop() raises releases lease cleanly without unretrieved error.
+        async def _run_late_future_error() -> None:
+            from tv_provider import _attach_orphan_stream_cleanup
+            budget = ConnectionBudget(max_connections=2)
+            lease = await budget.async_acquire_slots(1, category="stream", timeout=2.0)
+
+            class _ErrSub:
+                def stop(self):
+                    fut = asyncio.get_running_loop().create_future()
+                    fut.set_exception(RuntimeError("stop boom"))
+                    return fut
+
+            pending = asyncio.get_running_loop().create_future()
+            _attach_orphan_stream_cleanup(pending, lease)
+            pending.set_result(_ErrSub())
+            await asyncio.sleep(0.03)
+            self.assertEqual(budget.snapshot()["in_use_total"], 0)
+
+        # C. Exact cancel-after-completion race inside _async_subscribe_stream stops subscription!
+        async def _run_provider_cancel_race() -> None:
+            stopped = {"calls": 0}
+            class _RaceSub:
+                async def stop(self):
+                    stopped["calls"] += 1
+            class _RaceClient:
+                def __init__(self, **_kw: Any) -> None: pass
+                async def subscribe_quotes(self, syms: Any, **_kw: Any):
+                    return _RaceSub()
+            budget = ConnectionBudget(max_connections=2)
+            prov = TradingViewProvider(
+                ProviderConfig(data_server="prodata", max_outer_retries=0),
+                resolver=_FakeLiveResolver(),
+                budget=budget,
+                tv_module=_FakeMod,
+                client_factory=_RaceClient,
+            )
+            orig_wait_for = asyncio.wait_for
+            async def _cancel_after_done(awaitable, timeout):
+                await awaitable
+                raise asyncio.CancelledError()
+            asyncio.wait_for = _cancel_after_done  # type: ignore[assignment]
+            try:
+                with self.assertRaises(asyncio.CancelledError):
+                    await prov.async_subscribe_quotes("AMEX:SPY", callback=lambda _q: None)
+            finally:
+                asyncio.wait_for = orig_wait_for  # type: ignore[assignment]
+            await asyncio.sleep(0.03)
+            self.assertEqual(stopped["calls"], 1)
+            self.assertEqual(budget.snapshot()["in_use_total"], 0)
+
+        # D. ProData -> Data fallback retains auth token; 3h rejected; cookie refresh retries ExpiredCredentialsError.
+        async def _run_fallback_and_refresh() -> None:
+            seen_clients: list[dict[str, Any]] = []
+            class _FallbackClient:
+                def __init__(self, **kw: Any) -> None:
+                    seen_clients.append(kw)
+                async def subscribe_quotes(self, syms: Any, *, server: Any, **_kw: Any):
+                    assert syms == ["AMEX:SPY"]
+                    if server == "prodata":
+                        raise _FakeMod.ConnectionError("prodata down")
+                    return _FakeChannelSub(None)
+
+            budget = ConnectionBudget(max_connections=2)
+            prov = TradingViewProvider(
+                ProviderConfig(data_server="prodata", max_outer_retries=1, auth_token="secret-tok"),
+                resolver=_FakeLiveResolver(),
+                budget=budget,
+                tv_module=_FakeMod,
+                client_factory=_FallbackClient,
+            )
+            sub, lease, srv, _ident = await prov.async_subscribe_quotes("AMEX:SPY", callback=lambda _q: None)
+            try:
+                self.assertEqual(srv, "data")
+                self.assertEqual(seen_clients[-1].get("auth_token"), "secret-tok")
+            finally:
+                lease.release()
+            with self.assertRaises(UnsupportedIntervalError):
+                await prov.async_subscribe_bars("AMEX:SPY", interval="3h", callback=lambda _c: None)
+            self.assertEqual(budget.snapshot()["in_use_total"], 0)
+
+            # Cookie refresh on ExpiredCredentialsError
+            attempts = {"n": 0}
+            class _AuthClient:
+                def __init__(self, **_kw: Any) -> None: pass
+                async def subscribe_bars(self, syms: Any, **_kw: Any):
+                    attempts["n"] += 1
+                    if attempts["n"] == 1:
+                        raise _FakeMod.AuthenticationError("expired")
+                    return _FakeChannelSub(None)
+
+            prov2 = TradingViewProvider(
+                ProviderConfig(data_server="prodata", max_outer_retries=1, cookies_json='{"sessionid":"old"}'),
+                resolver=_FakeLiveResolver(),
+                budget=budget,
+                tv_module=_FakeMod,
+                client_factory=_AuthClient,
+            )
+            # Simulate an already-active token that expires mid-session.
+            prov2._active_token = "stale-tok"
+            refreshed = {"called": 0}
+            async def _fake_refresh(*_a: Any, **_kw: Any) -> None:
+                refreshed["called"] += 1
+                prov2._active_token = "new-tok"
+                prov2._token_version += 1
+            prov2._refresh_token_from_cookies = _fake_refresh  # type: ignore[method-assign]
+            _sub2, lease2, _srv2, _id2 = await prov2.async_subscribe_bars("AMEX:SPY", interval="1m", callback=lambda _c: None)
+            lease2.release()
+            self.assertEqual(refreshed["called"], 1)
+            self.assertEqual(attempts["n"], 2)
+            self.assertEqual(budget.snapshot()["in_use_total"], 0)
+
+        asyncio.run(_run_already_done_cancel())
+        asyncio.run(_run_late_future_error())
+        asyncio.run(_run_provider_cancel_race())
+        asyncio.run(_run_fallback_and_refresh())
+
+    def test_31_reconnect_ownership_atomic_batch_and_capacity_fail_fast(self) -> None:
+        """Reconnect owns task until setup ends, batch errors open 0 sockets, 4th stream fails fast."""
+        from tv_symbols import AmbiguousSymbolError
+
+        async def _run_reconnect_and_atomic() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                setup_started = asyncio.Event()
+                setup_gate = asyncio.Event()
+                mode = {"pause_reconnect": False}
+
+                async def _on_q(_sym: str, _sub: _FakeChannelSub, _cb: Any) -> None:
+                    if mode["pause_reconnect"]:
+                        setup_started.set()
+                        await setup_gate.wait()
+
+                prov = _FakeLiveProvider(on_quote_sub=_on_q)
+                hub = LiveMarketHub(
+                    prov,
+                    lock_path=self._tmp_lock(td),
+                    backoff_base_sec=0.005,
+                    backoff_jitter_sec=0.0,
+                    stale_check_interval_sec=10.0,
+                )
+                await hub.start()
+                s1 = hub.register_subscriber(kind="ws")
+                s2 = hub.register_subscriber(kind="ws")
+                try:
+                    # Atomic batch: AMBIG aborts before AMEX:SPY is subscribed.
+                    with self.assertRaises(AmbiguousSymbolError):
+                        await hub.subscribe_quotes(s1.subscriber_id, ["AMEX:SPY", "AMBIG"])
+                    self.assertEqual(len(prov.quote_subs), 0)
+                    self.assertEqual(len(s1.quote_keys), 0)
+
+                    # Reconnect retains entry.reconnect_task through paused setup; concurrent subscribe does not duplicate!
+                    await hub.subscribe_quotes(s1.subscriber_id, ["AMEX:SPY"])
+                    mode["pause_reconnect"] = True
+                    prov.quote_subs[0][1].trigger_eof()
+                    await asyncio.wait_for(setup_started.wait(), timeout=2.0)
+                    entry = hub._quote_entries["AMEX:SPY"]
+                    self.assertIsNotNone(entry.reconnect_task)
+                    self.assertFalse(entry.reconnect_task.done())
+                    await hub.subscribe_quotes(s2.subscriber_id, ["AMEX:SPY"])
+                    await asyncio.sleep(0.02)
+                    # Only 1 initial + 1 paused reconnect setup started (no competing 3rd setup).
+                    self.assertEqual(len(prov.quote_subs), 1)
+                    rtask = entry.reconnect_task
+                    await hub.shutdown()
+                    self.assertTrue(rtask.done())
+                    self.assertEqual(hub.get_status()["worker_lock"]["acquired"], False)
+                finally:
+                    setup_gate.set()
+                    await hub.shutdown()
+
+        # Real ConnectionBudget(max_connections=4) -> 3 streams succeed, 4th fails fast (<1.0s), SSE 429, idle evicts.
+        def _run_capacity_fail_fast() -> None:
+            import time as _time
+            with tempfile.TemporaryDirectory() as td:
+                tdp = Path(td)
+                prov = _FakeLiveProvider(max_connections=4)
+                app_cap = web_app.create_app(
+                    db_path=tdp / "runs.db",
+                    cache_root=tdp / "tv_cache",
+                    live_provider=prov,
+                    live_lock_path=tdp / "locks" / "live_owner.lock",
+                    live_kwargs={"idle_grace_sec": 5.0, "stale_check_interval_sec": 10.0},
+                )
+                with TestClient(app_cap) as client:
+                    self.assertEqual(client.get("/api/health").json()["max_stream_slots"], 3)
+                    with client.websocket_connect("/api/live/ws") as ws:
+                        for sym in ("AMEX:SPY", "NASDAQ:AAPL", "COINBASE:BTCUSD"):
+                            ws.send_json({"action": "subscribe_quotes", "symbols": [sym]})
+                            self.assertEqual(ws.receive_json()["symbols"], [sym])
+                        t0 = _time.monotonic()
+                        ws.send_json({"action": "subscribe_quotes", "symbols": ["BINANCE:ETHUSDT"]})
+                        err = ws.receive_json()
+                        self.assertLess(_time.monotonic() - t0, 1.0)
+                        self.assertEqual(err["code"], "STREAM_CAPACITY_EXCEEDED")
+                        self.assertEqual(err["symbol"], "BINANCE:ETHUSDT")
+                        # Ping still responds immediately without blocking!
+                        ws.send_json({"action": "ping"})
+                        self.assertEqual(ws.receive_json()["type"], "pong")
+                        # SSE also returns 429 when capacity full.
+                        self.assertEqual(
+                            client.get("/api/live/quotes/events?symbols=BINANCE:ETHUSDT").status_code,
+                            429,
+                        )
+                        # Unsubscribe one -> 4th symbol evicts idle grace entry and succeeds!
+                        ws.send_json({"action": "unsubscribe_quotes", "symbols": ["AMEX:SPY"]})
+                        self.assertEqual(ws.receive_json()["symbols"], ["AMEX:SPY"])
+                        ws.send_json({"action": "subscribe_quotes", "symbols": ["BINANCE:ETHUSDT"]})
+                        self.assertEqual(ws.receive_json()["symbols"], ["BINANCE:ETHUSDT"])
+
+        asyncio.run(_run_reconnect_and_atomic())
+        _run_capacity_fail_fast()
+
+    def test_32_subscriber_queue_preserves_finalized_bars_over_disposable_events(self) -> None:
+        """Full queue of finalized bars drops incoming disposable events without evicting closed bars."""
+        sub = LiveSubscriber("s1", kind="ws", maxlen=2)
+        b1 = {"type": "bar", "is_finalized": True, "timestamp": 1}
+        b2 = {"type": "bar", "is_finalized": True, "timestamp": 2}
+        b3 = {"type": "bar", "is_finalized": True, "timestamp": 3}
+        q_disp = {"type": "quote", "price": 100.0}
+        f_disp = {"type": "bar", "is_finalized": False, "timestamp": 3}
+
+        self.assertTrue(sub.deliver(b1))
+        self.assertTrue(sub.deliver(b2))
+        self.assertFalse(sub.deliver(q_disp))
+        self.assertFalse(sub.deliver(f_disp))
+        self.assertEqual(sub.dropped_slow_events, 2)
+        items = [sub.queue.get_nowait(), sub.queue.get_nowait()]
+        self.assertEqual([x["timestamp"] for x in items], [1, 2])
+
+        # Refill with b1, b2 -> incoming finalized b3 evicts oldest finalized b1.
+        self.assertTrue(sub.deliver(b1))
+        self.assertTrue(sub.deliver(b2))
+        self.assertTrue(sub.deliver(b3))
+        items2 = [sub.queue.get_nowait(), sub.queue.get_nowait()]
+        self.assertEqual([x["timestamp"] for x in items2], [2, 3])
 
 
 if __name__ == "__main__":

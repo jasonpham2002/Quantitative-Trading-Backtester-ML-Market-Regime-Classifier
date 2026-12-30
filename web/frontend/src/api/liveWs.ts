@@ -233,10 +233,11 @@ export class LiveWsClient {
       this.consecutiveConnectFailures = 0;
       this.setState("connected");
 
-      if (this.activeQuoteKeys.size > 0) {
+      // Send one symbol per frame so a capacity error on one entry does not block valid symbols.
+      for (const sym of Array.from(this.activeQuoteKeys)) {
         this.sendJson({
           action: "subscribe_quotes",
-          symbols: Array.from(this.activeQuoteKeys),
+          symbols: [sym],
         });
       }
       for (const key of Array.from(this.activeBarKeys)) {

@@ -223,7 +223,15 @@ def main() -> int:
                 assert "Live Idle" in page.get_by_test_id("live-connection-badge").inner_text()
                 scenarios["idle_zero_upstream"] = {"passed": True, "active_upstream": 0}
 
-                # 2. Watchlist WS stream, invalid filtering, dedup, remove
+                # 2. Watchlist WS stream, invalid filtering, dedup, unqualified rejection, capacity cap, remove
+                page.get_by_label("Add watchlist symbol").fill("SPY")
+                page.get_by_role("button", name="Add symbol").click()
+                page.wait_for_function(
+                    "() => (document.querySelector('.watchlist-notice')?.textContent || '').includes('EXCHANGE:SYMBOL')",
+                    timeout=5_000,
+                )
+                assert page.locator('[data-testid="watchlist-pill-SPY"]').count() == 0
+
                 page.get_by_role("button", name="+ AMEX:SPY").click()
                 page.get_by_test_id("watchlist-pill-AMEX:SPY").wait_for(timeout=10_000)
                 page.wait_for_function(
@@ -238,17 +246,36 @@ def main() -> int:
                     "() => (document.querySelector('[data-testid=\"watchlist-pill-NASDAQ:AAPL\"]')?.textContent || '').includes('214.80')",
                     timeout=10_000,
                 )
+                page.get_by_label("Add watchlist symbol").fill("NASDAQ:MSFT")
+                page.get_by_role("button", name="Add symbol").click()
+                page.get_by_test_id("watchlist-pill-NASDAQ:MSFT").wait_for(timeout=10_000)
+
+                # 4th symbol exceeds max_stream_slots=3 -> clear capacity notice, zero pill added.
+                page.get_by_label("Add watchlist symbol").fill("NASDAQ:NVDA")
+                page.get_by_role("button", name="Add symbol").click()
+                page.wait_for_function(
+                    "() => (document.querySelector('.watchlist-notice')?.textContent || '').includes('Live stream limit reached')",
+                    timeout=5_000,
+                )
+                assert page.locator('[data-testid="watchlist-pill-NASDAQ:NVDA"]').count() == 0
+
                 st1 = page.request.get(f"{api_url}/api/live/status").json()
                 assert st1["invalid_quote_events"] >= 2, st1
                 assert st1["duplicate_quote_events"] >= 2, st1
                 assert st1["active_ws_clients"] == 1, st1
+                assert st1["max_stream_slots"] == 3, st1
+                page.get_by_role("button", name="Remove NASDAQ:MSFT").click()
+                page.wait_for_timeout(150)
                 page.get_by_role("button", name="Remove NASDAQ:AAPL").click()
                 page.wait_for_timeout(300)
                 assert page.locator('[data-testid="watchlist-pill-NASDAQ:AAPL"]').count() == 0
+                assert page.locator('[data-testid="watchlist-pill-NASDAQ:MSFT"]').count() == 0
                 scenarios["watchlist_ws_stream_and_filters"] = {
                     "passed": True,
                     "invalid_filtered": st1["invalid_quote_events"],
                     "duplicates_deduped": st1["duplicate_quote_events"],
+                    "unqualified_rejected": True,
+                    "capacity_limit_enforced": True,
                 }
 
                 # 3. WS reconnect recovery (close client sockets server-side via loop -> auto resubscribe)
@@ -337,21 +364,27 @@ def main() -> int:
                 _wait_http(vite_url, timeout_s=25.0)
                 before_spy_count = quote_sub_counts.get("AMEX:SPY", 0)
                 ctx_dev = browser.new_context(viewport={"width": 1440, "height": 960})
+                # Seed localStorage before navigation so React StrictMode's initial effect replay hits an active sub.
+                ctx_dev.add_init_script(
+                    "window.localStorage.setItem('qb-live-watchlist', JSON.stringify(['AMEX:SPY']));"
+                )
                 page_dev = ctx_dev.new_page()
                 page_dev.on("pageerror", lambda err: page_errors.append(str(err)))
                 page_dev.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
                 page_dev.goto(vite_url, wait_until="networkidle")
-                page_dev.get_by_role("button", name="+ AMEX:SPY").click()
                 page_dev.wait_for_function(
                     "() => (document.querySelector('[data-testid=\"watchlist-pill-AMEX:SPY\"]')?.textContent || '').includes('521.45')",
                     timeout=10_000,
                 )
                 assert "Live WS" in page_dev.get_by_test_id("live-connection-badge").inner_text()
                 page_dev.wait_for_timeout(400)
+                st_dev = page_dev.request.get(f"{api_url}/api/live/status").json()
                 added_subs = quote_sub_counts.get("AMEX:SPY", 0) - before_spy_count
+                assert st_dev["active_ws_clients"] == 1, st_dev
                 assert added_subs == 1, f"StrictMode dev remount churned upstream sub: {added_subs}"
                 scenarios["vite_dev_strictmode_ws_proxy"] = {
                     "passed": True,
+                    "active_ws_clients": st_dev["active_ws_clients"],
                     "upstream_subs_created": added_subs,
                 }
                 page_dev.close()

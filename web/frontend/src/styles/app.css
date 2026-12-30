@@ -1869,7 +1869,8 @@ select {
   white-space: nowrap;
 }
 
-.watchlist-pill--stale {
+.watchlist-pill--stale,
+.watchlist-pill--warn {
   border-color: var(--warn);
 }
 
@@ -1890,7 +1891,8 @@ select {
   color: var(--neg);
 }
 
-.watchlist-pill__stale {
+.watchlist-pill__stale,
+.watchlist-pill__status {
   color: var(--warn);
   font-size: 10.5px;
   font-weight: 600;
