@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 import datetime as dt
 import fcntl
 import hashlib
@@ -3527,6 +3529,48 @@ class RunHistoryStore:
             row = self._conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()
             return int(row[0]) if row and row[0] is not None else 0
 
+    def ensure_paper_schema(self) -> None:
+        """Opt-in v2 migration; ordinary historical startup never enables paper trading."""
+        with self._lock, self.migration_lock_path.open("a+") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                if self._conn.execute("SELECT 1 FROM schema_migrations WHERE version=2").fetchone():
+                    return
+                self.last_backup_path = create_wal_safe_backup(self.db_path, 2)
+                self._conn.execute("BEGIN IMMEDIATE")
+                try:
+                    for statement in _PAPER_SCHEMA:
+                        self._conn.execute(statement)
+                    if self._migration_hook is not None:
+                        self._migration_hook(self._conn, "before_paper_ledger_commit")
+                    self._conn.execute(
+                        "INSERT INTO schema_migrations VALUES (2, 'v2_atomic_paper_trading', ?)",
+                        (_utc_now_iso(),),
+                    )
+                    self._conn.execute("COMMIT")
+                except BaseException:
+                    self._conn.execute("ROLLBACK")
+                    raise
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+    @contextmanager
+    def paper_transaction(self):
+        """One durable commit for ledger, indicators, fills, equity and audit events."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+                self._conn.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+
+    def paper_rows(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(row) for row in self._conn.execute(sql, params).fetchall()]
+
     def get_referenced_snapshot_shas(self, kind: str = "ohlcv") -> set[str]:
         """Implements SnapshotReferenceProvider using a separate read-only WAL connection.
 
@@ -3543,6 +3587,10 @@ class RunHistoryStore:
                 "SELECT snapshot_sha256, replay_manifest_id FROM snapshot_refs WHERE kind = ?",
                 (str(kind),),
             ).fetchall()
+            if _table_exists(ro_conn, "paper_snapshot_refs"):
+                rows += ro_conn.execute(
+                    "SELECT snapshot_sha256, NULL FROM paper_snapshot_refs WHERE kind = ?", (str(kind),)
+                ).fetchall()
             if kind == "input_manifest":
                 configs = ro_conn.execute("SELECT config_json FROM runs").fetchall()
                 if _table_exists(ro_conn, "jobs"):
@@ -4395,3 +4443,42 @@ class RunHistoryStore:
             "result": json.loads(r["result_json"]) if r["result_json"] else None,
             "error": r["error"],
         }
+
+
+_PAPER_SCHEMA = (
+    """CREATE TABLE paper_sessions (
+        session_id TEXT PRIMARY KEY, label TEXT NOT NULL, status TEXT NOT NULL,
+        auto_resume INTEGER NOT NULL DEFAULT 0, canonical_symbol TEXT NOT NULL,
+        interval TEXT NOT NULL, adjustment TEXT NOT NULL, effective_adjustment TEXT NOT NULL,
+        session_type TEXT NOT NULL, live_transport TEXT NOT NULL, execution_mode TEXT NOT NULL,
+        strategy TEXT NOT NULL, config_json TEXT NOT NULL, starting_capital REAL NOT NULL,
+        cash REAL NOT NULL, position_qty REAL NOT NULL DEFAULT 0, avg_entry_price REAL,
+        realized_pnl REAL NOT NULL DEFAULT 0, total_fees REAL NOT NULL DEFAULT 0,
+        last_processed_bar_ts INTEGER, last_signal INTEGER NOT NULL DEFAULT 0, last_ml_prob REAL,
+        last_quote_price REAL, last_quote_ts INTEGER, pending_flatten INTEGER NOT NULL DEFAULT 0,
+        state_schema_version INTEGER NOT NULL DEFAULT 1, mutable_state_json TEXT NOT NULL,
+        model_artifact_dir TEXT, model_manifest_sha256 TEXT, warmup_snapshot_sha256 TEXT,
+        error_message TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL)""",
+    """CREATE TABLE paper_orders_fills (
+        fill_id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES paper_sessions ON DELETE CASCADE,
+        bar_ts INTEGER NOT NULL, decision_ts REAL NOT NULL, fill_ts REAL NOT NULL,
+        side TEXT NOT NULL CHECK(side IN ('BUY','SELL','FLATTEN')), qty REAL NOT NULL,
+        signal_bar_close REAL NOT NULL, quote_price REAL NOT NULL, quote_receipt_ts REAL NOT NULL,
+        bid REAL, ask REAL, fill_price REAL NOT NULL, commission_fee REAL NOT NULL,
+        slippage_cost REAL NOT NULL, realized_pnl REAL, cash_after REAL NOT NULL,
+        position_after REAL NOT NULL, quote_age_secs REAL, reason TEXT,
+        UNIQUE(session_id, bar_ts, side))""",
+    """CREATE TABLE paper_equity_points (
+        session_id TEXT NOT NULL REFERENCES paper_sessions ON DELETE CASCADE, ts INTEGER NOT NULL,
+        date_iso TEXT NOT NULL, equity REAL NOT NULL, cash REAL NOT NULL, position_qty REAL NOT NULL,
+        mark_price REAL NOT NULL, drawdown REAL NOT NULL, ml_prob REAL, signal INTEGER,
+        PRIMARY KEY(session_id, ts))""",
+    """CREATE TABLE paper_events_audit (
+        event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL REFERENCES paper_sessions ON DELETE CASCADE,
+        ts REAL NOT NULL, event_type TEXT NOT NULL, detail_json TEXT)""",
+    """CREATE TABLE paper_snapshot_refs (
+        session_id TEXT NOT NULL REFERENCES paper_sessions ON DELETE CASCADE,
+        kind TEXT NOT NULL, snapshot_sha256 TEXT NOT NULL,
+        PRIMARY KEY(session_id, kind, snapshot_sha256))""",
+)

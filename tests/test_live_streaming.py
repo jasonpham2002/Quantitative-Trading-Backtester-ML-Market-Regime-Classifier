@@ -16,7 +16,7 @@ Covers all Phase 5 requirements from AGENTS.md & Revision 3 §§10.1, 12.2, 13.1
   13. Slow subscriber isolation.
   14. Single-worker live_owner.lock fail-fast (in-process + subprocess) & QUANT_DISABLE_LIVE*.
   15. FastAPI WS /api/live/ws, SSE /api/live/quotes/events, GET /api/live/status,
-      subscribe_paper NOT_IMPLEMENTED_PHASE6, invalid/ambiguous errors, ConnectionBudget
+      subscribe_paper PAPER_NOT_FOUND, invalid/ambiguous errors, ConnectionBudget
       anti-starvation & lifespan shutdown zero leaked tasks.
 """
 
@@ -1070,13 +1070,13 @@ class TestLiveStreamingHub(unittest.TestCase):
                 self.assertEqual(st0["active_upstream_subscriptions"], 0)
                 self.assertTrue(st0["worker_lock"]["acquired"])
 
-                # WebSocket multiplexing, errors, Phase 6 reservation, quote & bar delivery.
+                # WebSocket multiplexing, errors, unknown paper session, quote & bar delivery.
                 with client.websocket_connect("/api/live/ws") as ws:
                     ws.send_text("{bad json")
                     self.assertEqual(ws.receive_json()["code"], "INVALID_JSON")
 
                     ws.send_json({"action": "subscribe_paper", "session_id": "p1"})
-                    self.assertEqual(ws.receive_json()["code"], "NOT_IMPLEMENTED_PHASE6")
+                    self.assertEqual(ws.receive_json()["code"], "PAPER_NOT_FOUND")
 
                     ws.send_json({"action": "subscribe_bars", "symbol": "AMEX:SPY", "interval": "3h"})
                     self.assertEqual(ws.receive_json()["code"], "VALIDATION_ERROR")
@@ -2430,7 +2430,7 @@ class TestLiveStreamingHub(unittest.TestCase):
                 s2 = hub.register_subscriber(kind="ws")
                 try:
                     await hub.subscribe_bars(s1.subscriber_id, "AMEX:SPY", interval="1m")
-                    entry = hub._bar_entries[("AMEX:SPY", "1m", "regular")]
+                    entry = hub._bar_entries[("AMEX:SPY", "1m", "regular", "dividends")]
                     old_consumer = entry.consumer_task
                     old_watchdog = entry.watchdog_task
                     await hub.unsubscribe_bars(s1.subscriber_id, "AMEX:SPY", interval="1m")
@@ -2444,7 +2444,7 @@ class TestLiveStreamingHub(unittest.TestCase):
                     await hub.subscribe_quotes(s2.subscriber_id, ["NASDAQ:AAPL", "NASDAQ:MSFT", "COINBASE:BTCUSD"])
                     with self.assertRaises(LiveCapacityExceededError):
                         await hub.subscribe_bars(s2.subscriber_id, "AMEX:SPY", interval="1m")
-                    self.assertNotIn(("AMEX:SPY", "1m", "regular"), hub._bar_entries)
+                    self.assertNotIn(("AMEX:SPY", "1m", "regular", "dividends"), hub._bar_entries)
                     self.assertTrue(old_consumer is None or old_consumer.done())
                     self.assertTrue(old_watchdog is None or old_watchdog.done())
                 finally:
@@ -2569,7 +2569,7 @@ class TestLiveStreamingHub(unittest.TestCase):
                     chan0.trigger_eof()
                     await asyncio.wait_for(bf_started.wait(), timeout=3.0)
                     chan1 = prov.bar_subs[1][2]
-                    entry = hub._bar_entries[("AMEX:SPY", "1m", "regular")]
+                    entry = hub._bar_entries[("AMEX:SPY", "1m", "regular", "dividends")]
                     self.assertEqual(entry.state, "BACKFILLING")
 
                     if use_unsub_all:
@@ -2739,7 +2739,7 @@ class TestLiveStreamingHub(unittest.TestCase):
                         await asyncio.sleep(0.01)
                     self.assertEqual(len(prov.bar_subs), 3)
                     await asyncio.sleep(0.03)
-                    entry = hub._bar_entries[("AMEX:SPY", "1m", "regular")]
+                    entry = hub._bar_entries[("AMEX:SPY", "1m", "regular", "dividends")]
                     self.assertIsNotNone(entry.verify_task)
                     self.assertFalse(entry.verify_task.done())
                     self.assertEqual(entry.verify_gen, entry.generation)

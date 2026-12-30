@@ -10,7 +10,7 @@ import re
 import sys
 import tempfile
 import threading
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import unquote
 
 # Set before importing torch so XGBoost/LightGBM + PyTorch coexist on macOS arm64.
@@ -52,6 +52,7 @@ from schemas import (  # noqa: E402
     LiveWsCommand,
     MonteCarloRequest,
     ParameterSweepRequest,
+    PaperSessionRequest,
     PortfolioBuildRequest,
     UpdateRunLabelRequest,
     WalkForwardRequest,
@@ -401,6 +402,7 @@ def _configure_app_routes(
             prov = item.get("data_provenance") or {}
             sleeves.append({
                 **item,
+                "execution_mode": item.get("execution_mode") or meta.get("execution_mode") or prov.get("execution_mode") or (item.get("config") or {}).get("execution_mode") or "same_bar_close_legacy",
                 "interval": item.get("interval") or meta.get("interval") or prov.get("interval") or "1D",
                 "calendar_id": meta.get("calendar_id") or prov.get("calendar_id") or "XNYS",
                 "session_type": item.get("session_type") or meta.get("session_type") or prov.get("requested_session_type") or "regular",
@@ -448,7 +450,104 @@ def _configure_app_routes(
             raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
         return summary
 
-    # ── Phase 5: Live Streaming (quotes & bars only; paper reserved for Phase 6) ──
+    paper_listeners = {}
+    fastapi_app.state.paper_engine = None
+
+    def publish_paper(detail):
+        sid = detail["session_id"]
+        frame = {"type": "paper_update", "session_id": sid, "session": detail}
+        for listener in paper_listeners.get(sid, ()):
+            listener(frame)
+
+    def paper_engine(*, create=False):
+        engine = fastapi_app.state.paper_engine
+        if engine is None:
+            if not get_live_mgr().live_enabled:
+                raise HTTPException(503, "Live streaming is disabled.")
+            if not create:
+                raise HTTPException(404, "Paper session not found.")
+            from paper_engine import PaperTradingEngine
+            engine = PaperTradingEngine(get_store(), get_live_mgr(), publish_paper, cache=get_cache())
+            fastapi_app.state.paper_engine = engine
+        return engine
+
+    async def recover_paper():
+        if get_live_mgr().live_enabled and get_store().get_schema_version() >= 2:
+            await paper_engine(create=True).recover()
+
+    async def shutdown_paper():
+        engine = fastapi_app.state.paper_engine
+        fastapi_app.state.paper_engine = None
+        paper_listeners.clear()
+        if engine is not None:
+            await engine.shutdown()
+
+    fastapi_app.state.recover_paper = recover_paper
+    fastapi_app.state.shutdown_paper = shutdown_paper
+
+    @fastapi_app.post("/api/paper/sessions")
+    async def create_paper(request: PaperSessionRequest):
+        await get_live_mgr().start()
+        try:
+            return await paper_engine(create=True).create(request.model_dump())
+        except (InvalidSymbolError, ValueError) as exc:
+            raise HTTPException(422, redact_secrets(str(exc))) from exc
+        except (SymbolResolutionError, ProviderError) as exc:
+            raise HTTPException(503, redact_secrets(str(exc))) from exc
+
+    @fastapi_app.get("/api/paper/sessions")
+    async def list_paper():
+        if fastapi_app.state.paper_engine is None and get_live_mgr().live_enabled:
+            return []
+        return paper_engine().list_sessions()
+
+    @fastapi_app.get("/api/paper/sessions/{session_id}")
+    async def get_paper(session_id: str):
+        return paper_engine().detail(session_id)
+
+    @fastapi_app.post("/api/paper/sessions/{session_id}/{action}")
+    async def control_paper(session_id: str, action: Literal["pause", "resume", "stop", "flatten", "flatten-and-stop"],
+                            flatten_on_stop: bool = False):
+        return await paper_engine().action(session_id, action, flatten_on_stop=flatten_on_stop)
+
+    @fastapi_app.delete("/api/paper/sessions/{session_id}", status_code=204)
+    async def delete_paper(session_id: str):
+        await paper_engine().delete(session_id)
+
+    def detach_paper(sid, listener):
+        listeners = paper_listeners.get(sid)
+        if listeners:
+            listeners.discard(listener)
+            if not listeners:
+                del paper_listeners[sid]
+
+    @fastapi_app.get("/api/paper/sessions/{session_id}/events")
+    async def paper_events(session_id: str):
+        paper_engine().detail(session_id)
+
+        async def stream():
+            queue = asyncio.Queue(maxsize=1)
+
+            def push(frame):
+                if queue.full():
+                    queue.get_nowait()
+                queue.put_nowait(frame)
+
+            paper_listeners.setdefault(session_id, set()).add(push)
+            try:
+                push({"type": "paper_update", "session_id": session_id, "session": paper_engine().detail(session_id)})
+                while True:
+                    try:
+                        frame = await asyncio.wait_for(queue.get(), timeout=15)
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+                        continue
+                    yield f"data: {json.dumps(frame, allow_nan=False)}\n\n"
+            finally:
+                detach_paper(session_id, push)
+
+        return StreamingResponse(stream(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
     @fastapi_app.get("/api/live/status")
     def api_live_status():
@@ -548,6 +647,7 @@ def _configure_app_routes(
 
         await lm.start()
         sub = lm.register_subscriber(kind="ws")
+        watched_paper = set()
 
         async def _sender_loop() -> None:
             while True:
@@ -589,14 +689,21 @@ def _configure_app_routes(
                     sub.deliver({"type": "pong"})
                     continue
                 if action in ("subscribe_paper", "unsubscribe_paper"):
-                    sub.deliver(
-                        {
-                            "type": "error",
-                            "code": "NOT_IMPLEMENTED_PHASE6",
-                            "action": action,
-                            "detail": "Paper trading live subscriptions are reserved for Phase 6.",
-                        }
-                    )
+                    sid = cmd.session_id
+                    if not sid:
+                        sub.deliver({"type": "error", "code": "VALIDATION_ERROR", "detail": "session_id is required"})
+                    elif action == "unsubscribe_paper":
+                        watched_paper.discard(sid)
+                        detach_paper(sid, sub.deliver)
+                    else:
+                        try:
+                            detail = paper_engine().detail(sid)
+                        except HTTPException as exc:
+                            sub.deliver({"type": "error", "code": "PAPER_NOT_FOUND", "detail": exc.detail, "session_id": sid})
+                            continue
+                        watched_paper.add(sid)
+                        paper_listeners.setdefault(sid, set()).add(sub.deliver)
+                        sub.deliver({"type": "paper_update", "session_id": sid, "session": detail})
                     continue
 
                 try:
@@ -675,6 +782,8 @@ def _configure_app_routes(
         except Exception:
             pass
         finally:
+            for sid in watched_paper:
+                detach_paper(sid, sub.deliver)
             await lm.unsubscribe_all(sub.subscriber_id)
             sender_task.cancel()
             try:
@@ -960,8 +1069,10 @@ def create_app(
                 _publish()
             raise
         try:
+            await _app.state.recover_paper()
             yield
         finally:
+            await _app.state.shutdown_paper()
             with runtime_lock:
                 live_ref = state_rt["live_mgr"]
                 jm_ref = state_rt["jm"]
@@ -1105,8 +1216,10 @@ async def _default_lifespan(_app: FastAPI):
                 history_store = None
         raise
     try:
+        await _app.state.recover_paper()
         yield
     finally:
+        await _app.state.shutdown_paper()
         with _DEFAULT_RUNTIME_LOCK:
             lm_ref = live_manager
             live_manager = None

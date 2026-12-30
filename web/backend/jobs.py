@@ -390,6 +390,7 @@ class BacktestJobManager:
                     prov = item.get("data_provenance") or {}
                     sleeves.append({
                         **item,
+                        "execution_mode": item.get("execution_mode") or meta.get("execution_mode") or prov.get("execution_mode") or (item.get("config") or {}).get("execution_mode") or "same_bar_close_legacy",
                         "interval": item.get("interval") or meta.get("interval") or prov.get("interval") or "1D",
                         "calendar_id": meta.get("calendar_id") or prov.get("calendar_id") or "XNYS",
                         "session_type": item.get("session_type") or meta.get("session_type") or prov.get("requested_session_type") or "regular",

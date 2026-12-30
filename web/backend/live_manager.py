@@ -59,6 +59,7 @@ from tv_provider import (  # noqa: E402
     SlotLease,
     normalize_interval,
     normalize_session,
+    normalize_adjustment,
     redact_secrets,
 )
 from tv_symbols import InstrumentIdentity  # noqa: E402
@@ -323,10 +324,11 @@ def _ohlcv_equal(a: dict[str, Any], b: dict[str, Any]) -> bool:
 
 def _extract_quote_raw(item: Any) -> dict[str, Any]:
     if isinstance(item, dict):
-        return {k: item.get(k) for k in ("symbol", "timestamp", "price", "volume", "bid", "ask", "change", "change_percent")}
+        return {k: item.get(k) for k in ("symbol", "timestamp", "timestamp_trusted", "price", "volume", "bid", "ask", "change", "change_percent")}
     return {
         "symbol": getattr(item, "symbol", ""),
         "timestamp": getattr(item, "timestamp", None),
+        "timestamp_trusted": getattr(item, "timestamp_trusted", None),
         "price": getattr(item, "price", None),
         "volume": getattr(item, "volume", None),
         "bid": getattr(item, "bid", None),
@@ -425,7 +427,7 @@ class LiveSubscriber:
         self.kind = kind
         self.queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=max(1, int(maxlen)))
         self.quote_keys: set[str] = set()
-        self.bar_keys: set[tuple[str, str, str]] = set()
+        self.bar_keys: set[tuple[str, str, str, str]] = set()
         self.dropped_slow_events = 0
         self.closed = False
 
@@ -531,12 +533,13 @@ class _QuoteStreamEntry:
 
 @dataclass
 class _BarStreamEntry:
-    key: tuple[str, str, str]
+    key: tuple[str, str, str, str]
     canonical_symbol: str
     interval: str
     session_type: str
     identity: InstrumentIdentity
     calendar: MarketCalendar
+    adjustment: str
     live_transport: str  # "ws_stream" | "poll_historical"
     reconcile_buffer_maxlen: int = 256
     pending_queue_maxlen: int = 512
@@ -657,7 +660,7 @@ class LiveMarketHub:
         self._shutting_down = False
         self._subscribers: dict[str, LiveSubscriber] = {}
         self._quote_entries: dict[str, _QuoteStreamEntry] = {}
-        self._bar_entries: dict[tuple[str, str, str], _BarStreamEntry] = {}
+        self._bar_entries: dict[tuple[str, str, str, str], _BarStreamEntry] = {}
         self._total_drained = 0
         self._total_reconnects = 0
         self._total_invalid_quotes = 0
@@ -771,7 +774,7 @@ class LiveMarketHub:
         needed: int = 1,
         *,
         exclude_quote_symbols: AbstractSet[str] = frozenset(),
-        exclude_bar_keys: AbstractSet[tuple[str, str, str]] = frozenset(),
+        exclude_bar_keys: AbstractSet[tuple[str, str, str, str]] = frozenset(),
     ) -> tuple[bool, int, int]:
         snap = self._stream_capacity_snapshot()
         if snap is None:
@@ -1054,6 +1057,7 @@ class LiveMarketHub:
             def _on_quote_cb(tick: Any) -> None:
                 try:
                     raw = _extract_quote_raw(tick)
+                    raw["receipt"] = self._clock_fn().astimezone(UTC)
                     self._schedule_on_loop(lambda r=raw, g=gen: self._enqueue_quote_raw(entry, r, g))
                 except Exception as exc:
                     entry.callback_errors += 1
@@ -1201,7 +1205,18 @@ class LiveMarketHub:
             "symbol": entry.canonical_symbol,
             "timestamp": ts_int,
             "date": dt.datetime.fromtimestamp(ts_int, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "received_at_utc": now_utc.isoformat(),
+            "received_at_utc": raw.get("receipt", now_utc).isoformat(),
+            # The pinned binding can synthesize lp_time. A new timestamp alone proves nothing.
+            "timestamp_trusted": raw.get("timestamp_trusted") is True,
+            "market_activity": (
+                raw.get("timestamp_trusted") is not False
+                and entry.last_quote_event is not None
+                and ts_int > entry.last_quote_event["timestamp"]
+                and (price != entry.last_quote_event["price"] or (
+                    volume is not None and entry.last_quote_event["volume"] is not None
+                    and volume > entry.last_quote_event["volume"]
+                ))
+            ),
             "price": price,
             "volume": volume,
             "bid": bid,
@@ -1315,6 +1330,7 @@ class LiveMarketHub:
         symbol: str,
         interval: str = "1m",
         session_type: str = "regular",
+        *, adjustment: str = "dividends",
     ) -> dict[str, Any]:
         self._ensure_enabled()
         subscriber = self._subscribers.get(subscriber_id)
@@ -1323,7 +1339,7 @@ class LiveMarketHub:
         norm_iv = normalize_interval(interval)
         norm_sess = normalize_session(session_type)
         ident = await self._resolve_symbol(symbol)
-        key = (ident.canonical_symbol, norm_iv, norm_sess)
+        key = (ident.canonical_symbol, norm_iv, norm_sess, normalize_adjustment(adjustment))
         transport = "poll_historical" if norm_sess in _POLL_SESSIONS else "ws_stream"
 
         entry = self._bar_entries.get(key)
@@ -1336,6 +1352,7 @@ class LiveMarketHub:
                 identity=ident,
                 calendar=_resolve_calendar(ident),
                 live_transport=transport,
+                adjustment=key[3],
                 reconcile_buffer_maxlen=self.reconcile_buffer_maxlen,
                 pending_queue_maxlen=self.pending_queue_maxlen,
                 feed_delay_sec=ident.feed_delay_sec,
@@ -1420,6 +1437,7 @@ class LiveMarketHub:
         symbol: str,
         interval: str = "1m",
         session_type: str = "regular",
+        *, adjustment: str = "dividends",
     ) -> bool:
         subscriber = self._subscribers.get(subscriber_id)
         if subscriber is None:
@@ -1431,7 +1449,7 @@ class LiveMarketHub:
             canon = ident.canonical_symbol
         except Exception:
             canon = str(symbol or "").strip().upper()
-        key = (canon, norm_iv, norm_sess)
+        key = (canon, norm_iv, norm_sess, normalize_adjustment(adjustment))
         subscriber.bar_keys.discard(key)
         entry = self._bar_entries.get(key)
         if entry is None:
@@ -1644,6 +1662,7 @@ class LiveMarketHub:
                         interval=entry.interval,
                         n_bars=5,
                         session_type=entry.session_type,
+                        adjustment=entry.adjustment,
                         drop_incomplete_last_bar=True,
                         category="backfill",
                     )
@@ -1773,6 +1792,7 @@ class LiveMarketHub:
                 kwargs: dict[str, Any] = {
                     "interval": entry.interval,
                     "session_type": entry.session_type,
+                    "adjustment": entry.adjustment,
                     "drop_incomplete_last_bar": True,
                     "category": "backfill",
                 }
@@ -2101,6 +2121,7 @@ class LiveMarketHub:
                         interval=entry.interval,
                         n_bars=5,
                         session_type=entry.session_type,
+                        adjustment=entry.adjustment,
                         drop_incomplete_last_bar=True,
                         category="backfill",
                     )
@@ -2268,6 +2289,7 @@ class LiveMarketHub:
                 interval=entry.interval,
                 n_bars=5,
                 session_type=entry.session_type,
+                adjustment=entry.adjustment,
                 drop_incomplete_last_bar=True,
                 category="historical",
             )
@@ -2313,6 +2335,7 @@ class LiveMarketHub:
                 poll_kwargs: dict[str, Any] = {
                     "interval": entry.interval,
                     "session_type": entry.session_type,
+                    "adjustment": entry.adjustment,
                     "drop_incomplete_last_bar": True,
                     "category": "historical",
                 }
@@ -2458,6 +2481,7 @@ class LiveMarketHub:
                 "interval": e.interval,
                 "session_type": e.session_type,
                 "live_transport": e.live_transport,
+                "adjustment": e.adjustment,
                 "state": e.state,
                 "subscriber_count": len(e.subscribers),
                 "feed_delay_sec": e.feed_delay_sec,

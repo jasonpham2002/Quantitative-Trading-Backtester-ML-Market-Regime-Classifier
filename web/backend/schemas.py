@@ -90,7 +90,21 @@ def _assert_finite_nested(obj: Any, path: str = "value") -> None:
         return
 
 
-class _DailyDataOptionsMixin(BaseModel):
+class _ExecutionOptions(BaseModel):
+    execution_mode: Literal["same_bar_close_legacy", "next_bar_open"] = "same_bar_close_legacy"
+    fractional_qty_allowed: bool = False
+    qty_step: FiniteFloat = Field(default=1.0, gt=0)
+    min_order_notional: FiniteFloat = Field(default=0.0, ge=0.0)
+    fallback_half_spread_bps: FiniteFloat = Field(default=0.0, ge=0.0, le=500.0)
+
+    @model_validator(mode="after")
+    def validate_quantity_step(self):
+        if not self.fractional_qty_allowed and not self.qty_step.is_integer():
+            raise ValueError("A fractional qty_step requires fractional_qty_allowed")
+        return self
+
+
+class _DailyDataOptionsMixin(_ExecutionOptions):
     interval: str | None = Field(default=None)
     adjustment: Literal["dividends", "splits", "unadjusted", "none"] | None = None
     session_type: Literal["regular", "extended", "premarket", "postmarket", "pre_market", "post_market"] | None = None
@@ -232,11 +246,6 @@ class BacktestConfigRequest(_DailyDataOptionsMixin):
     starting_capital: FiniteFloat = Field(default=100_000.0, gt=0)
     commission_pct: FiniteFloat = Field(default=0.0, ge=0.0, le=5.0)
     slippage_bps: FiniteFloat = Field(default=0.0, ge=0.0, le=500.0)
-    execution_mode: Literal["same_bar_close_legacy", "next_bar_open"] = "same_bar_close_legacy"
-    fractional_qty_allowed: bool = False
-    qty_step: FiniteFloat = Field(default=1.0, gt=0)
-    min_order_notional: FiniteFloat = Field(default=0.0, ge=0.0)
-    fallback_half_spread_bps: FiniteFloat = Field(default=0.0, ge=0.0, le=500.0)
     params: dict[str, Any] = Field(default_factory=dict)
     save_to_history: bool = True
     run_label: str | None = None
@@ -260,6 +269,32 @@ class BacktestConfigRequest(_DailyDataOptionsMixin):
 
         self._apply_unified_phase4(is_sweep=False, is_wfa=False)
         validate_strategy_params(self.strategy, self.params, kind="backtest")
+        return self
+
+
+class PaperSessionRequest(BacktestConfigRequest):
+    canonical_symbol: str
+    adjustment: Literal["splits", "dividends", "unadjusted", "none"] = "splits"
+    label: str = Field(default="", max_length=120)
+    auto_resume: bool = Field(default=False, strict=True)
+    max_quote_age_secs: FiniteFloat = Field(default=5.0, gt=0, le=60)
+    execution_mode: Literal["confirmed_close_live_quote"] = "confirmed_close_live_quote"
+
+    @model_validator(mode="after")
+    def validate_paper_source(self):
+        try:
+            symbol = validate_symbol_input(self.canonical_symbol)
+        except InvalidSymbolError as exc:
+            raise ValueError("Invalid paper symbol") from exc
+        if ":" not in symbol or symbol.startswith(("LEGACY:", LEGACY_CSV_PREFIX)):
+            raise ValueError("Paper trading requires an exchange-qualified live symbol")
+        if "dataset_id" in self.model_fields_set and self.dataset_id != symbol:
+            raise ValueError("dataset_id must match canonical_symbol")
+        if self.cache_only or self.snapshot_sha256 or self.input_manifest_id or self.replay_manifest_id:
+            raise ValueError("Paper sessions require a live source")
+        if self.split_policy != "purged_v2" or self.allow_partial_history or not self.drop_incomplete_last_bar:
+            raise ValueError("Paper sessions require purged_v2 and complete warmup history")
+        self.canonical_symbol = self.dataset_id = symbol
         return self
 
 
@@ -296,7 +331,6 @@ class ParameterSweepRequest(_DailyDataOptionsMixin):
     starting_capital: FiniteFloat = Field(default=100_000.0, gt=0)
     commission_pct: FiniteFloat = Field(default=0.0, ge=0.0, le=5.0)
     slippage_bps: FiniteFloat = Field(default=0.0, ge=0.0, le=500.0)
-    execution_mode: Literal["same_bar_close_legacy", "next_bar_open"] = "same_bar_close_legacy"
     params: dict[str, Any] = Field(default_factory=dict)
     x_axis: SweepAxisSpec
     y_axis: SweepAxisSpec
@@ -352,7 +386,6 @@ class WalkForwardRequest(_DailyDataOptionsMixin):
     starting_capital: FiniteFloat = Field(default=100_000.0, gt=0)
     commission_pct: FiniteFloat = Field(default=0.0, ge=0.0, le=5.0)
     slippage_bps: FiniteFloat = Field(default=0.0, ge=0.0, le=500.0)
-    execution_mode: Literal["same_bar_close_legacy", "next_bar_open"] = "same_bar_close_legacy"
     mode: Literal["rolling", "expanding"] = "rolling"
     n_folds: int = Field(default=5, ge=3, le=8)
     train_ratio: FiniteFloat = Field(default=0.55, ge=0.35, le=0.75)
@@ -389,7 +422,7 @@ class WalkForwardRequest(_DailyDataOptionsMixin):
         return self
 
 
-class _StressTiming(BaseModel):
+class _StressTiming(_ExecutionOptions):
     interval: str = "1D"
     annualization_factor: FiniteFloat | None = Field(default=None, gt=0)
     annualization_basis: str | None = None
@@ -435,11 +468,6 @@ class FrictionStressRequest(_StressTiming):
     starting_capital: FiniteFloat = Field(default=100_000.0, gt=0)
     max_bps: FiniteFloat = Field(default=100.0, ge=10.0, le=250.0)
     steps: int = Field(default=21, ge=5, le=31)
-    execution_mode: Literal["same_bar_close_legacy", "next_bar_open"] = "same_bar_close_legacy"
-    fractional_qty_allowed: bool = False
-    qty_step: FiniteFloat = Field(default=1.0, gt=0)
-    min_order_notional: FiniteFloat = Field(default=0.0, ge=0.0)
-    fallback_half_spread_bps: FiniteFloat = Field(default=0.0, ge=0.0, le=500.0)
     label: str | None = None
 
     @model_validator(mode="after")
@@ -532,6 +560,8 @@ class LiveQuoteEvent(BaseModel):
     timestamp: StoredInt
     date: str
     received_at_utc: str
+    timestamp_trusted: bool = False
+    market_activity: bool = False
     price: FiniteFloat = Field(gt=0)
     volume: FiniteFloat | None = Field(default=None, ge=0)
     bid: FiniteFloat | None = Field(default=None, gt=0)
