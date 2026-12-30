@@ -2211,6 +2211,323 @@ class TestLiveStreamingHub(unittest.TestCase):
         items2 = [sub.queue.get_nowait(), sub.queue.get_nowait()]
         self.assertEqual([x["timestamp"] for x in items2], [2, 3])
 
+    def test_33_pending_bar_overflow_preserves_pre_overflow_hwm(self) -> None:
+        """Pending overflow stops overflowing generation so backfill recovers all 5 bars from T."""
+        base_ts = 1_750_000_000
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                seen_starts: list[int] = []
+
+                def _hist(ident: InstrumentIdentity, kw: dict[str, Any]) -> HistoricalFetchResult:
+                    start_utc = kw.get("start_utc")
+                    if start_utc is None:
+                        return _make_hist_result(ident, [(base_ts, 100, 101, 99, 100, 10)], last_bar_complete=True)
+                    start_s = int(start_utc.timestamp())
+                    seen_starts.append(start_s)
+                    rows = [
+                        (ts, 100.0, 105.0, 99.0, 100.0 + (ts - base_ts) / 60.0, 10.0)
+                        for ts in range(start_s, base_ts + 5 * 60 + 1, 60)
+                    ]
+                    return _make_hist_result(ident, rows, last_bar_complete=True)
+
+                prov = _FakeLiveProvider(hist_fn=_hist)
+                hub = LiveMarketHub(
+                    prov,
+                    lock_path=self._tmp_lock(td),
+                    pending_queue_maxlen=2,
+                    backoff_base_sec=0.005,
+                    backoff_jitter_sec=0.0,
+                    stale_check_interval_sec=10.0,
+                )
+                await hub.start()
+                s = hub.register_subscriber(kind="ws")
+                try:
+                    await hub.subscribe_bars(s.subscriber_id, "AMEX:SPY", interval="1m")
+                    chan0 = prov.bar_subs[0][2]
+                    # Synchronously push 5 successive 1m candles into a 2-slot pending queue.
+                    for k in range(1, 6):
+                        chan0.push_sync_callback_only(
+                            _FakeCandle("AMEX:SPY", base_ts + k * 60, 100, 105, 99, 100.0 + k)
+                        )
+                    evs = await _drain_events(
+                        s,
+                        lambda e: any(x.get("timestamp") == base_ts + 5 * 60 and x.get("is_finalized") for x in e),
+                        timeout=3.0,
+                    )
+                    self.assertTrue(seen_starts, "Reconnect backfill must have executed")
+                    self.assertEqual(seen_starts[0], base_ts, "Backfill must start from pre-overflow HWM T")
+                    finals = sorted({x["timestamp"] for x in evs if x.get("is_finalized")})
+                    self.assertEqual(finals, [base_ts + k * 60 for k in range(1, 6)])
+                    self.assertTrue(any(x.get("code") == "RECONCILE_OVERFLOW" for x in evs))
+                finally:
+                    await hub.shutdown()
+
+        asyncio.run(_run())
+
+    def test_34_eof_during_reconnect_backfill_continues_reconnect(self) -> None:
+        """EOF on replacement stream while backfill awaits tears down chan1 and opens chan2."""
+        base_ts = 1_750_000_000
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                bf_started = asyncio.Event()
+                bf_gate = asyncio.Event()
+                bf_count = {"n": 0}
+
+                async def _hist(ident: InstrumentIdentity, kw: dict[str, Any]) -> HistoricalFetchResult:
+                    if kw.get("start_utc") is None:
+                        return _make_hist_result(ident, [(base_ts, 100, 101, 99, 100, 10)], last_bar_complete=True)
+                    bf_count["n"] += 1
+                    if bf_count["n"] == 1:
+                        bf_started.set()
+                        await bf_gate.wait()
+                    return _make_hist_result(ident, [(base_ts + 60, 100, 102, 99, 101, 10)], last_bar_complete=True)
+
+                prov = _FakeLiveProvider(hist_fn=_hist)
+                hub = LiveMarketHub(
+                    prov,
+                    lock_path=self._tmp_lock(td),
+                    backoff_base_sec=0.005,
+                    backoff_jitter_sec=0.0,
+                    stale_check_interval_sec=10.0,
+                )
+                await hub.start()
+                s = hub.register_subscriber(kind="ws")
+                try:
+                    await hub.subscribe_bars(s.subscriber_id, "AMEX:SPY", interval="1m")
+                    chan0 = prov.bar_subs[0][2]
+                    chan0.trigger_eof()
+                    await asyncio.wait_for(bf_started.wait(), timeout=3.0)
+                    chan1 = prov.bar_subs[1][2]
+                    # Kill replacement stream while backfill is awaiting history.
+                    chan1.trigger_eof()
+                    await asyncio.sleep(0.01)
+                    bf_gate.set()
+
+                    for _ in range(100):
+                        if len(prov.bar_subs) >= 3:
+                            break
+                        await asyncio.sleep(0.01)
+                    self.assertEqual(len(prov.bar_subs), 3)
+                    self.assertEqual(prov.budget.snapshot()["in_use_by_category"]["stream"], 1)
+                    chan2 = prov.bar_subs[2][2]
+                    await chan2.push(_FakeCandle("AMEX:SPY", base_ts + 120, 101, 103, 100, 102))
+                    await chan2.push(_FakeCandle("AMEX:SPY", base_ts + 180, 102, 104, 101, 103))
+                    evs = await _drain_events(
+                        s,
+                        lambda e: any(x.get("timestamp") == base_ts + 120 and x.get("is_finalized") for x in e),
+                        timeout=3.0,
+                    )
+                    self.assertTrue(any(x.get("timestamp") == base_ts + 120 and x.get("is_finalized") for x in evs))
+                finally:
+                    bf_gate.set()
+                    await hub.shutdown()
+
+        asyncio.run(_run())
+
+    def test_35_quote_batch_excludes_requested_idle_symbol_and_rolls_back_cleanly(self) -> None:
+        """Batch preflight never self-evicts requested idle symbols; mid-batch rollback leaks zero slots."""
+        async def _run_case_a_1_slot() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                prov = _FakeLiveProvider(max_connections=2)
+                hub = LiveMarketHub(prov, lock_path=self._tmp_lock(td), idle_grace_sec=5.0, stale_check_interval_sec=10.0)
+                await hub.start()
+                s1 = hub.register_subscriber(kind="ws")
+                s2 = hub.register_subscriber(kind="ws")
+                try:
+                    await hub.subscribe_quotes(s1.subscriber_id, ["AMEX:SPY"])
+                    await hub.unsubscribe_quotes(s1.subscriber_id, ["AMEX:SPY"])
+                    with self.assertRaises(LiveCapacityExceededError):
+                        await hub.subscribe_quotes(s2.subscriber_id, ["AMEX:SPY", "NASDAQ:AAPL"])
+                    spy_e = hub._quote_entries["AMEX:SPY"]
+                    self.assertEqual(spy_e.state, "GRACE_IDLE")
+                    self.assertIsNotNone(spy_e.grace_task)
+                    self.assertIsNotNone(spy_e.idle_since_mono)
+                    # Unrelated symbol CAN evict idle SPY and succeed.
+                    res = await hub.subscribe_quotes(s2.subscriber_id, ["COINBASE:BTCUSD"])
+                    self.assertEqual(res, ["COINBASE:BTCUSD"])
+                    self.assertEqual(prov.budget.snapshot()["in_use_by_category"]["stream"], 1)
+                finally:
+                    await hub.shutdown()
+
+        async def _run_case_b_3_slots() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                prov = _FakeLiveProvider(max_connections=4)
+                hub = LiveMarketHub(prov, lock_path=self._tmp_lock(td), idle_grace_sec=5.0, stale_check_interval_sec=10.0)
+                await hub.start()
+                s1 = hub.register_subscriber(kind="ws")
+                s2 = hub.register_subscriber(kind="ws")
+                try:
+                    await hub.subscribe_quotes(s1.subscriber_id, ["NASDAQ:AAPL", "NASDAQ:MSFT", "AMEX:SPY"])
+                    await hub.unsubscribe_quotes(s1.subscriber_id, ["AMEX:SPY"])
+                    with self.assertRaises(LiveCapacityExceededError):
+                        await hub.subscribe_quotes(s2.subscriber_id, ["AMEX:SPY", "NASDAQ:NVDA"])
+                    spy_e = hub._quote_entries["AMEX:SPY"]
+                    self.assertEqual(spy_e.state, "GRACE_IDLE")
+                    self.assertIsNotNone(spy_e.grace_task)
+                    self.assertIsNotNone(spy_e.idle_since_mono)
+                    res = await hub.subscribe_quotes(s2.subscriber_id, ["COINBASE:BTCUSD"])
+                    self.assertEqual(res, ["COINBASE:BTCUSD"])
+                    self.assertEqual(prov.budget.snapshot()["in_use_by_category"]["stream"], 3)
+                finally:
+                    await hub.shutdown()
+
+        async def _run_case_c_mid_batch_theft() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                spy_ready = asyncio.Event()
+                thief_done = asyncio.Event()
+
+                async def _on_q(sym: str, _sub: _FakeChannelSub, _cb: Any) -> None:
+                    if sym == "AMEX:SPY":
+                        spy_ready.set()
+                        await thief_done.wait()
+
+                prov = _FakeLiveProvider(max_connections=3, on_quote_sub=_on_q)  # 2 stream slots
+                hub = LiveMarketHub(prov, lock_path=self._tmp_lock(td), idle_grace_sec=5.0, stale_check_interval_sec=10.0)
+                await hub.start()
+                s_batch = hub.register_subscriber(kind="ws")
+                s_thief = hub.register_subscriber(kind="ws")
+                try:
+                    batch_task = asyncio.create_task(
+                        hub.subscribe_quotes(s_batch.subscriber_id, ["AMEX:SPY", "NASDAQ:AAPL"])
+                    )
+                    await asyncio.wait_for(spy_ready.wait(), timeout=2.0)
+                    # Thief steals the 2nd and final stream slot before batch reaches NASDAQ:AAPL.
+                    await hub.subscribe_quotes(s_thief.subscriber_id, ["COINBASE:BTCUSD"])
+                    thief_done.set()
+                    with self.assertRaises(LiveCapacityExceededError):
+                        await batch_task
+                    # Rollback must tear down newly opened SPY, leaving only thief's BTCUSD (1/2 slots).
+                    self.assertNotIn("AMEX:SPY", hub._quote_entries)
+                    self.assertNotIn("NASDAQ:AAPL", hub._quote_entries)
+                    self.assertEqual(len(s_batch.quote_keys), 0)
+                    self.assertEqual(prov.budget.snapshot()["in_use_by_category"]["stream"], 1)
+                    self.assertEqual(hub.get_status()["active_upstream_subscriptions"], 1)
+                finally:
+                    thief_done.set()
+                    await hub.shutdown()
+
+        asyncio.run(_run_case_a_1_slot())
+        asyncio.run(_run_case_b_3_slots())
+        asyncio.run(_run_case_c_mid_batch_theft())
+
+    def test_36_capacity_rejected_resubscribe_after_idle_eof_leaks_zero_tasks(self) -> None:
+        """Capacity-rejected bar resubscribe after idle EOF leaves zero leaked consumer/watchdog tasks."""
+        base_ts = 1_750_000_000
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                prov = _FakeLiveProvider(
+                    max_connections=4,
+                    hist_fn=lambda ident, kw: _make_hist_result(
+                        ident, [(base_ts, 500, 501, 499, 500, 10)], last_bar_complete=True
+                    ),
+                )
+                hub = LiveMarketHub(prov, lock_path=self._tmp_lock(td), idle_grace_sec=5.0, stale_check_interval_sec=10.0)
+                await hub.start()
+                s1 = hub.register_subscriber(kind="ws")
+                s2 = hub.register_subscriber(kind="ws")
+                try:
+                    await hub.subscribe_bars(s1.subscriber_id, "AMEX:SPY", interval="1m")
+                    entry = hub._bar_entries[("AMEX:SPY", "1m", "regular")]
+                    old_consumer = entry.consumer_task
+                    old_watchdog = entry.watchdog_task
+                    await hub.unsubscribe_bars(s1.subscriber_id, "AMEX:SPY", interval="1m")
+                    prov.bar_subs[0][2].trigger_eof()
+                    for _ in range(40):
+                        if prov.budget.snapshot()["in_use_by_category"]["stream"] == 0:
+                            break
+                        await asyncio.sleep(0.01)
+                    self.assertEqual(prov.budget.snapshot()["in_use_by_category"]["stream"], 0)
+                    # Fill all 3 stream slots with other active streams.
+                    await hub.subscribe_quotes(s2.subscriber_id, ["NASDAQ:AAPL", "NASDAQ:MSFT", "COINBASE:BTCUSD"])
+                    with self.assertRaises(LiveCapacityExceededError):
+                        await hub.subscribe_bars(s2.subscriber_id, "AMEX:SPY", interval="1m")
+                    self.assertNotIn(("AMEX:SPY", "1m", "regular"), hub._bar_entries)
+                    self.assertTrue(old_consumer is None or old_consumer.done())
+                    self.assertTrue(old_watchdog is None or old_watchdog.done())
+                finally:
+                    await hub.shutdown()
+                self.assertEqual(hub.get_status()["pending_drain_tasks"], 0)
+
+        asyncio.run(_run())
+
+    def test_37_concurrent_same_symbol_subscribe_at_max_capacity_shares_setup(self) -> None:
+        """Second subscriber attaches to an in-flight initial connect at max capacity without 429/error."""
+        base_ts = 1_750_000_000
+
+        async def _run_quotes() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                started = asyncio.Event()
+                gate = asyncio.Event()
+
+                async def _on_q(_sym: str, _sub: _FakeChannelSub, _cb: Any) -> None:
+                    started.set()
+                    await gate.wait()
+
+                prov = _FakeLiveProvider(max_connections=2, on_quote_sub=_on_q)  # 1 stream slot
+                hub = LiveMarketHub(prov, lock_path=self._tmp_lock(td), idle_grace_sec=5.0, stale_check_interval_sec=10.0)
+                await hub.start()
+                s1 = hub.register_subscriber(kind="ws")
+                s2 = hub.register_subscriber(kind="ws")
+                try:
+                    t1 = asyncio.create_task(hub.subscribe_quotes(s1.subscriber_id, ["AMEX:SPY"]))
+                    await asyncio.wait_for(started.wait(), timeout=2.0)
+                    res2 = await asyncio.wait_for(hub.subscribe_quotes(s2.subscriber_id, ["AMEX:SPY"]), timeout=1.0)
+                    self.assertEqual(res2, ["AMEX:SPY"])
+                    gate.set()
+                    await t1
+                    self.assertEqual(len(prov.quote_subs), 1)
+                    await prov.quote_subs[0][1].push(_FakeQuoteTick("AMEX:SPY", base_ts, 520.25))
+                    e1 = await _drain_events(s1, lambda e: any(x.get("price") == 520.25 for x in e), timeout=2.0)
+                    e2 = await _drain_events(s2, lambda e: any(x.get("price") == 520.25 for x in e), timeout=2.0)
+                    self.assertTrue(any(x.get("price") == 520.25 for x in e1))
+                    self.assertTrue(any(x.get("price") == 520.25 for x in e2))
+                finally:
+                    gate.set()
+                    await hub.shutdown()
+
+        async def _run_bars() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                started = asyncio.Event()
+                gate = asyncio.Event()
+
+                async def _on_b(_sym: str, _iv: str, _sub: _FakeChannelSub, _cb: Any) -> None:
+                    started.set()
+                    await gate.wait()
+
+                prov = _FakeLiveProvider(
+                    max_connections=2,
+                    on_bar_sub=_on_b,
+                    hist_fn=lambda ident, kw: _make_hist_result(
+                        ident, [(base_ts, 500, 501, 499, 500, 10)], last_bar_complete=True
+                    ),
+                )
+                hub = LiveMarketHub(prov, lock_path=self._tmp_lock(td), idle_grace_sec=5.0, stale_check_interval_sec=10.0)
+                await hub.start()
+                s1 = hub.register_subscriber(kind="ws")
+                s2 = hub.register_subscriber(kind="ws")
+                try:
+                    t1 = asyncio.create_task(hub.subscribe_bars(s1.subscriber_id, "AMEX:SPY", interval="1m"))
+                    await asyncio.wait_for(started.wait(), timeout=2.0)
+                    res2 = await asyncio.wait_for(hub.subscribe_bars(s2.subscriber_id, "AMEX:SPY", interval="1m"), timeout=1.0)
+                    self.assertEqual(res2["symbol"], "AMEX:SPY")
+                    gate.set()
+                    await t1
+                    self.assertEqual(len(prov.bar_subs), 1)
+                    await prov.bar_subs[0][2].push(_FakeCandle("AMEX:SPY", base_ts + 60, 500, 502, 499, 501.0))
+                    e1 = await _drain_events(s1, lambda e: any(x.get("timestamp") == base_ts + 60 for x in e), timeout=2.0)
+                    e2 = await _drain_events(s2, lambda e: any(x.get("timestamp") == base_ts + 60 for x in e), timeout=2.0)
+                    self.assertTrue(any(x.get("timestamp") == base_ts + 60 for x in e1))
+                    self.assertTrue(any(x.get("timestamp") == base_ts + 60 for x in e2))
+                finally:
+                    gate.set()
+                    await hub.shutdown()
+
+        asyncio.run(_run_quotes())
+        asyncio.run(_run_bars())
+
 
 if __name__ == "__main__":
     unittest.main()

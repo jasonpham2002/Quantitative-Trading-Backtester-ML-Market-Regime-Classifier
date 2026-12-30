@@ -72,6 +72,15 @@ export class LiveWsClient {
   subscribeQuotes(symbol: string, listener: QuoteListener): () => void {
     const sym = symbol.trim().toUpperCase();
     if (!sym) return () => {};
+    if (!sym.includes(":")) {
+      this.emitStatus({
+        type: "error",
+        code: "INVALID_SYMBOL",
+        symbol: sym,
+        detail: "Live subscriptions require an exchange-qualified symbol (EXCHANGE:SYMBOL).",
+      });
+      return () => {};
+    }
     this.disabledByServer = false;
     this.cancelTimer(`q:${sym}`);
     this.cancelIdleClose();
@@ -125,6 +134,15 @@ export class LiveWsClient {
     const iv = interval.trim();
     const sess = sessionType.trim().toLowerCase();
     if (!sym) return () => {};
+    if (!sym.includes(":")) {
+      this.emitStatus({
+        type: "error",
+        code: "INVALID_SYMBOL",
+        symbol: sym,
+        detail: "Live subscriptions require an exchange-qualified symbol (EXCHANGE:SYMBOL).",
+      });
+      return () => {};
+    }
     const key = `${sym}|${iv}|${sess}`;
     this.disabledByServer = false;
     this.cancelTimer(`b:${key}`);
