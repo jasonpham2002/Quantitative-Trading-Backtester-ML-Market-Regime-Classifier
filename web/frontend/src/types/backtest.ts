@@ -1,5 +1,5 @@
 export type ThemeMode = "dark" | "light";
-export type AppMode = "backtest" | "sweep" | "wfa" | "portfolio" | "history";
+export type AppMode = "backtest" | "sweep" | "wfa" | "portfolio" | "history" | "paper";
 
 export interface InstrumentIdentity {
   canonical_symbol: string;
@@ -360,6 +360,10 @@ export interface BacktestMetadata {
   annualization_factor?: number;
   annualization_basis?: string;
   execution_mode?: ExecutionMode;
+  fractional_qty_allowed?: boolean;
+  qty_step?: number;
+  min_order_notional?: number;
+  fallback_half_spread_bps?: number;
   requested_start_date: string;
   requested_end_date: string;
   effective_start_date: string;
@@ -684,6 +688,10 @@ export interface SweepRequest {
   params: Record<string, ParamValue>;
   interval?: IntervalMode | string;
   execution_mode?: ExecutionMode;
+  fractional_qty_allowed?: boolean;
+  qty_step?: number;
+  min_order_notional?: number;
+  fallback_half_spread_bps?: number;
   adjustment?: AdjustmentMode;
   session_type?: SessionMode;
   drop_incomplete_last_bar?: boolean;
@@ -747,6 +755,10 @@ export interface SweepResultPayload {
     annualization_factor?: number;
     annualization_basis?: string;
     execution_mode?: ExecutionMode;
+    fractional_qty_allowed?: boolean;
+    qty_step?: number;
+    min_order_notional?: number;
+    fallback_half_spread_bps?: number;
     start_date: string;
     end_date: string;
     simulated_days: number;
@@ -861,6 +873,10 @@ export interface WalkForwardRequest {
   params: Record<string, ParamValue>;
   interval?: IntervalMode | string;
   execution_mode?: ExecutionMode;
+  fractional_qty_allowed?: boolean;
+  qty_step?: number;
+  min_order_notional?: number;
+  fallback_half_spread_bps?: number;
   adjustment?: AdjustmentMode;
   session_type?: SessionMode;
   drop_incomplete_last_bar?: boolean;
@@ -916,6 +932,10 @@ export interface WalkForwardResultPayload {
     annualization_factor?: number;
     annualization_basis?: string;
     execution_mode?: ExecutionMode;
+    fractional_qty_allowed?: boolean;
+    qty_step?: number;
+    min_order_notional?: number;
+    fallback_half_spread_bps?: number;
     mode: string;
     n_folds: number;
     train_ratio: number;
@@ -985,6 +1005,7 @@ export interface WalkForwardResultPayload {
 export type MonteCarloMethod = "trade_bootstrap" | "trade_permutation" | "bar_block_bootstrap" | "daily_block_bootstrap";
 
 export interface MonteCarloRequest {
+  execution_mode?: ExecutionMode;
   method: MonteCarloMethod;
   n_simulations: number;
   block_size: number;
@@ -1002,6 +1023,7 @@ export interface MonteCarloRequest {
 
 export interface MonteCarloResultPayload {
   metadata: {
+    execution_mode?: ExecutionMode;
     method: MonteCarloMethod;
     method_canonical?: string;
     recommended_method: MonteCarloMethod;
@@ -1221,4 +1243,96 @@ export interface JobSummary {
 export interface JobDetail extends JobSummary {
   config?: Record<string, unknown>;
   result?: unknown;
+}
+
+// Paper sessions use the flat REST detail and shared WS/SSE update contract.
+export interface PaperSessionRequest extends Omit<BacktestConfig, "execution_mode"> {
+  canonical_symbol: string;
+  label: string;
+  auto_resume: boolean;
+  max_quote_age_secs: number;
+  execution_mode: "confirmed_close_live_quote";
+}
+
+export type PaperAction = "pause" | "resume" | "flatten" | "stop" | "flatten-and-stop";
+
+export interface PaperFill {
+  fill_id: string;
+  bar_ts: number;
+  decision_ts: number;
+  fill_ts: number;
+  side: "BUY" | "SELL" | "FLATTEN";
+  qty: number;
+  signal_bar_close: number;
+  quote_price: number;
+  bid?: number | null;
+  ask?: number | null;
+  fill_price: number;
+  commission_fee: number;
+  slippage_cost: number;
+  realized_pnl?: number | null;
+  cash_after: number;
+  position_after: number;
+  quote_age_secs?: number | null;
+  reason?: string | null;
+}
+
+export interface PaperEquityPoint {
+  ts: number;
+  date_iso: string;
+  equity: number;
+  cash: number;
+  position_qty: number;
+  mark_price: number;
+  drawdown: number;
+  ml_prob?: number | null;
+  signal?: number | null;
+}
+
+export interface PaperSession {
+  session_id: string;
+  label: string;
+  status: string;
+  canonical_symbol: string;
+  interval: string;
+  strategy: string;
+  session_type: string;
+  adjustment: string;
+  effective_adjustment: string;
+  live_transport: string;
+  execution_mode: "confirmed_close_live_quote";
+  auto_resume: boolean | number;
+  starting_capital: number;
+  cash: number;
+  position_qty: number;
+  avg_entry_price?: number | null;
+  realized_pnl: number;
+  total_fees: number;
+  last_processed_bar_ts?: number | null;
+  last_signal: number;
+  last_ml_prob?: number | null;
+  last_quote_price?: number | null;
+  last_quote_ts?: number | null;
+  pending_flatten?: boolean | number;
+  equity?: number;
+  unrealized_pnl?: number;
+  error_message?: string | null;
+  created_at: number;
+  updated_at: number;
+  data_provenance?: DataProvenance | null;
+  feed_delay_sec?: number | null;
+  pit_disclosures?: string[];
+}
+
+export interface PaperSessionDetail extends PaperSession {
+  fills: PaperFill[];
+  equity_points: PaperEquityPoint[];
+  events: Array<{event_id: number; ts: number; event_type: string; detail_json?: string | null}>;
+  bars: Array<{timestamp: number; open: number; high: number; low: number; close: number; volume?: number | null}>;
+}
+
+export interface PaperUpdateEvent {
+  type: "paper_update";
+  session_id: string;
+  session: PaperSessionDetail;
 }

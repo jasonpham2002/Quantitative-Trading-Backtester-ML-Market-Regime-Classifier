@@ -16,6 +16,7 @@ import { EquityDrawdownCharts } from "./components/EquityDrawdownCharts";
 import { HistoryCompareView } from "./components/HistoryCompareView";
 import { JobsDrawer } from "./components/JobsDrawer";
 import { KpiStrip } from "./components/KpiStrip";
+import { LivePaperView } from "./components/LivePaperView";
 import { LiveWatchlistBar } from "./components/LiveWatchlistBar";
 import { LowerWorkbench, type WorkbenchTabKey } from "./components/LowerWorkbench";
 import { ParameterSweepView } from "./components/ParameterSweepView";
@@ -308,6 +309,10 @@ export function App() {
     dataSource?: {
       interval?: BacktestConfig["interval"];
       execution_mode?: BacktestConfig["execution_mode"];
+      fractional_qty_allowed?: BacktestConfig["fractional_qty_allowed"];
+      qty_step?: BacktestConfig["qty_step"];
+      min_order_notional?: BacktestConfig["min_order_notional"];
+      fallback_half_spread_bps?: BacktestConfig["fallback_half_spread_bps"];
       adjustment?: BacktestConfig["adjustment"];
       session_type?: BacktestConfig["session_type"];
       drop_incomplete_last_bar?: boolean;
@@ -336,6 +341,10 @@ export function App() {
         slippage_bps: slippageBps,
         interval: dataSource?.interval ?? config.interval ?? "1D",
         execution_mode: dataSource?.execution_mode ?? config.execution_mode ?? "same_bar_close_legacy",
+        fractional_qty_allowed: dataSource?.fractional_qty_allowed ?? config.fractional_qty_allowed,
+        qty_step: dataSource?.qty_step ?? config.qty_step,
+        min_order_notional: dataSource?.min_order_notional ?? config.min_order_notional,
+        fallback_half_spread_bps: dataSource?.fallback_half_spread_bps ?? config.fallback_half_spread_bps,
         adjustment: dataSource?.adjustment ?? config.adjustment ?? "dividends",
         session_type: dataSource?.session_type ?? config.session_type ?? "regular",
         drop_incomplete_last_bar: dataSource?.drop_incomplete_last_bar ?? config.drop_incomplete_last_bar ?? true,
@@ -607,6 +616,11 @@ export function App() {
           onPortfolioResult={setPortfolioResult}
           onRefreshHistory={refreshHistory}
         />
+      )}
+
+      {activeMode === "paper" && (
+        <LivePaperView datasets={datasets} strategies={strategies} baseConfig={config} theme={theme}
+          health={health} sidebarOpen={sidebarOpen} onCloseSidebar={() => setSidebarOpen(false)} />
       )}
 
       {activeMode === "history" && (

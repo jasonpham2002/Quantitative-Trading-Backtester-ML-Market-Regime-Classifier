@@ -81,6 +81,7 @@ export function StressMonteCarloPanel({
       const res = await runMonteCarloStream(
         {
           method: mcMethod,
+          execution_mode: result.metadata.execution_mode ?? "same_bar_close_legacy",
           n_simulations: nSims,
           block_size: blockSize,
           seed: mcSeed,
@@ -125,6 +126,10 @@ export function StressMonteCarloPanel({
           steps: 21,
           interval: result.metadata.interval ?? "1D",
           execution_mode: result.metadata.execution_mode ?? "same_bar_close_legacy",
+          fractional_qty_allowed: result.metadata.fractional_qty_allowed,
+          qty_step: result.metadata.qty_step,
+          min_order_notional: result.metadata.min_order_notional,
+          fallback_half_spread_bps: result.metadata.fallback_half_spread_bps,
           annualization_factor: result.metadata.annualization_factor,
           annualization_basis: result.metadata.annualization_basis ?? null,
           label: `${result.metadata.ticker} · Friction Stress (0–${maxBps} bps)`,

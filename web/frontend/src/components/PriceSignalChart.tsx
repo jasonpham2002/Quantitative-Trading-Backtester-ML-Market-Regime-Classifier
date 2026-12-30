@@ -28,6 +28,7 @@ interface PriceSignalChartProps {
   mlThreshold?: number;
   mlEntryThreshold?: number;
   mlExitThreshold?: number;
+  tradeMarkers?: Array<{ timestamp: number; side: "BUY" | "SELL" | "FLATTEN" }>;
 }
 
 interface OhlcReadout {
@@ -55,6 +56,7 @@ export function PriceSignalChart({
   mlThreshold = 0.22,
   mlEntryThreshold,
   mlExitThreshold,
+  tradeMarkers,
 }: PriceSignalChartProps) {
   const isIntraday = isIntradayInterval(interval) || equityCurve.some((p) => p.date.includes("T"));
   const [chartType, setChartType] = useState<"candles" | "line">("candles");
@@ -438,7 +440,23 @@ export function PriceSignalChart({
     }
 
     const markers: SeriesMarker<Time>[] = [];
+    if (tradeMarkers) {
+      const byTimestamp = new Map(equityCurve.map((pt) => [pt.timestamp, pt]));
+      for (const fill of [...tradeMarkers].sort((a, b) => a.timestamp - b.timestamp)) {
+        const point = byTimestamp.get(fill.timestamp);
+        if (!point) continue;
+        const buy = fill.side === "BUY";
+        markers.push({
+          time: toChartTime(point, isIntraday),
+          position: buy ? "belowBar" : "aboveBar",
+          color: buy ? "#10b981" : "#ef4444",
+          shape: buy ? "arrowUp" : "arrowDown",
+          text: buy ? "BUY" : "SELL",
+        });
+      }
+    }
     for (const pt of equityCurve) {
+      if (tradeMarkers) break;
       if (pt.position === 1) {
         markers.push({
           time: toChartTime(pt, isIntraday),
@@ -519,7 +537,7 @@ export function PriceSignalChart({
       priceChart.unsubscribeCrosshairMove(onCrosshair);
       priceChart.timeScale().unsubscribeVisibleLogicalRangeChange(syncSubcharts);
     };
-  }, [equityCurve, hasMa, hasRsi, hasMl, hasVol, chartType, showVolume, lookupMap, isIntraday]);
+  }, [equityCurve, hasMa, hasRsi, hasMl, hasVol, chartType, showVolume, lookupMap, isIntraday, tradeMarkers]);
 
   return (
     <div>

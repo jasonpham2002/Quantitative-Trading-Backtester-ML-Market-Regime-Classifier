@@ -50,7 +50,7 @@ export function TopBar({
   return (
     <header className="topbar">
       <div className="topbar__left">
-        {activeMode === "backtest" && (
+        {(activeMode === "backtest" || activeMode === "paper") && (
           <button
             type="button"
             className="icon-btn mobile-sidebar-toggle"
@@ -101,6 +101,10 @@ export function TopBar({
             <Briefcase size={14} />
             <span>Portfolio</span>
           </button>
+          <button type="button" className={`mode-tab ${activeMode === "paper" ? "mode-tab--active" : ""}`}
+            onClick={() => onSelectMode("paper")}>
+            <Radio size={14} /><span>Live &amp; Paper</span>
+          </button>
           <button
             type="button"
             className={`mode-tab ${activeMode === "history" ? "mode-tab--active" : ""}`}
@@ -127,6 +131,10 @@ export function TopBar({
                 <span className="mono">{metadata.interval}</span>
               </span>
             )}
+            <span className="meta-pill meta-pill--hide-md" title="Historical fill model">
+              <span className="meta-pill__label">Execution</span>
+              <span className="mono">{metadata.execution_mode === "next_bar_open" ? "Next bar open" : "Close (legacy)"}</span>
+            </span>
             {metadata.data_provenance && (
               <span
                 className="meta-pill meta-pill--hide-md"

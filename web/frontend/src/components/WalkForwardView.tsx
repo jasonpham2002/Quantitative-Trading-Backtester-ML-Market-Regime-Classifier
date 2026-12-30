@@ -46,6 +46,10 @@ interface WalkForwardViewProps {
     dataSource?: {
       interval?: BacktestConfig["interval"];
       execution_mode?: BacktestConfig["execution_mode"];
+      fractional_qty_allowed?: BacktestConfig["fractional_qty_allowed"];
+      qty_step?: BacktestConfig["qty_step"];
+      min_order_notional?: BacktestConfig["min_order_notional"];
+      fallback_half_spread_bps?: BacktestConfig["fallback_half_spread_bps"];
       adjustment?: BacktestConfig["adjustment"];
       session_type?: BacktestConfig["session_type"];
       drop_incomplete_last_bar?: boolean;
@@ -270,6 +274,10 @@ export function WalkForwardView({
           optimize_metric: optimizeMetric,
           interval,
           execution_mode: executionMode,
+          fractional_qty_allowed: baseConfig.fractional_qty_allowed,
+          qty_step: baseConfig.qty_step,
+          min_order_notional: baseConfig.min_order_notional,
+          fallback_half_spread_bps: baseConfig.fallback_half_spread_bps,
           adjustment: baseConfig.adjustment ?? "dividends",
           session_type: baseConfig.session_type ?? "regular",
           drop_incomplete_last_bar: baseConfig.drop_incomplete_last_bar ?? true,
@@ -416,6 +424,10 @@ export function WalkForwardView({
       {
         interval: (wfaResult.metadata.interval as IntervalMode | undefined) ?? interval,
         execution_mode: wfaResult.metadata.execution_mode ?? executionMode,
+        fractional_qty_allowed: wfaResult.metadata.fractional_qty_allowed ?? baseConfig.fractional_qty_allowed,
+        qty_step: wfaResult.metadata.qty_step ?? baseConfig.qty_step,
+        min_order_notional: wfaResult.metadata.min_order_notional ?? baseConfig.min_order_notional,
+        fallback_half_spread_bps: wfaResult.metadata.fallback_half_spread_bps ?? baseConfig.fallback_half_spread_bps,
         adjustment: baseConfig.adjustment ?? "dividends",
         session_type: (wfaResult.metadata.session_type as BacktestConfig["session_type"] | undefined) ?? baseConfig.session_type ?? "regular",
         drop_incomplete_last_bar: baseConfig.drop_incomplete_last_bar ?? true,

@@ -3,12 +3,14 @@ import type {
   LiveConnectionState,
   LiveQuoteEvent,
   LiveStreamStatusEvent,
+  PaperUpdateEvent,
 } from "../types/backtest";
 
 export type QuoteListener = (quote: LiveQuoteEvent) => void;
 export type BarListener = (bar: LiveBarEvent) => void;
 export type StateListener = (state: LiveConnectionState, consecutiveFailures: number) => void;
 export type StatusListener = (event: LiveStreamStatusEvent) => void;
+export type PaperListener = (event: PaperUpdateEvent) => void;
 
 interface BarBucket {
   symbol: string;
@@ -37,6 +39,8 @@ export class LiveWsClient {
   private readonly barBuckets = new Map<string, BarBucket>();
   private readonly activeQuoteKeys = new Set<string>();
   private readonly activeBarKeys = new Set<string>();
+  private readonly paperBuckets = new Map<string, Set<PaperListener>>();
+  private readonly activePaperKeys = new Set<string>();
   private readonly unsubTimers = new Map<string, number>();
 
   private readonly stateListeners = new Set<StateListener>();
@@ -193,8 +197,49 @@ export class LiveWsClient {
     };
   }
 
+  subscribePaper(sessionId: string, listener: PaperListener): () => void {
+    if (!sessionId) return () => {};
+    this.disabledByServer = false;
+    this.cancelTimer(`p:${sessionId}`);
+    this.cancelIdleClose();
+    let listeners = this.paperBuckets.get(sessionId);
+    if (!listeners) {
+      listeners = new Set<PaperListener>();
+      this.paperBuckets.set(sessionId, listeners);
+    }
+    listeners.add(listener);
+    if (!this.activePaperKeys.has(sessionId)) {
+      this.activePaperKeys.add(sessionId);
+      if (this.ws?.readyState === WebSocket.OPEN) {
+        this.sendJson({ action: "subscribe_paper", session_id: sessionId });
+      } else {
+        this.ensureConnected();
+      }
+    } else if (!this.ws || this.ws.readyState === WebSocket.CLOSED) {
+      this.ensureConnected();
+    }
+    let removed = false;
+    return () => {
+      if (removed) return;
+      removed = true;
+      const bucket = this.paperBuckets.get(sessionId);
+      if (!bucket) return;
+      bucket.delete(listener);
+      if (bucket.size === 0) {
+        this.scheduleUnsubscribe(`p:${sessionId}`, () => {
+          if (this.paperBuckets.get(sessionId)?.size) return;
+          this.paperBuckets.delete(sessionId);
+          if (this.activePaperKeys.delete(sessionId)) {
+            this.sendJson({ action: "unsubscribe_paper", session_id: sessionId });
+          }
+          this.maybeScheduleIdleClose();
+        });
+      }
+    };
+  }
+
   private hasActiveSubscriptions(): boolean {
-    return this.activeQuoteKeys.size > 0 || this.activeBarKeys.size > 0;
+    return this.activeQuoteKeys.size > 0 || this.activeBarKeys.size > 0 || this.activePaperKeys.size > 0;
   }
 
   private setState(next: LiveConnectionState): void {
@@ -270,6 +315,9 @@ export class LiveWsClient {
           });
         }
       }
+      for (const sessionId of this.activePaperKeys) {
+        this.sendJson({ action: "subscribe_paper", session_id: sessionId });
+      }
     };
 
     sock.onmessage = (ev: MessageEvent) => {
@@ -301,6 +349,12 @@ export class LiveWsClient {
         const b = msg as unknown as LiveBarEvent;
         for (const cb of Array.from(bucket.listeners)) {
           cb(b);
+        }
+      } else if (mtype === "paper_update") {
+        const event = msg as unknown as PaperUpdateEvent;
+        if (!event.session || event.session.session_id !== event.session_id) return;
+        for (const cb of this.paperBuckets.get(event.session_id) ?? []) {
+          cb(event);
         }
       } else if (mtype === "error") {
         if (msg.code === "LIVE_DISABLED") {

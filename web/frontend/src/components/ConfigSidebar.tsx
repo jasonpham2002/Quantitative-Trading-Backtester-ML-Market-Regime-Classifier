@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { ChevronDown, ChevronRight, Loader2, Play, X } from "lucide-react";
 import type {
   AdjustmentMode,
@@ -46,6 +46,8 @@ interface ConfigSidebarProps {
   onCancelUnknownDataset?: () => void;
   isOpen: boolean;
   onClose: () => void;
+  paperMode?: boolean;
+  children?: ReactNode;
 }
 
 const DATASET_ID_PATTERN =
@@ -89,6 +91,8 @@ export function ConfigSidebar({
   onCancelUnknownDataset,
   isOpen,
   onClose,
+  paperMode = false,
+  children,
 }: ConfigSidebarProps) {
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [dropdownId, setDropdownId] = useState(config.dataset_id);
@@ -148,6 +152,9 @@ export function ConfigSidebar({
   const hyperParams = visibleParams.filter((p) => p.group === "ML hyperparameters");
 
   const validationError = useMemo(() => {
+    if (paperMode && (config.dataset_id.startsWith("LEGACY") || !config.dataset_id.includes(":"))) {
+      return "Paper sessions require an exchange-qualified live instrument.";
+    }
     if (!config.dataset_id || !DATASET_ID_PATTERN.test(config.dataset_id)) {
       return "Enter a valid canonical symbol (e.g. AMEX:SPY, NASDAQ:AAPL, LEGACY:SPY_5Y).";
     }
@@ -190,7 +197,7 @@ export function ConfigSidebar({
       }
     }
     return null;
-  }, [config]);
+  }, [config, paperMode]);
 
   const activePreset = useMemo(() => {
     const maxEnd = activeDataset?.end_date ?? new Date().toISOString().slice(0, 10);
@@ -342,6 +349,7 @@ export function ConfigSidebar({
   return (
     <aside className={`sidebar ${isOpen ? "sidebar--open" : ""}`} aria-label="Run configuration">
       <div className="sidebar__scroll">
+        {children}
         {/* Market Data Section */}
         <section className="sidebar-section">
           <div className="sidebar-section__head">
@@ -463,7 +471,8 @@ export function ConfigSidebar({
               <select
                 id="execution-mode-select"
                 className="select"
-                value={config.execution_mode ?? "same_bar_close_legacy"}
+                value={paperMode ? "confirmed_close_live_quote" : (config.execution_mode ?? "same_bar_close_legacy")}
+                disabled={paperMode}
                 onChange={(e) =>
                   onChangeConfig((prev) => ({
                     ...prev,
@@ -471,6 +480,7 @@ export function ConfigSidebar({
                   }))
                 }
               >
+                {paperMode && <option value="confirmed_close_live_quote">Confirmed close + live quote</option>}
                 <option value="same_bar_close_legacy">Close (legacy)</option>
                 <option value="next_bar_open">Next bar open</option>
               </select>
@@ -652,6 +662,7 @@ export function ConfigSidebar({
               </button>
             ))}
           </div>
+
         </section>
 
         {/* Strategy & Dynamic Parameters */}
@@ -848,6 +859,31 @@ export function ConfigSidebar({
               />
             </div>
           </div>
+          <label className="toggle-field">
+            <input type="checkbox" checked={config.fractional_qty_allowed ?? false}
+              onChange={(e) => onChangeConfig((prev) => ({ ...prev, fractional_qty_allowed: e.target.checked }))} />
+            Fractional quantities allowed
+          </label>
+          <div className="field-row-2">
+            <label className="field">
+              <span className="field__label">Quantity step</span>
+              <input className="input input--mono" type="number" min={0.000001} step="any"
+                value={config.qty_step ?? 1}
+                onChange={(e) => { const value = Number(e.target.value); if (value > 0 && Number.isFinite(value)) onChangeConfig((prev) => ({ ...prev, qty_step: value })); }} />
+            </label>
+            <label className="field">
+              <span className="field__label">Minimum order notional</span>
+              <input className="input input--mono" type="number" min={0} step="any"
+                value={config.min_order_notional ?? 0}
+                onChange={(e) => { const value = Number(e.target.value); if (value >= 0 && Number.isFinite(value)) onChangeConfig((prev) => ({ ...prev, min_order_notional: value })); }} />
+            </label>
+          </div>
+          <label className="field">
+            <span className="field__label">Fallback half spread (bps)</span>
+            <input className="input input--mono" type="number" min={0} step="any"
+              value={config.fallback_half_spread_bps ?? 0}
+              onChange={(e) => { const value = Number(e.target.value); if (value >= 0 && Number.isFinite(value)) onChangeConfig((prev) => ({ ...prev, fallback_half_spread_bps: value })); }} />
+          </label>
         </section>
       </div>
 
@@ -901,12 +937,12 @@ export function ConfigSidebar({
           {isRunning ? (
             <>
               <Loader2 size={16} className="spin" />
-              <span>Running simulation...</span>
+              <span>{paperMode ? "Starting paper session..." : "Running simulation..."}</span>
             </>
           ) : (
             <>
               <Play size={15} fill="currentColor" />
-              <span>Run backtest</span>
+              <span>{paperMode ? "Start paper session" : "Run backtest"}</span>
             </>
           )}
         </button>

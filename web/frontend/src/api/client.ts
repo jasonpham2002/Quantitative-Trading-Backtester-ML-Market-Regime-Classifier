@@ -17,6 +17,11 @@ import type {
   PortfolioBuildRequest,
   PortfolioResultPayload,
   ProgressState,
+  PaperAction,
+  PaperSession,
+  PaperSessionDetail,
+  PaperSessionRequest,
+  PaperUpdateEvent,
   SavedRunSummary,
   StrategySchema,
   SweepRequest,
@@ -40,7 +45,53 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
     }
     throw new Error(message);
   }
-  return res.json() as Promise<T>;
+  return res.status === 204 ? undefined as T : res.json() as Promise<T>;
+}
+
+export function getPaperSessions(): Promise<PaperSession[]> {
+  return fetchJson("/api/paper/sessions");
+}
+
+export function getPaperSession(sessionId: string): Promise<PaperSessionDetail> {
+  return fetchJson(`/api/paper/sessions/${encodeURIComponent(sessionId)}`);
+}
+
+export function createPaperSession(request: PaperSessionRequest): Promise<PaperSessionDetail> {
+  return fetchJson("/api/paper/sessions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(request),
+  });
+}
+
+export function paperSessionAction(sessionId: string, action: PaperAction): Promise<PaperSessionDetail> {
+  return fetchJson(`/api/paper/sessions/${encodeURIComponent(sessionId)}/${action}`, { method: "POST" });
+}
+
+export function deletePaperSession(sessionId: string): Promise<void> {
+  return fetchJson(`/api/paper/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+}
+
+export function subscribePaperSse(
+  sessionId: string,
+  onUpdate: (event: PaperUpdateEvent) => void,
+  onState: (connected: boolean) => void
+): () => void {
+  const es = new EventSource(`/api/paper/sessions/${encodeURIComponent(sessionId)}/events`);
+  es.onopen = () => onState(true);
+  es.onmessage = (ev: MessageEvent) => {
+    let event: PaperUpdateEvent;
+    try {
+      event = JSON.parse(ev.data) as PaperUpdateEvent;
+    } catch {
+      return;
+    }
+    if (event.type === "paper_update" && event.session_id === sessionId && event.session?.session_id === sessionId) {
+      onUpdate(event);
+    }
+  };
+  es.onerror = () => onState(false);
+  return () => es.close();
 }
 
 export async function getHealth(): Promise<HealthInfo> {

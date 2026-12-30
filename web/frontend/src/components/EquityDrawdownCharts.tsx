@@ -21,6 +21,7 @@ interface EquityDrawdownChartsProps {
   strategyLabel: string;
   theme: ThemeMode;
   interval?: string;
+  benchmarkAvailable?: boolean;
 }
 
 type RangeKey = "1M" | "3M" | "1Y" | "ALL";
@@ -79,6 +80,7 @@ export function EquityDrawdownCharts({
   strategyLabel,
   theme,
   interval,
+  benchmarkAvailable = true,
 }: EquityDrawdownChartsProps) {
   const isIntraday = isIntradayInterval(interval) || equityCurve.some((p) => p.date.includes("T"));
   const eqContainerRef = useRef<HTMLDivElement | null>(null);
@@ -90,7 +92,7 @@ export function EquityDrawdownCharts({
   const ddSeriesRef = useRef<ISeriesApi<"Area"> | null>(null);
   const syncingRef = useRef(false);
 
-  const [showBenchmark, setShowBenchmark] = useState(true);
+  const [showBenchmark, setShowBenchmark] = useState(benchmarkAvailable);
   const [activeRange, setActiveRange] = useState<RangeKey>("ALL");
   const [hover, setHover] = useState<HoverReadout | null>(null);
 
@@ -476,14 +478,14 @@ export function EquityDrawdownCharts({
             </div>
           )}
 
-          <button
+          {benchmarkAvailable && <button
             type="button"
             className={`toggle-chip ${showBenchmark ? "toggle-chip--active" : ""}`}
             onClick={() => setShowBenchmark((v) => !v)}
             aria-pressed={showBenchmark}
           >
             <span>Buy &amp; Hold</span>
-          </button>
+          </button>}
 
           <div className="range-group" role="group" aria-label="Chart zoom range">
             {(["1M", "3M", "1Y", "ALL"] as const).map((key) => (
