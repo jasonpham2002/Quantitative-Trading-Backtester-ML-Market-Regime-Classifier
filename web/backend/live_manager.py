@@ -884,7 +884,6 @@ class LiveMarketHub:
         for ident in resolved_idents:
             canon = ident.canonical_symbol
             entry = self._quote_entries.get(canon)
-            created_here = entry is None
             if entry is None:
                 entry = _QuoteStreamEntry(
                     canonical_symbol=canon,
@@ -901,7 +900,7 @@ class LiveMarketHub:
             if entry.grace_task is not None:
                 await _cancel_and_await(entry.grace_task, timeout_sec=0.5)
                 entry.grace_task = None
-            attached.append((entry, created_here))
+            attached.append((entry, is_new_for_sub))
 
             # Avoid blocking on a slow in-flight reconnect setup that already owns this entry.
             if entry.reconnect_task is not None and not entry.reconnect_task.done() and entry.start_lock.locked():
@@ -918,7 +917,9 @@ class LiveMarketHub:
                     elif (entry.reconnect_task is None or entry.reconnect_task.done()) and not entry.stopping and not self._shutting_down:
                         ok_cap, in_use, max_stream = await self._evict_idle_streams_for_slots(1)
                         if not ok_cap:
-                            for att_entry, _ in attached:
+                            for att_entry, att_is_new in attached:
+                                if not att_is_new:
+                                    continue
                                 att_entry.subscribers.pop(subscriber_id, None)
                                 subscriber.quote_keys.discard(att_entry.canonical_symbol)
                                 if (
@@ -1236,8 +1237,9 @@ class LiveMarketHub:
                     ok = await self._connect_quote_entry(entry, initial=False, schedule_on_error=False)
                 if ok:
                     return
-                entry.reconnect_count += 1
-                self._total_reconnects += 1
+                if not entry.stopping and not self._shutting_down and entry.subscribers:
+                    entry.reconnect_count += 1
+                    self._total_reconnects += 1
         except asyncio.CancelledError:
             return
         finally:
@@ -2138,8 +2140,9 @@ class LiveMarketHub:
                     )
                 if ok:
                     return
-                entry.reconnect_count += 1
-                self._total_reconnects += 1
+                if not entry.stopping and not self._shutting_down and entry.subscribers:
+                    entry.reconnect_count += 1
+                    self._total_reconnects += 1
         except asyncio.CancelledError:
             return
         finally:
@@ -2247,7 +2250,6 @@ class LiveMarketHub:
                             self._record_finalized(entry, cbar)
                     entry.bootstrapped = True
                     continue
-                advanced = False
                 for cbar in confirmed:
                     ts_int = cbar["timestamp"]
                     if entry.last_finalized_bar_ts is not None and ts_int <= entry.last_finalized_bar_ts:
@@ -2256,7 +2258,6 @@ class LiveMarketHub:
                     entry.poll_unconfirmed_ts = None
                     entry.poll_unconfirmed_attempts = 0
                     retry_wait_sec = None
-                    advanced = True
                     self._broadcast_bar_entry(
                         entry,
                         self._build_bar_event(
@@ -2267,7 +2268,7 @@ class LiveMarketHub:
                             confirmation_tier="poll_historical_verified",
                         ),
                     )
-                if not advanced and newest_ts is not None and last_ok is None:
+                if newest_ts is not None and last_ok is None:
                     if entry.last_finalized_bar_ts is None or newest_ts > entry.last_finalized_bar_ts:
                         if newest_ts not in entry.poll_skipped_ts:
                             if entry.poll_unconfirmed_ts != newest_ts:

@@ -1654,9 +1654,18 @@ class TestLiveStreamingHub(unittest.TestCase):
                     calls["n"] += 1
                     if calls["n"] == 1:
                         return _make_hist_result(ident, [(pm_ts - 3600, 500, 501, 499, 500, 10)], interval="1h", session_type="postmarket", last_bar_complete=True)
-                    if calls["n"] <= 4:
-                        return _make_hist_result(ident, [(pm_ts, 500, 502, 499, 501, 15)], interval="1h", session_type="postmarket", last_bar_complete=None)
-                    return _make_hist_result(ident, [(pm_ts, 500, 502, 499, 501, 15)], interval="1h", session_type="postmarket", last_bar_complete=None)
+                    # Return BOTH an older confirmed bar (pm_ts - 1800) AND newest pm_ts with last_bar_complete=None.
+                    # Advancing last_finalized_bar_ts to pm_ts - 1800 must NOT suppress bounded retries on pm_ts.
+                    return _make_hist_result(
+                        ident,
+                        [
+                            (pm_ts - 1800, 500, 501.5, 499.5, 500.5, 12),
+                            (pm_ts, 500, 502, 499, 501, 15),
+                        ],
+                        interval="1h",
+                        session_type="postmarket",
+                        last_bar_complete=None,
+                    )
 
                 prov = _FakeLiveProvider(hist_fn=_hist)
                 hub = LiveMarketHub(
@@ -1675,7 +1684,8 @@ class TestLiveStreamingHub(unittest.TestCase):
                         lambda e: any(x.get("code") == "UNCONFIRMED_BAR_SKIPPED" for x in e),
                         timeout=3.0,
                     )
-                    self.assertTrue(any(x.get("code") == "UNCONFIRMED_BAR_SKIPPED" for x in evs))
+                    self.assertTrue(any(x.get("is_finalized") and x.get("timestamp") == pm_ts - 1800 for x in evs))
+                    self.assertTrue(any(x.get("code") == "UNCONFIRMED_BAR_SKIPPED" and x.get("timestamp") == pm_ts for x in evs))
                     self.assertIn(5.0, recorded_sleeps)
                     self.assertIn(15.0, recorded_sleeps)
                     self.assertIn(30.0, recorded_sleeps)
