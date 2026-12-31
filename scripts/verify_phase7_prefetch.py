@@ -11,6 +11,7 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "Trading Strategies Backtesting System"))
+from pipeline import get_default_cache_root, macro_calendar_window
 from market_calendar import get_market_calendar
 from tv_cache import MarketDataCache
 from tv_provider import VERIFIED_FUNDAMENTAL_SPECS
@@ -53,7 +54,8 @@ def verify(cache_root, start, hourly_start, end):
                 if frame.empty or not np.isfinite(frame["value"]).any():
                     raise ValueError(f"Missing values in {path.name}")
                 fundamentals[path.name] = {"points": len(frame), "sha256": meta["snapshot_sha256"]}
-    for year in range(start.year, end.year + 1):
+    first_event, last_event = macro_calendar_window(start, end)
+    for year in range(first_event.year, last_event.year + 1):
         path = cache._calendar_meta_path(("US",), year, "medium")
         meta = json.loads(path.read_text())
         events = cache._validate_aux_pointer(meta, path, cache._calendar_identity(["US"], year, "medium"))
@@ -64,9 +66,13 @@ def verify(cache_root, start, hourly_start, end):
             "verification_seconds": time.perf_counter() - started}
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cache-root", type=Path, default=ROOT / "data")
+    parser.add_argument("--cache-root", type=Path, default=get_default_cache_root())
     for arg in ("--start", "--hourly-start", "--end"):
         parser.add_argument(arg, type=dt.date.fromisoformat, required=True)
     print(json.dumps(verify(**vars(parser.parse_args())), indent=2))
+
+
+if __name__ == "__main__":
+    main()

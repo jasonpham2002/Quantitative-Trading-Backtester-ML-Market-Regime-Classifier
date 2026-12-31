@@ -102,6 +102,10 @@ export function SymbolSearchInput({
 
   const isAmbiguous = ambiguousCandidates.length > 0;
   const suggestions = isAmbiguous ? ambiguousCandidates : remoteResults;
+  // The run request carries only dataset_id, so a shared ID cannot encode a contract type.
+  const collisions = new Set(suggestions.filter((item, index) =>
+    suggestions.findIndex(other => other.canonical_symbol === item.canonical_symbol) !== index
+  ).map(item => item.canonical_symbol));
   const suggestionsVisible = isAmbiguous || (open && query.trim().length > 0);
 
   return (
@@ -243,9 +247,15 @@ export function SymbolSearchInput({
               <div className="field__hint" style={{ padding: "3px 8px", fontSize: 11 }}>
                 {isAmbiguous ? "Ambiguous symbol. Choose an exchange-qualified instrument to continue." : "TradingView instruments"}
               </div>
-              {suggestions.map((item) => (
+              {collisions.size > 0 && (
+                <div role="status" className="field__hint">
+                  Instruments sharing the same symbol cannot be selected. Search for a unique contract.
+                </div>
+              )}
+              {suggestions.map((item, index) => (
                 <button
-                  key={`${item.canonical_symbol}-${item.instrument_type}-${item.quote_currency}`}
+                  key={`${item.canonical_symbol}-${index}`}
+                  disabled={collisions.has(item.canonical_symbol)}
                   type="button"
                   role="option"
                   aria-selected={value === item.canonical_symbol}
