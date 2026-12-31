@@ -126,6 +126,53 @@ class PaperAccountingTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(detail["realized_pnl"], detail["cash"] - 1000)
         self.assertEqual(len(detail["fills"]), 2)
 
+    async def test_exact_budget_affordability_matches_both_engines(self):
+        for cash, price, commission, expected in (
+            (440.44, 17.60, .001, 25),
+            (100.50, 10.05, 0, 10),
+            (1002, 100.20, 0, 10),
+            (1000, 1.60, 0, 625),
+            (440.44 - 1e-8, 17.60, .001, 24),
+        ):
+            with self.subTest(cash=cash, price=price, commission=commission):
+                df = pd.DataFrame({"Open": [price, price], "Close": [price, price]},
+                                  index=pd.date_range("2026-12-29 15:58", periods=2, freq="min", tz="UTC"))
+                historical = Backtest(df, SignalStrategy(df, [1, 1]), starting_cash=cash,
+                                      commission=commission, execution_mode="next_bar_open")
+                historical.run()
+                sid = await self.create(starting_capital=cash, commission_pct=commission * 100)
+                await self.close_bar(sid)
+                await self.quote(sid, price=price, bid=price, ask=price)
+                detail = self.engine.detail(sid)
+                self.assertEqual(historical.cur_own_stocks, expected)
+                self.assertEqual(detail["position_qty"], expected)
+                self.assertGreaterEqual(detail["cash"], 0)
+                self.assertEqual(detail["cash"], historical.current_cash)
+                self.assertEqual(detail["total_fees"], historical.total_fees)
+
+    async def test_exact_budget_fee_fill_survives_restart(self):
+        sid = await self.create(starting_capital=440.44, commission_pct=.1)
+        await self.close_bar(sid)
+        await self.quote(sid, price=17.60, bid=17.60, ask=17.60)
+        before = self.engine.detail(sid)
+        await self.restart()
+        after = self.engine.detail(sid)
+        self.assertEqual(after["status"], "PAUSED", after)
+        self.assertEqual(after["cash"], 0)
+        self.assertEqual(after["position_qty"], 25)
+        self.assertEqual(after["fills"], before["fills"])
+        self.assertEqual(after["total_fees"], before["total_fees"])
+        await self.engine.action(sid, "resume")
+        self.assertEqual(self.engine.detail(sid)["status"], "RUNNING")
+
+    def test_legacy_exact_budget_sizing_is_preserved(self):
+        for cash, price, expected in ((100.50, 10.05, 9), (1002, 100.20, 9), (1000, 1.60, 624)):
+            with self.subTest(cash=cash, price=price):
+                df = pd.DataFrame({"Close": [price, price]}, index=pd.date_range("2026-12-29", periods=2))
+                historical = Backtest(df, SignalStrategy(df, [1, 1]), starting_cash=cash)
+                historical.run()
+                self.assertEqual(historical.cur_own_stocks, expected)
+
     async def test_requested_quantity_step_and_minimum_notional(self):
         for options, expected in (({"qty_step": 3}, 9),
                                   ({"qty_step": 3, "min_order_notional": 2000}, 0)):

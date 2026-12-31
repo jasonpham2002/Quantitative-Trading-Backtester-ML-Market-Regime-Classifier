@@ -8,6 +8,24 @@ import matplotlib.pyplot as plt
 VALID_EXECUTION_MODES = ("same_bar_close_legacy", "next_bar_open")
 
 
+def compute_affordable_buy(cash, price, commission, qty_step, min_order_notional):
+    """Size against the actual notional plus fee and return nonnegative cash."""
+    steps = math.floor((cash / (price * (1 + commission))) / qty_step)
+    # Division can straddle an exact lot; check adjacent lots using the deducted cost.
+    for lots in (steps + 1, steps, steps - 1):
+        qty = lots if qty_step == 1 else lots * qty_step
+        if qty <= 0:
+            continue
+        notional = qty * price
+        fee = notional * commission
+        cost = notional + fee
+        remaining = cash - cost
+        tolerance = 4 * math.ulp(max(cash, cost))
+        if math.isfinite(cost) and remaining >= -tolerance and notional >= min_order_notional:
+            return qty, fee, cost, max(0.0, remaining)
+    return 0, 0.0, 0.0, cash
+
+
 class Backtest:
     """
     BacktestingEngine simulating bar-by-bar trading execution, portfolio cash tracking,
@@ -214,7 +232,11 @@ class Backtest:
             # Buy signal (entry or flip from flat)
             if exec_pos == 1 and self.cur_own_stocks == 0:
                 buy_price = fill_base if zero_cost else fill_base * (1.0 + eff_slip)
-                if zero_cost:
+                if self.execution_mode == "next_bar_open":
+                    new_shares, entry_fee, cost, remaining_cash = compute_affordable_buy(
+                        self.current_cash, buy_price, self.commission, self.qty_step, self.min_order_notional
+                    )
+                elif zero_cost:
                     can_afford = self.current_cash >= fill_base
                     new_shares = int(self.current_cash // fill_base) if can_afford else 0
                     entry_fee = 0.0
@@ -231,7 +253,7 @@ class Backtest:
 
                 if new_shares > 0:
                     self.cur_own_stocks += new_shares
-                    self.current_cash -= cost
+                    self.current_cash = remaining_cash if self.execution_mode == "next_bar_open" else self.current_cash - cost
                     self.money_invested = cost
                     self.total_fees += entry_fee
                     open_trade = {

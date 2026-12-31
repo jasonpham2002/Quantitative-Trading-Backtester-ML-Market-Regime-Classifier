@@ -60,6 +60,10 @@ class TestPaperStrategy(unittest.TestCase):
                 created = await engine.create(config)
                 self.assertEqual(created["status"], "RUNNING", created)
                 sid = created["session_id"]
+                bootstrap = strategy._records(self.frame.iloc[20:21])[0]
+                await engine.process_event(sid, dict(bootstrap, type="bar", symbol="NASDAQ:AAPL",
+                    interval="1D", event_kind="bootstrap", is_finalized=False))
+                self.assertEqual(engine.detail(sid)["status"], "RUNNING")
                 bar = strategy._records(self.frame.iloc[400:401])[0]
                 await engine.process_event(sid, dict(bar, type="bar", symbol="NASDAQ:AAPL",
                     interval="1D", is_finalized=True, feed_delay_sec=0))

@@ -102,6 +102,13 @@ class PaperTradingEngine:
         return [self._present(row) for row in self.store.paper_rows(
             "SELECT * FROM paper_sessions ORDER BY created_at DESC")]
 
+    @staticmethod
+    def _mark(row, state):
+        latest_bar = max(state.get("last_bar_close_ts", 0), row["last_processed_bar_ts"] or 0)
+        if row["last_quote_price"] and (row["last_quote_ts"] or 0) >= latest_bar:
+            return row["last_quote_price"]
+        return state["bars"][-1]["close"] if state.get("bars") else 0
+
     def _present(self, row):
         row = dict(row)
         row["config"] = json.loads(row.pop("config_json"))
@@ -117,7 +124,7 @@ class PaperTradingEngine:
             row["pit_disclosures"] = state.get("pit_disclosures", [])
         row["auto_resume"] = bool(row["auto_resume"])
         row["pending_flatten"] = bool(row["pending_flatten"])
-        mark = row["last_quote_price"] or (row["bars"][-1]["close"] if row["bars"] else 0)
+        mark = self._mark(row, state) if row["bars"] else row["last_quote_price"] or 0
         row["equity"] = row["cash"] + row["position_qty"] * mark
         row["unrealized_pnl"] = row["position_qty"] * (mark - (row["avg_entry_price"] or mark))
         row["total_return_pct"] = (row["equity"] / row["starting_capital"] - 1) * 100
@@ -210,6 +217,12 @@ class PaperTradingEngine:
             if _number(row[key]) < 0:
                 raise ValueError("CORRUPT_MUTABLE_STATE")
         _number(row["realized_pnl"])
+        close_ts = state.get("last_bar_close_ts", 0)
+        if not isinstance(close_ts, (int, float)) or _number(close_ts) < 0:
+            raise ValueError("CORRUPT_MUTABLE_STATE")
+        peak = state.get("equity_peak", row["starting_capital"])
+        if not isinstance(peak, (int, float)) or _number(peak) < 0:
+            raise ValueError("CORRUPT_MUTABLE_STATE")
         if row["position_qty"]:
             _number(row["avg_entry_price"], positive=True)
             if not 0 <= _number(state["entry_commission"]) <= row["total_fees"]:
@@ -463,15 +476,16 @@ class PaperTradingEngine:
         self._quotes.pop(sid, None)
 
     async def _consume(self, sid, subscriber):
-        dropped = subscriber.dropped_slow_events
+        error = None
         try:
             while not self._closed:
                 event = await subscriber.queue.get()
                 if event is None:
+                    error = "LIVE_STREAM_CLOSED"
                     break
-                if subscriber.dropped_slow_events != dropped:
+                if subscriber.dropped_slow_events:
                     # A lost finalized bar requires explicit reconcile, never silent trading across a gap.
-                    self._status(sid, "PAUSED", "LIVE_EVENT_OVERFLOW")
+                    error = "LIVE_EVENT_OVERFLOW"
                     break
                 await self.process_event(sid, event)
                 if self._row(sid)["status"] not in {"RUNNING", "FLATTENING"}:
@@ -479,10 +493,17 @@ class PaperTradingEngine:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self._status(sid, "PAUSED", "LIVE_PROCESSING_" + type(exc).__name__)
-            self._notify(sid)
+            error = "LIVE_PROCESSING_" + type(exc).__name__
         finally:
-            await self._detach(sid)
+            try:
+                if error:
+                    async with self._lock(sid):
+                        row = self._row(sid)
+                        if row["status"] in {"RUNNING", "FLATTENING"}:
+                            self._pause_execution(row, self._state(row), error)
+                            self._notify(sid)
+            finally:
+                await self._detach(sid)
 
     async def _identity(self, row):
         sid = row["session_id"]
@@ -525,6 +546,7 @@ class PaperTradingEngine:
         config = json.loads(row["config_json"])
         if cutoff is not None:
             config["end_date"] = dt.datetime.fromtimestamp(cutoff, UTC).isoformat()
+        checked_at = time.time()
         result = await paper_strategy.reconcile(config, copy.deepcopy(state), self.provider)
         if row["error_message"] == _REVISION and not any(
             str(action["id"]) not in state.get("applied_corporate_actions", [])
@@ -534,9 +556,13 @@ class PaperTradingEngine:
         result.pop("pending_decision", None)
         result.pop("flatten_stop", None)
         ident = await self._identity(row)
-        market_ts = cutoff if cutoff is not None else time.time() - max(0, getattr(ident, "feed_delay_sec", 0) or 0)
-        result["session_date"] = _resolve_calendar(ident).utc_to_session_date(
-            dt.datetime.fromtimestamp(market_ts, UTC), provider_hint=ident.provider_exchange)
+        market_ts = cutoff if cutoff is not None else checked_at - max(0, getattr(ident, "feed_delay_sec", 0) or 0)
+        calendar = _resolve_calendar(ident)
+        instant = dt.datetime.fromtimestamp(market_ts, UTC)
+        session = calendar.utc_to_session_date(instant, provider_hint=ident.provider_exchange)
+        # A pre-open refresh cannot verify the opening share basis.
+        if calendar.is_session(session) and instant >= calendar.session_window_bounds(session, row["session_type"]).open_utc:
+            result["session_date"] = session
         return result
 
     def _pause_execution(self, row, state, error):
@@ -758,6 +784,8 @@ class PaperTradingEngine:
                 if event.get("interval") != row["interval"] or event.get("session_type", "regular") != row["session_type"]:
                     return
                 ts = int(_timestamp(event["timestamp"]))
+                if event.get("event_kind") != "late_correction" and ts <= row["last_processed_bar_ts"]:
+                    return
                 bar = {key: event[key] for key in ("timestamp", "open", "high", "low", "close", "volume")}
                 for key in ("open", "high", "low", "close"):
                     bar[key] = _number(bar[key], positive=True)
@@ -785,7 +813,9 @@ class PaperTradingEngine:
                         self._event(conn, sid, "LATE_BAR_CORRECTION", {"timestamp": ts})
                     self._notify(sid)
                     return
-                if not event.get("is_finalized") or row["status"] != "RUNNING" or (row["last_processed_bar_ts"] is not None and ts <= row["last_processed_bar_ts"]):
+                if not event.get("is_finalized") or row["status"] != "RUNNING":
+                    if state is original_state:
+                        return
                     with self._transaction(state) as conn:
                         self._corporate_actions(conn, row, state)
                         row["last_processed_bar_ts"] = max(int(b["timestamp"]) for b in state["bars"])
@@ -810,12 +840,15 @@ class PaperTradingEngine:
                 decision = max(time.time(), close_ts + delay)
                 if decision > time.time() + 1:
                     raise ValueError("Finalized bar closes in the future")
+                state["last_bar_close_ts"] = close_ts
                 row["last_processed_bar_ts"], row["last_signal"] = ts, signal
                 row["last_ml_prob"] = state.get("last_ml_prob")
                 state["pending_decision"] = {"signal": signal, "decision_ts": decision,
                                               "market_decision_ts": max(close_ts, decision - delay), "bar_ts": ts,
                                               "close": bar["close"], "flatten": False}
-            with self._transaction(state) as conn:
+            # Existing references are already pinned. Only refreshed inputs need the GC lock.
+            transaction = self.store.paper_transaction() if state is original_state else self._transaction(state)
+            with transaction as conn:
                 self._corporate_actions(conn, row, state)
                 if kind == "quote":
                     row["last_quote_price"] = _number(event["price"], positive=True)
@@ -895,21 +928,20 @@ class PaperTradingEngine:
         qty = row["position_qty"]
         realized = None
         if buying:
+            from backtester import compute_affordable_buy
             from tv_symbols import is_crypto_identity
 
             crypto = is_crypto_identity(ident)
             step = config.get("qty_step", 1e-6 if crypto else 1.0)
-            unit_cost = fill_price * (1 + comm)
-            steps = math.floor((row["cash"] / unit_cost) / step)
-            qty = steps * step
-            if qty * unit_cost > row["cash"]:
-                qty = max(0, steps - 1) * step
-            if qty <= 0 or qty * fill_price < config.get("min_order_notional", 10.0 if crypto else 0.0):
+            qty, fee, _, remaining_cash = compute_affordable_buy(
+                row["cash"], fill_price, comm, step,
+                config.get("min_order_notional", 10.0 if crypto else 0.0),
+            )
+            if qty <= 0:
                 self._event(conn, sid, "INSUFFICIENT_ORDER_NOTIONAL")
                 state.pop("pending_decision", None)
                 return
-            fee = qty * fill_price * comm
-            row["cash"] -= qty * fill_price + fee
+            row["cash"] = remaining_cash
             row["position_qty"] = qty
             row["avg_entry_price"] = fill_price
             state["entry_commission"] = fee
@@ -934,7 +966,7 @@ class PaperTradingEngine:
     def _equity(self, conn, row, state):
         if not state["bars"]:
             return
-        mark = row["last_quote_price"] or state["bars"][-1]["close"]
+        mark = self._mark(row, state)
         equity = row["cash"] + row["position_qty"] * mark
         peak = max(state.get("equity_peak", row["starting_capital"]), equity)
         state["equity_peak"] = peak

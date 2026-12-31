@@ -414,6 +414,70 @@ class PaperTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "RUNNING")
         self.assertEqual(self.warmup.await_count, 1)
 
+    async def test_preopen_flatten_rechecks_revision_on_opening_quote(self):
+        sid = await self.create()
+        await self.close_bar(sid)
+        await self.quote(sid)
+        await self.engine.action(sid, "pause")
+        self.clock = dt.datetime(2026, 12, 30, 14, 29, 57, tzinfo=UTC).timestamp()
+        before = await self.engine.action(sid, "flatten-and-stop")
+        self.reconcile.side_effect = ValueError("CORPORATE_ACTION_RECONCILIATION_REQUIRED")
+        self.clock += 4
+        await self.quote(sid, price=50)
+        after = self.engine.detail(sid)
+        self.assertEqual(after["status"], "PAUSED")
+        self.assertFalse(after["pending_flatten"])
+        for key in ("fills", "equity_points", "position_qty", "cash"):
+            self.assertEqual(after[key], before[key])
+
+    async def test_consumer_interruption_clears_flatten_intent(self):
+        for overflow in (True, False):
+            sid = await self.create()
+            await self.close_bar(sid)
+            await self.quote(sid)
+            await self.engine.action(sid, "flatten-and-stop")
+            sub = self.engine._subscriptions[sid]
+            task = self.engine._tasks[sid]
+            await asyncio.sleep(0)
+            for _ in range(513 if overflow else 1):
+                sub.deliver(bar(self.clock, close=-1))
+            await asyncio.wait_for(task, 2)
+            detail = self.engine.detail(sid)
+            self.assertEqual(detail["status"], "PAUSED")
+            self.assertFalse(detail["pending_flatten"])
+            self.assertIn("PENDING_FLATTEN_INTERRUPTED", [e["event_type"] for e in detail["events"]])
+            await self.engine.action(sid, "resume")
+            await self.quote(sid)
+            self.assertEqual(self.engine.detail(sid)["position_qty"], 10)
+
+    async def test_covered_bootstrap_and_unchanged_forming_do_no_io(self):
+        sid = await self.create()
+        with patch.object(self.engine, "_transaction", wraps=self.engine._transaction) as tx:
+            await self.engine.process_event(sid, bar(NOW - 86400, event_kind="bootstrap", is_finalized=False))
+            await self.engine.process_event(sid, bar(NOW, event_kind="forming", is_finalized=False))
+            self.reconcile.assert_not_awaited()
+            tx.assert_not_called()
+
+    async def test_new_close_replaces_expired_mark(self):
+        sid = await self.create()
+        await self.close_bar(sid)
+        await self.quote(sid)
+        self.clock += 60
+        await self.engine.process_event(sid, bar(NOW - 1, close=120))
+        detail = self.engine.detail(sid)
+        self.assertEqual(detail["equity"], 1200)
+        self.assertEqual(detail["equity_points"][-1]["equity"], 1200)
+
+    async def test_corrupt_peak_cannot_auto_resume(self):
+        sid = await self.create(auto_resume=True)
+        row = self.engine._row(sid)
+        state = self.engine._state(row)
+        state["equity_peak"] = "bad"
+        with self.store.paper_transaction() as conn:
+            self.engine._save(conn, row, state)
+        await self.restart()
+        self.assertEqual(self.engine.detail(sid)["error_message"], "CORRUPT_MUTABLE_STATE")
+
     async def test_live_revision_pauses_before_decision(self):
         sid = await self.create()
         await self.close_bar(sid)
