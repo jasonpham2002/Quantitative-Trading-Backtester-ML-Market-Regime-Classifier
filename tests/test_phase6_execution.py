@@ -145,7 +145,11 @@ class TestHistoricalFills(unittest.TestCase):
                     bad.loc[bad.index[1], col] = value
                     with self.assertRaisesRegex(ValueError, "finite positive"):
                         Backtest(bad, SignalStrategy(bad), execution_mode="next_bar_open").run()
-        for kwargs in ({"starting_cash": np.inf}, {"commission": np.nan}, {"commission": -1},
+        empty = Backtest(df, SignalStrategy(df), starting_cash=0, execution_mode="next_bar_open")
+        empty.run()
+        self.assertEqual(empty.cal_metrics()["Total returns"], 0)
+        self.assertEqual(empty.cal_metrics()["Max drawdown"], 0)
+        for kwargs in ({"starting_cash": -1}, {"starting_cash": np.inf}, {"commission": np.nan}, {"commission": -1},
                        {"slippage": np.inf}, {"slippage": -1}, {"slippage": 0.99, "fallback_half_spread_bps": 200}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 Backtest(df, SignalStrategy(df), execution_mode="next_bar_open", **kwargs)

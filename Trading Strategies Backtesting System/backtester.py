@@ -57,8 +57,8 @@ class Backtest:
         self.starting_cash = starting_cash
         self.commission = float(commission)
         self.slippage = float(slippage)
-        if not math.isfinite(float(starting_cash)) or starting_cash <= 0:
-            raise ValueError("starting_cash must be finite and > 0")
+        if not math.isfinite(float(starting_cash)) or starting_cash < 0:
+            raise ValueError("starting_cash must be finite and >= 0")
         if not math.isfinite(self.commission) or self.commission < 0:
             raise ValueError("commission must be finite and >= 0")
         if not math.isfinite(self.slippage) or self.slippage < 0:
@@ -423,7 +423,7 @@ class Backtest:
         profits = pd.Series(self.trade_profits) if len(self.trade_profits) > 0 else pd.Series([0])
 
         # Total return
-        tot_returns = (self.tot_net_worth.iloc[-1] - self.starting_cash) / self.starting_cash
+        tot_returns = (self.tot_net_worth.iloc[-1] - self.starting_cash) / self.starting_cash if self.starting_cash else 0.0
 
         # Sharpe ratio (annualized via nominal bar frequency)
         bar_returns = self.tot_net_worth.pct_change().dropna()
@@ -444,7 +444,7 @@ class Backtest:
         # Max drawdown
         running_max = self.tot_net_worth.cummax()
         drawdown = (self.tot_net_worth - running_max) / running_max
-        max_drawdown = drawdown.min()
+        max_drawdown = drawdown.min() if self.starting_cash else 0.0
 
         # Win rate
         num_win = (profits > 0).sum()
