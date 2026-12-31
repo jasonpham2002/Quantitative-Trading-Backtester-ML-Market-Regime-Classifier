@@ -315,7 +315,7 @@ def _evaluate_lr_case(
 def _collect_env_deps() -> dict[str, str]:
     pkgs = (
         "numpy", "pandas", "matplotlib", "scikit-learn", "xgboost", "lightgbm",
-        "torch", "yfinance", "fastapi", "uvicorn", "pydantic",
+        "torch", "tradingview-rs", "fastapi", "uvicorn", "pydantic",
     )
     out: dict[str, str] = {}
     for pkg in pkgs:

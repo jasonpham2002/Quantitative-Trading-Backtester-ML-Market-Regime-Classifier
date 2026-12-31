@@ -296,6 +296,24 @@ def _make_valid_runner_and_evidence() -> tuple[dict, dict]:
 
 
 class TestUnifiedRunnerSafety(unittest.TestCase):
+    def test_default_candidate_covers_each_offline_unit_file_once(self):
+        from unittest.mock import patch
+
+        with (
+            tempfile.TemporaryDirectory() as cwd,
+            patch.object(sys, "argv", [str(RUNNER), "--no-isolate", "--cwd", cwd]),
+            patch.object(run_all_tests, "_run_existing_suites_in_dir", return_value={}) as existing,
+            patch.object(run_all_tests, "_run_unittest_group", return_value={"status": "passed"}) as group,
+        ):
+            self.assertEqual(run_all_tests.main(), 0)
+        existing.assert_called_once()
+        actual = run_all_tests._discover_existing_unit_patterns(REPO_ROOT)
+        for call in group.call_args_list:
+            actual.extend(call.args[1])
+        expected = [p.name for p in (REPO_ROOT / "tests").glob("test_*.py")
+                    if p.name not in run_all_tests.LIVE_TESTS]
+        self.assertCountEqual(actual, expected)
+
     def test_isolated_execution_protects_real_runs_db_and_verifies_datasets(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             fake_repo = Path(td)

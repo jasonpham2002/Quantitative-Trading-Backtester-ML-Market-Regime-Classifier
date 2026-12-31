@@ -365,7 +365,7 @@ class DataPipeline:
     """
     Daily historical data ingestion and cleaning pipeline for QuantBacktester.
     Routes remote market-data downloads exclusively through the shared Phase 1
-    TradingViewProvider + MarketDataCache stack (zero yfinance fallback).
+    TradingViewProvider + MarketDataCache stack.
     Preserves explicit read-only legacy CSV loading via ``fetch_data()``.
     """
 
@@ -441,7 +441,7 @@ class DataPipeline:
         return get_shared_cache(self._cache_root, provider=self._provider)
 
     def download_data(self, output_path=None, save_csv=True, save_parquet=False):
-        """Downloads OHLCV via shared TradingView MarketDataCache (zero yfinance fallback)."""
+        """Downloads OHLCV via shared TradingView MarketDataCache."""
         cache = self._get_cache()
         start_s = _coerce_date_str(self.start_date)
         end_s = _coerce_date_str(self.end_date)

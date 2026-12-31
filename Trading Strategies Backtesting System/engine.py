@@ -760,7 +760,7 @@ def _load_dataset_impl(
         )
         return ticker, df, prov
 
-    # Route ALL canonical & bare symbols exclusively through shared MarketDataCache (zero yfinance fallback)
+    # Route ALL canonical & bare symbols exclusively through shared MarketDataCache
     start_s = req_start
     end_s = req_end
     tv_cache = cache if cache is not None else get_shared_cache()

@@ -24,9 +24,9 @@ tradingview-rs @ git+https://github.com/vnquants/tradingview-rs.git@5794fe4a6f0c
 numpy==2.5.5
 pandas==3.0.3
 matplotlib==3.11.2
-yfinance==1.9.0  # Retained temporarily for Phase 0-6 legacy verification only; removed in Phase 7
 torch==2.15.0
 scikit-learn==1.10.0
+joblib==1.6.0
 xgboost==3.4.1
 lightgbm==4.7.0
 fastapi==0.168.3

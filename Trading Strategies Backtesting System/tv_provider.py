@@ -1,7 +1,7 @@
 """TradingView historical daily data provider, ConnectionBudget & TokenBucket (Phase 1B).
 
 Design invariants:
-  - Uses pinned ``tradingview-rs 0.4.7`` directly with zero Polars and zero yfinance fallback.
+  - Uses pinned ``tradingview-rs 0.4.7`` directly without a Polars dependency.
   - String-keyed internal enum mappings (all 6 PyO3 enums are empirically unhashable).
   - Blacklists ``Interval.ThreeHours`` (upstream ``ThreeHours -> TwoHours`` bug).
   - Phase 1 production ingestion enforces ``interval == "1D"`` (intraday/weekly raise

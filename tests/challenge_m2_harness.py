@@ -1,6 +1,5 @@
 """
 Empirical Verification Suite for PyTorch Dataset, MLP Baseline & DeepRegimeClassifier
-"""
 
 Comprehensive empirical test suites:
 1. Exact API Parity and Contract Equivalence with LogisticRegression.
@@ -480,7 +479,7 @@ class Milestone2EmpiricalChallenge(unittest.TestCase):
         self.assertTrue(os.path.exists(csv_path), f"SPY dataset not found at {csv_path}")
 
         raw_df = pd.read_csv(csv_path, header=[0, 1], index_col=0, parse_dates=True)
-        pipe = Pipeline(raw_df, ticker='SPY', feature_set='extended')
+        pipe = Pipeline(raw_df, ticker='SPY', feature_set='extended', split_policy='legacy_v1')
         X_tr, X_va, X_te, y_tr, y_va, y_te = pipe.train_val_test_split_scale(0.65, 0.15)
 
         self.assertEqual(X_tr.shape, (780, 14))

@@ -4,7 +4,7 @@ Covers:
   - market_calendar.py (daily XNYS/XNAS/CRYPTO_24_7/FX_24_5, DST, early closes, finalization)
   - tv_symbols.py (validation, curated maps, ambiguity, prefix vs source_id, loop-safe httpx, TTL cache)
   - tv_provider.py (strict 0.4.7 contract mocks, crypto fallback, cookie refresh, auth-preserving fallback,
-                    retry cap, cancellation, OHLCV invariants, secret redaction, no yfinance fallback)
+                    retry cap, cancellation, OHLCV invariants, secret redaction, provider-only routing)
   - Concurrency (ConnectionBudget across threads/loops/nested batches, peak <= budget, late-grant cancel,
                  persistent stream anti-starvation, TokenBucket, notebook-style running-loop _run_sync)
   - tv_cache.py (immutable snapshots, logical keys, NYSE:BRK.B vs BRK_B, synthetic hash collision,

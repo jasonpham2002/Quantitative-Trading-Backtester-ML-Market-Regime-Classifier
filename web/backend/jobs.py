@@ -20,6 +20,7 @@ from pipeline import resolve_and_validate_phase4_options, sync_phase4_options_in
 from portfolio import run_portfolio_simulation
 from stress import run_friction_stress, run_monte_carlo
 from sweep import run_parameter_sweep, validate_sweep_axes
+from tv_symbols import AmbiguousSymbolError
 from walk_forward import run_walk_forward_analysis
 from history import PersistenceCancelledError, PersistenceInvariantError, RunHistoryStore
 
@@ -64,6 +65,7 @@ class BacktestJob:
     events: list[dict[str, Any]] = field(default_factory=list)
     result: dict[str, Any] | None = None
     error: str | None = None
+    candidates: list[dict[str, Any]] = field(default_factory=list)
     cancel_event: threading.Event = field(default_factory=threading.Event)
     commit_lock: threading.Lock = field(default_factory=threading.Lock)
     committed: bool = False
@@ -455,9 +457,11 @@ class BacktestJobManager:
             err_msg = "Cancelled by user." if is_cancelled else str(exc)
             new_status = "cancelled" if is_cancelled else "failed"
 
-            self._finish_error(run_id, new_status, err_msg)
+            candidates = exc.candidates if isinstance(exc, AmbiguousSymbolError) and not is_cancelled else []
+            self._finish_error(run_id, new_status, err_msg, candidates)
 
-    def _finish_error(self, run_id: str, new_status: str, err_msg: str) -> None:
+    def _finish_error(self, run_id: str, new_status: str, err_msg: str,
+                      candidates: list[dict[str, Any]] | None = None) -> None:
         with self._lock:
             job = self._jobs.get(run_id)
             if job is not None:
@@ -468,6 +472,7 @@ class BacktestJobManager:
                 job.progress_pct = 100
                 job.message = err_msg
                 job.error = err_msg
+                job.candidates = candidates or []
                 self._persist_job(job)
 
         self._push_event(
@@ -478,6 +483,7 @@ class BacktestJobManager:
                 "percent": 100,
                 "message": err_msg,
                 "error": err_msg,
+                **({"candidates": candidates} if candidates else {}),
             },
         )
 
@@ -511,6 +517,7 @@ class BacktestJobManager:
                     "config": job.config,
                     "result": job.result,
                     "error": job.error,
+                    **({"candidates": job.candidates} if job.candidates else {}),
                 }
         if self.history_store is not None:
             return self.history_store.get_job_record(run_id)
@@ -535,6 +542,7 @@ class BacktestJobManager:
             status = job.status
             result = job.result
             error = job.error
+            candidates = job.candidates
             if status in {"queued", "running"}:
                 self._subscribers.setdefault(run_id, []).append((loop, queue))
 
@@ -549,7 +557,8 @@ class BacktestJobManager:
                 return
             if status in {"failed", "cancelled"}:
                 if not any(b.get("type") == "error" for b in backlog):
-                    yield "error", {"stage": status, "percent": 100, "error": error, "message": error}
+                    yield "error", {"stage": status, "percent": 100, "error": error, "message": error,
+                                    **({"candidates": candidates} if candidates else {})}
                 return
 
             while True:

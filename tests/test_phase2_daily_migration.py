@@ -323,9 +323,8 @@ class TestPhase2DataRoutingAndCompatibility(unittest.TestCase):
         prov = _StubProvider({"AMEX:SPY": stub_df})
         with tempfile.TemporaryDirectory() as tmp:
             cache = MarketDataCache(cache_root=Path(tmp) / "tv_cache", provider=prov, clock_fn=_clock_for_df(stub_df))
-            with patch.dict(sys.modules, {"yfinance": None}):
-                s_d, e_d = _date_bounds(stub_df)
-                tkr, df, meta_prov = engine._load_dataset_impl("SPY", start_date=s_d, end_date=e_d, cache=cache)
+            s_d, e_d = _date_bounds(stub_df)
+            tkr, df, meta_prov = engine._load_dataset_impl("SPY", start_date=s_d, end_date=e_d, cache=cache)
             self.assertEqual(tkr, "AMEX:SPY")
             self.assertEqual(len(df), 80)
             self.assertEqual(meta_prov["provider"], "tradingview")

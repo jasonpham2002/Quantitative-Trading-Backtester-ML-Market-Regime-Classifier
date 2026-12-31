@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Unified, isolation-safe, non-double-counting test runner for QuantBacktester.
 
-Separates 6 distinct verification categories:
+Default candidate verification runs every offline unit/API file once, all
+four E2E tiers and five standalone harnesses. Browser checks run separately.
+Verification categories:
   1. Frozen legacy v3 regression (`--existing-only --source-mode frozen-v3`, immutable 5bd22a69).
   2. Current migration candidate regression (`--existing-only --source-mode candidate`, default!).
   3. Phase 0 deterministic offline contracts (`tests/test_tv_contract.py`,
@@ -1208,10 +1210,12 @@ def main() -> int:
     eval_p1_standalone = bool(args.evaluate_phase1_readiness)
     run_existing = not args.phase0_only and not args.phase1_only and not args.phase2_only and not args.phase4_only and not args.phase5_only and not args.phase6_only and not args.live_only and not eval_p1_standalone
     run_phase0 = not args.existing_only and not args.phase1_only and not args.phase2_only and not args.phase4_only and not args.phase5_only and not args.phase6_only and not args.live_only
-    run_phase1 = args.phase1_only
-    run_phase2 = args.phase2_only
+    # Phase 3 and 4 files already belong to existing_unit_and_api.
+    full_candidate = run_existing and run_phase0 and args.source_mode == "candidate" and not args.evaluate_readiness
+    run_phase1 = args.phase1_only or (run_phase0 and not args.phase0_only)
+    run_phase2 = args.phase2_only or full_candidate
     run_phase4 = args.phase4_only
-    run_phase5 = args.phase5_only
+    run_phase5 = args.phase5_only or full_candidate
     live_env_enabled = os.environ.get("LIVE_TV_TESTS") == "1"
     run_live = bool(args.include_live and live_env_enabled)
 
@@ -1335,16 +1339,6 @@ def main() -> int:
                 timeout=args.timeout,
                 tmpdir=Path(tmp_s),
             )
-        if not args.phase0_only:
-            print(f"[Phase 1] Provider, calendar, symbol, concurrency, cache & hardening suites ({len(PHASE1_OFFLINE_TESTS)} files)...", flush=True)
-            with tempfile.TemporaryDirectory(prefix="qb_phase1_tmp_") as tmp_s:
-                results["suites"]["phase1_offline_contracts"] = _run_unittest_group(
-                    "phase1_offline_contracts",
-                    list(PHASE1_OFFLINE_TESTS),
-                    cwd,
-                    timeout=args.timeout,
-                    tmpdir=Path(tmp_s),
-                )
 
     if run_phase1:
         print(f"[Phase 1] Provider, calendar, symbol, concurrency & cache suite ({len(PHASE1_OFFLINE_TESTS)} file)...", flush=True)
@@ -1390,7 +1384,7 @@ def main() -> int:
                 tmpdir=Path(tmp_s),
             )
 
-    if args.phase6_only:
+    if args.phase6_only or full_candidate:
         print(f"[Phase 6] Paper trading and execution parity ({len(PHASE6_OFFLINE_TESTS)} file)...", flush=True)
         with tempfile.TemporaryDirectory(prefix="qb_phase6_tmp_") as tmp_s:
             results["suites"]["phase6_offline_contracts"] = _run_unittest_group(

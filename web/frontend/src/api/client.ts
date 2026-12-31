@@ -31,19 +31,45 @@ import type {
   WalkForwardResultPayload,
 } from "../types/backtest";
 
+export class AmbiguousSymbolError extends Error {
+  constructor(message: string, public candidates: InstrumentIdentity[]) {
+    super(message);
+    this.name = "AmbiguousSymbolError";
+  }
+}
+
+function responseError(body: unknown, fallback: string): Error {
+  if (!body || typeof body !== "object") return new Error(fallback);
+  const payload = body as Record<string, unknown>;
+  const detail = payload.detail ?? payload;
+  if (typeof detail === "string") return new Error(detail);
+  if (!detail || typeof detail !== "object") return new Error(fallback);
+  const data = detail as Record<string, unknown>;
+  const message = typeof data.error === "string" ? data.error
+    : typeof data.message === "string" ? data.message : fallback;
+  const candidates = Array.isArray(data.candidates) ? data.candidates.filter(
+    (item): item is InstrumentIdentity => item != null && typeof item === "object"
+      && typeof item.canonical_symbol === "string"
+      && /^[A-Z0-9._-]{1,20}:[A-Z0-9._!&^-]{1,24}$/.test(item.canonical_symbol)
+      && typeof item.provider_symbol === "string" && typeof item.provider_exchange === "string"
+      && typeof item.asset_class === "string"
+      && (item.display_exchange == null || typeof item.display_exchange === "string")
+      && (item.instrument_type == null || typeof item.instrument_type === "string")
+      && (item.quote_currency == null || typeof item.quote_currency === "string")
+  ) : [];
+  return candidates.length ? new AmbiguousSymbolError(message, candidates) : new Error(message);
+}
+
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   if (!res.ok) {
-    let message = `Request failed (${res.status})`;
+    let error = new Error(`Request failed (${res.status})`);
     try {
-      const body = await res.json();
-      if (body && typeof body.detail === "string") {
-        message = body.detail;
-      }
+      error = responseError(await res.json(), error.message);
     } catch {
       // ignore non-json error bodies
     }
-    throw new Error(message);
+    throw error;
   }
   return res.status === 204 ? undefined as T : res.json() as Promise<T>;
 }
@@ -186,8 +212,7 @@ async function streamJob<TResult>(
         settled = true;
         cleanup();
         try {
-          const payload = JSON.parse(msgEv.data) as { error?: string; message?: string };
-          reject(new Error(payload.error || payload.message || "Job failed"));
+          reject(responseError(JSON.parse(msgEv.data), "Job failed"));
         } catch {
           reject(new Error("Job failed"));
         }
@@ -203,7 +228,7 @@ async function streamJob<TResult>(
           if (job.status === "completed" && job.result) {
             resolve(job.result);
           } else {
-            reject(new Error(job.error || "Connection to stream lost"));
+            reject(responseError(job, "Connection to stream lost"));
           }
         })
         .catch((err) => {

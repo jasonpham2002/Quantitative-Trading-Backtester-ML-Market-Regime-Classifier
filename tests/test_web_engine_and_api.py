@@ -327,6 +327,24 @@ class TestFastApiEndpoints(unittest.TestCase):
         sids = [s["id"] for s in r_st.json()["strategies"]]
         self.assertEqual(sids, ["MACrossover", "RSIMeanReversion", "MLHybridStrategy", "PureMLStrategy"])
 
+    def test_ambiguous_backtest_choices_survive_sync_stream_and_poll(self):
+        from tv_symbols import AmbiguousSymbolError
+        choices = [{"canonical_symbol": f"{exchange}:ABC"} for exchange in ("NYSE", "TSX")]
+        error = AmbiguousSymbolError("ABC", choices)
+        config = {"dataset_id": "ABC", "strategy": "MACrossover",
+                  "params": {"short_window": 20, "long_window": 50}}
+        with patch("jobs.run_backtest", side_effect=error):
+            response = self.client.post("/api/runs", json=config)
+            run = "/api/runs/" + response.json()["run_id"]
+            events = self.client.get(run + "/events").text
+            payload = [json.loads(line[6:]) for line in events.splitlines() if line.startswith("data: ")][-1]
+            self.assertEqual(payload["candidates"], choices)
+            self.assertEqual(self.client.get(run).json()["candidates"], choices)
+        with patch.object(fastapi_app_mod, "run_backtest", side_effect=error):
+            response = self.client.post("/api/backtest", json=config)
+            self.assertEqual(response.status_code, 422)
+            self.assertEqual(response.json()["detail"]["candidates"], choices)
+
     def test_sync_backtest_and_validation_error(self):
         r_ok = self.client.post("/api/backtest", json={
             "dataset_id": "LEGACY:SPY_5Y",
@@ -390,7 +408,7 @@ class TestOnDemandTradingViewCaching(unittest.TestCase):
             finally:
                 tmp_app.state.history_store.close()
 
-    def test_on_demand_fetch_caches_parquet_and_reuses_snapshot_no_yfinance(self):
+    def test_on_demand_fetch_caches_parquet_and_reuses_snapshot(self):
         df_mock = _make_synthetic_ohlcv(90)
         wider_df = _make_synthetic_ohlcv(180)
         wider_df.index = pd.date_range("2022-09-01", periods=180, freq="B")
@@ -398,60 +416,59 @@ class TestOnDemandTradingViewCaching(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             cache = MarketDataCache(cache_root=Path(tmpdir) / "tv_cache", provider=fake_prov)
-            with patch.dict(sys.modules, {"yfinance": None}):
-                events = []
-                res1 = engine.run_backtest(
-                    {
-                        "dataset_id": "tsla",
-                        "strategy": "MACrossover",
-                        "start_date": df_mock.index.min().strftime("%Y-%m-%d"),
-                        "end_date": df_mock.index.max().strftime("%Y-%m-%d"),
-                        "params": {"short_window": 5, "long_window": 15},
-                    },
-                    progress_cb=events.append,
-                    cache=cache,
-                )
-                self.assertEqual(len(fake_prov.calls), 1)
-                self.assertTrue(any(ev.get("stage") == "fetching" for ev in events))
-                self.assertEqual(res1.metadata["ticker"], "NASDAQ:TSLA")
-                self.assertEqual(res1.metadata["data_provenance"]["provider"], "tradingview")
+            events = []
+            res1 = engine.run_backtest(
+                {
+                    "dataset_id": "tsla",
+                    "strategy": "MACrossover",
+                    "start_date": df_mock.index.min().strftime("%Y-%m-%d"),
+                    "end_date": df_mock.index.max().strftime("%Y-%m-%d"),
+                    "params": {"short_window": 5, "long_window": 15},
+                },
+                progress_cb=events.append,
+                cache=cache,
+            )
+            self.assertEqual(len(fake_prov.calls), 1)
+            self.assertTrue(any(ev.get("stage") == "fetching" for ev in events))
+            self.assertEqual(res1.metadata["ticker"], "NASDAQ:TSLA")
+            self.assertEqual(res1.metadata["data_provenance"]["provider"], "tradingview")
 
-                # Second run within cached dates serves from immutable Parquet cache with 0 extra provider calls
-                res2 = engine.run_backtest(
-                    {
-                        "dataset_id": "NASDAQ:TSLA",
-                        "strategy": "MACrossover",
-                        "start_date": df_mock.index.min().strftime("%Y-%m-%d"),
-                        "end_date": df_mock.index.max().strftime("%Y-%m-%d"),
-                        "params": {"short_window": 5, "long_window": 15},
-                    },
-                    cache=cache,
-                )
-                self.assertEqual(len(fake_prov.calls), 1)
-                self.assertEqual(res2.metadata["data_provenance"]["cache_status"], "hit")
-                self.assertAlmostEqual(res1.metrics["total_return"], res2.metrics["total_return"], places=6)
+            # Second run within cached dates serves from immutable Parquet cache with 0 extra provider calls
+            res2 = engine.run_backtest(
+                {
+                    "dataset_id": "NASDAQ:TSLA",
+                    "strategy": "MACrossover",
+                    "start_date": df_mock.index.min().strftime("%Y-%m-%d"),
+                    "end_date": df_mock.index.max().strftime("%Y-%m-%d"),
+                    "params": {"short_window": 5, "long_window": 15},
+                },
+                cache=cache,
+            )
+            self.assertEqual(len(fake_prov.calls), 1)
+            self.assertEqual(res2.metadata["data_provenance"]["cache_status"], "hit")
+            self.assertAlmostEqual(res1.metrics["total_return"], res2.metrics["total_return"], places=6)
 
-                # Catalog reflects NASDAQ:TSLA as cached TradingView Parquet
-                catalog = {d["id"]: d for d in engine.list_datasets(cache=cache)}
-                self.assertIn("NASDAQ:TSLA", catalog)
-                self.assertTrue(catalog["NASDAQ:TSLA"]["cached"])
-                self.assertEqual(catalog["NASDAQ:TSLA"]["source"], "tradingview")
+            # Catalog reflects NASDAQ:TSLA as cached TradingView Parquet
+            catalog = {d["id"]: d for d in engine.list_datasets(cache=cache)}
+            self.assertIn("NASDAQ:TSLA", catalog)
+            self.assertTrue(catalog["NASDAQ:TSLA"]["cached"])
+            self.assertEqual(catalog["NASDAQ:TSLA"]["source"], "tradingview")
 
-                # Explicit refresh triggers new fetch
-                wider_df = _make_synthetic_ohlcv(180, start="2022-09-01")
-                fake_prov.df_by_symbol["NASDAQ:TSLA"] = wider_df
-                engine.run_backtest(
-                    {
-                        "dataset_id": "NASDAQ:TSLA",
-                        "strategy": "MACrossover",
-                        "start_date": "2022-09-01",
-                        "end_date": wider_df.index.max().strftime("%Y-%m-%d"),
-                        "force_refresh": True,
-                        "params": {"short_window": 5, "long_window": 15},
-                    },
-                    cache=cache,
-                )
-                self.assertEqual(len(fake_prov.calls), 2)
+            # Explicit refresh triggers new fetch
+            wider_df = _make_synthetic_ohlcv(180, start="2022-09-01")
+            fake_prov.df_by_symbol["NASDAQ:TSLA"] = wider_df
+            engine.run_backtest(
+                {
+                    "dataset_id": "NASDAQ:TSLA",
+                    "strategy": "MACrossover",
+                    "start_date": "2022-09-01",
+                    "end_date": wider_df.index.max().strftime("%Y-%m-%d"),
+                    "force_refresh": True,
+                    "params": {"short_window": 5, "long_window": 15},
+                },
+                cache=cache,
+            )
+            self.assertEqual(len(fake_prov.calls), 2)
 
     def test_invalid_or_empty_ticker_returns_422_or_502(self):
         with tempfile.TemporaryDirectory() as tmpdir:

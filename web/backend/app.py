@@ -240,6 +240,10 @@ def _configure_app_routes(
             raise HTTPException(status_code=404, detail=redact_secrets(str(exc))) from exc
         except (SnapshotIdentityMismatchError, AmbiguousSnapshotError, CacheCorruptionError) as exc:
             raise HTTPException(status_code=409, detail=redact_secrets(str(exc))) from exc
+        except AmbiguousSymbolError as exc:
+            raise HTTPException(status_code=422, detail={
+                "message": redact_secrets(str(exc)), "candidates": exc.candidates,
+            }) from exc
         except (ValueError, InvalidSymbolError) as exc:
             raise HTTPException(status_code=422, detail=redact_secrets(str(exc))) from exc
         except ProviderError as exc:

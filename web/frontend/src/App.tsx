@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AmbiguousSymbolError,
   cancelJob,
   getDatasets,
   getHealth,
@@ -38,6 +39,7 @@ import type {
   DatasetInfo,
   FrictionStressResultPayload,
   HealthInfo,
+  InstrumentIdentity,
   JobSummary,
   LiveConnectionState,
   MonteCarloResultPayload,
@@ -98,6 +100,7 @@ export function App() {
   const [isRunning, setIsRunning] = useState(false);
   const [progress, setProgress] = useState<ProgressState | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [ambiguousCandidates, setAmbiguousCandidates] = useState<InstrumentIdentity[]>([]);
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
   const [jobs, setJobs] = useState<JobSummary[]>([]);
@@ -151,6 +154,7 @@ export function App() {
 
       setIsRunning(true);
       setErrorMessage(null);
+      setAmbiguousCandidates([]);
       setProgress({ stage: "starting", percent: 4, message: "Submitting backtest run..." });
 
       try {
@@ -175,6 +179,7 @@ export function App() {
           return;
         }
         setErrorMessage(err instanceof Error ? err.message : "Backtest failed");
+        setAmbiguousCandidates(err instanceof AmbiguousSymbolError ? err.candidates : []);
         setProgress(null);
       } finally {
         setIsRunning(false);
@@ -238,6 +243,7 @@ export function App() {
   const handleChangeConfig = useCallback(
     (updater: (prev: BacktestConfig) => BacktestConfig) => {
       setErrorMessage(null);
+      setAmbiguousCandidates([]);
       setConfig((prev) => {
         const next = updater(prev);
         if (next.dataset_id !== prev.dataset_id) {
@@ -536,6 +542,7 @@ export function App() {
             isRunning={isRunning}
             progress={progress}
             errorMessage={errorMessage}
+            ambiguousCandidates={ambiguousCandidates}
             provenance={result ? result.metadata.data_provenance ?? null : null}
             health={health}
             pendingUnknownDatasetRun={pendingUnknownDatasetRun}

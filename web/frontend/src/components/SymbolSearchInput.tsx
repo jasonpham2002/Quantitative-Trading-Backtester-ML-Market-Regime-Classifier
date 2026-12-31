@@ -7,7 +7,8 @@ interface SymbolSearchInputProps {
   id?: string;
   value: string;
   datasets: DatasetInfo[];
-  onSelect: (symbol: string) => void;
+  onSelect: (symbol: string, instrument?: InstrumentIdentity) => void;
+  ambiguousCandidates?: InstrumentIdentity[];
   onEnterSubmit?: () => void;
   placeholder?: string;
 }
@@ -17,6 +18,7 @@ export function SymbolSearchInput({
   value,
   datasets,
   onSelect,
+  ambiguousCandidates = [],
   onEnterSubmit,
   placeholder = "Search e.g. AMEX:SPY, AAPL, BTCUSD...",
 }: SymbolSearchInputProps) {
@@ -88,15 +90,19 @@ export function SymbolSearchInput({
     return d.id.toUpperCase().includes(q) || d.name.toUpperCase().includes(q);
   }).slice(0, 5);
 
-  const handleChoose = (sym: string) => {
+  const handleChoose = (sym: string, instrument?: InstrumentIdentity) => {
     const cleaned = sym.trim().toUpperCase();
     if (!cleaned) return;
     setQuery("");
     setOpen(false);
     setError(null);
     setRemoteResults([]);
-    onSelect(cleaned);
+    onSelect(cleaned, instrument);
   };
+
+  const isAmbiguous = ambiguousCandidates.length > 0;
+  const suggestions = isAmbiguous ? ambiguousCandidates : remoteResults;
+  const suggestionsVisible = isAmbiguous || (open && query.trim().length > 0);
 
   return (
     <div ref={wrapRef} style={{ position: "relative" }}>
@@ -117,7 +123,8 @@ export function SymbolSearchInput({
           type="text"
           className="input input--mono"
           role="combobox"
-          aria-expanded={open}
+          aria-expanded={suggestionsVisible}
+          aria-controls={suggestionsVisible ? `${id}-suggestions` : undefined}
           aria-autocomplete="list"
           aria-label="Search TradingView symbols or legacy datasets"
           placeholder={placeholder}
@@ -169,10 +176,11 @@ export function SymbolSearchInput({
         ) : null}
       </div>
 
-      {open && query.trim().length > 0 && (
+      {suggestionsVisible && (
         <div
+          id={`${id}-suggestions`}
           role="listbox"
-          aria-label="Symbol search suggestions"
+          aria-label={isAmbiguous ? "Ambiguous symbol candidates" : "Symbol search suggestions"}
           style={{
             position: "absolute",
             left: 0,
@@ -191,7 +199,7 @@ export function SymbolSearchInput({
             gap: 2,
           }}
         >
-          {localMatches.length > 0 && (
+          {!isAmbiguous && localMatches.length > 0 && (
             <>
               <div className="field__hint" style={{ padding: "3px 8px", fontSize: 11 }}>
                 Legacy &amp; cached datasets
@@ -215,13 +223,13 @@ export function SymbolSearchInput({
             </>
           )}
 
-          {loading && (
+          {!isAmbiguous && loading && (
             <div className="field__hint" style={{ padding: "6px 8px" }}>
               Searching TradingView...
             </div>
           )}
 
-          {!loading && error && (
+          {!isAmbiguous && !loading && error && (
             <div
               role="status"
               style={{ padding: "6px 8px", fontSize: 11.5, color: "var(--neg, #ef4444)" }}
@@ -230,28 +238,27 @@ export function SymbolSearchInput({
             </div>
           )}
 
-          {!loading && !error && remoteResults.length > 0 && (
+          {(isAmbiguous || (!loading && !error)) && suggestions.length > 0 && (
             <>
               <div className="field__hint" style={{ padding: "3px 8px", fontSize: 11 }}>
-                TradingView instruments
+                {isAmbiguous ? "Ambiguous symbol. Choose an exchange-qualified instrument to continue." : "TradingView instruments"}
               </div>
-              {remoteResults.map((item) => (
+              {suggestions.map((item) => (
                 <button
-                  key={item.canonical_symbol}
+                  key={`${item.canonical_symbol}-${item.instrument_type}-${item.quote_currency}`}
                   type="button"
                   role="option"
                   aria-selected={value === item.canonical_symbol}
                   className="mini-btn"
                   style={{ width: "100%", justifyContent: "space-between", textAlign: "left", padding: "6px 8px" }}
-                  onClick={() => handleChoose(item.canonical_symbol)}
+                  onClick={() => handleChoose(item.canonical_symbol, item)}
                 >
                   <span style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
                     <span className="mono" style={{ fontWeight: 600 }}>{item.canonical_symbol}</span>
-                    {item.instrument_type && (
-                      <span style={{ fontSize: 10.5, opacity: 0.7 }}>
-                        {item.display_exchange || item.provider_exchange} · {item.instrument_type}
-                      </span>
-                    )}
+                    <span style={{ fontSize: 10.5, opacity: 0.7 }}>
+                      {item.display_exchange || item.provider_exchange} · {item.quote_currency || "Currency unknown"}
+                      {item.instrument_type ? ` · ${item.instrument_type}` : ""}
+                    </span>
                   </span>
                   <span className="badge badge--neutral" style={{ fontSize: 10.5 }}>
                     {item.asset_class}
@@ -261,7 +268,7 @@ export function SymbolSearchInput({
             </>
           )}
 
-          {!loading && !error && remoteResults.length === 0 && localMatches.length === 0 && (
+          {!isAmbiguous && !loading && !error && remoteResults.length === 0 && localMatches.length === 0 && (
             <div className="field__hint" style={{ padding: "6px 8px" }}>
               No matches found for &ldquo;{query}&rdquo;.
             </div>

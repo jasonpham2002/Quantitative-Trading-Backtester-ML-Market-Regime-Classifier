@@ -7,6 +7,7 @@ import type {
   DatasetInfo,
   ExecutionMode,
   HealthInfo,
+  InstrumentIdentity,
   IntervalMode,
   ParamValue,
   ProgressState,
@@ -38,6 +39,7 @@ interface ConfigSidebarProps {
   isRunning: boolean;
   progress: ProgressState | null;
   errorMessage: string | null;
+  ambiguousCandidates?: InstrumentIdentity[];
   provenance?: DataProvenance | null;
   health?: HealthInfo | null;
   pendingUnknownDatasetRun?: { run_id: string; label: string } | null;
@@ -83,6 +85,7 @@ export function ConfigSidebar({
   isRunning,
   progress,
   errorMessage,
+  ambiguousCandidates,
   provenance,
   health,
   pendingUnknownDatasetRun,
@@ -97,6 +100,7 @@ export function ConfigSidebar({
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [dropdownId, setDropdownId] = useState(config.dataset_id);
   const [unknownChoice, setUnknownChoice] = useState("AMEX:SPY");
+  const [selectedInstrument, setSelectedInstrument] = useState<InstrumentIdentity | null>(null);
 
   useEffect(() => {
     const match = datasets.find((d) => d.id === config.dataset_id);
@@ -285,7 +289,8 @@ export function ConfigSidebar({
     );
   };
 
-  const handleSearchSelect = (sym: string) => {
+  const handleSearchSelect = (sym: string, instrument?: InstrumentIdentity) => {
+    setSelectedInstrument(instrument ?? null);
     const ds = datasets.find((d) => d.id === sym);
     if (ds) setDropdownId(ds.id);
     const targetLegacy = sym === "LEGACY:SPY_5Y" || sym.startsWith("LEGACY_CSV:");
@@ -319,6 +324,14 @@ export function ConfigSidebar({
 
   const isCached = Boolean(activeDataset?.cached);
   const isLegacyDataset = isLegacyDatasetId(config.dataset_id);
+  const isCrypto = !isLegacyDataset && (
+    (selectedInstrument?.canonical_symbol === config.dataset_id && (
+      selectedInstrument.asset_class === "crypto"
+      || ["spot", "swap", "crypto"].includes(selectedInstrument.instrument_type ?? "")
+    ))
+    || ["BINANCE", "COINBASE", "BYBIT", "OKX", "KRAKEN", "BITSTAMP", "BITFINEX"].includes(config.dataset_id.split(":")[0])
+    || ["BTC-USD", "ETH-USD"].includes(config.dataset_id)
+  );
   const hasReplayPin = hasAnyReplayPin(config);
   const resolveParamValue = (param: StrategyParamSchema): ParamValue => {
     if ((PHASE4_SYNC_KEYS as readonly string[]).includes(param.name)) {
@@ -433,6 +446,7 @@ export function ConfigSidebar({
               value={config.dataset_id}
               datasets={datasets}
               onSelect={handleSearchSelect}
+              ambiguousCandidates={ambiguousCandidates}
               onEnterSubmit={() => {
                 if (!isRunning && !validationError && !pendingUnknownDatasetRun && !unknownSelectionBlocked) onRun();
               }}
@@ -509,6 +523,11 @@ export function ConfigSidebar({
                     <option value="splits">Splits only</option>
                     <option value="unadjusted">Unadjusted</option>
                   </select>
+                  {isCrypto && (config.adjustment ?? "dividends") === "dividends" && (
+                    <span className="field__hint" role="status" aria-label="Crypto adjustment">
+                      Crypto automatically uses unadjusted prices when Dividends is requested.
+                    </span>
+                  )}
                 </div>
                 <div className="field">
                   <label className="field__label" htmlFor="session-select">
@@ -548,6 +567,11 @@ export function ConfigSidebar({
                   />
                   <span className="field__label">Drop incomplete last bar</span>
                 </label>
+                {config.drop_incomplete_last_bar === false && (
+                  <div className="field__hint" role="status" aria-label="Provisional bar warning" style={{ color: "var(--warn, #f59e0b)" }}>
+                    Provisional bars may be included and can change until finalized; they are excluded from finalized snapshots.
+                  </div>
+                )}
                 <label className="toggle-field">
                   <input
                     id="allow-partial-toggle"

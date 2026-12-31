@@ -190,7 +190,7 @@ export interface DatasetInfo {
   filename: string | null;
   format: string;
   cached: boolean;
-  source: "legacy_csv" | "legacy_csv_local" | "tradingview" | "local" | "yfinance";
+  source: "legacy_csv" | "legacy_csv_local" | "tradingview" | "local";
   dataset_kind?: "legacy_spy_5y" | "legacy_csv" | "tradingview_cached" | "tradingview_watchlist";
   rows: number | null;
   start_date: string | null;
