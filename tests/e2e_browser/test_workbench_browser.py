@@ -139,7 +139,10 @@ def _contracts(browser, url):
                 attempts.append(route.request.post_data_json)
                 route.fulfill(status=422, json=dict(detail=dict(
                     message="Ambiguous symbol SPY", candidates=[dict(canonical_symbol=s, provider_symbol="SPY",
-                        provider_exchange=s.split(":")[0], asset_class="etf", quote_currency="USD") for s in ("AMEX:SPY", "LSE:SPY")])))
+                        provider_exchange=s.split(":")[0], asset_class="etf", quote_currency="USD") for s in ("AMEX:SPY", "LSE:SPY")] + [
+                            dict(canonical_symbol="COINBASE:BTCUSD", provider_symbol="BTCUSD",
+                                 provider_exchange="COINBASE", asset_class="crypto", instrument_type=kind)
+                            for kind in ("spot", "futures")])))
             page.route("**/api/runs", reject_ambiguous)
             search.press("Enter")
             assert not attempts, "Typing or selecting an unresolved symbol automatically submitted a run"
@@ -148,6 +151,8 @@ def _contracts(browser, url):
             expect(page.get_by_role("button", name="Run backtest", exact=True)).to_be_enabled()
             expect(page.get_by_role("option").filter(has_text="LSE:SPY").first).to_be_visible()
             page.wait_for_timeout(300)
+            for kind in ("spot", "futures"):
+                expect(page.get_by_role("option").filter(has_text="COINBASE:BTCUSD").filter(has_text=kind)).to_be_disabled()
             assert len(attempts) == 1 and attempts[0]["dataset_id"] == "SPY", attempts
             # The intentionally rejected POST is the only expected browser HTTP error here.
             expected = "Failed to load resource: the server responded with a status of 422 (Unprocessable Entity)"
@@ -297,6 +302,18 @@ def _live(browser, backend, url, mode, output):
     try:
         page.goto(url, wait_until="networkidle")
         assert _status(page, api)["live"]["active_upstream_subscriptions"] == 0
+        def real_ambiguity():
+            search = page.locator("#symbol-search-input")
+            search.fill("SPY")
+            search.press("Enter")
+            page.get_by_role("button", name="Run backtest", exact=True).click()
+            choices = page.get_by_role("listbox", name="Ambiguous symbol candidates", exact=True)
+            expect(choices).to_be_visible(timeout=30000)
+            expect(choices).to_contain_text("LSE:SPY")
+            choices.get_by_role("option").filter(has_text="AMEX:SPY").click()
+            expect(choices).not_to_be_visible()
+            return dict(transport="real REST/job/SSE", structured_candidates=True)
+        _record(results, "1_real_backend_ambiguity", real_ambiguity)
         page.get_by_role("button", name="Live & Paper", exact=True).click()
         page.locator("#interval-select").select_option("1m")
         page.get_by_label("Session label", exact=True).fill(mode + " acceptance")
@@ -428,12 +445,24 @@ def _live(browser, backend, url, mode, output):
             expect(page.get_by_test_id("paper-status")).to_have_text("RUNNING")
             expect(page.get_by_label("Active paper session")).to_have_value(sid)
             expect(page.get_by_test_id("paper-transport")).to_have_text("Live WS")
+            _wait(page, lambda: any(frame.get("action") == "subscribe_paper" and frame.get("session_id") == sid
+                                   for frame in page.evaluate("window.__acceptance.sent")))
             assert detail()["fills"] == before["fills"]
+            disclosure = page.get_by_role("region", name="Paper feed and point in time disclosures")
+            visible_before = disclosure.inner_text()
+            page.evaluate("window.__acceptance.received = []")
             now = int(_status(page, api)["clock"]) + 1
             quote("AMEX:SPY", 111.11, now)
-            _wait(page, lambda: detail()["last_quote_price"] == 111.11)
+            _wait(page, lambda: any(frame.get("type") == "paper_update" and frame.get("session_id") == sid
+                                   and frame.get("session", {}).get("last_quote_price") == 111.11
+                                   and frame.get("session", {}).get("last_quote_ts") == now
+                                   for frame in page.evaluate("window.__acceptance.received")))
+            quote_time = dt.datetime.fromtimestamp(now, dt.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            expect(disclosure).to_contain_text(f"Last quote: {quote_time}")
+            assert disclosure.inner_text() != visible_before
             expect(page.get_by_role("region", name="Paper fill blotter").get_by_text("BUY", exact=True)).to_be_visible()
-            return dict(list_reloaded=True, paper_resubscribed=True, fills_unchanged=True)
+            return dict(list_reloaded=True, paper_resubscribed=True, fills_unchanged=True,
+                        fresh_paper_update=True, visible_last_quote=quote_time)
         _record(results, "15_browser_refresh", refresh)
 
         def cleanup():
@@ -605,7 +634,7 @@ def main():
             output["traceback"] = traceback.format_exc()
     output["supplement_passed"] = len(output["modes"]) == 2 and all(section["passed"] for mode in output["modes"].values() for section in mode.values())
     required = {
-        1: [("contracts", "1_symbol_ambiguity")], 2: [("contracts", "2_interval_adjustment_matrix")],
+        1: [("contracts", "1_symbol_ambiguity"), ("live", "1_real_backend_ambiguity")], 2: [("contracts", "2_interval_adjustment_matrix")],
         3: [("contracts", "3_session_types")], 4: [("contracts", "4_incomplete_toggle")],
         5: [], 6: [("contracts", "6_sweep_wfa_all_fields")], 7: [],
         8: [("live", "8_live_watchlist")], 9: [("live", "9_ws_reconnect")],

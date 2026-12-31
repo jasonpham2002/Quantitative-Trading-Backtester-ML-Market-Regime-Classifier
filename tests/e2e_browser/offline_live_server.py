@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import copy
-from dataclasses import replace
+from dataclasses import asdict, replace
 import datetime as dt
 import json
 import os
@@ -30,6 +30,7 @@ def serve(root: Path, port: int):
     import paper_strategy
     from tv_provider import ConnectionBudget, ProviderConfig
     from tv_stub_support import make_stub_cache, to_session_frame
+    from tv_symbols import AmbiguousSymbolError
 
     clock = [dt.datetime(2026, 12, 29, 16, 0, 1, tzinfo=dt.timezone.utc).timestamp()]
     if (root / "clock.json").exists():
@@ -40,10 +41,14 @@ def serve(root: Path, port: int):
     daily = to_session_frame(pd.DataFrame(dict(Open=close, High=close+1, Low=close-1,
                                               Close=close, Volume=np.full(120, 1000))), start="2024-01-02")
     cache = make_stub_cache(root / "cache", {"AMEX:SPY": daily, "NASDAQ:AAPL": daily})
+    base_resolver = cache.provider.resolver
 
     class Resolver:
         def resolve(self, raw, **kwargs):
-            return replace(cache.provider.resolver.resolve(raw, **kwargs), feed_delay_sec=0)
+            if raw.upper() == "SPY":
+                spy = base_resolver.resolve("AMEX:SPY")
+                raise AmbiguousSymbolError(raw, [asdict(spy), asdict(replace(spy, canonical_symbol="LSE:SPY", provider_exchange="LSE"))])
+            return replace(base_resolver.resolve(raw, **kwargs), feed_delay_sec=0)
 
         resolve_offline = resolve
 
@@ -119,6 +124,7 @@ def serve(root: Path, port: int):
         return int(current["close"] >= 100)
 
     paper_strategy.warmup, paper_strategy.reconcile, paper_strategy.decide = warmup, reconcile, decide
+    cache.provider.resolver = Provider.resolver
     application = app.create_app(db_path=root / "runs.db", cache_root=root / "cache", cache=cache,
                                  resolver=Provider.resolver, live_provider=Provider(),
                                  live_lock_path=root / "live_owner.lock",

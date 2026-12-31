@@ -268,7 +268,9 @@ def main() -> int:
                       window.__chartAxisText = [];
                       const original = CanvasRenderingContext2D.prototype.fillText;
                       CanvasRenderingContext2D.prototype.fillText = function(text, ...args) {
-                        window.__chartAxisText.push(String(text));
+                        const panel = this.canvas.closest('.panel');
+                        window.__chartAxisText.push({text:String(text), owner:panel?.getAttribute('aria-label'),
+                          primary:this.canvas.closest('.chart-container') === panel?.querySelector('.chart-container')});
                         return original.call(this, text, ...args);
                       };
                     """)
@@ -303,6 +305,7 @@ def main() -> int:
                     page.locator('input[type="date"]').first.fill("2025-01-02")
                     page.locator('input[type="date"]').nth(1).fill("2025-04-30")
                     seen = {j["job_id"] for j in page.request.get(f"{url}/api/jobs").json()["jobs"]}
+                    page.evaluate("window.__chartAxisText = []")
                     page.get_by_role("button", name="Run backtest").click()
                     j1h = _wait_new_terminal_job(page, url, seen)
                     assert j1h["status"] == "completed", j1h
@@ -331,13 +334,19 @@ def main() -> int:
                     page.get_by_role("tab", name="Price & trade signals").click()
                     page.wait_for_timeout(300)
                     assert page.locator(".main-canvas canvas").count() >= 1
-                    page.wait_for_function("window.__chartAxisText.some(text => /\\d{2}:\\d{2}/.test(text))")
-                    assert not any("1970" in text for text in page.evaluate("window.__chartAxisText"))
+                    axis_labels = {}
+                    for owner in ("Equity and drawdown charts", "Detailed backtest workbench"):
+                        page.wait_for_function("""owner => window.__chartAxisText.some(
+                          draw => draw.owner === owner && draw.primary && /\\d{2}:\\d{2}/.test(draw.text))""", arg=owner)
+                        labels = page.evaluate("""owner => window.__chartAxisText.filter(
+                          draw => draw.owner === owner && draw.primary).map(draw => draw.text)""", owner)
+                        assert not any("1970" in text for text in labels), (owner, labels)
+                        axis_labels[owner] = sorted({text for text in labels if ":" in text})
                     page.get_by_role("tab", name="Regime breakdown").click()
                     page.wait_for_timeout(150)
                     reg_txt = page.locator(".main-canvas").inner_text()
                     assert "A = 1764" in reg_txt or "bars" in reg_txt.lower()
-                    scenarios["trade_log_and_regime_bar_units"] = {"passed": True}
+                    scenarios["trade_log_and_regime_bar_units"] = {"passed": True, "intraday_axis_labels": axis_labels}
 
                     # 3. Stress & Monte Carlo (bar_block_bootstrap + friction stress)
                     page.get_by_role("tab", name="Stress & Monte Carlo").click()
