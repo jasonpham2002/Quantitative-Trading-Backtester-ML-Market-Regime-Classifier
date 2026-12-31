@@ -46,6 +46,33 @@ class TestPaperStrategy(unittest.TestCase):
     def warm(self, config):
         return asyncio.run(strategy.warmup(config, self.provider))
 
+    def test_frozen_inference_reaches_session_and_equity(self):
+        from tests.test_paper_trading_and_parity import Hub
+        from web.backend.history import RunHistoryStore
+        from web.backend.paper_engine import PaperTradingEngine
+
+        async def exercise():
+            store = RunHistoryStore(Path(self.temp.name) / "paper.db")
+            self.addCleanup(store.close)
+            engine = PaperTradingEngine(store, Hub(), lambda _: None, cache=self.cache)
+            try:
+                config = self.config("PureMLStrategy", model_type="logistic_regression", n_epochs=5)
+                created = await engine.create(config)
+                self.assertEqual(created["status"], "RUNNING", created)
+                sid = created["session_id"]
+                bar = strategy._records(self.frame.iloc[400:401])[0]
+                await engine.process_event(sid, dict(bar, type="bar", symbol="NASDAQ:AAPL",
+                    interval="1D", is_finalized=True, feed_delay_sec=0))
+                detail = engine.detail(sid)
+                self.assertIsNotNone(detail["last_ml_prob"])
+                self.assertEqual(detail["equity_points"][-1]["ml_prob"], detail["last_ml_prob"])
+                state = json.loads(engine._row(sid)["mutable_state_json"])
+                self.assertEqual(detail["data_provenance"], state["data_provenance"])
+                self.assertEqual(detail["pit_disclosures"], state["pit_disclosures"])
+            finally:
+                await engine.shutdown()
+        asyncio.run(exercise())
+
     def test_technical_parity_and_missing_volume(self):
         for name in ("MACrossover", "RSIMeanReversion"):
             with self.subTest(name=name):
@@ -85,7 +112,7 @@ class TestPaperStrategy(unittest.TestCase):
                         bar = strategy._records(self.frame.iloc[400:401])[0]
                         signal = strategy.decide(config, state, artifacts, bar)
                         self.assertIn(signal, (0, 1))
-                        self.assertTrue(np.isfinite(state["ml_prob"]))
+                        self.assertTrue(np.isfinite(state["last_ml_prob"]))
                         before = copy.deepcopy(state)
                         self.assertEqual(strategy.decide(config, state, artifacts, bar), signal)
                         self.assertEqual(before, state)
@@ -117,7 +144,7 @@ class TestPaperStrategy(unittest.TestCase):
         contaminated["bars"].extend(future)
         bar = strategy._records(self.frame.iloc[400:401])[0]
         self.assertEqual(strategy.decide(config, state, artifacts, bar), strategy.decide(config, contaminated, artifacts, bar))
-        self.assertEqual(state["ml_prob"], contaminated["ml_prob"])
+        self.assertEqual(state["last_ml_prob"], contaminated["last_ml_prob"])
 
     def test_bad_prices_corrupt_artifact_and_config_fail_without_state_changes(self):
         config = self.config("PureMLStrategy", model_type="logistic_regression", n_epochs=5)

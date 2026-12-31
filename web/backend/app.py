@@ -468,6 +468,7 @@ def _configure_app_routes(
                 raise HTTPException(404, "Paper session not found.")
             from paper_engine import PaperTradingEngine
             engine = PaperTradingEngine(get_store(), get_live_mgr(), publish_paper, cache=get_cache())
+            engine.has_listeners = lambda sid: bool(paper_listeners.get(sid))
             fastapi_app.state.paper_engine = engine
         return engine
 

@@ -90,6 +90,8 @@ PHASE5_OFFLINE_TESTS: tuple[str, ...] = (
 )
 PHASE6_OFFLINE_TESTS: tuple[str, ...] = (
     "test_paper_trading_and_parity.py",
+    "test_paper_rollover.py",
+    "test_paper_accounting.py",
     "test_phase6_strategy.py",
     "test_phase6_execution.py",
     "test_phase6_api.py",

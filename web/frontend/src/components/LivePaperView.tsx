@@ -31,9 +31,19 @@ const actions: Array<[PaperAction, string]> = [
   ["stop", "Stop"], ["flatten-and-stop", "Flatten & Stop"],
 ];
 
+// Historical sizing may be incompatible with the selected paper instrument.
+const automaticSizing = { fractional_qty_allowed: undefined, qty_step: undefined, min_order_notional: undefined };
+
+function mergeRecent<T>(previous: T[], incoming: T[], key: (row: T) => string | number) {
+  const rows = new Map(previous.map((row) => [key(row), row]));
+  for (const row of incoming) rows.set(key(row), row);
+  return Array.from(rows.values());
+}
+
 export function LivePaperView({ datasets, strategies, baseConfig, theme, health, sidebarOpen, onCloseSidebar }: Props) {
   const [config, setConfig] = useState<BacktestConfig>(() => ({
     ...unpinConfig(baseConfig, { preserveExplicitCacheOnly: false, forceRefresh: false }),
+    ...automaticSizing,
     adjustment: baseConfig.adjustment === "dividends" ? "splits" : (baseConfig.adjustment ?? "splits"),
   }));
   const [label, setLabel] = useState("");
@@ -50,7 +60,18 @@ export function LivePaperView({ datasets, strategies, baseConfig, theme, health,
   const session = details[selectedId];
 
   const receive = useCallback((detail: PaperSessionDetail) => {
-    setDetails((prev) => prev[detail.session_id]?.updated_at > detail.updated_at ? prev : { ...prev, [detail.session_id]: detail });
+    setDetails((prev) => {
+      const old = prev[detail.session_id];
+      if (old && old.updated_at > detail.updated_at) return prev;
+      const next = old && detail.recent ? {
+        ...detail,
+        bars: mergeRecent(old.bars, detail.bars, (b) => b.timestamp),
+        fills: mergeRecent(old.fills, detail.fills, (f) => f.fill_id),
+        equity_points: mergeRecent(old.equity_points, detail.equity_points, (p) => p.ts),
+        events: mergeRecent(old.events, detail.events, (e) => e.event_id),
+      } : detail;
+      return { ...prev, [detail.session_id]: next };
+    });
     setSessions((prev) => {
       const old = prev.find((s) => s.session_id === detail.session_id);
       if (old && old.updated_at > detail.updated_at) return prev;
@@ -124,9 +145,9 @@ export function LivePaperView({ datasets, strategies, baseConfig, theme, health,
         ...request,
         canonical_symbol: identity.canonical_symbol,
         adjustment: crypto ? "unadjusted" : request.adjustment,
-        fractional_qty_allowed: crypto || (config.fractional_qty_allowed ?? false),
-        qty_step: crypto ? 0.000001 : (config.qty_step ?? 1),
-        min_order_notional: crypto ? 10 : (config.min_order_notional ?? 0),
+        fractional_qty_allowed: config.fractional_qty_allowed ?? crypto,
+        qty_step: config.qty_step ?? (crypto ? 0.000001 : 1),
+        min_order_notional: config.min_order_notional ?? (crypto ? 10 : 0),
         fallback_half_spread_bps: config.fallback_half_spread_bps ?? 0,
         execution_mode: "confirmed_close_live_quote",
         label: label.trim() || `${config.dataset_id} · ${config.strategy}`,
@@ -150,15 +171,18 @@ export function LivePaperView({ datasets, strategies, baseConfig, theme, health,
     finally { setBusy(false); }
   };
 
-  const exportLedger = () => {
+  const exportLedger = async () => {
     if (!session) return;
-    const url = URL.createObjectURL(new Blob([JSON.stringify(session, null, 2)], { type: "application/json" }));
+    let ledger: PaperSessionDetail;
+    try { ledger = await getPaperSession(session.session_id); }
+    catch { setError("Could not fetch the complete ledger for export."); return; }
+    const url = URL.createObjectURL(new Blob([JSON.stringify(ledger, null, 2)], { type: "application/json" }));
     const anchor = document.createElement("a");
     anchor.href = url;
     anchor.download = `paper-${session.session_id}.json`;
     anchor.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setExportedRevision((prev) => ({ ...prev, [session.session_id]: session.updated_at }));
+    setExportedRevision((prev) => ({ ...prev, [session.session_id]: ledger.updated_at }));
   };
 
   const remove = async () => {
@@ -196,7 +220,7 @@ export function LivePaperView({ datasets, strategies, baseConfig, theme, health,
         benchmark_equity: 0, benchmark_drawdown: 0, close: point.mark_price,
         signal: point.signal ?? 0, position: 0, ml_prob: point.ml_prob,
       })) : [], [session]);
-  const markers = useMemo(() => session?.fills.map((fill) => ({ timestamp: fill.bar_ts, side: fill.side })) ?? [], [session]);
+  const markers = useMemo(() => session?.fills.map((fill) => ({ timestamp: fill.chart_ts ?? fill.bar_ts, side: fill.side })) ?? [], [session]);
   const latest = equityCurve[equityCurve.length - 1];
   const mark = session?.last_quote_price ?? latest?.close;
   const equity = session?.equity ?? (session?.position_qty === 0 ? session.cash
@@ -211,7 +235,10 @@ export function LivePaperView({ datasets, strategies, baseConfig, theme, health,
   return (
     <div className="workspace-body">
       <ConfigSidebar datasets={datasets} strategies={strategies} config={config}
-        onChangeConfig={(update) => setConfig((prev) => syncPhase4Fields(update(prev)))}
+        onChangeConfig={(update) => setConfig((prev) => {
+          const next = syncPhase4Fields(update(prev));
+          return next.dataset_id === prev.dataset_id ? next : { ...next, ...automaticSizing };
+        })}
         onSelectStrategy={(strategy) => {
           const schema = strategies.find((s) => s.id === strategy);
           setConfig((prev) => syncPhase4Fields({ ...prev, strategy,
@@ -232,7 +259,7 @@ export function LivePaperView({ datasets, strategies, baseConfig, theme, health,
               onChange={(e) => setMaxQuoteAge(Number(e.target.value))} /></label>
           <label className="toggle-field"><input type="checkbox" checked={autoResume}
             onChange={(e) => setAutoResume(e.target.checked)} />Resume automatically after verified recovery</label>
-          <p className="field__hint">Recovery defaults to Paused. Crypto uses unadjusted prices and fractional sizing by default.</p>
+          <p className="field__hint">Recovery defaults to Paused. Changing symbols resets sizing. Equities use whole shares. Crypto defaults to unadjusted prices, a 0.000001 step and a minimum order of 10.</p>
         </section>
       </ConfigSidebar>
       <main className="main-canvas" aria-label="Live and paper trading">

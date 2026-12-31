@@ -408,7 +408,7 @@ def decide(config: dict, state: dict, artifacts: dict[str, bytes], bar: dict) ->
             if "short_average_close" in technical.data:
                 active |= technical.data["Close"].iloc[-1] > technical.data["short_average_close"].iloc[-1]
             signal = int(active and smooth.iloc[-1] >= float(params.get("threshold", .22)))
-        updated.update(ml_prob=float(probs[-1]), ml_prob_smooth=float(smooth.iloc[-1]), prob_smooth_window=probs[-smooth_window:].tolist())
+        updated.update(last_ml_prob=float(probs[-1]), ml_prob_smooth=float(smooth.iloc[-1]), prob_smooth_window=probs[-smooth_window:].tolist())
     updated.update(last_signal=signal, strategy_last_ts=current["timestamp"])
     state.clear()
     state.update(updated)

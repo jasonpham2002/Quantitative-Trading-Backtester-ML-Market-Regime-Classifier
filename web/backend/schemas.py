@@ -280,6 +280,18 @@ class PaperSessionRequest(BacktestConfigRequest):
     max_quote_age_secs: FiniteFloat = Field(default=5.0, gt=0, le=60)
     execution_mode: Literal["confirmed_close_live_quote"] = "confirmed_close_live_quote"
 
+    @model_validator(mode="before")
+    @classmethod
+    def apply_crypto_sizing_defaults(cls, value):
+        from tv_symbols import CRYPTO_EXCHANGES
+
+        if isinstance(value, dict) and str(value.get("canonical_symbol", "")).strip().upper().partition(":")[0] in CRYPTO_EXCHANGES:
+            value = dict(value)
+            value.setdefault("fractional_qty_allowed", True)
+            value.setdefault("qty_step", 1e-6 if value["fractional_qty_allowed"] else 1.0)
+            value.setdefault("min_order_notional", 10.0)
+        return value
+
     @model_validator(mode="after")
     def validate_paper_source(self):
         try:

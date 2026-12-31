@@ -4468,6 +4468,7 @@ _PAPER_SCHEMA = (
         slippage_cost REAL NOT NULL, realized_pnl REAL, cash_after REAL NOT NULL,
         position_after REAL NOT NULL, quote_age_secs REAL, reason TEXT,
         UNIQUE(session_id, bar_ts, side))""",
+    "CREATE INDEX paper_fills_time ON paper_orders_fills(session_id, fill_ts, fill_id)",
     """CREATE TABLE paper_equity_points (
         session_id TEXT NOT NULL REFERENCES paper_sessions ON DELETE CASCADE, ts INTEGER NOT NULL,
         date_iso TEXT NOT NULL, equity REAL NOT NULL, cash REAL NOT NULL, position_qty REAL NOT NULL,
@@ -4477,6 +4478,7 @@ _PAPER_SCHEMA = (
         event_id INTEGER PRIMARY KEY AUTOINCREMENT,
         session_id TEXT NOT NULL REFERENCES paper_sessions ON DELETE CASCADE,
         ts REAL NOT NULL, event_type TEXT NOT NULL, detail_json TEXT)""",
+    "CREATE INDEX paper_audit_session ON paper_events_audit(session_id, event_id)",
     """CREATE TABLE paper_snapshot_refs (
         session_id TEXT NOT NULL REFERENCES paper_sessions ON DELETE CASCADE,
         kind TEXT NOT NULL, snapshot_sha256 TEXT NOT NULL,

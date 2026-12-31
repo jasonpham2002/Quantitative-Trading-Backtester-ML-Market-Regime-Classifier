@@ -274,6 +274,7 @@ def _run(browser, url, mode, output_dir):
         expect(page.get_by_test_id("paper-status")).to_have_text("RUNNING")
         request = captured["/api/paper/sessions"][-1]
         assert request["canonical_symbol"] == "AMEX:SPY" and request["adjustment"] == "splits"
+        assert not request["fractional_qty_allowed"] and request["qty_step"] == 1
         assert request["execution_mode"] == "confirmed_close_live_quote" and request["auto_resume"] is False
         assert request["max_quote_age_secs"] == 5 and "config" not in request
         sid = "created-1"
@@ -291,6 +292,9 @@ def _run(browser, url, mode, output_dir):
             expect(page.get_by_role("region", name="Paper session metrics").get_by_text(metric, exact=True)).to_be_visible()
         expect(page.get_by_text("Synthetic PIT disclosure", exact=True)).to_be_visible()
         expect(page.get_by_text("The pinned TradingView binding does not provide authoritative corporate-action events. Unexplained revisions pause the session and preserve the ledger until verified.", exact=True)).to_be_visible()
+        recent = dict(detail, recent=True, fills=[], bars=[], events=[], equity_points=[], updated_at=TS+10.5)
+        page.evaluate("frame=>window.__paperMock.emit(frame)", dict(frame, session=recent))
+        expect(page.get_by_role("region", name="Paper fill blotter").get_by_text("BUY", exact=True)).to_be_visible()
         checks["flat_creation_chart_fills_kpis_disclosures"] = True
 
         # Updates for another session and superseded snapshots must not replace this ledger.
@@ -390,6 +394,12 @@ def _run(browser, url, mode, output_dir):
         crypto = captured["/api/paper/sessions"][-1]
         assert crypto["canonical_symbol"] == "COINBASE:BTCUSD" and crypto["adjustment"] == "unadjusted"
         assert crypto["fractional_qty_allowed"] and crypto["qty_step"] == 0.000001 and crypto["min_order_notional"] == 10
+        page.get_by_label("Quantity step").fill("0.003")
+        page.get_by_label("Minimum order notional").fill("250")
+        with page.expect_response(lambda r: urlparse(r.url).path == "/api/paper/sessions" and r.request.method == "POST"):
+            page.get_by_role("button", name="Start paper session", exact=True).click()
+        custom = captured["/api/paper/sessions"][-1]
+        assert custom["qty_step"] == 0.003 and custom["min_order_notional"] == 250
         checks["crypto_adjustment_and_sizing"] = True
 
         page.get_by_role("button", name="Backtest", exact=True).click()

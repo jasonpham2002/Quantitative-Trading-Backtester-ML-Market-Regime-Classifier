@@ -41,6 +41,7 @@ data/fundamentals/
 data/calendar/
 data/locks/
 data/paper_models/
+data/paper_archives/
 data/symbol_cache.json
 data/.corrupt/
 

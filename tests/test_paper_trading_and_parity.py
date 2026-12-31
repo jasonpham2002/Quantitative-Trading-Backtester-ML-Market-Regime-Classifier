@@ -139,6 +139,21 @@ class PaperTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.engine.shutdown)
         await self.engine.recover()
 
+    async def test_quote_updates_are_bounded_and_full_detail_is_preserved(self):
+        sid = await self.create()
+        with self.store.paper_transaction() as conn:
+            conn.executemany("INSERT INTO paper_equity_points VALUES(?,?,?,?,?,?,?,?,?,?)",
+                             ((sid, i, "date", 1000, 1000, 0, 100, 0, None, 0) for i in range(23400)))
+        await self.quote(sid)
+        update = self.updates[-1]
+        self.assertLess(len(json.dumps(update)), 100000)
+        self.assertEqual(update["equity_points"][-1]["ts"], int(self.clock))
+        self.assertEqual(len(self.engine.detail(sid)["equity_points"]), 23401)
+        self.engine.has_listeners = lambda _: False
+        with patch.object(self.engine, "detail") as detail:
+            self.engine._notify(sid)
+            detail.assert_not_called()
+
     async def test_v2_is_opt_in_atomic_and_idempotent(self):
         self.assertEqual(self.store.get_schema_version(), 2)
         self.assertTrue(self.store.last_backup_path.exists())
@@ -377,6 +392,28 @@ class PaperTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.engine.detail(sid)["status"], "STOPPED")
         self.assertTrue((self.engine.root / sid / "manifest.json").exists())
 
+    async def test_quote_first_rollover_persists_gap_without_replaying_old_session(self):
+        sid = await self.create()
+        await self.close_bar(sid)
+        await self.quote(sid)
+        self.clock += 86400
+        gap = bar(self.clock - 61)
+        self.reconcile.side_effect = lambda cfg, state, provider: dict(state, bars=state["bars"] + [gap])
+        await self.quote(sid)
+        self.assertEqual(self.engine.detail(sid)["last_processed_bar_ts"], gap["timestamp"])
+        await self.close_bar(sid, event_kind="late_correction", is_finalized=False)
+        await self.quote(sid)
+        self.assertEqual(self.reconcile.await_count, 1)
+        self.assertEqual(len(self.engine.detail(sid)["fills"]), 1)
+
+    async def test_initial_attachment_can_retry_with_frozen_artifacts(self):
+        with patch.object(self.hub, "subscribe_quotes", side_effect=TimeoutError):
+            detail = await self.engine.create({"canonical_symbol": "NASDAQ:AAPL"})
+        self.assertEqual(detail["status"], "PAUSED")
+        result = await self.engine.action(detail["session_id"], "resume")
+        self.assertEqual(result["status"], "RUNNING")
+        self.assertEqual(self.warmup.await_count, 1)
+
     async def test_live_revision_pauses_before_decision(self):
         sid = await self.create()
         await self.close_bar(sid)
@@ -449,6 +486,9 @@ class PaperTests(unittest.IsolatedAsyncioTestCase):
         await self.engine.action(sid, "flatten-and-stop")
         await self.quote(sid, price=110)
         result = self.engine.detail(sid)
+        manual = result["fills"][-1]
+        self.assertEqual(manual["chart_ts"], result["bars"][-1]["timestamp"])
+        self.assertNotEqual(manual["bar_ts"], manual["chart_ts"])
         expected_sell = 110 * .998 * .999
         expected_final = 1000 - qty * expected_buy * 1.01 + qty * expected_sell * .99
         self.assertAlmostEqual(result["cash"], expected_final)

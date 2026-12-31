@@ -1258,6 +1258,7 @@ export type PaperAction = "pause" | "resume" | "flatten" | "stop" | "flatten-and
 
 export interface PaperFill {
   fill_id: string;
+  chart_ts?: number;
   bar_ts: number;
   decision_ts: number;
   fill_ts: number;
@@ -1325,6 +1326,7 @@ export interface PaperSession {
 }
 
 export interface PaperSessionDetail extends PaperSession {
+  recent?: boolean;
   fills: PaperFill[];
   equity_points: PaperEquityPoint[];
   events: Array<{event_id: number; ts: number; event_type: string; detail_json?: string | null}>;
