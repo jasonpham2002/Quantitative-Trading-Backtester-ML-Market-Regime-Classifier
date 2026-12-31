@@ -262,6 +262,14 @@ def main() -> int:
                 try:
                     ctx = browser.new_context(viewport={"width": 1440, "height": 900})
                     page = ctx.new_page()
+                    page.add_init_script("""
+                      window.__chartAxisText = [];
+                      const original = CanvasRenderingContext2D.prototype.fillText;
+                      CanvasRenderingContext2D.prototype.fillText = function(text, ...args) {
+                        window.__chartAxisText.push(String(text));
+                        return original.call(this, text, ...args);
+                      };
+                    """)
                     page.on("pageerror", lambda err: page_errors.append(str(err)))
                     expected_rejection = False
                     def _on_console(m):
@@ -300,6 +308,10 @@ def main() -> int:
                     assert det1h["metadata"]["interval"] == "1h"
                     assert det1h["metadata"]["annualization_factor"] == 1764.0
                     assert det1h["metadata"]["execution_mode"] == "next_bar_open"
+                    timestamps = [point["timestamp"] for point in det1h["equity_curve"]]
+                    dates = [point["date"] for point in det1h["equity_curve"]]
+                    assert timestamps == sorted(set(timestamps)), "Intraday timestamps collide or are unsorted"
+                    assert len(dates) == len(set(dates)) and all("T" in date and not date.startswith("1970") for date in dates)
                     # Exercise range buttons on intraday equity chart
                     for btn_lbl in ("1M", "3M", "1Y", "ALL"):
                         rb = page.get_by_role("button", name=btn_lbl, exact=True)
@@ -311,10 +323,14 @@ def main() -> int:
                     page.get_by_role("tab", name="Trade log").click()
                     page.wait_for_timeout(150)
                     tbl_txt = page.locator("table.trade-table").first.inner_text()
-                    assert "Hold" in tbl_txt or "b (" in tbl_txt or "No trades" in tbl_txt
+                    assert det1h["trades"], "Fixture must produce trades to verify holding units"
+                    assert all(t.get("holding_bars") is not None and t.get("holding_hours") is not None for t in det1h["trades"])
+                    assert "Hold" in tbl_txt and "b (" in tbl_txt, tbl_txt[:400]
                     page.get_by_role("tab", name="Price & trade signals").click()
                     page.wait_for_timeout(300)
                     assert page.locator(".main-canvas canvas").count() >= 1
+                    page.wait_for_function("window.__chartAxisText.some(text => /\\d{2}:\\d{2}/.test(text))")
+                    assert not any("1970" in text for text in page.evaluate("window.__chartAxisText"))
                     page.get_by_role("tab", name="Regime breakdown").click()
                     page.wait_for_timeout(150)
                     reg_txt = page.locator(".main-canvas").inner_text()
@@ -453,6 +469,13 @@ def main() -> int:
                     assert jp_ok["status"] == "completed", jp_ok
                     p_txt = page.locator(".main-canvas").inner_text()
                     assert "A=365" in p_txt and "mixed calendars" in p_txt.lower(), p_txt[:400]
+                    portfolio_payload = json.loads(next(post["body"] for post in reversed(posted_exec)
+                                                        if "/api/portfolio/build" in post["url"]))
+                    assert len(portfolio_payload["run_ids"]) == len(set(portfolio_payload["run_ids"])) == 2
+                    duplicate = {**portfolio_payload, "run_ids": [portfolio_payload["run_ids"][0]] * 2}
+                    duplicate_response = page.request.post(f"{url}/api/portfolio/build", data=duplicate)
+                    assert duplicate_response.status == 422, duplicate_response.text()
+                    assert "Duplicate run_ids" in duplicate_response.text()
 
                     # SPY hourly bars start on :30 and BTC on :00, so no timestamps overlap.
                     page.locator(".history-item").filter(has_text="SPY").filter(has_text="1D").first.locator("input[type='checkbox']").uncheck()
@@ -465,7 +488,8 @@ def main() -> int:
                     assert response.value.status == 422, response.value.status
                     page.locator(".validation-banner").wait_for(state="visible", timeout=5000)
                     expected_rejection = False
-                    scenarios["mixed_calendar_portfolio_reconciliation"] = {"passed": True, "offset_status": response.value.status}
+                    scenarios["mixed_calendar_portfolio_reconciliation"] = {"passed": True, "offset_status": response.value.status,
+                                                                            "duplicate_status": duplicate_response.status}
 
                     # 9. HistoryCompareView overlaying 1h + 1D runs
                     page.get_by_role("button", name="History").click()
