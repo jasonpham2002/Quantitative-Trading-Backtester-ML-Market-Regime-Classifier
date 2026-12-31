@@ -197,6 +197,14 @@ class PaperTradingEngine:
         for key, maximum in (("commission_pct", 5), ("slippage_bps", 500), ("fallback_half_spread_bps", 500), ("max_quote_age_secs", 60)):
             if not 0 <= _number(config[key], positive=key == "max_quote_age_secs") <= maximum:
                 raise ValueError("CORRUPT_MUTABLE_STATE")
+        if "fractional_qty_allowed" in config and type(config["fractional_qty_allowed"]) is not bool:
+            raise ValueError("CORRUPT_MUTABLE_STATE")
+        if "qty_step" in config:
+            step = _number(config["qty_step"], positive=True)
+            if not config.get("fractional_qty_allowed", False) and not step.is_integer():
+                raise ValueError("CORRUPT_MUTABLE_STATE")
+        if "min_order_notional" in config and _number(config["min_order_notional"]) < 0:
+            raise ValueError("CORRUPT_MUTABLE_STATE")
         _number(row["starting_capital"], positive=True)
         for key in ("cash", "position_qty", "total_fees"):
             if _number(row[key]) < 0:

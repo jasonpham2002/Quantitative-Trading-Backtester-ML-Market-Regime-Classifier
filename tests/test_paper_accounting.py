@@ -71,6 +71,8 @@ class PaperAccountingTests(unittest.IsolatedAsyncioTestCase):
             lambda state, row: state["pending_decision"].pop("flatten"),
             lambda state, row: row.update(config_json=json.dumps({**json.loads(row["config_json"]), "commission_pct": -1})),
             lambda state, row: row.update(config_json=json.dumps({**json.loads(row["config_json"]), "effective_adjustment": "dividends"})),
+            lambda state, row: row.update(config_json=json.dumps({**json.loads(row["config_json"]), "qty_step": 0})),
+            lambda state, row: row.update(config_json=json.dumps({**json.loads(row["config_json"]), "min_order_notional": -1})),
         ]
         expected = []
         for corrupt in corruptions:
