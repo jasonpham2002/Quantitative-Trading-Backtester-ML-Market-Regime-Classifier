@@ -335,11 +335,13 @@ def main() -> int:
                     page.wait_for_timeout(300)
                     assert page.locator(".main-canvas canvas").count() >= 1
                     axis_labels = {}
-                    for owner in ("Equity and drawdown charts", "Detailed backtest workbench"):
-                        page.wait_for_function("""owner => window.__chartAxisText.some(
-                          draw => draw.owner === owner && draw.primary && /\\d{2}:\\d{2}/.test(draw.text))""", arg=owner)
-                        labels = page.evaluate("""owner => window.__chartAxisText.filter(
-                          draw => draw.owner === owner && draw.primary).map(draw => draw.text)""", owner)
+                    # Equity uses its lower shared axis; price must not borrow labels from RSI/ML subcharts.
+                    for owner, primary in (("Equity and drawdown charts", False), ("Detailed backtest workbench", True)):
+                        page.wait_for_function("""([owner, primary]) => window.__chartAxisText.some(
+                          draw => draw.owner === owner && draw.primary === primary && /\\d{2}:\\d{2}/.test(draw.text))""",
+                                               arg=[owner, primary])
+                        labels = page.evaluate("""([owner, primary]) => window.__chartAxisText.filter(
+                          draw => draw.owner === owner && draw.primary === primary).map(draw => draw.text)""", [owner, primary])
                         assert not any("1970" in text for text in labels), (owner, labels)
                         axis_labels[owner] = sorted({text for text in labels if ":" in text})
                     page.get_by_role("tab", name="Regime breakdown").click()
