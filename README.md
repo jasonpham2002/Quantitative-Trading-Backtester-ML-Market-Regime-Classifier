@@ -5,27 +5,37 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+">
+  <img src="https://img.shields.io/badge/Python-3.14.7_verified-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.14.7 verified">
   <img src="https://img.shields.io/badge/XGBoost_%26_LightGBM-Ensembles-10B981?style=flat-square" alt="XGBoost & LightGBM">
-  <img src="https://img.shields.io/badge/PyTorch-2.2%2B-EE4C2C?style=flat-square&logo=pytorch&logoColor=white" alt="PyTorch 2.2+">
+  <img src="https://img.shields.io/badge/PyTorch-2.15.0-EE4C2C?style=flat-square&logo=pytorch&logoColor=white" alt="PyTorch 2.15.0">
   <img src="https://img.shields.io/badge/FastAPI-0.115%2B-009688?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI">
   <img src="https://img.shields.io/badge/React_19-TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="React + TypeScript">
   <img src="https://img.shields.io/badge/Lightweight_Charts-v5-131722?style=flat-square" alt="Lightweight Charts v5">
 </p>
 
-An end-to-end quantitative research and strategy evaluation platform that pairs a modular Python OOP backtesting engine (`MACrossover`, `RSIMeanReversion`, `MLHybridStrategy`, and standalone `PureMLStrategy`) with a stationary feature pipeline, `10` regime classifiers spanning pure-NumPy `LogisticRegression`, tree ensembles (`XGBoost`, `LightGBM`, `Random Forest`), a customizable mixed `Soft-Voting Meta-Ensemble`, and five PyTorch deep learning architectures (`MLP`, `LSTM`, `GRU`, `1D-CNN`, `Transformer`), backed by a FastAPI + React/TypeScript web application (`v3`) with live SSE streams, persistent SQLite job queues, walk-forward analysis, Monte Carlo & friction stress-testing, market regime attribution, portfolio construction, and quant ML diagnostics.
+An end-to-end quantitative research and strategy evaluation platform that pairs a modular Python OOP backtesting engine (`MACrossover`, `RSIMeanReversion`, `MLHybridStrategy`, and standalone `PureMLStrategy`) with a stationary feature pipeline, `10` regime classifiers spanning pure-NumPy `LogisticRegression`, tree ensembles (`XGBoost`, `LightGBM`, `Random Forest`), a customizable mixed `Soft-Voting Meta-Ensemble`, and five PyTorch deep learning architectures (`MLP`, `LSTM`, `GRU`, `1D-CNN`, `Transformer`), backed by a FastAPI + React/TypeScript workbench with persistent SQLite jobs, walk-forward analysis, Monte Carlo and friction stress tests, portfolio construction, ML diagnostics, shared live WebSocket/SSE feeds, and persistent paper simulation.
 
 ---
 
+## Current Architecture and Verification Status
+
+Historical acquisition uses the shared `TradingViewProvider` → `MarketDataCache` path, backed by the exact `tradingview-rs` source pin below. Exchange-qualified identities, immutable Parquet snapshots and replay manifests carry through backtests, sweeps, walk-forward analysis, saved history and paper warmup. Supported bars are `1m`, `5m`, `15m`, `1h`, `4h`, `1D` and `1W`; calendars handle sessions, DST, holidays and early closes. `3h` is deliberately rejected because of an upstream interval mapping defect.
+
+New ML runs default to `purged_v2`, train-only transforms and sealed test selection, with `basic` 4, `extended` 14, `macro` 18 and `full_quant` 24 features. Missing flags are opt-in. Frozen notebook results below use `LEGACY:SPY_5Y` and `legacy_v1`; their row counts and scores do not describe the migrated default. `LEGACY_CSV:SPY` and `AMEX:SPY` are separate datasets.
+
+Live & Paper shares demand-driven upstream subscriptions. Run one Uvicorn worker; `QUANT_DISABLE_LIVE=1` disables live and paper operation. Paper fills require confirmed closed bars and eligible post-decision quotes, with transactional ledger/state persistence and checksummed model artifacts. **Unverified corporate-action revisions pause the session and preserve its ledger.** The pinned binding lacks authoritative split/dividend events, so safe resumption can remain blocked indefinitely; do not infer adjustments from price ratios.
+
+[Phase 5 evidence](docs/tradingview-rs/phase-5-verification-report.md) and [Phase 6 evidence](docs/tradingview-rs/phase-6-verification-report.md) record their own approved commits and limitations. Phase 7 release verification is separate: this documentation update does not establish a fully green release, live integration, dataset-prefetch coverage or measured performance. See [data contracts, retention and recovery](data/README.md) and [web operations](web/README.md).
+
 ## Key Research & Engineering Highlights
 
-- **Out-of-Sample ML Regime Gating (`240` Test Days on `SPY`, `2025-09-11` → `2026-08-25`):**
+- **Historical Notebook: Out-of-Sample ML Regime Gating (`240` Test Days on `SPY`, `2025-09-11` → `2026-08-25`):**
   - Pure-NumPy `LogisticRegression` (`basic` 4 features) reaches **83.75% accuracy** (F1 `0.905`) vs. the **80.83%** Always-Bullish baseline; expanding to `14` stationary features (`extended`) reaches **85.42% accuracy** (F1 `0.914`).
   - Filtering `MACrossover` (`20/50`) with the 4-feature NumPy regime classifier via `MLHybridStrategy` increases 240-day return from **13.72% → 16.96%**, raises annualized Sharpe Ratio from **1.27 → 1.54**, and reduces maximum drawdown from **5.05% → 4.47%** (roughly half of Buy & Hold's `8.88%` drawdown).
   - Across five PyTorch architectures benchmarked through the same `DeepRegimeClassifier` interface, sequence models (`LSTM`, `GRU`, `1D-CNN`) achieve **18.39%–22.18%** hybrid return and **1.62–1.87** Sharpe Ratio on the same test window.
 - **Full-Stack Quantitative Workbench (`web/`):**
   - **Clean Boundary:** The FastAPI backend passes a single JSON config dictionary into `run_backtest(config) -> BacktestResult` ([`engine.py`](Trading%20Strategies%20Backtesting%20System/engine.py)) and `run_parameter_sweep(config)` ([`sweep.py`](Trading%20Strategies%20Backtesting%20System/sweep.py)), keeping the OOP Python simulation engine completely decoupled from the UI.
-  - **On-Demand Market Data Caching:** Reads local `.csv`/`.parquet` datasets under [`data/`](data/README.md) and [`SPY_5_years`](Trading%20Strategies%20Backtesting%20System/SPY_5_years), or fetches any valid Yahoo Finance symbol (and out-of-range dates) on demand via `DataPipeline`, caching clean CSVs locally for instant repeat runs.
+  - **Market Data and Replay:** Keeps explicit local CSV/Parquet compatibility and frozen [`SPY_5_years`](Trading%20Strategies%20Backtesting%20System/SPY_5_years) distinct from TradingView symbols. Remote requests publish checksummed immutable snapshots with identity-bound manifests; exact replay validates the full input graph. Cache hits avoid acquisition, while latest requests may refresh.
   - **Standalone `PureMLStrategy` & Ensemble Classifiers:** Supports direct Long/Cash trading off smoothed `P(Bull)` hysteresis bands (`entry_threshold >= exit_threshold`) without a technical rule base (`PureMLStrategy`), alongside `XGBoost` (`scale_pos_weight` + Val early stopping), `LightGBM`, `Random Forest`, and customizable **Soft-Voting Meta-Ensembles** blending `2+` tabular or PyTorch members via Equal or zero-leakage Validation-AUC weights.
   - **Strict Validation & Quantitative Risk Analytics (`v3`):** Supports **Walk-Forward Analysis (WFA)** (rolling/expanding optimization folds with purge gap and Walk-Forward Efficiency), **Monte Carlo Tail-Risk Simulation** (`500–10,000` trade/block-bootstrap paths with `VaR 95%`, `CVaR 95%`, and DD distributions), **Friction Stress-Testing** (breakeven cost decay + Commission × Slippage matrix), **Market Regime Breakdown** (Wilder ADX(14) + realized volatility attribution), **Multi-Strategy Portfolio Builder** (Equal, Inverse-Vol, and Custom weighting with correlation & risk contribution), **Quant ML Diagnostics** (train-only Pearson correlation heatmap, Spearman Rank `IC`, `Q1→Q5` spread, Calibration `ECE`, `MCC`, native gain share & permutation importance), **Toggleable PyTorch & Tree HPO** (`55/12/13/5d/20`), and a persistent SQLite **Jobs Queue** with cooperative cancellation.
 
@@ -174,10 +184,10 @@ An end-to-end quantitative research and strategy evaluation platform that pairs 
 
 ```mermaid
 flowchart LR
-    DATA["Market Data<br/>data/*.csv, .parquet<br/>SPY_5_years &amp; yfinance"] --> DP["DataPipeline<br/>pipeline.py"]
+    DATA["Market Data<br/>Immutable TradingView snapshots<br/>Explicit legacy CSV / Parquet"] --> DP["DataPipeline<br/>pipeline.py"]
 
     DP --> ST["Technical Strategies<br/>MACrossover / RSIMeanReversion<br/>strategy.py"]
-    DP --> ML_PIPE["Feature &amp; Split Pipeline<br/>4F Basic / 14F Extended<br/>80/20 · 65/15/20 · 4-Way HPO · WF-CV"]
+    DP --> ML_PIPE["Feature &amp; Split Pipeline<br/>4F / 14F / 18F / 24F<br/>Purged splits · Train-only transforms · WF-CV"]
 
     ML_PIPE --> NUMPY_ML["NumPy LogisticRegression<br/>From-scratch BCE + GD<br/>LogisticRegression.py"]
     ML_PIPE --> TREE_ML["Tree Ensembles<br/>XGBoost · LightGBM · Random Forest<br/>ensemble_models.py + hpo.py"]
@@ -198,7 +208,7 @@ flowchart LR
     TORCH_ML --> PURE
     VOTE --> PURE
 
-    ST --> BT["Backtest Simulation<br/>Whole Shares + Commission + Slippage<br/>backtester.py"]
+    ST --> BT["Backtest Simulation<br/>Close / next-open fills + Costs + Sizing<br/>backtester.py"]
     HYB --> BT
     PURE --> BT
 
@@ -206,7 +216,11 @@ flowchart LR
     ENG --> V3["V3 Analytics &amp; Risk<br/>walk_forward.py · stress.py · regimes.py<br/>portfolio.py · ml_metrics.py"]
     ENG --> API["FastAPI + Global SSE + SQLite WAL<br/>web/backend/app.py &amp; runs.db"]
     V3 --> API
-    API --> UI["React + TypeScript + Lightweight Charts v5<br/>Backtest · Sweep · Walk-forward · Portfolio · History · Jobs"]
+    API --> UI["React + TypeScript + Lightweight Charts v5<br/>Historical analysis · Live &amp; Paper · Jobs"]
+    LIVE["Shared live hub<br/>Demand-driven WS / SSE and confirmed bars"] --> PAPER["Persistent paper simulation<br/>Train-once model + Atomic ledger"]
+    LIVE --> API
+    PAPER --> API
+    DP --> PAPER
 ```
 
 ---
@@ -215,17 +229,17 @@ flowchart LR
 
 | Component | Documentation | Responsibility |
 | :--- | :--- | :--- |
-| **Backtesting, Stress & Portfolio Engine** | [`Trading Strategies Backtesting System/`](Trading%20Strategies%20Backtesting%20System/README.md) | `DataPipeline` (`yfinance`/CSV), OOP `Strategy` hierarchy (`MACrossover`, `RSIMeanReversion`, `MLHybridStrategy`, `PureMLStrategy`), `Backtest` simulator (commission/slippage, OHLCV & trade DataFrames), `engine.py` (`run_backtest`, schemas, caching, `JobCancelledError`), `sweep.py` (2D grid search), `walk_forward.py` (rolling/expanding WFA), `stress.py` (Monte Carlo & friction sweeps), `regimes.py` (`ADX`/volatility regimes), `portfolio.py` (multi-strategy combination), and `ml_metrics.py` (quant ML diagnostics). |
-| **ML, Ensemble & PyTorch Suite** | [`Market_Regime_Prediction/`](Market_Regime_Prediction/README.md) | `Pipeline` (stationary 4F/14F features, forward `Close[t+5] > SMA_50[t]` label, chronological splitters, zero-leakage Z-score scaling, `create_sequences`), pure-NumPy `LogisticRegression`, `ensemble_models.py` (`TreeRegimeClassifier` for `XGBoost`/`LightGBM`/`Random Forest`, `SoftVotingRegimeEnsemble`), PyTorch `DeepRegimeClassifier` (`MLP`, `LSTM`, `GRU`, `1D-CNN`, `Transformer`), `hpo.py` (cancellable separated-set PyTorch & Tree HPO), and Matplotlib diagnostics (`visualizations.py`). |
-| **Full-Stack Web UI & API** | [`web/`](web/README.md) | FastAPI REST + global/per-job Server-Sent Events (SSE), WAL SQLite run & job persistence (`RunHistoryStore`), cooperative job cancellation (`BacktestJobManager`), schema-driven React 19 UI (`Backtest`, `Parameter sweep`, `Walk-forward`, `Portfolio`, `History`, and `Jobs` drawer) with Dark/Light modes. |
-| **Market Data, Run & Job Store** | [`data/`](data/README.md) | Auto-discovered local OHLCV `.csv`/`.parquet` cache, offline prefetch CLI ([`scripts/fetch_data.py`](scripts/fetch_data.py)), and local WAL SQLite history + background jobs database (`data/runs.db`, gitignored). |
+| **Backtesting, Stress & Portfolio Engine** | [`Trading Strategies Backtesting System/`](Trading%20Strategies%20Backtesting%20System/README.md) | `DataPipeline` (TradingView/explicit CSV), `tv_provider.py`, `tv_cache.py`, `tv_symbols.py`, `market_calendar.py`, OOP `Strategy` hierarchy (`MACrossover`, `RSIMeanReversion`, `MLHybridStrategy`, `PureMLStrategy`), `Backtest` simulator (commission/slippage, OHLCV & trade DataFrames), `engine.py` (`run_backtest`, schemas, caching, `JobCancelledError`), `sweep.py` (2D grid search), `walk_forward.py` (rolling/expanding WFA), `stress.py` (Monte Carlo & friction sweeps), `regimes.py` (`ADX`/volatility regimes), `portfolio.py` (multi-strategy combination), and `ml_metrics.py` (quant ML diagnostics). |
+| **ML, Ensemble & PyTorch Suite** | [`Market_Regime_Prediction/`](Market_Regime_Prediction/README.md) | `Pipeline` (stationary 4F/14F/18F/24F features, mode-aware forward labels, purged chronological splitters, zero-leakage Z-score scaling, `create_sequences`), pure-NumPy `LogisticRegression`, `ensemble_models.py` (`TreeRegimeClassifier` for `XGBoost`/`LightGBM`/`Random Forest`, `SoftVotingRegimeEnsemble`), PyTorch `DeepRegimeClassifier` (`MLP`, `LSTM`, `GRU`, `1D-CNN`, `Transformer`), `hpo.py` (cancellable separated-set PyTorch & Tree HPO), and Matplotlib diagnostics (`visualizations.py`). |
+| **Full-Stack Web UI & API** | [`web/`](web/README.md) | FastAPI REST + global/per-job Server-Sent Events (SSE), WAL SQLite run & job persistence (`RunHistoryStore`), cooperative job cancellation (`BacktestJobManager`), schema-driven React 19 UI with Dark/Light modes, `LiveMarketHub`, and `PaperTradingEngine` with a Live & Paper dashboard. |
+| **Market Data, Run & Job Store** | [`data/`](data/README.md) | Immutable TradingView snapshots/manifests, explicit legacy CSV/Parquet inputs, network prefetch CLI ([`scripts/fetch_data.py`](scripts/fetch_data.py)), and local WAL SQLite history + background jobs database (`data/runs.db`, gitignored). |
 | **Deep Technical Reference** | [`PROJECT_OVERVIEW.md`](PROJECT_OVERVIEW.md) | Mathematical derivations, array-shape traces, technical Q&A, and full Python/PyTorch primer. |
 
 ---
 
 ## Benchmark Summary (`SPY`, Initial Capital `$100,000`)
 
-All quantitative benchmark figures below come from the executed experiments in [`TradingNotebook.ipynb`](Trading%20Strategies%20Backtesting%20System/TradingNotebook.ipynb) under zero-commission baseline settings (`commission=0.0`, `slippage=0.0`).
+These preserved historical benchmark figures use the frozen CSV and `legacy_v1`/legacy close-execution assumptions. They are not fresh `AMEX:SPY` or `purged_v2` results. All quantitative benchmark figures below come from the executed experiments in [`TradingNotebook.ipynb`](Trading%20Strategies%20Backtesting%20System/TradingNotebook.ipynb) under zero-commission baseline settings (`commission=0.0`, `slippage=0.0`).
 
 ### 1. Standalone 5-Year Backtest (`2021-09-02` → `2026-09-01`, `1,254` Trading Days)
 
@@ -258,71 +272,85 @@ Always-Bullish majority baseline accuracy on the `240`-day test set: **`80.83%`*
 
 ## Quickstart
 
-### Prerequisites
-- **Python 3.12+** (tested on Python 3.12 / 3.14 `.venv`)
-- **Node.js 18+ & npm** (for building or developing the React frontend)
+### Prerequisites and Binding Pin
 
-### 1. Install Dependencies & Build Frontend
+- The recorded migration environment is **CPython 3.14.7, pandas 3.0.3, PyTorch 2.15.0 on macOS arm64**. The older `.venv` remains separate. Other platform builds are not established by this local evidence.
+- Node.js 18+ and npm build the React/Vite frontend. Use the committed lockfile.
+- Rust/Cargo, CMake and a platform C toolchain are needed for the pinned source build. [Approved wheel provenance](docs/tradingview-rs/approved_wheels.json) records `tradingview-rs 0.4.7`, source `5794fe4a6f0cfc94383d588f59a389b2ab193389`, subdirectory `crates/tradingview-py`. This is an exact Git requirement, not a floating published-version assumption.
+- The approved local wheel is `tradingview_rs-0.4.7-cp310-abi3-macosx_11_0_arm64.whl`, SHA-256 `c37a21875c9a7be235e905b357581b7b30425b15bd68f9367d20d288d61562ec`. The independent Git-install route has a different recorded wheel hash. Verify the route against the manifest; do not assume byte-identical builds across platforms.
 
-```bash
-git clone https://github.com/jasonpham2002/Quantitative-Trading-Backtester-ML-Market-Regime-Classifier.git
-cd Quantitative-Trading-Backtester-ML-Market-Regime-Classifier
+### 1. Install and Build
 
-python3 -m venv .venv
-source .venv/bin/activate
-
-pip install -r requirements.txt
-pip install -r requirements-web.txt
-
-cd web/frontend
-npm install
-npm run build
-cd ../..
-```
-
-### 2. Launch the Web Workbench (Recommended)
-
-Serves both the FastAPI REST/SSE backend and the production React bundle from a single process:
+From the repository root, create the migration environment only if it does not already exist; leave the original `.venv` intact:
 
 ```bash
-.venv/bin/uvicorn web.backend.app:app --host 127.0.0.1 --port 8000
+python3.14 -m venv .venv-tv-migration
+source .venv-tv-migration/bin/activate
+python -m pip install -r requirements.txt
+npm --prefix web/frontend ci
+npm --prefix web/frontend run build
 ```
 
-Open **`http://127.0.0.1:8000`** in your browser.
+`requirements.txt` supplies the exact binding pin. The historical [Phase 0 environment spec](requirements-migration-phase0.txt) records the original verification setup; use the current runtime requirements for installation. The manifest records the macOS deployment target `11.0` and a locked maturin build without `PYO3_USE_ABI3_FORWARD_COMPATIBILITY`.
 
-<details>
-<summary>Optional: Hot-Reload Dev Mode (Vite + FastAPI) &amp; Offline Data CLI</summary>
+### 2. Start a Scratch Workbench
 
-1. **Terminal 1 — FastAPI API (`127.0.0.1:8000`):**
-   ```bash
-   .venv/bin/uvicorn web.backend.app:app --reload --host 127.0.0.1 --port 8000
-   ```
-2. **Terminal 2 — Vite Dev Server (`http://localhost:5173`, proxies `/api` → `8000`):**
-   ```bash
-   cd web/frontend && npm run dev
-   ```
-3. **Prefetch Additional Tickers into `data/` Offline:**
-   ```bash
-   .venv/bin/python scripts/fetch_data.py --tickers AAPL QQQ MSFT --start 2021-01-01 --end 2026-09-01 --format csv
-   ```
-4. **Explore Research Notebook Chapters 1–6:**
-   ```bash
-   jupyter notebook "Trading Strategies Backtesting System/TradingNotebook.ipynb"
-   ```
+Set storage paths **before app imports**: startup may initialize SQLite and apply v1; paper use opts into v2. This example uses a fresh temporary workspace, not an existing ledger:
 
-</details>
+```bash
+quant_workspace=$(mktemp -d "${TMPDIR:-/tmp}/quant-workbench.XXXXXX")
+export QUANT_RUNS_DB_PATH="$quant_workspace/runs.db"
+export QUANT_TV_CACHE_ROOT="$quant_workspace/tv_cache"
+export MPLCONFIGDIR="$quant_workspace/matplotlib"
+export XDG_CACHE_HOME="$quant_workspace/cache"
+.venv-tv-migration/bin/uvicorn web.backend.app:app --host 127.0.0.1 --port 8000 --workers 1
+```
+
+Open `http://127.0.0.1:8000`. For durable use, choose dedicated persistent paths and back up the database, cache and paper artifacts together; see [operations and rollback](data/README.md#recovery-and-rollback). Set `TV_AUTH_TOKEN` or `TV_COOKIES_JSON` in the process environment when needed; [.env.example](.env.example) documents configuration names. Never put credentials in CLI arguments, exported evidence or commits. Anonymous feeds may be delayed.
+
+For development, use the same storage environment with Uvicorn `--reload` in one terminal and `npm --prefix web/frontend run dev` in another. Vite proxies `/api` including WebSockets to port 8000; `VITE_API_TARGET` overrides the backend target. `QUANT_DISABLE_LIVE=1` enables historical-only operation.
+
+### 3. Prefetch and Research
+
+Prefetch is a **network acquisition**, after which retained inputs can support offline replay. It preserves successful acquisitions and exits nonzero on partial failure:
+
+```bash
+.venv-tv-migration/bin/python scripts/fetch_data.py \
+  --tickers AMEX:SPY NASDAQ:AAPL NASDAQ:NVDA NASDAQ:AMZN NASDAQ:GOOGL NASDAQ:TSLA \
+  --start 2021-09-02 --end 2026-09-01 --intervals 1D 1h \
+  --adjustment dividends --session regular --with-fundamentals --with-calendar \
+  --format parquet --out-dir ./exports --json
+```
+
+Exports are optional and separate from immutable cache storage. Review per-symbol coverage, checksums and degraded/unsupported fundamentals; a command example is not proof of complete five-year or hourly coverage. See [CLI details](data/README.md#prefetch-and-explicit-exports).
+
+For the preserved notebook, keep the same isolated environment and launch from the strategy directory:
+
+```bash
+cd "Trading Strategies Backtesting System"
+../.venv-tv-migration/bin/jupyter notebook TradingNotebook.ipynb
+```
 
 ---
 
 ## Verification & Test Suites
 
-All Python simulation, ML, sweep, HPO, history persistence, and FastAPI endpoints are covered by automated suites:
+Verification is commit-specific. The [Phase 6 closeout](docs/tradingview-rs/phase-6-verification-report.md) records 508 offline passes, 77 browser scenarios, both baselines and isolated legacy regressions on its approved candidate; its M2 harness SyntaxError prevented an entirely green release. Those historical counts do not certify the current Phase 7 tree. Live integration was separately skipped, and paper browser checks used mocked transports.
 
-| Suite | Command | Verified Result |
-| :--- | :--- | :--- |
-| **E2E Multi-Tier Suite (Tiers 1–4)** | `.venv/bin/python tests/e2e/run_tests.py` | **89 / 89 passed** (`0` skipped, `0` failed, `0` errors) |
-| **Full Unit, Stress, Adversarial & API Suite** | `.venv/bin/python -m unittest discover -s tests -p "test_*.py"` | **225 / 225 passed** (includes `89` E2E tests plus [`test_web_engine_and_api.py`](tests/test_web_engine_and_api.py), [`test_v2_features.py`](tests/test_v2_features.py), [`test_v3_features.py`](tests/test_v3_features.py), and [`test_ml_ensembles_and_pure_ml.py`](tests/test_ml_ensembles_and_pure_ml.py)) |
-| **Frontend Typecheck & Production Build** | `cd web/frontend && npm run build` | **Exit 0** (`tsc && vite build`) |
+Use disposable storage variables as above before importing test modules. The [isolation-aware runner](scripts/run_all_tests.py) supports separate `--phase0-only`, `--phase1-only`, `--phase2-only`, `--phase4-only`, `--phase5-only` and `--phase6-only` runs, plus `--existing-only --workspace-mode both` for unit/API, four-tier E2E and five standalone harnesses. Phase 3 calendar tests, compatibility and gap replays, dual baselines, frontend build and browser acceptance remain required independent checks. Inspect suite exits, discovery counts and `regression_delta`, not only the wrapper exit status. Check the current runner's `--help` before use; live integration uses separate opt-in `LIVE_TV_TESTS=1`.
+
+For the full offline run, activate a clean environment with the pinned provider, set the scratch paths above and run the following from the repository root. The browser runner needs the built frontend and a Playwright browser.
+
+```bash
+python -m pip install playwright
+python -m playwright install chromium
+python scripts/run_all_tests.py --timeout 1200 --json-out "$quant_workspace/offline.json"
+python tests/e2e_browser/test_workbench_browser.py --json-out "$quant_workspace/browser.json"
+```
+
+M3 uses production device selection and checks exact GRU refit repeatability on the selected device. On macOS arm64 with Torch 2.15.0 the seeded Apple GPU and CPU runs differ. Forced CPU execution scored 0.84827, below the unchanged 0.85 ROC-AUC gate. A passing Apple GPU result does not establish CPU parity.
+
+Baseline A is frozen `LEGACY:SPY_5Y` + `legacy_v1`; Baseline B is pinned `AMEX:SPY` + the recorded migrated policy. Do not regenerate fixtures or widen tolerances to pass. Phase 7 release acceptance additionally requires a clean environment without the retired provider package, all 16 planned browser scenarios in dev/production as applicable, separate live prefetch and measured benchmarks; see [the plan §12–13](docs/tradingview-rs/tradingview_rs_migration_plan.md).
 
 ---
 
@@ -331,7 +359,7 @@ All Python simulation, ML, sweep, HPO, history persistence, and FastAPI endpoint
 ```text
 Quantitative-Trading-Backtester-ML-Market-Regime-Classifier/
 ├── Trading Strategies Backtesting System/   # OOP engine, strategies, decoupled UI facade & V3 quant modules
-│   ├── pipeline.py                          # DataPipeline: yfinance / CSV ingestion & MultiIndex flattening
+│   ├── pipeline.py                          # DataPipeline: shared TradingView cache / explicit legacy CSV
 │   ├── strategy.py                          # Strategy base class, MACrossover, RSIMeanReversion, MLHybridStrategy, PureMLStrategy
 │   ├── backtester.py                        # Backtest simulator (commission/slippage, OHLCV & trade DataFrames)
 │   ├── engine.py                            # BacktestResult, on-demand ticker cache, unified 10-model ML/CV/HPO facade
@@ -345,21 +373,21 @@ Quantitative-Trading-Backtester-ML-Market-Regime-Classifier/
 │   ├── SPY_5_years                          # Cached 5-year daily SPY CSV (1,254 trading days)
 │   └── README.md
 ├── Market_Regime_Prediction/                # Feature pipeline, NumPy LogisticRegression, Ensembles, PyTorch & HPO
-│   ├── preprocessing_pipeline.py            # Pipeline: 4F/14F features, forward label, 2/3/4-way & WF-CV splits
+│   ├── preprocessing_pipeline.py            # Pipeline: 4F/14F/18F/24F, purged splits, saved inference
 │   ├── LogisticRegression.py                # Pure-NumPy LogisticRegression (balanced BCE loss & gradient descent)
 │   ├── ensemble_models.py                   # TreeRegimeClassifier (XGBoost, LightGBM, RF) & SoftVotingRegimeEnsemble
 │   ├── torch_models.py                      # MLP, LSTM, GRU, 1D-CNN, Transformer & DeepRegimeClassifier wrapper
 │   ├── hpo.py                               # Seeded PyTorch & Tree HPO sampler/evaluator on separated Tune split
 │   ├── visualizations.py                    # Matplotlib/NumPy EDA, diagnostics & portfolio plots
 │   └── README.md
-├── web/                                     # FastAPI + React/TypeScript web application
-│   ├── backend/                             # app.py, jobs.py, schemas.py, history.py (SQLite WAL runs & jobs)
+├── web/                                     # FastAPI + React/TypeScript + live/paper simulation
+│   ├── backend/                             # app, jobs, schemas, history, live_manager, paper_engine, paper_strategy
 │   ├── frontend/                            # React 19, TypeScript, Vite 6, Lightweight Charts v5
 │   └── README.md
-├── data/                                    # Local CSV/Parquet OHLCV cache & gitignored SQLite runs.db
-├── scripts/fetch_data.py                    # Offline CLI dataset downloader/cleaner
+├── data/                                    # Immutable tv_cache/, legacy CSVs, SQLite, paper models/archives
+├── scripts/fetch_data.py                    # Network prefetch, optional explicit CSV/Parquet exports
 ├── docs/images/                             # Verified UI screenshots for documentation
-├── tests/                                   # 225 automated unit, E2E, stress, API, v2, v3 & ensemble tests
+├── tests/                                   # Unit/API, 4-tier E2E, harnesses, migration, live & paper tests
 ├── requirements.txt                         # Core Python, ML, and PyTorch dependencies
 ├── requirements-web.txt                     # FastAPI, Uvicorn, Pydantic dependencies
 ├── PROJECT_OVERVIEW.md                      # In-depth technical reference & mathematical walkthrough
@@ -370,7 +398,7 @@ Quantitative-Trading-Backtester-ML-Market-Regime-Classifier/
 
 ## Sources, References & Credits
 
-- **Market Data:** Daily OHLCV equities/ETF data retrieved from Yahoo Finance via [`yfinance`](https://github.com/ranaroussi/yfinance) (`auto_adjust=True`).
+- **Market Data:** [TradingView Rust/Python binding](https://github.com/vnquants/tradingview-rs) at the exact source pin in [approved_wheels.json](docs/tradingview-rs/approved_wheels.json), with explicit adjustment/session provenance. Frozen local CSVs remain independent historical research inputs.
 - **Technical Indicators:** RSI based on J. Welles Wilder Jr., *New Concepts in Technical Trading Systems* (1978, adapted with 14-day simple moving averages in NumPy); Dual SMA Crossover (`20/50`) and MACD (`12/26/9` EMA, Gerald Appel).
 - **ML & Deep Learning:** Binary Logistic Regression gradient descent implemented from scratch in NumPy (`class_weight='balanced'` via `0.5 / p_c`); gradient-boosted trees and bagging ensembles via [XGBoost](https://xgboost.readthedocs.io/), [LightGBM](https://lightgbm.readthedocs.io/), and [scikit-learn](https://scikit-learn.org/); Transformer sinusoidal positional encoding follows Vaswani et al., *"Attention Is All You Need"* (2017).
 - **Stack:** [NumPy](https://numpy.org/), [Pandas](https://pandas.pydata.org/), [PyTorch](https://pytorch.org/), [Matplotlib](https://matplotlib.org/), [FastAPI](https://fastapi.tiangolo.com/), [React](https://react.dev/), [TypeScript](https://www.typescriptlang.org/), and [TradingView Lightweight Charts](https://www.tradingview.com/lightweight-charts/).

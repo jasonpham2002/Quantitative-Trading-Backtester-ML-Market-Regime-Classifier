@@ -1,7 +1,9 @@
 # Quantitative Trading Backtester & Market Regime Classifier — Complete Technical Guide
 
 **Author:** Jason Pham  
-**Primary Asset & Dataset:** SPDR S&P 500 ETF Trust (`SPY`), 5 years of split/dividend-adjusted daily OHLCV bars (`2021-09-02` to `2026-09-01`, `1,254` trading days)
+**Historical teaching dataset:** SPDR S&P 500 ETF Trust (`SPY`), 5 years of split/dividend-adjusted daily OHLCV bars (`2021-09-02` to `2026-09-01`, `1,254` trading days)
+
+The numerical traces and benchmark tables below preserve the frozen `LEGACY:SPY_5Y` notebook under explicit `legacy_v1` and legacy close-fill assumptions. They are educational historical evidence, not fresh `AMEX:SPY` / `purged_v2` results. Current production-facing contracts are summarized in §1.1 and the linked READMEs; exact source snippets from the original walkthrough are illustrative where current implementation has evolved.
 
 This document is a self-contained technical reference explaining everything built across this repository—from basic Python Object-Oriented Programming (OOP) and Pandas/NumPy data engineering to from-scratch Logistic Regression, hybrid backtesting, PyTorch neural networks, and automated testing. Every technical term is defined concretely when first introduced (in terms of what the code and mathematics actually execute, without oversimplified analogies) and summarized in the [Quick-Reference Technical Glossary](#10-quick-reference-technical-glossary).
 
@@ -26,20 +28,45 @@ This document is a self-contained technical reference explaining everything buil
 
 The repository integrates two core quantitative modules, a PyTorch deep learning comparison suite, a visualization module, an executable research notebook, and an automated verification suite:
 
-1. **Project 1 — Object-Oriented Backtesting Engine** ([`Trading Strategies Backtesting System/`](Trading%20Strategies%20Backtesting%20System/README.md)): Loads historical daily stock/ETF price bars, computes technical trading signals (`MACrossover`, `RSIMeanReversion`), simulates daily portfolio execution from \$100,000 initial capital, and reports risk-adjusted metrics and equity/drawdown charts.
+1. **Project 1 — Object-Oriented Backtesting Engine** ([`Trading Strategies Backtesting System/`](Trading%20Strategies%20Backtesting%20System/README.md)): Loads historical multi-interval bars or explicit legacy CSVs, computes technical trading signals (`MACrossover`, `RSIMeanReversion`), simulates calendar-aware portfolio execution (the teaching example starts from \$100,000 initial capital), and reports risk-adjusted metrics and equity/drawdown charts.
 2. **Project 2 — Market Regime Classifier in Pure NumPy** ([`Market_Regime_Prediction/`](Market_Regime_Prediction/README.md)): Engineers stationary (scale-invariant) market indicators from historical OHLCV data, defines a forward 5-day trend-regime target (`1` = Bullish, `0` = Bearish), enforces chronological train/test separation with zero-leakage standardization, and implements binary `LogisticRegression` from scratch using only NumPy (no `scikit-learn`).
 3. **System Integration — `MLHybridStrategy`** ([`strategy.py`](Trading%20Strategies%20Backtesting%20System/strategy.py)): Connects Project 2's regime predictions into Project 1's backtester as a boolean trade filter so capital is invested only when both technical trend rules and the machine learning regime prediction agree.
 4. **Optional Extension & Verification** ([`torch_models.py`](Market_Regime_Prediction/torch_models.py), [`visualizations.py`](Market_Regime_Prediction/visualizations.py), [`tests/`](tests/)): Benchmarks five PyTorch neural architectures (`MLP`, `LSTM`, `GRU`, `1D-CNN`, `Transformer`) through a drop-in wrapper (`DeepRegimeClassifier`) that matches the NumPy `LogisticRegression` API, paired with diagnostic visualizations and an opaque-box/adversarial test suite.
+
+### 1.1 Current Acquisition, Replay and Live/Paper Architecture
+
+The current engine shares `TradingViewProvider`, `MarketDataCache`, `SymbolResolver` and `MarketCalendar` across CLI, notebook, historical jobs and paper warmup. Canonical `EXCHANGE:SYMBOL` identity includes interval, adjustment and session; `LEGACY:SPY_5Y`, `LEGACY_CSV:SPY` and `AMEX:SPY` are separate inputs. Bars support `1m`, `5m`, `15m`, `1h`, `4h`, `1D`, `1W`; `3h` is rejected for an upstream mapping defect. Date-only ends include the exchange-local date, while intraday instants remain UTC.
+
+**Installation:** Follow the [root quickstart](README.md#quickstart) using `.venv-tv-migration`, leaving the original `.venv` intact. The verified macOS arm64 environment is CPython 3.14.7 / pandas 3.0.3 / PyTorch 2.15.0. `requirements.txt` uses `tradingview-rs 0.4.7` at exact source `5794fe4a6f0cfc94383d588f59a389b2ab193389`, subdirectory `crates/tradingview-py`. [approved_wheels.json](docs/tradingview-rs/approved_wheels.json) records independent local-wheel and Git-install provenance; the local arm64 wheel SHA-256 is `c37a21875c9a7be235e905b357581b7b30425b15bd68f9367d20d288d61562ec`. Build requirements include Rust/Cargo, CMake and the platform C toolchain. Other-platform wheel availability is not established by the recorded local tests.
+
+**Schemas and persistence:** `QUANT_TV_CACHE_ROOT` defaults to `data/tv_cache`. Price cache schema `3` persists ordered `timestamp_utc` (UTC nanoseconds), float64 OHLCV and Boolean `is_finalized`; no missing Volume is forward-filled and incomplete bars are excluded by default. Immutable checksummed price manifests (schema `1`) bind content to logical identity, instrument, coverage, fetch time and adjustment/session provenance. Fundamental/calendar snapshots and `input_manifest_v1` complete the replay graph with fitted transforms and feature schema `phase4_quant_v1`. API series carry ISO `date`, Unix-second `timestamp` and `exchange_date`; calendars determine session-bar annualization. Full contracts and directory layouts are in [data/README.md](data/README.md#persisted-and-api-schemas).
+
+`QUANT_RUNS_DB_PATH` defaults to `data/runs.db`. WAL-safe SQLite v1 adds provenance and replay references; v2 opts in when paper is used, adding session/fill/equity/audit/reference tables. Each financial update commits balances, fills and mutable indicator/feature state together. `(session_id, bar_ts, side)` is unique. Checksummed models under `paper_models/` and deletion archives under `paper_archives/` live beside the DB. Preserve them together. Older unknown-provenance results remain inspectable without inventing an exact source.
+
+**ML:** New runs default to `purged_v2` at every partition/fold boundary, train-only scalers/imputation/winsorization/surprise scales and sealed test selection. Features are ordered `basic` 4, `extended` 14, `macro` 18, `full_quant` 24 (missing flags opt-in). Lookbacks/horizons use `bar_native`, `trading_day_scaled` or `calendar_time_scaled`, so the compatible horizon field has mode-specific units. Sequential context uses contiguous observable history, including unlabeled purge-gap rows; inference is target-free. Current fitting uses `train_only_zscore_winsor_v4`. Supported old transforms retain declared semantics; ambiguous historical v3 fundamentals fail closed rather than claiming exact replay. See [ML contracts](Market_Regime_Prediction/README.md).
+
+Macro releases must be strictly before each decision cutoff. Fundamental availability uses an assumed reporting lag (default 45 days), not verified original filing times. Latest revised calendar actuals are not first-release vintages. Quarter reconstruction/currency/eligibility guards, ETF-to-macro fallback and missingness remain explicit in `pit_disclosures`; earnings yield uses split-only Close. Upstream session application remains unverified even when a requested session was sent.
+
+**Live/paper:** [`LiveMarketHub`](web/backend/live_manager.py) shares demand-driven quote/bar subscriptions, drains the companion iterator without duplicate dispatch, and multiplexes WS `/api/live/ws`, quote SSE and status diagnostics. Bars become finalized only through a later bar or verified historical completeness after close; unknown completeness retries and reports `UNCONFIRMED_BAR_SKIPPED`. Extended sessions use historical polling. EOF/staleness reconnects recover the gap above the last finalized watermark. Run one worker with the live ownership lock; `QUANT_DISABLE_LIVE=1` disables live and paper. No upstream connection opens before demand.
+
+[`PaperTradingEngine`](web/backend/paper_engine.py) warms up, trains once, atomically publishes model artifacts, persists RUNNING and subscribes. Historical `same_bar_close_legacy` remains the default; `next_bar_open` uses the following open across gaps and leaves the final decision pending. Paper `confirmed_close_live_quote` requires a fresh valid post-decision quote in an open session. Costs, spread and sizing must match to compare fills. Pause preserves holdings; flatten leaves PAUSED; exposed stop/delete requests return `409`. No brokerage orders are sent. Browser disconnect does not stop a durable session.
+
+**Corporate-action decision:** Unverified history revisions pause execution before a financial change and preserve the ledger, including pending exits. The pinned binding lacks authoritative split/dividend events. Resume requires verified event details; price-ratio guessing and ledger rewriting are not supported. A held session may remain paused indefinitely. Offline verified-event tests do not establish an available live event source.
+
+**Retention, recovery and rollback:** Cache GC defaults to active plus two prior generations per key and 90-day aging for unreferenced data; retained History, completed jobs and paper sessions pin all transitive replay dependencies. Terminal jobs retain the newest 50 records; paper ledgers/archives have no automatic age purge. GC validates the complete reference graph under locks and aborts on unsafe or corrupt state. Recovery validates saved models/state, defaults paper to PAUSED (explicit auto-resume is opt-in), never retrains or retroactively fills, and requires reconfirmation of interrupted flatten. Stop the live worker and preserve a WAL-safe DB backup, cache, models and archives before rollback. Test recovery on a separate branch/copy; use a separate pre-v2 DB path if older code needs v1, preserving the v2 ledger. See [the operational procedure](data/README.md#recovery-and-rollback).
+
+**Verification limits:** [Phase 5](docs/tradingview-rs/phase-5-verification-report.md) and [Phase 6](docs/tradingview-rs/phase-6-verification-report.md) report their own candidate SHAs and results. Phase 6 recorded 508 offline passes and 77 browser scenarios with a pre-existing M2 harness blocker; browser paper feeds were mocked and live integration was separately skipped. Phase 7 release gates, full live prefetch and measured benchmarks require separate evidence. This guide does not claim a fully green release.
 
 ### Repository File Map
 
 | Layer | File | Core Contents |
 | :--- | :--- | :--- |
-| **Project 1** | [`pipeline.py`](Trading%20Strategies%20Backtesting%20System/pipeline.py) | `DataPipeline`: `yfinance` download, CSV parsing, MultiIndex flattening via `df.xs()`, forward-filling |
+| **Project 1** | [`pipeline.py`](Trading%20Strategies%20Backtesting%20System/pipeline.py) | `DataPipeline`: shared TradingView snapshot acquisition or explicit CSV parsing, legacy MultiIndex flattening, Volume-preserving compatibility |
+| **Provider/cache/calendar** | [`tv_provider.py`](Trading%20Strategies%20Backtesting%20System/tv_provider.py), [`tv_cache.py`](Trading%20Strategies%20Backtesting%20System/tv_cache.py), [`tv_symbols.py`](Trading%20Strategies%20Backtesting%20System/tv_symbols.py), [`market_calendar.py`](Trading%20Strategies%20Backtesting%20System/market_calendar.py) | Validated acquisition, source identity, immutable replay and session calendars |
 | **Project 1 & Integration** | [`strategy.py`](Trading%20Strategies%20Backtesting%20System/strategy.py) | `Strategy` base class, `MACrossover`, `RSIMeanReversion`, and `MLHybridStrategy` |
 | **Project 1** | [`backtester.py`](Trading%20Strategies%20Backtesting%20System/backtester.py) | `Backtest`: daily simulation loop, cash/share accounting, `cal_metrics()`, `plot_result()`, `plot_drawdown()` |
 | **Project 1 Data** | [`SPY_5_years`](Trading%20Strategies%20Backtesting%20System/SPY_5_years) | Cached 5-year daily `SPY` OHLCV CSV (`1,254` data rows under 3 header lines) |
-| **Project 2 (Core)** | [`preprocessing_pipeline.py`](Market_Regime_Prediction/preprocessing_pipeline.py) | `Pipeline`: `basic` (4F) & `extended` (14F) features, forward target, chronological splits, Z-score scaling, 3D sequences |
+| **Project 2 (Core)** | [`preprocessing_pipeline.py`](Market_Regime_Prediction/preprocessing_pipeline.py) | `Pipeline`: 4F/14F/18F/24F features, mode-aware target, purged splits, train-only transforms, observable sequences |
 | **Project 2 (Core)** | [`LogisticRegression.py`](Market_Regime_Prediction/LogisticRegression.py) | Pure-NumPy `LogisticRegression`: clipped sigmoid, class-weighted BCE loss, batch gradient descent, causal smoothing, metrics |
 | **Extension (PyTorch)** | [`torch_models.py`](Market_Regime_Prediction/torch_models.py) | `RegimeDataset`, `MLPRegimeNet`, `RecurrentRegimeNet`, `Conv1DRegimeNet`, `TransformerRegimeNet`, `DeepRegimeClassifier` |
 | **Extension (Plots)** | [`visualizations.py`](Market_Regime_Prediction/visualizations.py) | Part A (EDA), Part B (DL diagnostics & interpretability), Part C (portfolio barcode & risk-return frontier) |
@@ -50,28 +77,28 @@ The repository integrates two core quantitative modules, a PyTorch deep learning
 
 ```mermaid
 flowchart TD
-    CSV["SPY_5_years CSV or yfinance API"] --> DP["DataPipeline (pipeline.py)"]
-    DP -->|"OHLCV DataFrame (1254 x 5)"| P1["Project 1 Technical Strategies (MACrossover, RSIMeanReversion)"]
-    DP -->|"OHLCV DataFrame (1254 x 5)"| P2["Pipeline Feature & Target Engineering (preprocessing_pipeline.py)"]
-
-    P2 -->|"80/20 Split: X_train (960, 4), X_test (240, 4)"| LR["NumPy LogisticRegression (LogisticRegression.py)"]
-    P2 -->|"65/15/20 Split: 2D (N, 14) & 3D (N, 20, 14)"| DL["DeepRegimeClassifier (torch_models.py)"]
-
-    P2 -->|"Unscaled test_df (240 rows)"| HYB["MLHybridStrategy (strategy.py)"]
-    P1 -->|"Base technical signals + SMA_20"| HYB
-    LR -->|"Binary predictions (240, 1)"| HYB
-    DL -->|"Binary predictions (240, 1)"| HYB
-
-    P1 -->|"Standalone signals"| BT["Backtest Engine (backtester.py)"]
-    HYB -->|"Gated hybrid signals"| BT
-
-    BT -->|"cal_metrics() & equity curves"| VIZ["Visualizations & Notebook (visualizations.py, TradingNotebook.ipynb)"]
-    DL -->|"Loss curves, ROC/PR, attention, importance"| VIZ
+    TV["TradingView provider: exact Rust/Python binding pin"] --> CACHE["Immutable snapshots and identity-bound manifests"]
+    CSV["Explicit legacy CSV: LEGACY:SPY_5Y / LEGACY_CSV:* "] --> DP["DataPipeline / engine"]
+    CACHE --> DP
+    CAL["Exchange calendar, fundamentals and economic events"] --> CACHE
+    DP --> TECH["Technical strategies"]
+    DP --> ML["Pipeline: 4/14/18/24 features, purged splits, Train-only transforms"]
+    ML --> MODELS["NumPy, trees, soft voting and PyTorch classifiers"]
+    MODELS --> SIG["Hybrid gate / PureML hysteresis"]
+    TECH --> SIG
+    TECH --> BT["Backtest / sweep / walk-forward / stress / portfolio"]
+    SIG --> BT
+    BT --> DB["SQLite history/jobs and pinned replay inputs"]
+    BT --> UI["React diagnostics / notebook / visualizations"]
+    LIVE["Demand-driven live hub: WS/SSE, confirmed bars"] --> PAPER["Train-once paper models and atomic ledger"]
+    CACHE --> PAPER
+    PAPER --> DB
+    PAPER --> UI
 ```
 
 ### Exact Data-Shape Trace (From Raw CSV to Backtest Output)
 
-Tracking array and DataFrame dimensions across modules makes the entire pipeline concrete:
+This trace preserves the original daily `LEGACY:SPY_5Y` / `legacy_v1` teaching example. Purged split sizes and current inference context differ as described in §1.1; do not use these counts as migrated acceptance expectations. Tracking dimensions makes the original pipeline concrete:
 
 ```text
 1. Raw File: "Trading Strategies Backtesting System/SPY_5_years"
@@ -121,28 +148,26 @@ Project 1 separates **data loading** (`DataPipeline`), **trading rule calculatio
 - **Class (`class`) and Instance (`self`):** A class is a Python type definition bundling data attributes (variables stored on `self`) and methods (functions operating on `self`). When you call `bt = Backtest(...)`, Python allocates a new object instance and invokes `__init__` to initialize its attributes.
 - **Inheritance & `super()`:** Writing `class MACrossover(Strategy):` makes `MACrossover` a subclass (child class) of `Strategy` (the base/parent class). It inherits methods like `execute_trade()` and `calculate_return()` automatically without duplicating code. Calling `super().__init__(...)` runs the parent class's constructor so shared setup (like `self.data`) is executed once.
 - **`@property` and `@staticmethod`:** `@property` exposes a method as a readable attribute (allowing `strategy.signal` instead of `strategy.signal()`), optionally paired with a `@<name>.setter` method for assignment. `@staticmethod` defines a utility function inside a class namespace that does not receive `self` and can be called directly as `Strategy._extract_single_ticker(...)`.
-- **`DataFrame`, `DatetimeIndex`, and `MultiIndex`:** A Pandas `DataFrame` is a two-dimensional labeled table with row indices and column labels. Financial bars use a `DatetimeIndex` (chronologically ordered timestamps) and columns for `Open`, `High`, `Low`, `Close`, and `Volume` (collectively called **OHLCV**). A `MultiIndex` stores hierarchical tuples as column labels—for example `('Close', 'SPY')`—which occurs when `yfinance` returns data grouped by ticker.
+- **`DataFrame`, `DatetimeIndex`, and `MultiIndex`:** A Pandas `DataFrame` is a two-dimensional labeled table with row indices and column labels. Financial bars use a `DatetimeIndex` (chronologically ordered timestamps) and columns for `Open`, `High`, `Low`, `Close`, and `Volume` (collectively called **OHLCV**). A `MultiIndex` stores hierarchical tuples as column labels—for example `('Close', 'SPY')`—as retained in legacy multi-ticker CSV exports or compatibility frames.
 
 ---
 
 ### 2.1 `DataPipeline` (`Trading Strategies Backtesting System/pipeline.py`)
 
-`DataPipeline` acquires and standardizes historical OHLCV tables either from Yahoo Finance (`yfinance`) or from cached local CSV files.
+`DataPipeline` acquires historical OHLCV through the shared TradingView provider/cache and reads explicit local CSV files without replacing their identity.
 
 #### Constructor & Input Normalization (`__init__`, `intervals`)
-- Stores `start_date`, `end_date`, `self.interval = intervals` (default `"1d"` for daily bars), and initializes `self.data = None`.
+- Stores `start_date`, `end_date`, `self.interval` (canonical default `"1D"`; supported interval aliases normalize explicitly), and initializes `self.data = None`.
 - **Type validation with `isinstance()`:** Rather than crashing later if a caller passes `"SPY"` (a string) instead of `["SPY"]` (a list), `__init__` checks `isinstance(ticker, str)` and normalizes comma- or space-separated ticker strings into a `list` of strings (`[t.strip() for t in ticker.replace(',', ' ').split() if t.strip()]`). Any non-string, non-list type raises `TypeError`.
 - **Property alias (`intervals`):** Because some callers read or mutate `pipeline.intervals` while the underlying attribute is `self.interval`, `@property def intervals` and `@intervals.setter` expose both names over the same attribute.
 
-#### Live Download & Local CSV Loading (`download_data`, `fetch_data`)
-- **`download_data()`:** Calls `yf.download(self.ticker, start=..., end=..., interval=self.interval, group_by='ticker', auto_adjust=True)`.
-  - **`auto_adjust=True`:** Historical prices are adjusted retroactively for stock splits (e.g., a 2-for-1 split halves prior historical prices so no artificial `-50%` price drop appears in return calculations) and cash dividends.
-  - Raises `ValueError` if Yahoo Finance returns an empty dataset, flattens any MultiIndex via `_normalize_columns()`, applies `.ffill().dropna(how='all')`, and caches the result to disk (`<TICKER>_Market`).
-  - **Forward-filling (`.ffill()`):** Propagates the last valid observation forward across isolated missing timestamps (such as exchange halts or mismatched calendar rows), and `.dropna(how='all')` removes rows where every column is `NaN` (`Not a Number`).
-- **`fetch_data(file_path)`:** Inspects the first two rows (`pd.read_csv(file_path, nrows=2)`) to detect whether the CSV was exported with a two-level `MultiIndex` header (like `SPY_5_years`, whose first three lines are `Price,Close,...`, `Ticker,SPY,...`, and `Date,,,,,`). If detected, it reads with `header=[0, 1], index_col=0, parse_dates=True`; otherwise it reads a flat single-header CSV.
+#### Historical Acquisition and Local CSV Loading (`download_data`, `fetch_data`)
+- **`download_data()`:** Uses `MarketDataCache.get_ohlcv()` through the shared provider for immutable acquisition. The compatible `download_data()` method can additionally export `<TICKERS>_Market` CSV (`save_csv=True` by default) or optional Parquet, while engine/cache loads use the immutable store. Exchange identity, interval, adjustment/session settings, completeness and partial-history policy remain explicit; price content and replay identity are pinned separately. Multi-symbol compatibility shapes remain supported.
+- **Adjustment:** Public settings include `dividends`, `splits`, `unadjusted`/`none`. Crypto can use an explicitly disclosed unadjusted fallback. Requested/sent session is recorded, while applied upstream session remains unverified. Revisions trigger coherent cache refresh, never a guessed splice of adjusted histories.
+- **`fetch_data(file_path)`:** Detects legacy multi-header OHLCV CSVs such as `SPY_5_years` (the `Price`, `Ticker`, `Date` header rows), or reads a flat single-header file. Legacy price-column forward filling preserves missing/zero Volume; no synthetic missing timestamps or volumes are created. The original file remains unchanged.
 
 #### MultiIndex Flattening (`_normalize_columns`)
-When `yfinance` returns a two-level column `MultiIndex` for a single ticker, downstream code still needs simple column access like `df['Close']` rather than `df[('Close', 'SPY')]`. `_normalize_columns()` detects which header level holds OHLCV names (`{'Open', 'High', 'Low', 'Close', 'Adj Close', 'Volume'}`) versus ticker names, then calls Pandas' cross-section method `df.xs()`:
+When a legacy/compatibility frame has a two-level column `MultiIndex` for a single ticker, downstream code still needs simple column access like `df['Close']` rather than `df[('Close', 'SPY')]`. `_normalize_columns()` detects which header level holds OHLCV names (`{'Open', 'High', 'Low', 'Close', 'Adj Close', 'Volume'}`) versus ticker names, then calls Pandas' cross-section method `df.xs()`:
 
 ```python
 # In pipeline.py (_normalize_columns)
@@ -211,7 +236,9 @@ sig = sig.ffill().fillna(0).astype(int)
 
 `Backtest` takes `asset_data`, a `Strategy` object, and `starting_cash=100000`, and simulates daily discrete share trading.
 
-#### Daily Simulation Loop (`run()`)
+#### Legacy Daily Simulation Loop (`run()`)
+
+This walkthrough illustrates `same_bar_close_legacy`. Current `next_bar_open` executes at the following open (including gaps), leaves final decisions pending, and carries explicit costs/sizing and calendar annualization. Paper quote execution is a separate mode described in §1.1.
 1. Resets state (`current_cash = starting_cash`, `cur_own_stocks = 0`, `money_invested = 0`, `trade_history = {}`, `tot_net_worth = {}`, `trade_profits = []`).
 2. Calls `self.strat.generate_signal()`, `self.strat.execute_trade()`, and `self.strat.calculate_return()`, copying any generated columns (such as `signal`, `position`, and indicator series) onto `self.data` if `self.data` is not the exact same object as `self.strat.data`.
 3. Iterates chronologically row-by-row over `(index, row)` in `self.data.iterrows()`:
@@ -227,7 +254,7 @@ Let $V_t$ denote `tot_net_worth` on day $t$, $V_0 = \text{starting\_cash}$, $r_t
 
 - **Total Return (`"Total returns"`):**
   $$\text{Total Return} = \frac{V_T - V_0}{V_0}$$
-- **Annualized Sharpe Ratio (`"Sharpe Ratio"`):** Measures average daily return per unit of daily return volatility, scaled to an annual trading year of $252$ trading days (assuming a `0%` risk-free rate):
+- **Annualized Sharpe Ratio (`"Sharpe Ratio"`):** Measures average daily return per unit of daily return volatility, scaled here to a legacy annual year of $252$ trading days (assuming a `0%` risk-free rate). Migrated intraday/weekly/crypto runs use the supplied calendar-derived factor rather than a universal 252:
   $$\text{Sharpe} = \sqrt{252} \cdot \frac{\bar{r}}{\sigma_r}$$
   Returns `0.0` if $\sigma_r = 0$ (e.g., if the strategy stayed in cash the entire period).
 - **Maximum Drawdown (`"Max drawdown"`):** Worst percentage decline from any historical equity peak $\text{Peak}_t = \max_{s \le t} V_s$ to a subsequent trough:
@@ -304,7 +331,7 @@ Lines 131–133 then explicitly restore `NaN` wherever `future_close` or `sma_50
 > Short-horizon equity returns (`5` trading days) exhibit strong short-term mean reversion: after a sharp 5-day rally, prices frequently pause or pull back over the next 5 days even during a healthy bull market. Defining the label as $\text{Close}_{t+5} > \text{Close}_t$ therefore correlates *negatively* with positive trend and RSI strength, inverting learned feature weights. Anchoring the target to $\text{SMA}_{50,t}$ asks whether the market remains in an intermediate bullish trend 5 trading days from now, aligning the label cleanly with trend-regime persistence.
 
 #### Chronological Splits & Zero-Leakage Standardization
-In time-series machine learning, randomly shuffling rows causes **data leakage** (future observations appear in the training set and autocorrelation lets the model memorize local temporal neighborhoods). Both split methods preserve strict chronological order:
+In time-series machine learning, randomly shuffling rows causes **data leakage** (future observations appear in the training set and autocorrelation lets the model memorize local temporal neighborhoods). The following counts illustrate explicit `legacy_v1`; chronology and Train-only scaling alone do not purge forward-label overlap. Current `purged_v2` additionally removes boundary-crossing labels at every partition and fold. Both teaching split methods preserve chronological order:
 
 1. **`train_test_split_scale(train_ratio=0.8)`** (Core Project 2):
    - Training set: first `80%` (`960` days: `2021-11-11` to `2025-09-10`, `67.40%` Bullish).
@@ -321,7 +348,7 @@ Any zero-variance column ($\sigma_{\text{train}, j} = 0$) is clamped to `1e-10` 
 #### Sliding-Window 3D Sequence Construction (`create_sequences`)
 Tabular models (`LogisticRegression`, `MLP`) read a 2D array of shape `(N, F)` (`N` days $\times$ `F` features), evaluating each day independently. Sequence models (`LSTM`, `GRU`, `1D-CNN`, `Transformer`) require a 3D array of shape `(num_windows, L, F)`, where each sample $i$ is a chronological window of $L = 20$ consecutive trading days $[t - 19, \dots, t]$.
 
-If you slice 20-day windows strictly inside `X_va_2d` (`180` rows), you would lose the first `19` days and end up with `161` predictions instead of `180`—misaligning with the 240-day test backtest. `Pipeline.create_sequences(..., prev_features_2d=...)` solves this without leakage by prepending the last `seq_len - 1` (`19`) rows from the end of the **preceding** chronological split:
+In this legacy contiguous example, if you slice 20-day windows strictly inside `X_va_2d` (`180` rows), you would lose the first `19` days and end up with `161` predictions instead of `180`—misaligning with the 240-day test backtest. `Pipeline.create_sequences(..., prev_features_2d=...)` solves this without leakage by prepending the last `seq_len - 1` (`19`) rows from the end of the **preceding** chronological split:
 
 ```python
 # In preprocessing_pipeline.py (Pipeline.create_sequences)
@@ -339,7 +366,8 @@ X_seq = np.lib.stride_tricks.as_strided(full_features, shape=shape, strides=stri
 ```
 
 - `np.lib.stride_tricks.as_strided(...).copy()` constructs all sliding windows in vectorized memory strides rather than a slow Python `for` loop, immediately copying into independent contiguous memory so mutating `X_seq` never aliases `full_features`.
-- Result: `X_tr_3d` has `780 - 20 + 1 = 761` windows (no prior split exists), `X_va_3d` has `180` windows (using 19 trailing training rows), and `X_te_3d` has `240` windows (using 19 trailing validation rows)—aligned 1-to-1 with `ext_test_df` (`240` days).
+- Current purged runs instead obtain context from contiguous observable feature history, including unlabeled purge-gap rows, transformed with frozen Train state. Do not concatenate only supervised partitions across gaps; `seq_len=1` needs no previous rows.
+- Legacy result: `X_tr_3d` has `780 - 20 + 1 = 761` windows (no prior split exists), `X_va_3d` has `180` windows (using 19 trailing training rows), and `X_te_3d` has `240` windows (using 19 trailing validation rows)—aligned 1-to-1 with `ext_test_df` (`240` days).
 
 ---
 
@@ -675,21 +703,18 @@ All five PyTorch models trained on Apple Silicon (`mps`) with early stopping res
 #### Running the Project Locally
 
 ```bash
-# 1. Create and activate environment (Python 3.12+ recommended)
-python -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-
-# 2. Launch Jupyter Notebook inside the backtester folder (required for direct relative imports)
+# From repository root after the root quickstart installation and scratch-path setup
+# Preserve the original .venv and set DB/cache/plotting paths before any app imports.
+source .venv-tv-migration/bin/activate
 cd "Trading Strategies Backtesting System"
-jupyter notebook TradingNotebook.ipynb
+../.venv-tv-migration/bin/jupyter notebook TradingNotebook.ipynb
 ```
 
 ---
 
 ### 8.2 Verification Test Suite Summary (`tests/`)
 
-The repository includes an extensive multi-layered automated test suite designed independently of the implementation:
+The original suite inventory below is historical teaching context, not a current release-pass count. Use [root verification guidance](README.md#verification--test-suites) and the current isolation-aware runner for current discovery, phase gates, dual baselines, browser acceptance and five harnesses. Set all four disposable storage variables before imports. The repository includes a multi-layered automated suite:
 
 - **4-Tier Opaque-Box E2E Suite ([`tests/e2e/`](tests/e2e/run_tests.py)):** Total of `89` tests structured around mathematical reference oracles defined in [`test_helpers.py`](tests/e2e/test_helpers.py):
   - **Tier 1 — Feature Coverage ([`test_tier1_features.py`](tests/e2e/test_tier1_features.py), `38` tests):** Verifies all 14 stationary features against mathematical formulas, chronological 65/15/20 splits, zero-leakage Z-score statistics, 3D warmup sequence generation, all PyTorch network forward/shape contracts, and baseline `LogisticRegression`.
@@ -699,11 +724,11 @@ The repository includes an extensive multi-layered automated test suite designed
 - **Milestone Challenge, Stress & Adversarial Suites (`tests/challenge_m1..m4_harness.py`, `test_stress_*.py`, `test_adversarial_*.py`):** Additional targeted suites verifying memory isolation (`RegimeDataset` tensor mutation guards), numerical finite-difference gradient checks verifying `compute_gradient()` against `compute_cost()`, recurrent gate parameter ratios (`75.0%`), 1D/2D/4D tensor rejection guards, self-attention softmax row-sum invariants (`== 1.0`), and extreme data corruption (`Inf`/`NaN`/subnormals).
 
 ```bash
-# Run the 4-tier E2E test runner from repository root
-python tests/e2e/run_tests.py
-
-# Run all unit/stress/adversarial tests
-python -m unittest discover -s tests -p "*.py"
+# From repository root, with disposable storage paths already exported
+# The runner isolates legacy unit/API, four-tier E2E and all five harnesses.
+.venv-tv-migration/bin/python scripts/run_all_tests.py --existing-only --workspace-mode both
+# Run phase-specific suites separately; check current flags first.
+.venv-tv-migration/bin/python scripts/run_all_tests.py --help
 ```
 
 ---
@@ -716,7 +741,7 @@ Use these 11 technical questions to verify your understanding before a presentat
 <summary><strong>1. Why does <code>DataPipeline.__init__</code> use <code>isinstance()</code> and why does <code>_normalize_columns()</code> call <code>df.xs()</code>?</strong></summary>
 
 - `isinstance(ticker, str)` checks runtime type membership so callers can pass either a single string (`"SPY"` or `"SPY, QQQ"`) or a `list` (`["SPY"]`); strings are split and wrapped into a list so downstream code always iterates over a uniform `list` structure.
-- When `yfinance` returns a two-level column `MultiIndex` (e.g., `('Close', 'SPY')`), `df.xs(target_ticker, axis=1, level=ticker_level)` takes a cross-section along axis `1`, extracting every OHLCV series belonging to `target_ticker` and dropping the ticker level so `df['Close']` returns a flat `Series`.
+- When a legacy/compatibility frame has a two-level column `MultiIndex` (e.g., `('Close', 'SPY')`), `df.xs(target_ticker, axis=1, level=ticker_level)` takes a cross-section along axis `1`, extracting every OHLCV series belonging to `target_ticker` and dropping the ticker level so `df['Close']` returns a flat `Series`.
 
 </details>
 
@@ -747,6 +772,7 @@ Use these 11 technical questions to verify your understanding before a presentat
 <details>
 <summary><strong>5. How does <code>Pipeline</code> prevent data leakage during splitting and scaling?</strong></summary>
 
+- Current `purged_v2` removes labels whose future price window crosses each Train/Val/Tune/Test or fold boundary; `legacy_v1` preserves the historical teaching counts.
 - First, splits are strictly chronological (`iloc[:split_idx]`, never random shuffling), ensuring all training dates precede validation and test dates.
 - Second, Z-score parameters ($\mu_{\text{train}}$ and $\sigma_{\text{train}}$) are computed exclusively on the training split (`X_train_raw`) and reused unchanged to transform `X_val` and `X_test`. Computing $\mu$ and $\sigma$ over the entire dataset would leak future price distributions into training.
 
@@ -771,7 +797,8 @@ Use these 11 technical questions to verify your understanding before a presentat
 <details>
 <summary><strong>8. How does <code>Pipeline.create_sequences()</code> keep Validation (`180` rows) and Test (`240` rows) lengths unchanged when creating 20-day windows?</strong></summary>
 
-- By passing `prev_features_2d` (e.g., `X_tr_2d` when building `X_va_3d`, and `X_va_2d` when building `X_te_3d`), `create_sequences()` prepends the trailing `seq_len - 1 = 19` rows from the *immediately preceding* historical split before striding 20-day windows. Thus the first validation window uses `[19 last train rows, row 0 of val]`, yielding `180` aligned validation sequences and `240` aligned test sequences without using any future data.
+- The displayed 180/240 counts belong to the contiguous `legacy_v1` example. Current purged runs use observable history including unlabeled gaps, never future labels.
+- In the teaching example, by passing `prev_features_2d` (e.g., `X_tr_2d` when building `X_va_3d`, and `X_va_2d` when building `X_te_3d`), `create_sequences()` prepends the trailing `seq_len - 1 = 19` rows from the *immediately preceding* historical split before striding 20-day windows. Thus the first validation window uses `[19 last train rows, row 0 of val]`, yielding `180` aligned validation sequences and `240` aligned test sequences without using any future data.
 
 </details>
 
@@ -841,7 +868,7 @@ Use these 11 technical questions to verify your understanding before a presentat
 - **ROC-AUC & PR-AP:** Threshold-free ranking metrics integrating True Positive Rate vs. False Positive Rate (`ROC-AUC`) and Precision vs. Recall (`PR-AP`) across all probability cutoffs.
 - **RSI (Relative Strength Index):** Momentum oscillator scaled to $[0, 100]$ comparing average recent gains against average recent losses over a lookback window (`14` days).
 - **Self-Attention:** Mechanism computing pairwise similarity scores between query and key projections of all steps in a sequence, producing softmax weights over value vectors.
-- **Sharpe Ratio (Annualized):** Mean daily portfolio return divided by daily return standard deviation, multiplied by $\sqrt{252}$ trading days per year.
+- **Sharpe Ratio (Annualized):** Mean daily portfolio return divided by daily return standard deviation, multiplied by the square root of the supplied annualization factor; $\sqrt{252}$ is the legacy daily example, while migrated runs use calendar-derived expected bars.
 - **Sigmoid ($\sigma(z)$):** Smooth monotonic function $\frac{1}{1 + e^{-z}}$ mapping real logits to probabilities in $(0, 1)$.
 - **SMA (Simple Moving Average):** Equal-weighted mean of the last $N$ prices.
 - **Stationarity (in Feature Engineering):** Property of transformed variables (such as percentage returns or price-to-SMA ratios) whose scale and statistical range remain comparable across multi-year price growth.
