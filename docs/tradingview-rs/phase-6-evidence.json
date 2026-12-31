@@ -1,0 +1,433 @@
+{
+  "phase": 6,
+  "base": "7513125292e128553384b2c1f8889b496197485d",
+  "candidate": "a9e52ed793eb1f859d7cdae8a03cf2224420676e",
+  "tree": "bbb43ea48b59d559cea74e71cc77fce7a9d2c900",
+  "frozen_v3": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
+  "upstream": "5794fe4a6f0cfc94383d588f59a389b2ab193389",
+  "local_evidence": "/private/tmp/quant-p6.wG6KC0wy",
+  "environment": {
+    "QUANT_RUNS_DB_PATH": "$D/<gate>.db",
+    "QUANT_TV_CACHE_ROOT": "$D/cache-<gate>",
+    "MPLCONFIGDIR": "$D/mpl",
+    "XDG_CACHE_HOME": "$D/xdg",
+    "PYTHONDONTWRITEBYTECODE": 1,
+    "KMP_DUPLICATE_LIB_OK": true,
+    "OMP_NUM_THREADS": 1,
+    "LIVE_TV_TESTS": "unset"
+  },
+  "gates": {
+    "frontend_build": {
+      "command": "npm --prefix web/frontend run build",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "frontend_build.log",
+      "sha256": "d228f058cd3b55bc50492c9a1dcbf4717ff7be40b87a1d806cc478c1b9668cac"
+    },
+    "compat_v1": {
+      "command": ".venv-tv-migration/bin/python $D/probes/version_replay_probe.py v1 current",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "compat_v1.log",
+      "sha256": "2648203e8f2aec645a3e4f64e753b08976dbdc19967b32e80e78e98cb2eb1cde"
+    },
+    "compat_v2": {
+      "command": ".venv-tv-migration/bin/python $D/probes/version_replay_probe.py v2 current",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "compat_v2.log",
+      "sha256": "8df51fa57255fef4dbdb6fcdd3ac886a14506bb414b1e2511828681543209173"
+    },
+    "phase6": {
+      "command": ".venv-tv-migration/bin/python scripts/run_all_tests.py --phase6-only --json-out $D/phase6.json",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "phase6.log",
+      "sha256": "2c3b216f26651b43250aeed4e3d03044c2d71354414ff9d408827357ba4ea31d"
+    },
+    "compat_v3": {
+      "command": ".venv-tv-migration/bin/python $D/probes/version_replay_probe.py v3 current",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "compat_v3.log",
+      "sha256": "04c31be661b3d0bb70be8b985b9c1de0c44e8b4081eafd9987181648f494f88c"
+    },
+    "gap_v1": {
+      "command": ".venv-tv-migration/bin/python $D/probes/gap_replay_probe.py v1",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "gap_v1.log",
+      "sha256": "077d20a247c216f19aa4cce82a5b9d14b9012c1d122960ed76dc31b576f64e24"
+    },
+    "br_p2": {
+      "command": ".venv-tv-migration/bin/python scripts/run_phase2_browser_smoke.py --json-out $D/br_p2.json",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "br_p2.log",
+      "sha256": "9b0ab6081538304653b5082859eb17b2a14d444a25836e833f2afb9ad2191ba6"
+    },
+    "gap_v2": {
+      "command": ".venv-tv-migration/bin/python $D/probes/gap_replay_probe.py v2",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "gap_v2.log",
+      "sha256": "bd4692b0270a66d214e1bd1bdd6970dd9ee8cba5507d6d0461ed767ae643b5bd"
+    },
+    "gap_v3": {
+      "command": ".venv-tv-migration/bin/python $D/probes/gap_replay_probe.py v3",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "gap_v3.log",
+      "sha256": "b30b450834fd6645277db7e9ec2eb9de0acbf732761ef9e645a8cc6e923781be"
+    },
+    "gap_v3-late": {
+      "command": ".venv-tv-migration/bin/python $D/probes/gap_replay_probe.py v3-late",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "gap_v3-late.log",
+      "sha256": "d63a7d10bd4e52c801503ea934c4ee282bd330b9c34290309aabb0be5f53ebab"
+    },
+    "identical": {
+      "command": ".venv-tv-migration/bin/python $D/probes/v3_identical_state_probe.py",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "identical.log",
+      "sha256": "aafc86d597df5646003ec8ef5a2ce711b7e654b83de7f37b3331eea0ad66b597"
+    },
+    "br_p3": {
+      "command": ".venv-tv-migration/bin/python scripts/run_phase3_browser_smoke.py --json-out $D/br_p3.json",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "br_p3.log",
+      "sha256": "cd36be62c4a213e37a0a5ca29d8dbd59223d45f983c57673b42b121322865bbb"
+    },
+    "baseline_b_guard": {
+      "command": ".venv-tv-migration/bin/python scripts/capture_tv_phase4_baseline_b.py",
+      "exit_code": 2,
+      "expected": 2,
+      "log": "baseline_b_guard.log",
+      "sha256": "25c4e79e03233c74c4d42f98ca218674b7fa2b89c7414ea8369f10e9e6845c17"
+    },
+    "baseline_a_mig": {
+      "command": ".venv-tv-migration/bin/python scripts/verify_legacy_baseline.py --json-out $D/baseline_a_mig.json",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "baseline_a_mig.log",
+      "sha256": "3fd8cac9b223963e04f3c09a648930d2cb02e7be52b1bbc9a3be574a395c282e"
+    },
+    "baseline_a_leg": {
+      "command": ".venv/bin/python scripts/verify_legacy_baseline.py --json-out $D/baseline_a_leg.json",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "baseline_a_leg.log",
+      "sha256": "3fd8cac9b223963e04f3c09a648930d2cb02e7be52b1bbc9a3be574a395c282e"
+    },
+    "phase0": {
+      "command": ".venv-tv-migration/bin/python scripts/run_all_tests.py --phase0-only --json-out $D/phase0.json",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "phase0.log",
+      "sha256": "99e40ca69b3c703c4e805378b16d42622eb1747a7d8d136ae06e8b3606fedf61"
+    },
+    "phase1": {
+      "command": ".venv-tv-migration/bin/python scripts/run_all_tests.py --phase1-only --json-out $D/phase1.json",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "phase1.log",
+      "sha256": "07e51e7f1aff3003ef3df4ed4b53a8bc14ea7955ce97da1b6b3744e4d0d01c11"
+    },
+    "br_p4": {
+      "command": ".venv-tv-migration/bin/python scripts/run_phase4_browser_smoke.py --json-out $D/br_p4.json",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "br_p4.log",
+      "sha256": "54e352316e6ce70d1f961b5dc68c9c01c2b9aaab9f1c2c087777094e4c439f7c"
+    },
+    "br_p5": {
+      "command": ".venv-tv-migration/bin/python scripts/run_phase5_browser_smoke.py --json-out $D/br_p5.json",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "br_p5.log",
+      "sha256": "adbfa83a307270b08054336f972fdda1afe1e6671e49e5e9578039f513436b10"
+    },
+    "br_p6": {
+      "command": ".venv-tv-migration/bin/python scripts/run_phase6_browser_smoke.py --json-out $D/br_p6.json",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "br_p6.log",
+      "sha256": "74bf10c5d9787d6926db9653f81d8bc8429cff244e54c14a5bece76c785f42a4"
+    },
+    "phase2": {
+      "command": ".venv-tv-migration/bin/python scripts/run_all_tests.py --phase2-only --json-out $D/phase2.json",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "phase2.log",
+      "sha256": "691e9074d31410291637fff18cfe8d8977a18815360df8e51def90f69f538600"
+    },
+    "phase4": {
+      "command": ".venv-tv-migration/bin/python scripts/run_all_tests.py --phase4-only --json-out $D/phase4.json",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "phase4.log",
+      "sha256": "f001b1deb611b578c870dbf0ed9ebdc8500395ed5f6c3e472177cf8aa2f64d4a"
+    },
+    "phase5": {
+      "command": ".venv-tv-migration/bin/python scripts/run_all_tests.py --phase5-only --json-out $D/phase5.json",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "phase5.log",
+      "sha256": "8a085c8ffc1ad77186f64455c7867d11e03ba072486e73d907054adb0bdb69b9"
+    },
+    "phase3": {
+      "command": ".venv-tv-migration/bin/python -m unittest discover -s tests -p test_intraday_and_calendar.py -v",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "phase3.log",
+      "sha256": "e7d1be49ea68ea1a52723d32909ed904ef2635dce576a5274ddea17f5df687fc"
+    },
+    "existing_both": {
+      "command": ".venv-tv-migration/bin/python scripts/run_all_tests.py --existing-only --workspace-mode both --timeout 1000 --json-out $D/existing_both.json",
+      "exit_code": 1,
+      "expected": 1,
+      "log": "existing_both.log",
+      "sha256": "0d3a226f8bafd4a87ca90b375e2c743f11cd00af8a3c288b4f7394d75902def4"
+    },
+    "integrity": {
+      "command": ".venv-tv-migration/bin/python -",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "integrity.log",
+      "sha256": "17c4d40a138d06a1b8981918bd198ab57d33b8be83bbe502665cd9a0044f2e16",
+      "stdin": "import sys,json,pathlib\nsys.path.insert(0,'scripts')\nfrom phase0_readiness import validate_accepted_db_integrity_reference\np=pathlib.Path('docs/tradingview-rs')\nok,errors,_=validate_accepted_db_integrity_reference(p/'phase-2-db-integrity-reference.json',json.loads((p/'phase-0-evidence.json').read_text())['protected_files_post_completion'],pathlib.Path.cwd())\nprint(ok,errors)\nassert ok and not errors"
+    }
+  },
+  "offline": {
+    "0": {
+      "discovered": 68,
+      "executed": 68,
+      "passed": 68,
+      "skipped": 0,
+      "failed": 0,
+      "errors": 0
+    },
+    "1": {
+      "discovered": 47,
+      "executed": 47,
+      "passed": 47,
+      "skipped": 0,
+      "failed": 0,
+      "errors": 0
+    },
+    "2": {
+      "discovered": 53,
+      "executed": 53,
+      "passed": 53,
+      "skipped": 0,
+      "failed": 0,
+      "errors": 0
+    },
+    "4": {
+      "discovered": 200,
+      "executed": 200,
+      "passed": 200,
+      "skipped": 0,
+      "failed": 0,
+      "errors": 0
+    },
+    "5": {
+      "discovered": 40,
+      "executed": 40,
+      "passed": 40,
+      "skipped": 0,
+      "failed": 0,
+      "errors": 0
+    },
+    "6": {
+      "discovered": 90,
+      "executed": 90,
+      "passed": 90,
+      "skipped": 0,
+      "failed": 0,
+      "errors": 0
+    },
+    "3": {
+      "executed": 10,
+      "passed": 10,
+      "skipped": 0
+    }
+  },
+  "browser": {
+    "2": {
+      "scenarios": 21,
+      "errors": 0
+    },
+    "3": {
+      "scenarios": 9,
+      "errors": 0
+    },
+    "4": {
+      "scenarios": 15,
+      "errors": 0
+    },
+    "5": {
+      "scenarios": 6,
+      "errors": 0
+    },
+    "6": {
+      "scenarios": 26,
+      "errors": 0
+    }
+  },
+  "workspaces": {
+    "workspace_A": {
+      "unit_api": {
+        "discovered": 347,
+        "executed": 347,
+        "passed": 347,
+        "skipped": 0,
+        "failed": 0,
+        "errors": 0
+      },
+      "e2e": {
+        "discovered": 89,
+        "executed": 89,
+        "passed": 89,
+        "skipped": 0,
+        "failed": 0,
+        "errors": 0
+      },
+      "harnesses": {
+        "tests/challenge_m1_harness.py": "passed",
+        "tests/challenge_m2_harness.py": "failed",
+        "tests/challenge_m3_harness.py": "passed",
+        "tests/challenge_m4_harness.py": "passed",
+        "tests/stress_test_challenger2.py": "passed"
+      }
+    },
+    "workspace_B": {
+      "unit_api": {
+        "discovered": 347,
+        "executed": 347,
+        "passed": 347,
+        "skipped": 0,
+        "failed": 0,
+        "errors": 0
+      },
+      "e2e": {
+        "discovered": 89,
+        "executed": 89,
+        "passed": 89,
+        "skipped": 0,
+        "failed": 0,
+        "errors": 0
+      },
+      "harnesses": {
+        "tests/challenge_m1_harness.py": "passed",
+        "tests/challenge_m2_harness.py": "failed",
+        "tests/challenge_m3_harness.py": "passed",
+        "tests/challenge_m4_harness.py": "passed",
+        "tests/stress_test_challenger2.py": "passed"
+      }
+    }
+  },
+  "live": "Skipped separately",
+  "phase6_files": {
+    "test_paper_trading_and_parity.py": 34,
+    "test_paper_rollover.py": 13,
+    "test_paper_accounting.py": 11,
+    "test_phase6_strategy.py": 11,
+    "test_phase6_execution.py": 17,
+    "test_phase6_api.py": 4
+  },
+  "phase6_browser": {
+    "passed": true,
+    "modes": {
+      "production": {
+        "passed": true,
+        "scenarios": {
+          "no_live_demand_on_load": true,
+          "historical_sweep_wfa_stress_mc_propagation": true,
+          "flat_creation_chart_fills_kpis_disclosures": true,
+          "session_isolation_and_snapshot_ordering": true,
+          "corporate_action_pause_preserves_ledger_and_blocks_financial_actions": true,
+          "pause_resume_flatten_and_409": true,
+          "shared_ws_reconnect_resubscribe": true,
+          "refresh_restores_selected_session_ledger": true,
+          "export_stop_safe_delete_204": true,
+          "flatten_and_stop": true,
+          "crypto_adjustment_and_sizing": true,
+          "mode_switch_subscription_cleanup": true,
+          "default_event_sse_fallback_and_cleanup": true
+        },
+        "scenarios_count": 13,
+        "errors": []
+      },
+      "vite_strictmode": {
+        "passed": true,
+        "scenarios": {
+          "no_live_demand_on_load": true,
+          "historical_sweep_wfa_stress_mc_propagation": true,
+          "flat_creation_chart_fills_kpis_disclosures": true,
+          "session_isolation_and_snapshot_ordering": true,
+          "corporate_action_pause_preserves_ledger_and_blocks_financial_actions": true,
+          "pause_resume_flatten_and_409": true,
+          "shared_ws_reconnect_resubscribe": true,
+          "refresh_restores_selected_session_ledger": true,
+          "export_stop_safe_delete_204": true,
+          "flatten_and_stop": true,
+          "crypto_adjustment_and_sizing": true,
+          "mode_switch_subscription_cleanup": true,
+          "default_event_sse_fallback_and_cleanup": true
+        },
+        "scenarios_count": 13,
+        "errors": []
+      }
+    },
+    "limitations": [
+      "Mocked REST/WS/SSE; backend financial correctness and real proxy routing are separate gates."
+    ],
+    "scenarios_count": 26
+  },
+  "baseline_a_leg": {
+    "checks": 313,
+    "mismatches": 0,
+    "python": "3.14.7 (v3.14.7:823f0323ee6, Aug  5 2026, 07:07:01) [Clang 21.0.0 (clang-2100.1.1.101)]"
+  },
+  "baseline_a_mig": {
+    "checks": 313,
+    "mismatches": 0,
+    "python": "3.14.7 (v3.14.7:823f0323ee6, Aug  5 2026, 07:07:01) [Clang 21.0.0 (clang-2100.1.1.101)]"
+  },
+  "fingerprint": "2eb6f0a82434631e90770f7053fb62b07419f02fd7785f387a8e4e22de99a8de",
+  "regression_delta": {
+    "known_preexisting_failures": [
+      "workspace_A:tests/challenge_m2_harness.py:line383_SyntaxError",
+      "workspace_B:tests/challenge_m2_harness.py:line383_SyntaxError"
+    ],
+    "new_regressions": [],
+    "changed_signatures": [],
+    "reduced_discovery": [],
+    "has_new_regression": false
+  },
+  "python": "3.14.7 (v3.14.7:823f0323ee6, Aug  5 2026, 07:07:01) [Clang 21.0.0 (clang-2100.1.1.101)]",
+  "integrity": "validate_accepted_db_integrity_reference with Phase 2 reference and Phase 0 protected_files_post_completion returned True with no errors. Absent idle sidecars allowed by PHASE4-NOTE-20261229-WAL-SIDECAR-CLEAN-CLOSE.",
+  "status": "closed locally",
+  "review": {
+    "model": "codex/gpt-6.3-astra",
+    "effort": "high",
+    "sole_reviewer": true,
+    "verdict": "LGTM",
+    "frozen_at": "a9e52ed793eb1f859d7cdae8a03cf2224420676e",
+    "nits": [],
+    "previous_needs_work": [
+      "c6378a1",
+      "ea86188",
+      "477ff71"
+    ],
+    "independent_phase6_passes": 90
+  },
+  "scope_limit": "No Phase 7, push, production migration or live integration.",
+  "corporate_actions": "No authoritative events from pinned binding. Hold ledger paused on unexplained revisions until events are verified.",
+  "rollback": "Preserve v2 ledger, pins and models. See phase-6-verification-report.md for rollback to Phase 5.",
+  "archived_probes": "Copied compat-v*, gap-v*, identical-state-* inputs and three probe scripts from /private/tmp/quant-phase4-round17 into $D/probes with disposable paths."
+}
