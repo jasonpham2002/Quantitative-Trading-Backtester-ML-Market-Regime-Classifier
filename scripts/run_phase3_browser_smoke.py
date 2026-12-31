@@ -261,6 +261,8 @@ def main() -> int:
                 browser = _launch_browser(pw)
                 try:
                     ctx = browser.new_context(viewport={"width": 1440, "height": 900})
+                    ctx.route(lambda url: not url.startswith(("http://127.0.0.1:", "http://localhost:")),
+                               lambda route: route.fulfill(status=200, body=""))
                     page = ctx.new_page()
                     page.add_init_script("""
                       window.__chartAxisText = [];

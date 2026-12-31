@@ -195,6 +195,8 @@ def main() -> int:
             browser = _launch_browser(pw)
             try:
                 ctx = browser.new_context(viewport={"width": 1440, "height": 960})
+                ctx.route(lambda url: not url.startswith(("http://127.0.0.1:", "http://localhost:")),
+                           lambda route: route.fulfill(status=200, body=""))
                 page = ctx.new_page()
                 page.on("pageerror", lambda err: page_errors.append(str(err)))
                 page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)

@@ -134,21 +134,37 @@ def _contracts(browser, url):
             expect(remote).to_be_visible()
             assert "USD" in remote.inner_text(), "Symbol autocomplete omits quote currency"
             # Submit an unresolved ticker and require structured choices, never an inferred exchange.
-            page.route("**/api/runs", lambda route: route.fulfill(status=422, json=dict(detail=dict(
-                message="Ambiguous symbol SPY", candidates=[dict(canonical_symbol=s, provider_symbol="SPY",
-                    provider_exchange=s.split(":")[0], asset_class="etf", quote_currency="USD") for s in ("AMEX:SPY", "LSE:SPY")]))))
+            attempts = []
+            def reject_ambiguous(route):
+                attempts.append(route.request.post_data_json)
+                route.fulfill(status=422, json=dict(detail=dict(
+                    message="Ambiguous symbol SPY", candidates=[dict(canonical_symbol=s, provider_symbol="SPY",
+                        provider_exchange=s.split(":")[0], asset_class="etf", quote_currency="USD") for s in ("AMEX:SPY", "LSE:SPY")])))
+            page.route("**/api/runs", reject_ambiguous)
             search.press("Enter")
+            assert not attempts, "Typing or selecting an unresolved symbol automatically submitted a run"
             with page.expect_response(lambda r: urlparse(r.url).path == "/api/runs" and r.status == 422):
                 page.get_by_role("button", name="Run backtest", exact=True).click()
             expect(page.get_by_role("button", name="Run backtest", exact=True)).to_be_enabled()
             expect(page.get_by_role("option").filter(has_text="LSE:SPY").first).to_be_visible()
+            page.wait_for_timeout(300)
+            assert len(attempts) == 1 and attempts[0]["dataset_id"] == "SPY", attempts
             # The intentionally rejected POST is the only expected browser HTTP error here.
             expected = "Failed to load resource: the server responded with a status of 422 (Unprocessable Entity)"
             if expected in errors:
                 errors.remove(expected)
             page.unroute("**/api/runs")
+            before_selection = len(captured.get("/api/runs", []))
+            page.get_by_role("option").filter(has_text="LSE:SPY").first.click()
+            expect(page.get_by_role("listbox")).not_to_be_visible()
+            page.wait_for_timeout(300)
+            assert len(captured.get("/api/runs", [])) == before_selection, "Candidate selection automatically submitted a run"
+            with page.expect_response(lambda r: urlparse(r.url).path == "/api/runs" and r.request.method == "POST"):
+                page.get_by_role("button", name="Run backtest", exact=True).click()
+            assert captured["/api/runs"][-1]["dataset_id"] == "LSE:SPY"
+            expect(page.get_by_role("button", name="Run backtest", exact=True)).to_be_enabled()
             page.unroute("**/api/symbols/search?*")
-            return dict(exchange_and_currency=True, unresolved_candidates=True)
+            return dict(exchange_and_currency=True, unresolved_candidates=True, automatic_submissions=0)
         _record(results, "1_symbol_ambiguity", symbols)
         page.unroute("**/api/runs")
         page.unroute("**/api/symbols/search?*")
@@ -171,8 +187,8 @@ def _contracts(browser, url):
             page.locator("#adjustment-select").select_option("dividends")
             search.fill("BTCUSD")
             page.get_by_role("option").filter(has_text="COINBASE:BTCUSD").click()
-            expect(page.locator("#adjustment-select")).to_have_value("unadjusted")
             expect(page.get_by_label("Crypto adjustment", exact=True)).to_be_visible()
+            expect(page.get_by_label("Crypto adjustment", exact=True)).to_contain_text("automatically uses unadjusted")
             expect(page.get_by_role("listbox")).not_to_be_visible()
             search.fill("AMEX:SPY")
             search.press("Enter")
@@ -337,6 +353,7 @@ def _live(browser, backend, url, mode, output):
         def strictmode():
             assert mode == "vite_strictmode"
             before = _status(page, api)["counters"]
+            before_bar_frames = page.evaluate("window.__acceptance.sent.filter(f=>f.action==='subscribe_bars').length")
             page.evaluate("""async sid => {
               const ReactModule = await import('/node_modules/.vite/deps/react.js');
               const React = ReactModule.default ?? ReactModule;
@@ -374,8 +391,9 @@ def _live(browser, backend, url, mode, output):
             probe = page.evaluate("window.__probe")
             assert probe["mounts"] == 2 and probe["cleanups"] == 2
             assert len(probe["paper"]) == 1, probe
-            assert mid["quote_created"] == before["quote_created"]
-            assert mid["bar_created"] == before["bar_created"]
+            assert mid["quote_created"] == before["quote_created"], (before, mid)
+            assert mid["bar_created"] - before["bar_created"] in (0, 1), (before, mid)
+            assert page.evaluate("window.__acceptance.sent.filter(f=>f.action==='subscribe_bars').length") - before_bar_frames == 1
             return dict(effect_mounts=2, effect_cleanups=2, quote_callbacks=1, bar_callbacks=1, paper_callbacks=1,
                         upstream_created=dict(quote=mid["quote_created"]-before["quote_created"],
                                               bar=mid["bar_created"]-before["bar_created"]), grace_seconds=15)

@@ -361,6 +361,8 @@ def main() -> int:
                 s1, t1, app1, url1, st1, leg_id = _make_env(Path(td_main), cal, fail_provider=False, prewarm=False, seed_legacy=True)
                 try:
                     ctx = browser.new_context(viewport={"width": 1440, "height": 900})
+                    ctx.route(lambda url: not url.startswith(("http://127.0.0.1:", "http://localhost:")),
+                               lambda route: route.fulfill(status=200, body=""))
                     page = ctx.new_page()
                     page.on("pageerror", lambda err: page_errors.append(str(err)))
                     page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
@@ -719,6 +721,8 @@ def main() -> int:
                 s2, t2, app2, url2, st2, _ = _make_env(Path(td_warm), cal, fail_provider=False, prewarm=True, seed_legacy=False)
                 try:
                     ctx2 = browser.new_context(viewport={"width": 1440, "height": 900})
+                    ctx2.route(lambda url: not url.startswith(("http://127.0.0.1:", "http://localhost:")),
+                               lambda route: route.fulfill(status=200, body=""))
                     page2 = ctx2.new_page()
                     page2.on("pageerror", lambda err: page_errors.append(str(err)))
                     posted_warm: list[dict[str, Any]] = []
@@ -809,6 +813,8 @@ def main() -> int:
                 s3, t3, app3, url3, _, _ = _make_env(Path(td_down), cal, fail_provider=True, prewarm=False, seed_legacy=False)
                 try:
                     ctx3 = browser.new_context(viewport={"width": 1440, "height": 900})
+                    ctx3.route(lambda url: not url.startswith(("http://127.0.0.1:", "http://localhost:")),
+                               lambda route: route.fulfill(status=200, body=""))
                     page3 = ctx3.new_page()
                     page3.on("pageerror", lambda err: page_errors.append(str(err)))
                     page3.goto(url3, wait_until="networkidle")

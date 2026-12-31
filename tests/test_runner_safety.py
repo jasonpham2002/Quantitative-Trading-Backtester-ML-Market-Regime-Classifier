@@ -301,6 +301,7 @@ class TestUnifiedRunnerSafety(unittest.TestCase):
 
         with (
             tempfile.TemporaryDirectory() as cwd,
+            patch.dict(os.environ, _clean_env(), clear=True),
             patch.object(sys, "argv", [str(RUNNER), "--no-isolate", "--cwd", cwd]),
             patch.object(run_all_tests, "_run_existing_suites_in_dir", return_value={}) as existing,
             patch.object(run_all_tests, "_run_unittest_group", return_value={"status": "passed"}) as group,
