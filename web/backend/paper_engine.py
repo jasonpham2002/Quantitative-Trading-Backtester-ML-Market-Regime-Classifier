@@ -558,6 +558,10 @@ class PaperTradingEngine:
         ident = await self._identity(row)
         market_ts = cutoff if cutoff is not None else checked_at - max(0, getattr(ident, "feed_delay_sec", 0) or 0)
         calendar = _resolve_calendar(ident)
+        result["last_bar_close_ts"] = calendar.bar_close_utc(
+            result["bars"][-1]["timestamp"], row["interval"], row["session_type"],
+            provider_hint=ident.provider_exchange,
+        ).timestamp()
         instant = dt.datetime.fromtimestamp(market_ts, UTC)
         session = calendar.utc_to_session_date(instant, provider_hint=ident.provider_exchange)
         # A pre-open refresh cannot verify the opening share basis.
@@ -571,7 +575,8 @@ class PaperTradingEngine:
         row["error_message"] = _REVISION if row["error_message"] == _REVISION or str(error).startswith(_REVISION) else str(error)
         state.pop("pending_decision", None)
         state.pop("flatten_stop", None)
-        with self._transaction(state) as conn:
+        # Pausing must remain possible even if a previously pinned file is unavailable.
+        with self.store.paper_transaction() as conn:
             if interrupted:
                 self._event(conn, row["session_id"], "PENDING_FLATTEN_INTERRUPTED")
             self._save(conn, row, state)
@@ -620,12 +625,7 @@ class PaperTradingEngine:
                         self._status(sid, "FAILED", "CORRUPT_MUTABLE_STATE")
                         continue
                     if row["pending_flatten"] or row["status"] == "FLATTENING":
-                        row["status"], row["pending_flatten"] = "PAUSED", 0
-                        state.pop("pending_decision", None)
-                        state.pop("flatten_stop", None)
-                        with self._transaction(state) as conn:
-                            self._event(conn, sid, "PENDING_FLATTEN_INTERRUPTED")
-                            self._save(conn, row, state)
+                        self._pause_execution(row, state, "PENDING_FLATTEN_INTERRUPTED")
                     elif row["status"] != "PAUSED":
                         self._status(sid, "RECOVERING")
                         try:
@@ -709,7 +709,8 @@ class PaperTradingEngine:
                 state.pop("pending_decision", None)
             else:
                 raise HTTPException(422, "Unknown paper action")
-            with self._transaction(state) as conn:
+            transaction = self.store.paper_transaction() if action in {"pause", "stop"} else self._transaction(state)
+            with transaction as conn:
                 self._corporate_actions(conn, row, state)
                 self._save(conn, row, state)
                 self._event(conn, sid, action.upper())

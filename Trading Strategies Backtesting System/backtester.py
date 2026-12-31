@@ -21,7 +21,8 @@ def compute_affordable_buy(cash, price, commission, qty_step, min_order_notional
         cost = notional + fee
         remaining = cash - cost
         tolerance = 4 * math.ulp(max(cash, cost))
-        if math.isfinite(cost) and remaining >= -tolerance and notional >= min_order_notional:
+        meets_minimum = notional >= min_order_notional - 4 * math.ulp(min_order_notional)
+        if math.isfinite(cost) and remaining >= -tolerance and meets_minimum:
             return qty, fee, cost, max(0.0, remaining)
     return 0, 0.0, 0.0, cash
 

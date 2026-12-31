@@ -150,6 +150,19 @@ class PaperAccountingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(detail["cash"], historical.current_cash)
                 self.assertEqual(detail["total_fees"], historical.total_fees)
 
+    async def test_exact_minimum_notional_matches_both_engines(self):
+        for minimum, expected in ((100.20, 10), (100.20000001, 0)):
+            df = pd.DataFrame({"Open": [10.02]*2, "Close": [10.02]*2},
+                              index=pd.date_range("2026-12-29", periods=2))
+            historical = Backtest(df, SignalStrategy(df, [1, 1]), starting_cash=100.20,
+                                  execution_mode="next_bar_open", min_order_notional=minimum)
+            historical.run()
+            sid = await self.create(starting_capital=100.20, min_order_notional=minimum)
+            await self.close_bar(sid)
+            await self.quote(sid, price=10.02)
+            self.assertEqual(self.engine.detail(sid)["position_qty"], expected)
+            self.assertEqual(historical.cur_own_stocks, expected)
+
     async def test_exact_budget_fee_fill_survives_restart(self):
         sid = await self.create(starting_capital=440.44, commission_pct=.1)
         await self.close_bar(sid)

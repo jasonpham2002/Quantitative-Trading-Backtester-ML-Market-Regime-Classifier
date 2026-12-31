@@ -478,6 +478,43 @@ class PaperTests(unittest.IsolatedAsyncioTestCase):
         await self.restart()
         self.assertEqual(self.engine.detail(sid)["error_message"], "CORRUPT_MUTABLE_STATE")
 
+    async def test_interrupt_retains_existing_pins_when_snapshot_is_missing(self):
+        for restart in (False, True):
+            sid = await self.create()
+            await self.close_bar(sid)
+            await self.quote(sid)
+            await self.engine.action(sid, "flatten-and-stop")
+            with patch.object(PaperTradingEngine, "_transaction", side_effect=FileNotFoundError):
+                if restart:
+                    await self.restart()
+                else:
+                    sub = self.engine._subscriptions[sid]
+                    task = self.engine._tasks[sid]
+                    for _ in range(513):
+                        sub.deliver(bar(NOW))
+                    await asyncio.wait_for(task, 2)
+            detail = self.engine.detail(sid)
+            self.assertEqual(detail["status"], "PAUSED")
+            self.assertFalse(detail["pending_flatten"])
+            self.assertEqual(detail["position_qty"], 10)
+            self.assertIn("PENDING_FLATTEN_INTERRUPTED", [e["event_type"] for e in detail["events"]])
+
+    async def test_reconciled_close_replaces_quote_inside_bar(self):
+        for restart in (False, True):
+            sid = await self.create()
+            await self.close_bar(sid)
+            await self.quote(sid)
+            ts = int(self.clock // 60 * 60)
+            self.clock += 60
+            self.reconcile.side_effect = lambda cfg, state, provider: dict(state, bars=state["bars"] + [bar(ts, 120)])
+            if restart:
+                await self.restart()
+            else:
+                await self.engine.action(sid, "pause")
+                await self.engine.action(sid, "resume")
+            self.assertEqual(self.engine.detail(sid)["equity"], 1200)
+            await self.engine.action(sid, "pause")
+
     async def test_live_revision_pauses_before_decision(self):
         sid = await self.create()
         await self.close_bar(sid)
