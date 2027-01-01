@@ -13,12 +13,15 @@ import {
   type Time,
 } from "lightweight-charts";
 import type { EquityPoint, ThemeMode } from "../types/backtest";
+import { chartTimeKey, formatChartTimestamp, isIntradayInterval, parseTimeMs, toChartTime } from "../utils/chartTime";
 
 interface EquityDrawdownChartsProps {
   equityCurve: EquityPoint[];
   startingCapital: number;
   strategyLabel: string;
   theme: ThemeMode;
+  interval?: string;
+  benchmarkAvailable?: boolean;
 }
 
 type RangeKey = "1M" | "3M" | "1Y" | "ALL";
@@ -76,7 +79,10 @@ export function EquityDrawdownCharts({
   startingCapital,
   strategyLabel,
   theme,
+  interval,
+  benchmarkAvailable = true,
 }: EquityDrawdownChartsProps) {
+  const isIntraday = isIntradayInterval(interval) || equityCurve.some((p) => p.date.includes("T"));
   const eqContainerRef = useRef<HTMLDivElement | null>(null);
   const ddContainerRef = useRef<HTMLDivElement | null>(null);
   const eqChartRef = useRef<IChartApi | null>(null);
@@ -86,24 +92,24 @@ export function EquityDrawdownCharts({
   const ddSeriesRef = useRef<ISeriesApi<"Area"> | null>(null);
   const syncingRef = useRef(false);
 
-  const [showBenchmark, setShowBenchmark] = useState(true);
+  const [showBenchmark, setShowBenchmark] = useState(benchmarkAvailable);
   const [activeRange, setActiveRange] = useState<RangeKey>("ALL");
   const [hover, setHover] = useState<HoverReadout | null>(null);
 
   const lookupMap = useMemo(() => {
     const map = new Map<string, EquityPoint>();
     for (const pt of equityCurve) {
-      map.set(pt.date, pt);
+      map.set(chartTimeKey(toChartTime(pt, isIntraday)), pt);
     }
     return map;
-  }, [equityCurve]);
+  }, [equityCurve, isIntraday]);
 
   const latestPoint = equityCurve.length > 0 ? equityCurve[equityCurve.length - 1] : null;
   const displayReadout: HoverReadout | null = hover
     ? hover
     : latestPoint
     ? {
-        date: latestPoint.date,
+        date: formatChartTimestamp(latestPoint, isIntraday),
         equity: latestPoint.equity,
         benchmark: latestPoint.benchmark_equity,
         drawdownPct: latestPoint.drawdown * 100,
@@ -316,14 +322,17 @@ export function EquityDrawdownCharts({
       return;
     }
 
+    ddChart.applyOptions({ timeScale: { timeVisible: isIntraday, secondsVisible: false } });
+    eqChart.applyOptions({ timeScale: { timeVisible: isIntraday, secondsVisible: false, visible: false } });
+
     eqSeries.setData(
-      equityCurve.map((pt) => ({ time: pt.date as Time, value: pt.equity }))
+      equityCurve.map((pt) => ({ time: toChartTime(pt, isIntraday), value: pt.equity }))
     );
     benchSeries.setData(
-      equityCurve.map((pt) => ({ time: pt.date as Time, value: pt.benchmark_equity }))
+      equityCurve.map((pt) => ({ time: toChartTime(pt, isIntraday), value: pt.benchmark_equity }))
     );
     ddSeries.setData(
-      equityCurve.map((pt) => ({ time: pt.date as Time, value: pt.drawdown * 100 }))
+      equityCurve.map((pt) => ({ time: toChartTime(pt, isIntraday), value: pt.drawdown * 100 }))
     );
 
     benchSeries.applyOptions({ visible: showBenchmark });
@@ -339,11 +348,10 @@ export function EquityDrawdownCharts({
         ddChart.clearCrosshairPosition();
         return;
       }
-      const key = String(param.time);
-      const pt = lookupMap.get(key);
+      const pt = lookupMap.get(chartTimeKey(param.time));
       if (pt) {
         setHover({
-          date: pt.date,
+          date: formatChartTimestamp(pt, isIntraday),
           equity: pt.equity,
           benchmark: pt.benchmark_equity,
           drawdownPct: pt.drawdown * 100,
@@ -358,11 +366,10 @@ export function EquityDrawdownCharts({
         eqChart.clearCrosshairPosition();
         return;
       }
-      const key = String(param.time);
-      const pt = lookupMap.get(key);
+      const pt = lookupMap.get(chartTimeKey(param.time));
       if (pt) {
         setHover({
-          date: pt.date,
+          date: formatChartTimestamp(pt, isIntraday),
           equity: pt.equity,
           benchmark: pt.benchmark_equity,
           drawdownPct: pt.drawdown * 100,
@@ -378,7 +385,7 @@ export function EquityDrawdownCharts({
       eqChart.unsubscribeCrosshairMove(handleEqCrosshair);
       ddChart.unsubscribeCrosshairMove(handleDdCrosshair);
     };
-  }, [equityCurve, lookupMap, startingCapital]);
+  }, [equityCurve, lookupMap, startingCapital, isIntraday]);
 
   useEffect(() => {
     if (benchSeriesRef.current) {
@@ -400,16 +407,22 @@ export function EquityDrawdownCharts({
       return;
     }
 
-    const endStr = equityCurve[equityCurve.length - 1].date;
-    const dt = new Date(`${endStr}T00:00:00Z`);
+    const lastPt = equityCurve[equityCurve.length - 1];
+    const firstPt = equityCurve[0];
+    const endMs = parseTimeMs(lastPt.date, lastPt.timestamp);
+    if (!Number.isFinite(endMs)) return;
+    const dt = new Date(endMs);
     if (key === "1M") dt.setUTCMonth(dt.getUTCMonth() - 1);
     else if (key === "3M") dt.setUTCMonth(dt.getUTCMonth() - 3);
     else if (key === "1Y") dt.setUTCFullYear(dt.getUTCFullYear() - 1);
 
-    const startTarget = dt.toISOString().slice(0, 10);
-    const firstDate = equityCurve[0].date;
-    const fromDate = (startTarget > firstDate ? startTarget : firstDate) as Time;
-    const toDate = endStr as Time;
+    const firstMs = parseTimeMs(firstPt.date, firstPt.timestamp);
+    const clampedMs = Number.isFinite(firstMs) ? Math.max(dt.getTime(), firstMs) : dt.getTime();
+    const fromDate = toChartTime(
+      { date: new Date(clampedMs).toISOString().slice(0, 10), timestamp: Math.floor(clampedMs / 1000) },
+      isIntraday
+    );
+    const toDate = toChartTime(lastPt, isIntraday);
 
     syncingRef.current = true;
     eqChart.timeScale().setVisibleRange({ from: fromDate, to: toDate });
@@ -465,14 +478,14 @@ export function EquityDrawdownCharts({
             </div>
           )}
 
-          <button
+          {benchmarkAvailable && <button
             type="button"
             className={`toggle-chip ${showBenchmark ? "toggle-chip--active" : ""}`}
             onClick={() => setShowBenchmark((v) => !v)}
             aria-pressed={showBenchmark}
           >
             <span>Buy &amp; Hold</span>
-          </button>
+          </button>}
 
           <div className="range-group" role="group" aria-label="Chart zoom range">
             {(["1M", "3M", "1Y", "ALL"] as const).map((key) => (

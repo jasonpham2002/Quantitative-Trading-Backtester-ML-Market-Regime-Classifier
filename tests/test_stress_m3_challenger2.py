@@ -181,7 +181,7 @@ class TestTemporalMemorySensitivityAndDecay(unittest.TestCase):
         np.random.seed(42)
         torch.manual_seed(42)
         cls.raw_df = load_real_spy_data()
-        cls.pipe = Pipeline(cls.raw_df, ticker='SPY', feature_set='extended')
+        cls.pipe = Pipeline(cls.raw_df, ticker='SPY', feature_set='extended', split_policy='legacy_v1')
         X_tr, X_val, X_te, y_tr, y_val, y_te = cls.pipe.train_val_test_split_scale(0.65, 0.15)
         cls.seq_len = 20
         cls.X_tr_s, cls.y_tr_s = cls.pipe.create_sequences(X_tr, y_tr, seq_len=cls.seq_len)
@@ -291,7 +291,7 @@ class TestSequenceOrderNonCommutativity(unittest.TestCase):
         np.random.seed(42)
         torch.manual_seed(42)
         cls.raw_df = load_real_spy_data()
-        cls.pipe = Pipeline(cls.raw_df, ticker='SPY', feature_set='extended')
+        cls.pipe = Pipeline(cls.raw_df, ticker='SPY', feature_set='extended', split_policy='legacy_v1')
         X_tr, X_val, X_te, y_tr, y_val, y_te = cls.pipe.train_val_test_split_scale(0.65, 0.15)
         cls.X_tr_s, cls.y_tr_s = cls.pipe.create_sequences(X_tr, y_tr, seq_len=20)
         cls.X_te_s, cls.y_te_s = cls.pipe.create_sequences(X_te, y_te, seq_len=20, prev_features_2d=X_val)
@@ -395,7 +395,7 @@ class TestGradientStabilityUnder50xSigmaNoise(unittest.TestCase):
         np.random.seed(42)
         torch.manual_seed(42)
         cls.raw_df = load_real_spy_data()
-        cls.pipe = Pipeline(cls.raw_df, ticker='SPY', feature_set='extended')
+        cls.pipe = Pipeline(cls.raw_df, ticker='SPY', feature_set='extended', split_policy='legacy_v1')
         X_tr, X_val, X_te, y_tr, y_val, y_te = cls.pipe.train_val_test_split_scale(0.65, 0.15)
         cls.X_tr_s, cls.y_tr_s = cls.pipe.create_sequences(X_tr, y_tr, seq_len=20)
 
@@ -480,7 +480,7 @@ class TestMLHybridStrategyDefensiveGuards(unittest.TestCase):
     def setUpClass(cls):
         np.random.seed(42)
         cls.raw_df = load_real_spy_data()
-        cls.pipe = Pipeline(cls.raw_df, ticker='SPY', feature_set='extended')
+        cls.pipe = Pipeline(cls.raw_df, ticker='SPY', feature_set='extended', split_policy='legacy_v1')
         cls.pipe.train_val_test_split_scale(0.65, 0.15)
         cls.test_df = cls.pipe.get_test_dataframe()
         cls.base_strategy = MACrossover(cls.test_df.copy(), 20, 50, full_data=cls.raw_df)

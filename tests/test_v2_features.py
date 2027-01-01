@@ -4,7 +4,6 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -70,7 +69,7 @@ class TestOhlcvAndPipelineSplits(unittest.TestCase):
 
     def test_four_way_hpo_split_enforces_purge_gap_and_zero_leakage(self):
         df = _make_ohlcv(260)
-        pipe = Pipeline(df, feature_set="extended")
+        pipe = Pipeline(df, feature_set="extended", split_policy="legacy_v1")
         pipe.generate_features()
         pipe.generate_target(horizon=5)
         clean = pipe.clean_and_prepare()
@@ -86,14 +85,14 @@ class TestOhlcvAndPipelineSplits(unittest.TestCase):
         np.testing.assert_allclose(np.mean(X_tr, axis=0), 0.0, atol=1e-8)
 
         # Too-short dataset raises clean ValueError
-        tiny_pipe = Pipeline(_make_ohlcv(75), feature_set="basic")
+        tiny_pipe = Pipeline(_make_ohlcv(75), feature_set="basic", split_policy="legacy_v1")
         tiny_pipe.clean_and_prepare()
         with self.assertRaises(ValueError):
             tiny_pipe.train_val_tune_test_split_scale()
 
     def test_walk_forward_cv_expanding_and_rolling(self):
         df = _make_ohlcv(260)
-        pipe = Pipeline(df, feature_set="basic")
+        pipe = Pipeline(df, feature_set="basic", split_policy="legacy_v1")
         pipe.generate_features()
         pipe.generate_target(horizon=5)
         pipe.clean_and_prepare()
@@ -118,7 +117,7 @@ class TestOhlcvAndPipelineSplits(unittest.TestCase):
 class TestPyTorchHpoAndEngineV2(unittest.TestCase):
     def test_hpo_tune_pytorch_mlp_and_lstm_on_separated_set(self):
         df = _make_ohlcv(260)
-        pipe = Pipeline(df, feature_set="extended")
+        pipe = Pipeline(df, feature_set="extended", split_policy="legacy_v1")
         pipe.clean_and_prepare()
         X_tr, X_val, X_tune, _, y_tr, y_val, y_tune, _ = pipe.train_val_tune_test_split_scale(
             train_ratio=0.55, val_ratio=0.12, tune_ratio=0.13, purge_gap=5
@@ -139,9 +138,9 @@ class TestPyTorchHpoAndEngineV2(unittest.TestCase):
         self.assertLessEqual(res_lstm["trials"][0]["score"], res_lstm["trials"][1]["score"])
 
     def test_engine_cv_and_pytorch_hpo_json_safe(self):
-        # NumPy Logistic Regression + Walk-Forward CV on SPY
+        # NumPy Logistic Regression + Walk-Forward CV on explicit LEGACY:SPY_5Y
         res_cv = engine.run_backtest({
-            "dataset_id": "SPY",
+            "dataset_id": "LEGACY:SPY_5Y",
             "strategy": "MLHybridStrategy",
             "params": {
                 "base_strategy": "MACrossover",
@@ -163,12 +162,13 @@ class TestPyTorchHpoAndEngineV2(unittest.TestCase):
 
         # PyTorch MLP with HPO enabled on separated set
         res_hpo = engine.run_backtest({
-            "dataset_id": "SPY",
+            "dataset_id": "LEGACY:SPY_5Y",
             "strategy": "MLHybridStrategy",
             "params": {
                 "base_strategy": "MACrossover",
                 "model_type": "mlp",
                 "feature_set": "extended",
+                "split_policy": "legacy_v1",
                 "enable_hpo": True,
                 "hpo_budget": "quick",
                 "hpo_metric": "roc_auc",
@@ -186,7 +186,7 @@ class TestPyTorchHpoAndEngineV2(unittest.TestCase):
 class TestParameterSweep(unittest.TestCase):
     def test_macrossover_and_mlhybrid_sweeps(self):
         res_ma = sweep.run_parameter_sweep({
-            "dataset_id": "SPY",
+            "dataset_id": "LEGACY:SPY_5Y",
             "strategy": "MACrossover",
             "x_axis": {"name": "short_window", "label": "Short SMA", "type": "integer", "min": 10, "max": 40, "steps": 3},
             "y_axis": {"name": "long_window", "label": "Long SMA", "type": "integer", "min": 25, "max": 55, "steps": 3},
@@ -198,7 +198,7 @@ class TestParameterSweep(unittest.TestCase):
         self.assertGreater(len(res_ma["top_combos"]), 0)
 
         res_ml = sweep.run_parameter_sweep({
-            "dataset_id": "SPY",
+            "dataset_id": "LEGACY:SPY_5Y",
             "strategy": "MLHybridStrategy",
             "params": {"model_type": "logistic_regression", "feature_set": "basic", "n_epochs": 150},
             "x_axis": {"name": "threshold", "label": "Threshold", "type": "number", "min": 0.2, "max": 0.5, "steps": 3},
@@ -211,17 +211,18 @@ class TestParameterSweep(unittest.TestCase):
 class TestHistoryAndV2Api(unittest.TestCase):
     def test_sqlite_history_store_and_endpoints(self):
         with tempfile.TemporaryDirectory() as tmpdir:
-            temp_store = RunHistoryStore(Path(tmpdir) / "test_runs.db")
-            with patch.object(fastapi_app_mod, "history_store", temp_store), patch.object(
-                fastapi_app_mod.job_manager, "history_store", temp_store
-            ):
-                client = TestClient(fastapi_app_mod.app)
+            iso_app = fastapi_app_mod.create_app(
+                db_path=Path(tmpdir) / "test_runs.db",
+                cache_root=Path(tmpdir) / "tv_cache",
+            )
+            client = TestClient(iso_app)
+            try:
 
                 # Launch 2 runs that auto-save to temp_store
                 run_ids = []
                 for sw in (10, 20):
                     r = client.post("/api/runs", json={
-                        "dataset_id": "SPY",
+                        "dataset_id": "LEGACY:SPY_5Y",
                         "strategy": "MACrossover",
                         "params": {"short_window": sw, "long_window": 50},
                         "save_to_history": True,
@@ -258,12 +259,15 @@ class TestHistoryAndV2Api(unittest.TestCase):
                 r_sch = client.get("/api/sweeps/schemas")
                 self.assertEqual(r_sch.status_code, 200)
                 r_bad_sw = client.post("/api/sweeps", json={
-                    "dataset_id": "SPY",
+                    "dataset_id": "LEGACY:SPY_5Y",
                     "strategy": "MACrossover",
                     "x_axis": {"name": "short_window", "type": "integer", "min": 10, "max": 20, "steps": 3},
                     "y_axis": {"name": "short_window", "type": "integer", "min": 30, "max": 40, "steps": 3},
                 })
                 self.assertEqual(r_bad_sw.status_code, 422)
+            finally:
+                iso_app.state.job_manager.shutdown(wait=True)
+                iso_app.state.history_store.close()
 
 
 if __name__ == "__main__":

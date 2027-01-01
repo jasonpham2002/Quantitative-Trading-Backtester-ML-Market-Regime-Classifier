@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "package_name": "tradingview-rs",
+  "expected_version": "0.4.7",
+  "pinned_commit": "5794fe4a6f0cfc94383d588f59a389b2ab193389",
+  "source_repository": "https://github.com/vnquants/tradingview-rs.git",
+  "subdirectory": "crates/tradingview-py",
+  "reproducibility_policy": "Rust PyO3 wheels are NOT assumed universally byte-for-byte reproducible across platforms, compiler toolchains, or build paths. Every approved local wheel checksum must be tied explicitly to the pinned upstream source commit, platform tag, Python ABI tag, and build procedure recorded independently in this manifest (never derived solely from the installation metadata being verified).",
+  "untested_platforms": [
+    "linux-x86_64-manylinux_2_28",
+    "macosx_x86_64",
+    "win-amd64"
+  ],
+  "approved_builds": [
+    {
+      "build_id": "macos-arm64-local-maturin-5794fe4a",
+      "route": "local_wheel",
+      "wheel_filename": "tradingview_rs-0.4.7-cp310-abi3-macosx_11_0_arm64.whl",
+      "wheel_size_bytes": 6791885,
+      "wheel_sha256": "c37a21875c9a7be235e905b357581b7b30425b15bd68f9367d20d288d61562ec",
+      "native_ext_relpath": "tradingview/_tradingview.abi3.so",
+      "native_ext_sha256": "541622e1721ab1cdbea9eb3b975d72fd67a003ffb3003d377f4b7073ce3f4de7",
+      "native_ext_size_bytes": 17294704,
+      "source_commit": "5794fe4a6f0cfc94383d588f59a389b2ab193389",
+      "platform": "macosx_11_0_arm64",
+      "python_abi": "cp310-abi3",
+      "python_tested": "3.14.7",
+      "toolchain": {
+        "rustc": "1.100.1",
+        "cargo": "1.100.1",
+        "cmake": "4.5.1",
+        "maturin": "1.16.0",
+        "clang": "21.0.0"
+      },
+      "build_procedure": "MACOSX_DEPLOYMENT_TARGET=11.0 maturin build --release --locked on pristine git archive 5794fe4a (no PYO3_USE_ABI3_FORWARD_COMPATIBILITY)"
+    },
+    {
+      "build_id": "macos-arm64-remote-git-pip-5794fe4a",
+      "route": "remote_git_vcs",
+      "wheel_filename": "tradingview_rs-0.4.7-cp310-abi3-macosx_11_0_arm64.whl",
+      "wheel_size_bytes": 6792370,
+      "wheel_sha256": "a6737c5d6ab50d2ff19b2f6ee0decfc3d8ac766217967f45aaf85aa25505ba12",
+      "source_commit": "5794fe4a6f0cfc94383d588f59a389b2ab193389",
+      "platform": "macosx_11_0_arm64",
+      "python_abi": "cp310-abi3",
+      "python_tested": "3.14.7",
+      "toolchain": {
+        "rustc": "1.100.1",
+        "cargo": "1.100.1",
+        "cmake": "4.5.1",
+        "clang": "21.0.0"
+      },
+      "build_procedure": "MACOSX_DEPLOYMENT_TARGET=11.0 pip install 'tradingview-rs @ git+https://github.com/vnquants/tradingview-rs.git@5794fe4a6f0cfc94383d588f59a389b2ab193389#subdirectory=crates/tradingview-py' (no PYO3_USE_ABI3_FORWARD_COMPATIBILITY)"
+    }
+  ]
+}

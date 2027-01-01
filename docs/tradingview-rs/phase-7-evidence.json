@@ -1,0 +1,977 @@
+{
+  "phase": 7,
+  "base": "42a5b1f81f2230207d6e53c774013f6f8d636d7c",
+  "candidate": "da23bff1680553768ccd56124acb469ca82b13fd",
+  "tree": "ba0ea777ff8977d7c53c9b86da07fc1b2551e3b7",
+  "frozen_v3": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
+  "upstream": "5794fe4a6f0cfc94383d588f59a389b2ab193389",
+  "local_evidence": "/private/tmp/quant-p7.8xDwugfB",
+  "environment": {
+    "QUANT_RUNS_DB_PATH": "$D/<gate>.db",
+    "QUANT_TV_CACHE_ROOT": "$D/cache-<gate>",
+    "MPLCONFIGDIR": "$D/mpl",
+    "XDG_CACHE_HOME": "$D/xdg",
+    "PYTHONDONTWRITEBYTECODE": 1,
+    "KMP_DUPLICATE_LIB_OK": true,
+    "OMP_NUM_THREADS": 1,
+    "LIVE_TV_TESTS": "unset offline, 1 for separate live unittest suite",
+    "clean": true,
+    "removed_package_present": false,
+    "python_executable": "/private/tmp/qb-p7.YB0QQ1vD/clean/bin/python",
+    "binding": "0.4.7",
+    "approved_wheel_sha256": "a6737c5d6ab50d2ff19b2f6ee0decfc3d8ac766217967f45aaf85aa25505ba12",
+    "torch": "2.15.0",
+    "pandas": "3.0.3"
+  },
+  "gates": {
+    "frontend_build": {
+      "command": "npm --prefix web/frontend run build",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "frontend_build.log",
+      "sha256": "eb05e1561d54dbe9003094bc34e796fcccb5c9390f8a0693d8bbb886655d4dda"
+    },
+    "compat_v1": {
+      "command": "/private/tmp/qb-p7.YB0QQ1vD/clean/bin/python $D/probes/version_replay_probe.py v1 current",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "compat_v1.log",
+      "sha256": "2648203e8f2aec645a3e4f64e753b08976dbdc19967b32e80e78e98cb2eb1cde"
+    },
+    "compat_v2": {
+      "command": "/private/tmp/qb-p7.YB0QQ1vD/clean/bin/python $D/probes/version_replay_probe.py v2 current",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "compat_v2.log",
+      "sha256": "8df51fa57255fef4dbdb6fcdd3ac886a14506bb414b1e2511828681543209173"
+    },
+    "phase6": {
+      "command": "/private/tmp/qb-p7.YB0QQ1vD/clean/bin/python scripts/run_all_tests.py --phase6-only --timeout 1500 --json-out $D/phase6.json",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "phase6.log",
+      "sha256": "2c3b216f26651b43250aeed4e3d03044c2d71354414ff9d408827357ba4ea31d"
+    },
+    "compat_v3": {
+      "command": "/private/tmp/qb-p7.YB0QQ1vD/clean/bin/python $D/probes/version_replay_probe.py v3 current",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "compat_v3.log",
+      "sha256": "04c31be661b3d0bb70be8b985b9c1de0c44e8b4081eafd9987181648f494f88c"
+    },
+    "gap_v1": {
+      "command": "/private/tmp/qb-p7.YB0QQ1vD/clean/bin/python $D/probes/gap_replay_probe.py v1",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "gap_v1.log",
+      "sha256": "077d20a247c216f19aa4cce82a5b9d14b9012c1d122960ed76dc31b576f64e24"
+    },
+    "br_p5": {
+      "command": "/private/tmp/qb-p7.YB0QQ1vD/clean/bin/python scripts/run_phase5_browser_smoke.py --json-out $D/br_p5.json",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "br_p5.log",
+      "sha256": "adbfa83a307270b08054336f972fdda1afe1e6671e49e5e9578039f513436b10"
+    },
+    "gap_v2": {
+      "command": "/private/tmp/qb-p7.YB0QQ1vD/clean/bin/python $D/probes/gap_replay_probe.py v2",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "gap_v2.log",
+      "sha256": "bd4692b0270a66d214e1bd1bdd6970dd9ee8cba5507d6d0461ed767ae643b5bd"
+    },
+    "gap_v3": {
+      "command": "/private/tmp/qb-p7.YB0QQ1vD/clean/bin/python $D/probes/gap_replay_probe.py v3",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "gap_v3.log",
+      "sha256": "b30b450834fd6645277db7e9ec2eb9de0acbf732761ef9e645a8cc6e923781be"
+    },
+    "gap_v3-late": {
+      "command": "/private/tmp/qb-p7.YB0QQ1vD/clean/bin/python $D/probes/gap_replay_probe.py v3-late",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "gap_v3-late.log",
+      "sha256": "d63a7d10bd4e52c801503ea934c4ee282bd330b9c34290309aabb0be5f53ebab"
+    },
+    "identical": {
+      "command": "/private/tmp/qb-p7.YB0QQ1vD/clean/bin/python $D/probes/v3_identical_state_probe.py",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "identical.log",
+      "sha256": "aafc86d597df5646003ec8ef5a2ce711b7e654b83de7f37b3331eea0ad66b597"
+    },
+    "baseline_b_guard": {
+      "command": "/private/tmp/qb-p7.YB0QQ1vD/clean/bin/python scripts/capture_tv_phase4_baseline_b.py",
+      "exit_code": 2,
+      "expected": 2,
+      "log": "baseline_b_guard.log",
+      "sha256": "25c4e79e03233c74c4d42f98ca218674b7fa2b89c7414ea8369f10e9e6845c17"
+    },
+    "baseline_a_mig": {
+      "command": "/private/tmp/qb-p7.YB0QQ1vD/clean/bin/python scripts/verify_legacy_baseline.py --json-out $D/baseline_a_mig.json",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "baseline_a_mig.log",
+      "sha256": "3fd8cac9b223963e04f3c09a648930d2cb02e7be52b1bbc9a3be574a395c282e"
+    },
+    "baseline_a_leg": {
+      "command": ".venv/bin/python scripts/verify_legacy_baseline.py --json-out $D/baseline_a_leg.json",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "baseline_a_leg.log",
+      "sha256": "3fd8cac9b223963e04f3c09a648930d2cb02e7be52b1bbc9a3be574a395c282e"
+    },
+    "phase0": {
+      "command": "/private/tmp/qb-p7.YB0QQ1vD/clean/bin/python scripts/run_all_tests.py --phase0-only --timeout 1500 --json-out $D/phase0.json",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "phase0.log",
+      "sha256": "da388a2f432d3ee8bf7ef23fed5aa973ef298d2fe9e689e3a5b989f56c16465c"
+    },
+    "phase1": {
+      "command": "/private/tmp/qb-p7.YB0QQ1vD/clean/bin/python scripts/run_all_tests.py --phase1-only --timeout 1500 --json-out $D/phase1.json",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "phase1.log",
+      "sha256": "07e51e7f1aff3003ef3df4ed4b53a8bc14ea7955ce97da1b6b3744e4d0d01c11"
+    },
+    "phase2": {
+      "command": "/private/tmp/qb-p7.YB0QQ1vD/clean/bin/python scripts/run_all_tests.py --phase2-only --timeout 1500 --json-out $D/phase2.json",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "phase2.log",
+      "sha256": "691e9074d31410291637fff18cfe8d8977a18815360df8e51def90f69f538600"
+    },
+    "acceptance": {
+      "command": "/private/tmp/qb-p7.YB0QQ1vD/clean/bin/python tests/e2e_browser/test_workbench_browser.py --json-out $D/acceptance.json",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "acceptance.log",
+      "sha256": "50395db658c0f704c8a2333d7a5d14e5161633efc601da84d2f7f3ebec4c6c9e"
+    },
+    "phase4": {
+      "command": "/private/tmp/qb-p7.YB0QQ1vD/clean/bin/python scripts/run_all_tests.py --phase4-only --timeout 1500 --json-out $D/phase4.json",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "phase4.log",
+      "sha256": "f001b1deb611b578c870dbf0ed9ebdc8500395ed5f6c3e472177cf8aa2f64d4a"
+    },
+    "phase5": {
+      "command": "/private/tmp/qb-p7.YB0QQ1vD/clean/bin/python scripts/run_all_tests.py --phase5-only --timeout 1500 --json-out $D/phase5.json",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "phase5.log",
+      "sha256": "8a085c8ffc1ad77186f64455c7867d11e03ba072486e73d907054adb0bdb69b9"
+    },
+    "phase3": {
+      "command": "/private/tmp/qb-p7.YB0QQ1vD/clean/bin/python -m unittest discover -s tests -p test_intraday_and_calendar.py -v",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "phase3.log",
+      "sha256": "0d84be8f112fb8e4a28f1e3d5a7b960bed37efe94eecceaeb7a0b06e6a6f5f28"
+    },
+    "full": {
+      "command": "/private/tmp/qb-p7.YB0QQ1vD/clean/bin/python scripts/run_all_tests.py --timeout 1800 --json-out $D/full.json",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "full.log",
+      "sha256": "55aa423cfb3a0da3dc6a972154ff815ef93eaf615fae211726cd9200c95ff7f3"
+    },
+    "existing_both": {
+      "command": "/private/tmp/qb-p7.YB0QQ1vD/clean/bin/python scripts/run_all_tests.py --existing-only --workspace-mode both --timeout 1800 --json-out $D/existing_both.json",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "existing_both.log",
+      "sha256": "1b04672a1fa3ff35f4d0c3dbdb75f13bbdb4640d694e9fbb93147e0ff0e9abbb"
+    },
+    "benchmark": {
+      "command": "/private/tmp/qb-p7.YB0QQ1vD/clean/bin/python scripts/benchmark_phase7.py",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "benchmark.log",
+      "sha256": "3352f50eb7be5d70c5b3793c09c6036ad9b47c62cef94d4d03ea4a711253797d"
+    },
+    "integrity": {
+      "command": "/private/tmp/qb-p7.YB0QQ1vD/clean/bin/python -",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "integrity.log",
+      "sha256": "17c4d40a138d06a1b8981918bd198ab57d33b8be83bbe502665cd9a0044f2e16"
+    }
+  },
+  "offline": {
+    "0": {
+      "discovered": 69,
+      "executed": 69,
+      "passed": 69,
+      "skipped": 0,
+      "failed": 0,
+      "errors": 0
+    },
+    "1": {
+      "discovered": 47,
+      "executed": 47,
+      "passed": 47,
+      "skipped": 0,
+      "failed": 0,
+      "errors": 0
+    },
+    "2": {
+      "discovered": 53,
+      "executed": 53,
+      "passed": 53,
+      "skipped": 0,
+      "failed": 0,
+      "errors": 0
+    },
+    "4": {
+      "discovered": 200,
+      "executed": 200,
+      "passed": 200,
+      "skipped": 0,
+      "failed": 0,
+      "errors": 0
+    },
+    "5": {
+      "discovered": 40,
+      "executed": 40,
+      "passed": 40,
+      "skipped": 0,
+      "failed": 0,
+      "errors": 0
+    },
+    "6": {
+      "discovered": 90,
+      "executed": 90,
+      "passed": 90,
+      "skipped": 0,
+      "failed": 0,
+      "errors": 0
+    },
+    "3": {
+      "executed": 10,
+      "passed": 10,
+      "skipped": 0
+    }
+  },
+  "browser": {
+    "scenarios": {
+      "1": {
+        "passed": true,
+        "evidence": {
+          "production/contracts/1_symbol_ambiguity": true,
+          "production/live/1_real_backend_ambiguity": true,
+          "vite_strictmode/contracts/1_symbol_ambiguity": true,
+          "vite_strictmode/live/1_real_backend_ambiguity": true
+        }
+      },
+      "2": {
+        "passed": true,
+        "evidence": {
+          "production/contracts/2_interval_adjustment_matrix": true,
+          "vite_strictmode/contracts/2_interval_adjustment_matrix": true,
+          "phase2/backtest_and_provenance": true
+        }
+      },
+      "3": {
+        "passed": true,
+        "evidence": {
+          "production/contracts/3_session_types": true,
+          "vite_strictmode/contracts/3_session_types": true
+        }
+      },
+      "4": {
+        "passed": true,
+        "evidence": {
+          "production/contracts/4_incomplete_toggle": true,
+          "vite_strictmode/contracts/4_incomplete_toggle": true
+        }
+      },
+      "5": {
+        "passed": true,
+        "evidence": {
+          "phase3/intraday_1h_backtest_and_ranges": true,
+          "phase3/trade_log_and_regime_bar_units": true
+        }
+      },
+      "6": {
+        "passed": true,
+        "evidence": {
+          "production/contracts/6_sweep_wfa_all_fields": true,
+          "vite_strictmode/contracts/6_sweep_wfa_all_fields": true,
+          "phase4/sweep_phase4_lookback_forwarded": true,
+          "phase4/wfa_phase4_lookback_and_purge_forwarded": true
+        }
+      },
+      "7": {
+        "passed": true,
+        "evidence": {
+          "phase3/mixed_calendar_portfolio_reconciliation": true,
+          "phase2/history_replay_snapshot": true,
+          "phase2/history_rerun_latest": true
+        }
+      },
+      "8": {
+        "passed": true,
+        "evidence": {
+          "production/live/8_live_watchlist": true,
+          "vite_strictmode/live/8_live_watchlist": true
+        }
+      },
+      "9": {
+        "passed": true,
+        "evidence": {
+          "production/live/9_ws_reconnect": true,
+          "vite_strictmode/live/9_ws_reconnect": true
+        }
+      },
+      "10": {
+        "passed": true,
+        "evidence": {
+          "vite_strictmode/live/10_strictmode_quote_bar_paper": true
+        }
+      },
+      "11": {
+        "passed": true,
+        "evidence": {
+          "production/live/11_live_markers": true,
+          "vite_strictmode/live/11_live_markers": true
+        }
+      },
+      "12": {
+        "passed": true,
+        "evidence": {
+          "production/live/12_paper_control_lifecycle": true,
+          "vite_strictmode/live/12_paper_control_lifecycle": true
+        }
+      },
+      "13": {
+        "passed": true,
+        "evidence": {
+          "production/live/13_server_process_restart": true,
+          "vite_strictmode/live/13_server_process_restart": true
+        }
+      },
+      "14": {
+        "passed": true,
+        "evidence": {
+          "production/contracts/14_historical_disclosures": true,
+          "production/live/14_live_disclosures": true,
+          "vite_strictmode/contracts/14_historical_disclosures": true,
+          "vite_strictmode/live/14_live_disclosures": true,
+          "phase4/spy_full_quant_fallback_ui": true,
+          "phase4/aapl_full_quant_24f_and_provenance": true
+        }
+      },
+      "15": {
+        "passed": true,
+        "evidence": {
+          "production/live/15_browser_refresh": true,
+          "vite_strictmode/live/15_browser_refresh": true
+        }
+      },
+      "16": {
+        "passed": true,
+        "evidence": {
+          "production/live/16_browser_disconnect_cleanup": true,
+          "vite_strictmode/live/16_browser_disconnect_cleanup": true
+        }
+      }
+    },
+    "historical": {
+      "2": {
+        "exit_code": 0,
+        "passed": true,
+        "evidence_path": "/private/tmp/quant-p7.8xDwugfB/acceptance-phase2.json",
+        "scenarios_count": 21
+      },
+      "3": {
+        "exit_code": 0,
+        "passed": true,
+        "evidence_path": "/private/tmp/quant-p7.8xDwugfB/acceptance-phase3.json",
+        "scenarios_count": 9
+      },
+      "4": {
+        "exit_code": 0,
+        "passed": true,
+        "evidence_path": "/private/tmp/quant-p7.8xDwugfB/acceptance-phase4.json",
+        "scenarios_count": 15
+      },
+      "6": {
+        "exit_code": 0,
+        "passed": true,
+        "evidence_path": "/private/tmp/quant-p7.8xDwugfB/acceptance-phase6.json",
+        "scenarios_count": 26
+      }
+    },
+    "modes": {
+      "production": {
+        "contracts": [
+          "1_symbol_ambiguity",
+          "2_interval_adjustment_matrix",
+          "3_session_types",
+          "4_incomplete_toggle",
+          "14_historical_disclosures",
+          "6_sweep_wfa_all_fields"
+        ],
+        "live": [
+          "1_real_backend_ambiguity",
+          "8_live_watchlist",
+          "9_ws_reconnect",
+          "11_live_markers",
+          "15_browser_refresh",
+          "16_browser_disconnect_cleanup",
+          "13_server_process_restart",
+          "14_live_disclosures",
+          "12_paper_control_lifecycle"
+        ]
+      },
+      "vite_strictmode": {
+        "contracts": [
+          "1_symbol_ambiguity",
+          "2_interval_adjustment_matrix",
+          "3_session_types",
+          "4_incomplete_toggle",
+          "14_historical_disclosures",
+          "6_sweep_wfa_all_fields"
+        ],
+        "live": [
+          "1_real_backend_ambiguity",
+          "8_live_watchlist",
+          "9_ws_reconnect",
+          "10_strictmode_quote_bar_paper",
+          "11_live_markers",
+          "15_browser_refresh",
+          "16_browser_disconnect_cleanup",
+          "13_server_process_restart",
+          "14_live_disclosures",
+          "12_paper_control_lifecycle"
+        ]
+      }
+    },
+    "phase5": 6,
+    "scenarios_passed": 16,
+    "scenarios_count": 16,
+    "unexpected_errors": {
+      "production": {
+        "contracts": [],
+        "live": []
+      },
+      "vite_strictmode": {
+        "contracts": [],
+        "live": []
+      }
+    }
+  },
+  "workspaces": {
+    "workspace_A": {
+      "unit_api": {
+        "discovered": 353,
+        "executed": 353,
+        "passed": 353,
+        "skipped": 0,
+        "failed": 0,
+        "errors": 0
+      },
+      "e2e": {
+        "discovered": 89,
+        "executed": 89,
+        "passed": 89,
+        "skipped": 0,
+        "failed": 0,
+        "errors": 0
+      },
+      "harnesses": {
+        "tests/challenge_m1_harness.py": "passed",
+        "tests/challenge_m2_harness.py": "passed",
+        "tests/challenge_m3_harness.py": "passed",
+        "tests/challenge_m4_harness.py": "passed",
+        "tests/stress_test_challenger2.py": "passed"
+      }
+    },
+    "workspace_B": {
+      "unit_api": {
+        "discovered": 353,
+        "executed": 353,
+        "passed": 353,
+        "skipped": 0,
+        "failed": 0,
+        "errors": 0
+      },
+      "e2e": {
+        "discovered": 89,
+        "executed": 89,
+        "passed": 89,
+        "skipped": 0,
+        "failed": 0,
+        "errors": 0
+      },
+      "harnesses": {
+        "tests/challenge_m1_harness.py": "passed",
+        "tests/challenge_m2_harness.py": "passed",
+        "tests/challenge_m3_harness.py": "passed",
+        "tests/challenge_m4_harness.py": "passed",
+        "tests/stress_test_challenger2.py": "passed"
+      }
+    }
+  },
+  "live": {
+    "directory": "/private/tmp/quant-p7-live.3yogB9A2",
+    "tests": 8,
+    "prefetch": {
+      "prices": {
+        "AMEX_SPY__1D__dividends__regular__c3da53e0d1908d0f.meta.json": {
+          "bars": 1254,
+          "sha256": "a5d7e4263c9807c1bf61325e4cfcc4c8dc5038d5ac07fbe2d3a2c6d14f92038b",
+          "schema": 3
+        },
+        "AMEX_SPY__1h__dividends__regular__968ab3f2b4f686fc.meta.json": {
+          "bars": 151,
+          "sha256": "8ae4970e1bae507ba90211da8074d397a603cfbb8b1e914975b83752e7666748",
+          "schema": 3
+        },
+        "NASDAQ_AAPL__1D__dividends__regular__c32b82c1deb99edc.meta.json": {
+          "bars": 1254,
+          "sha256": "93b2a5a6265908ddc634f0f9c7bfc211309e84a334504d92c26aba621d704df5",
+          "schema": 3
+        },
+        "NASDAQ_AAPL__1D__splits__regular__cb6efb8386db4fab.meta.json": {
+          "bars": 1254,
+          "sha256": "a9da25d010074fcdc29ae43e786395aa9074804f93122d5c2601e042d60cc1e3",
+          "schema": 3
+        },
+        "NASDAQ_AAPL__1h__dividends__regular__dfb9cc9aa36a0eac.meta.json": {
+          "bars": 151,
+          "sha256": "f4e0816e5f0ae195b9f7e9f2ca0da513d182d05a015d03bdb2cca95e62b941c0",
+          "schema": 3
+        },
+        "NASDAQ_AAPL__1h__splits__regular__ad8569f0217d07ba.meta.json": {
+          "bars": 151,
+          "sha256": "f4e0816e5f0ae195b9f7e9f2ca0da513d182d05a015d03bdb2cca95e62b941c0",
+          "schema": 3
+        },
+        "NASDAQ_NVDA__1D__dividends__regular__dd4f3b0375e12b3d.meta.json": {
+          "bars": 1254,
+          "sha256": "df00d25274d437de6c99e22dc8640350a3c292c8191cd318ebb4eb48d9f8ce4e",
+          "schema": 3
+        },
+        "NASDAQ_NVDA__1D__splits__regular__337f30a570dc7993.meta.json": {
+          "bars": 1254,
+          "sha256": "647296d9baf085e015ab911cc20a48aa446b57c7b058151878a858a9cd57d719",
+          "schema": 3
+        },
+        "NASDAQ_NVDA__1h__dividends__regular__c9932ac3bcd39e16.meta.json": {
+          "bars": 151,
+          "sha256": "b82f6acb8f766b5eab7848a8287044c2da1ac3a008ab769136c7e50b64210db6",
+          "schema": 3
+        },
+        "NASDAQ_NVDA__1h__splits__regular__189cb2a22520fec1.meta.json": {
+          "bars": 151,
+          "sha256": "87fc36a3ef47e0a7db9c5fe4fec4ce72e44ab8ef063ea41ad7a2a1a9d40c1ebd",
+          "schema": 3
+        },
+        "NASDAQ_AMZN__1D__dividends__regular__91a9bbe58fa0b8d9.meta.json": {
+          "bars": 1254,
+          "sha256": "887c140018d9216839feb11d14c56fda18e16322ba0d6c9c8326822c69d10a69",
+          "schema": 3
+        },
+        "NASDAQ_AMZN__1D__splits__regular__b1186bc8a855983e.meta.json": {
+          "bars": 1254,
+          "sha256": "887c140018d9216839feb11d14c56fda18e16322ba0d6c9c8326822c69d10a69",
+          "schema": 3
+        },
+        "NASDAQ_AMZN__1h__dividends__regular__a34474f3c1f551bc.meta.json": {
+          "bars": 151,
+          "sha256": "28e6328f2e284d3898a5d1c74fc2aa14469cb1454dafb82397a1c6c4c6bcb55a",
+          "schema": 3
+        },
+        "NASDAQ_AMZN__1h__splits__regular__6bdbcb53aea15d7b.meta.json": {
+          "bars": 151,
+          "sha256": "28e6328f2e284d3898a5d1c74fc2aa14469cb1454dafb82397a1c6c4c6bcb55a",
+          "schema": 3
+        },
+        "NASDAQ_GOOGL__1D__dividends__regular__d233cc745eb7ad71.meta.json": {
+          "bars": 1254,
+          "sha256": "852df67039f87f5f2d4b350bdbfc188c835e5b57ba87d885b7b75b487f7262fc",
+          "schema": 3
+        },
+        "NASDAQ_GOOGL__1D__splits__regular__8df66bf3cc5b5e1c.meta.json": {
+          "bars": 1254,
+          "sha256": "62c57149e761c51675a0790e0934544a5b9cda26599e576c86941c1dc0adb238",
+          "schema": 3
+        },
+        "NASDAQ_GOOGL__1h__dividends__regular__5e41234098bb5fd9.meta.json": {
+          "bars": 151,
+          "sha256": "799fbc4108406992fe1bac0c85fb34c3a8d80d2ea284d7bd1abd307ab93141d0",
+          "schema": 3
+        },
+        "NASDAQ_GOOGL__1h__splits__regular__b0e4c01d141302f9.meta.json": {
+          "bars": 151,
+          "sha256": "1f8597c5e287f32f4ae96d90aa3de4ec67970814af4df0bffa584796c7016b4c",
+          "schema": 3
+        },
+        "NASDAQ_TSLA__1D__dividends__regular__7c8c3ac5e69e12e5.meta.json": {
+          "bars": 1254,
+          "sha256": "81de58056e7f8e0e89819909f98c6be7d22b62ce7b46cb81d2e2c2bc6d3bc7c0",
+          "schema": 3
+        },
+        "NASDAQ_TSLA__1D__splits__regular__236da5f89ad4ceca.meta.json": {
+          "bars": 1254,
+          "sha256": "81de58056e7f8e0e89819909f98c6be7d22b62ce7b46cb81d2e2c2bc6d3bc7c0",
+          "schema": 3
+        },
+        "NASDAQ_TSLA__1h__dividends__regular__15ed3cfdded917a9.meta.json": {
+          "bars": 151,
+          "sha256": "4268660cab09b2e6993be59af41af914417d6f3f3d763a1de6fa307405974e29",
+          "schema": 3
+        },
+        "NASDAQ_TSLA__1h__splits__regular__f81b90b295bacc78.meta.json": {
+          "bars": 151,
+          "sha256": "4268660cab09b2e6993be59af41af914417d6f3f3d763a1de6fa307405974e29",
+          "schema": 3
+        }
+      },
+      "fundamentals": {
+        "NASDAQ_AAPL__total_revenue__FQ__lag45__2b4742f9ce566adb.meta.json": {
+          "points": 7,
+          "sha256": "1f2acb372a3d1a5447caa1160c3b62862bd535ca6bec5d969865836dec62b7f2"
+        },
+        "NASDAQ_AAPL__earnings_per_share_diluted__TTM__lag45__e7450eeee4fdc511.meta.json": {
+          "points": 7,
+          "sha256": "578b3d8f6e9a91496d56e0491406b41bc8c1282b9a32a4c2cb82d082d44b0afc"
+        },
+        "NASDAQ_AAPL__net_margin__FQ__lag45__7cec58da5b5b984b.meta.json": {
+          "points": 7,
+          "sha256": "b5fc4a2cfcfcefca060f012309879d4fef6b729616178f3eac44d1ff3eb0a250"
+        },
+        "NASDAQ_AAPL__return_on_equity__FQ__lag45__057a81528057a9e6.meta.json": {
+          "points": 7,
+          "sha256": "8e26faeefb1f657267b9b0f1dc5f3312486b3cf5617ea533c9a4dea554673b65"
+        },
+        "NASDAQ_AAPL__free_cash_flow__FQ__lag45__4fab1759d818e76b.meta.json": {
+          "points": 7,
+          "sha256": "55bd835763683a67d03f37d81cb76a94db331ac55b77b3ff1dca5230a48745f4"
+        },
+        "NASDAQ_AAPL__total_debt__FQ__lag45__50df3cbddb6a0c22.meta.json": {
+          "points": 7,
+          "sha256": "221100d6b4c31003da0be2b27c2c97821a3c8061be852a68c7f3587e9ca57dd7"
+        },
+        "NASDAQ_AAPL__total_equity__FQ__lag45__e0fc3c3aa8355989.meta.json": {
+          "points": 7,
+          "sha256": "076d43077a125f8cc0cd5a5b8646c13e52d3093abd0ef49e010596b06708c33c"
+        },
+        "NASDAQ_NVDA__total_revenue__FQ__lag45__18a25f54167b3a47.meta.json": {
+          "points": 8,
+          "sha256": "e4edb2dddd0c97d6240e230db413911990dfe8d7e09dd6fb10e6e058bd68b44b"
+        },
+        "NASDAQ_NVDA__earnings_per_share_diluted__TTM__lag45__5c73de3c670cfa5b.meta.json": {
+          "points": 8,
+          "sha256": "8894c381fa283e85924589b84cbd749702cb6263926afeb5733fe802951d17f6"
+        },
+        "NASDAQ_NVDA__net_margin__FQ__lag45__646585228896884d.meta.json": {
+          "points": 8,
+          "sha256": "abe95da2a891b2b6a922df574c0f79d32f3d238915d353ed2574f84ea4ea08e0"
+        },
+        "NASDAQ_NVDA__return_on_equity__FQ__lag45__7aa2ab3bab92d253.meta.json": {
+          "points": 8,
+          "sha256": "348b02d3d957cd76f49cbdf7dc18d7e419ee09a07c88fb215bd8e4a3c7afd35c"
+        },
+        "NASDAQ_NVDA__free_cash_flow__FQ__lag45__d355a655d68fb995.meta.json": {
+          "points": 8,
+          "sha256": "bee97a9425ffe7899bd41b88617f57bef45c2a5ea2e5b9667ffa09a63cc643a8"
+        },
+        "NASDAQ_NVDA__total_debt__FQ__lag45__54126bab982ce738.meta.json": {
+          "points": 8,
+          "sha256": "6e10cae10a27ae906e10af9794786c5f3daf82befc98f044b7aedec414047ad2"
+        },
+        "NASDAQ_NVDA__total_equity__FQ__lag45__43298d9887e22dbc.meta.json": {
+          "points": 8,
+          "sha256": "cf58cda51f6a251ecdb37dc3b8b97c54e186290f8af7454252c5315d2524e106"
+        },
+        "NASDAQ_AMZN__total_revenue__FQ__lag45__7618e53bd0c7e3d1.meta.json": {
+          "points": 7,
+          "sha256": "f6a9e7ba794474d18311c21123e9b1f5b478cb6c578f3e193a4a0c37df607717"
+        },
+        "NASDAQ_AMZN__earnings_per_share_diluted__TTM__lag45__7a4de667c7af9c39.meta.json": {
+          "points": 7,
+          "sha256": "ba62e20fbdfff3fef0538030f85a37859251769ef3d3f7e320dbacaf06f06314"
+        },
+        "NASDAQ_AMZN__net_margin__FQ__lag45__74f3968c56afb0e5.meta.json": {
+          "points": 7,
+          "sha256": "dae0c3a9f15cbdb1ec6233cd08f4e071dfdd8b7fb8c2caf28623c6ded11758aa"
+        },
+        "NASDAQ_AMZN__return_on_equity__FQ__lag45__1026457a8ffac5cf.meta.json": {
+          "points": 7,
+          "sha256": "3cf226f04c3ec19d6f2ace4e22ed8419c3e2d3b92a900e5fa83bc860ac0652a9"
+        },
+        "NASDAQ_AMZN__free_cash_flow__FQ__lag45__38167af13d0fa3d2.meta.json": {
+          "points": 7,
+          "sha256": "21b73e83bb282e6a90805fa1f0e43502b5dcaf771fd41307107dcf869d544204"
+        },
+        "NASDAQ_AMZN__total_debt__FQ__lag45__811dd145d68e9a39.meta.json": {
+          "points": 7,
+          "sha256": "233afb6426b9fd469747f6b3abd07f9a16063a0ea1ca2524d4278ca216fb7be3"
+        },
+        "NASDAQ_AMZN__total_equity__FQ__lag45__4b718616511bcdd2.meta.json": {
+          "points": 7,
+          "sha256": "511b8c73a3ae4fc9d62e14792427c932c28acf1c0fa605e7b36561492d34958a"
+        },
+        "NASDAQ_GOOGL__total_revenue__FQ__lag45__fb0277d4b251f84b.meta.json": {
+          "points": 7,
+          "sha256": "15f4fb33a1349f23a9334f6be51379af729f268b826e4fac62bb96f9c91d166e"
+        },
+        "NASDAQ_GOOGL__earnings_per_share_diluted__TTM__lag45__34e3d8886c2c79a9.meta.json": {
+          "points": 7,
+          "sha256": "bb80588f46ed6f9d142b2be397c0b577cf28ab0b8626e7af19139d1a8bf05da1"
+        },
+        "NASDAQ_GOOGL__net_margin__FQ__lag45__723b83e27b10f3f9.meta.json": {
+          "points": 7,
+          "sha256": "9811e67c9b6aebaf18b3ddb83f86694ebc7d2c2c1e785c3c1f743bd4a7892c33"
+        },
+        "NASDAQ_GOOGL__return_on_equity__FQ__lag45__2327196da0185812.meta.json": {
+          "points": 7,
+          "sha256": "43540a6ae3400ba332fd724c4fd50714c31992fd45b45c8d7c2d1fe73b704320"
+        },
+        "NASDAQ_GOOGL__free_cash_flow__FQ__lag45__e95d8b8f885d5d97.meta.json": {
+          "points": 7,
+          "sha256": "ed0d6b4268407bdabd75ab2b3215366119d0d9a5556a03eee34b482a4eba5818"
+        },
+        "NASDAQ_GOOGL__total_debt__FQ__lag45__3e51d05ea56fd87a.meta.json": {
+          "points": 7,
+          "sha256": "fdd220fd8f6c8a32062fac5c3083e8d97896c2519f840807dc00c34c8ed1642b"
+        },
+        "NASDAQ_GOOGL__total_equity__FQ__lag45__962e20160929fd51.meta.json": {
+          "points": 7,
+          "sha256": "7dfa75685256c6c53d5ea7993825ad79709b029694a600612d825268be35c92f"
+        },
+        "NASDAQ_TSLA__total_revenue__FQ__lag45__614bb7cbd4b1121c.meta.json": {
+          "points": 7,
+          "sha256": "c8c76a6c49e282afb6d7f6ff9ba292b99764a74fa47d154037aa52332a2ea290"
+        },
+        "NASDAQ_TSLA__earnings_per_share_diluted__TTM__lag45__a2fb278ba65443b8.meta.json": {
+          "points": 7,
+          "sha256": "571c064ef5cce20a0a06a4e059be8da250945c8ec4b3e3b9b504779f87726196"
+        },
+        "NASDAQ_TSLA__net_margin__FQ__lag45__18557007c49e8abf.meta.json": {
+          "points": 7,
+          "sha256": "1df60074430f5a651c86c659317886b49a802fbbbc77dde173e665abfa476f0f"
+        },
+        "NASDAQ_TSLA__return_on_equity__FQ__lag45__e54e93e85cb9b79e.meta.json": {
+          "points": 7,
+          "sha256": "92b8c09afbf2edde27b2087675ed402f80c095e919c32661b754fabc8e7b3793"
+        },
+        "NASDAQ_TSLA__free_cash_flow__FQ__lag45__cc3aa5ae353ca589.meta.json": {
+          "points": 7,
+          "sha256": "443d57a2763e7490a2af72417eb1386248bd001bab9e549efd64d5f01f05aee3"
+        },
+        "NASDAQ_TSLA__total_debt__FQ__lag45__d449e00e72c8d72c.meta.json": {
+          "points": 7,
+          "sha256": "04dd3c14a1689f5c7bb306141fa127e8059b463cd68d60ae96a101d2744e0611"
+        },
+        "NASDAQ_TSLA__total_equity__FQ__lag45__14d339bbd3e35714.meta.json": {
+          "points": 7,
+          "sha256": "cb7847c0cc3c888693bfa93689265d22c0fa69c3e2da9802b4e2b88d42739806"
+        }
+      },
+      "calendar": {
+        "2021": {
+          "events": 2251,
+          "sha256": "93644dd437d71c1d8490aa670c82e0bf361e399bce53a3cab03ca3b87612731d"
+        },
+        "2022": {
+          "events": 2254,
+          "sha256": "c20858f29455bddbbf835457b51cfab2b3e5f9c012400c2b94d1dac24162a895"
+        },
+        "2023": {
+          "events": 2269,
+          "sha256": "fea30cc9a321ed7747d6f3953918c5c558e0160ae797bde92febf93ddf004d83"
+        },
+        "2024": {
+          "events": 2356,
+          "sha256": "d7dc5176f8809edafe9b1b60321880126f6998a314d8bbff164e98aaa1deba8b"
+        },
+        "2025": {
+          "events": 2277,
+          "sha256": "d3f0f5d34f8a49338ea9c90fcad515e7d8f601654bf6fe270bb9619b3d79fc68"
+        },
+        "2026": {
+          "events": 2778,
+          "sha256": "572087c50b817d723f9055cd21fb335d8238026310e827697ee568995a7cba3b"
+        },
+        "2027": {
+          "events": 215,
+          "sha256": "f2c299302ee490ba3bc6a0d896fb8a4f76e33d64122c16d2ad82c334e2adc04b"
+        }
+      },
+      "verification_seconds": 1.3059094168711454
+    },
+    "live_gate": {
+      "command": "env LIVE_TV_TESTS=1 /private/tmp/qb-p7.YB0QQ1vD/clean/bin/python -m unittest -v tests.test_live_tv_integration",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "live.log",
+      "sha256": "07ca683aa2296bdeb74f2b5c13c61fc37e84f1cbc4f365954dc847911f9c7512"
+    },
+    "1D_gate": {
+      "command": "/private/tmp/qb-p7.YB0QQ1vD/clean/bin/python scripts/fetch_data.py --cache-root /Users/jasonpham/PycharmProjects/QuantBacktester/data --tickers AMEX:SPY NASDAQ:AAPL NASDAQ:NVDA NASDAQ:AMZN NASDAQ:GOOGL NASDAQ:TSLA --intervals 1D --start 2021-12-31 --end 2026-12-30 --with-fundamentals --with-calendar --json",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "1D.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "output_sha256": "9f7032a977502e0d86e13ebcd3fd2603e59e1075fe8a64dd348591d516b5e00c",
+      "symbol_count": 6,
+      "spy": "skipped_non_equity"
+    },
+    "1h_gate": {
+      "command": "/private/tmp/qb-p7.YB0QQ1vD/clean/bin/python scripts/fetch_data.py --cache-root /Users/jasonpham/PycharmProjects/QuantBacktester/data --tickers AMEX:SPY NASDAQ:AAPL NASDAQ:NVDA NASDAQ:AMZN NASDAQ:GOOGL NASDAQ:TSLA --intervals 1h --start 2026-11-30 --end 2026-12-30 --with-fundamentals --with-calendar --json",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "1h.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "output_sha256": "666f11fdda60475603c9215d5b9075b023430c5386c8f4130d0ac415e05a0a12",
+      "symbol_count": 6,
+      "spy": "skipped_non_equity"
+    },
+    "prefetch_gate": {
+      "command": "/private/tmp/qb-p7.YB0QQ1vD/clean/bin/python scripts/verify_phase7_prefetch.py --cache-root /Users/jasonpham/PycharmProjects/QuantBacktester/data --start 2021-12-31 --hourly-start 2026-11-30 --end 2026-12-30",
+      "exit_code": 0,
+      "expected": 0,
+      "log": "prefetch.log",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  },
+  "phase6_files": {
+    "test_paper_trading_and_parity.py": 34,
+    "test_paper_rollover.py": 13,
+    "test_paper_accounting.py": 11,
+    "test_phase6_strategy.py": 11,
+    "test_phase6_execution.py": 17,
+    "test_phase6_api.py": 4
+  },
+  "performance": {
+    "budget": {
+      "max_connections": 4,
+      "in_use_total": 0,
+      "in_use_by_category": {
+        "stream": 0,
+        "search": 0,
+        "backfill": 0,
+        "historical": 0,
+        "auth": 0
+      },
+      "peak_total": 4
+    },
+    "paper_tx_ms": {
+      "n": 200,
+      "median": 0.21672912407666445,
+      "p95": 0.2747351536527276,
+      "maximum": 0.4517498891800642,
+      "at_least_2": 0
+    },
+    "__main__.main.<locals>.Transactions.test_bars_seconds": 0.36185791599564254,
+    "tests.test_live_streaming.TestLiveStreamingHub.test_02_sustained_5000_events_five_reconnects_seconds": 3.8998056252021343
+  },
+  "default_runner": {
+    "existing_unit_and_api": {
+      "discovered": 353,
+      "executed": 353,
+      "passed": 353,
+      "skipped": 0,
+      "failed": 0,
+      "errors": 0
+    },
+    "e2e_4tier": {
+      "discovered": 89,
+      "executed": 89,
+      "passed": 89,
+      "skipped": 0,
+      "failed": 0,
+      "errors": 0
+    },
+    "phase0_offline_contracts": {
+      "discovered": 69,
+      "executed": 69,
+      "passed": 69,
+      "skipped": 0,
+      "failed": 0,
+      "errors": 0
+    },
+    "phase1_offline_contracts": {
+      "discovered": 47,
+      "executed": 47,
+      "passed": 47,
+      "skipped": 0,
+      "failed": 0,
+      "errors": 0
+    },
+    "phase2_offline_contracts": {
+      "discovered": 53,
+      "executed": 53,
+      "passed": 53,
+      "skipped": 0,
+      "failed": 0,
+      "errors": 0
+    },
+    "phase5_offline_contracts": {
+      "discovered": 40,
+      "executed": 40,
+      "passed": 40,
+      "skipped": 0,
+      "failed": 0,
+      "errors": 0
+    },
+    "phase6_offline_contracts": {
+      "discovered": 90,
+      "executed": 90,
+      "passed": 90,
+      "skipped": 0,
+      "failed": 0,
+      "errors": 0
+    }
+  },
+  "baseline_a_leg": {
+    "checks": 313,
+    "mismatches": 0,
+    "python": "3.14.7 (v3.14.7:823f0323ee6, Aug  5 2026, 07:07:01) [Clang 21.0.0 (clang-2100.1.1.101)]"
+  },
+  "baseline_a_mig": {
+    "checks": 313,
+    "mismatches": 0,
+    "python": "3.14.7 (v3.14.7:823f0323ee6, Aug  5 2026, 07:07:01) [Clang 21.0.0 (clang-2100.1.1.101)]"
+  },
+  "fingerprint": "153ed7e3332729d215814909475ce0cc8815215fcfdeb295efcdc74efa7625b5",
+  "regression_delta": {
+    "known_preexisting_failures": [],
+    "new_regressions": [],
+    "changed_signatures": [],
+    "reduced_discovery": [],
+    "has_new_regression": false
+  },
+  "python": "3.14.7 (v3.14.7:823f0323ee6, Aug  5 2026, 07:07:01) [Clang 21.0.0 (clang-2100.1.1.101)]",
+  "integrity": "validate_accepted_db_integrity_reference with Phase 2 reference and Phase 0 protected_files_post_completion returned True with no errors. Absent idle sidecars allowed by PHASE4-NOTE-20261229-WAL-SIDECAR-CLEAN-CLOSE.",
+  "review": {
+    "model": "gpt-6.3-astra",
+    "effort": "high",
+    "verdict": "LGTM",
+    "frozen_at": "da23bff1680553768ccd56124acb469ca82b13fd",
+    "previous": "NEEDS WORK at d8ed96a",
+    "resolved": [
+      "Shared canonical ID cannot select conflicting contract types",
+      "Acquisition calendar context includes 2027",
+      "Verifier honors environment and explicit cache root",
+      "Reload receives new matching paper update and visibly changes timestamp",
+      "Shared equity and primary price axes independently verified"
+    ],
+    "previous_candidate": "d8ed96a426d30c58cdb6104578aeda99c16280c8",
+    "reviewer_count": 1,
+    "nits": []
+  },
+  "limitations": [
+    "M3 is device dependent. Forced CPU scored 0.8482743164500225 in development. The threshold remains 0.85.",
+    "Browser market data is synthetic. Live tests run separately.",
+    "Corporate action revisions without verified event detail pause paper sessions and preserve the ledger."
+  ],
+  "rollback": "Revert Phase 7 commits newest first to the Phase 6 tree on a separate branch. Retain databases, snapshots, environments and backups.",
+  "default_unit_api_total": 652
+}

@@ -17,13 +17,18 @@ import {
   type Time,
 } from "lightweight-charts";
 import type { EquityPoint, ThemeMode } from "../types/backtest";
+import { chartTimeKey, formatChartTimestamp, isIntradayInterval, toChartTime } from "../utils/chartTime";
 
 interface PriceSignalChartProps {
   equityCurve: EquityPoint[];
   theme: ThemeMode;
+  interval?: string;
   oversold?: number;
   overbought?: number;
   mlThreshold?: number;
+  mlEntryThreshold?: number;
+  mlExitThreshold?: number;
+  tradeMarkers?: Array<{ timestamp: number; side: "BUY" | "SELL" | "FLATTEN" }>;
 }
 
 interface OhlcReadout {
@@ -45,10 +50,15 @@ function formatVol(v: number): string {
 export function PriceSignalChart({
   equityCurve,
   theme,
+  interval,
   oversold = 30,
   overbought = 70,
   mlThreshold = 0.22,
+  mlEntryThreshold,
+  mlExitThreshold,
+  tradeMarkers,
 }: PriceSignalChartProps) {
+  const isIntraday = isIntradayInterval(interval) || equityCurve.some((p) => p.date.includes("T"));
   const [chartType, setChartType] = useState<"candles" | "line">("candles");
   const [showVolume, setShowVolume] = useState(true);
   const [hover, setHover] = useState<OhlcReadout | null>(null);
@@ -78,16 +88,18 @@ export function PriceSignalChart({
 
   const lookupMap = useMemo(() => {
     const map = new Map<string, EquityPoint>();
-    for (const pt of equityCurve) map.set(pt.date, pt);
+    for (const pt of equityCurve) {
+      map.set(chartTimeKey(toChartTime(pt, isIntraday)), pt);
+    }
     return map;
-  }, [equityCurve]);
+  }, [equityCurve, isIntraday]);
 
   const latest = equityCurve.length ? equityCurve[equityCurve.length - 1] : null;
   const readout: OhlcReadout | null = hover
     ? hover
     : latest
     ? {
-        date: latest.date,
+        date: formatChartTimestamp(latest, isIntraday),
         open: latest.open ?? latest.close,
         high: latest.high ?? latest.close,
         low: latest.low ?? latest.close,
@@ -288,13 +300,30 @@ export function PriceSignalChart({
       priceLineVisible: false,
       priceFormat: { type: "custom", formatter: (p: number) => `${(p * 100).toFixed(0)}%` },
     });
-    mlSeries.createPriceLine({
-      price: mlThreshold,
-      color: isLight ? "#d97706" : "#f59e0b",
-      lineWidth: 1,
-      lineStyle: LineStyle.Dashed,
-      axisLabelVisible: false,
-    });
+    if (mlEntryThreshold != null && mlExitThreshold != null && Math.abs(mlEntryThreshold - mlExitThreshold) > 1e-6) {
+      mlSeries.createPriceLine({
+        price: mlEntryThreshold,
+        color: isLight ? "#059669" : "#10b981",
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: false,
+      });
+      mlSeries.createPriceLine({
+        price: mlExitThreshold,
+        color: isLight ? "#dc2626" : "#ef4444",
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: false,
+      });
+    } else {
+      mlSeries.createPriceLine({
+        price: mlEntryThreshold ?? mlThreshold,
+        color: isLight ? "#d97706" : "#f59e0b",
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: false,
+      });
+    }
 
     mlChartRef.current = chart;
     mlSeriesRef.current = mlSeries;
@@ -310,7 +339,7 @@ export function PriceSignalChart({
       mlChartRef.current = null;
       mlSeriesRef.current = null;
     };
-  }, [hasMl, mlThreshold]);
+  }, [hasMl, mlThreshold, mlEntryThreshold, mlExitThreshold]);
 
   // Apply theme updates cleanly
   useEffect(() => {
@@ -364,22 +393,30 @@ export function PriceSignalChart({
       return;
     }
 
+    priceChart.applyOptions({ timeScale: { timeVisible: isIntraday, secondsVisible: false } });
+    if (rsiChartRef.current) {
+      rsiChartRef.current.applyOptions({ timeScale: { timeVisible: isIntraday, secondsVisible: false } });
+    }
+    if (mlChartRef.current) {
+      mlChartRef.current.applyOptions({ timeScale: { timeVisible: isIntraday, secondsVisible: false } });
+    }
+
     candleSeries.setData(
       equityCurve.map((pt) => ({
-        time: pt.date as Time,
+        time: toChartTime(pt, isIntraday),
         open: pt.open ?? pt.close,
         high: pt.high ?? pt.close,
         low: pt.low ?? pt.close,
         close: pt.close,
       }))
     );
-    closeSeries.setData(equityCurve.map((pt) => ({ time: pt.date as Time, value: pt.close })));
+    closeSeries.setData(equityCurve.map((pt) => ({ time: toChartTime(pt, isIntraday), value: pt.close })));
 
     volumeSeries.setData(
       equityCurve.map((pt) => {
         const up = pt.close >= (pt.open ?? pt.close);
         return {
-          time: pt.date as Time,
+          time: toChartTime(pt, isIntraday),
           value: pt.volume ?? 0,
           color: up ? "rgba(16, 185, 129, 0.28)" : "rgba(239, 68, 68, 0.28)",
         };
@@ -390,12 +427,12 @@ export function PriceSignalChart({
       shortSeries.setData(
         equityCurve
           .filter((pt) => pt.short_ma != null)
-          .map((pt) => ({ time: pt.date as Time, value: Number(pt.short_ma) }))
+          .map((pt) => ({ time: toChartTime(pt, isIntraday), value: Number(pt.short_ma) }))
       );
       longSeries.setData(
         equityCurve
           .filter((pt) => pt.long_ma != null)
-          .map((pt) => ({ time: pt.date as Time, value: Number(pt.long_ma) }))
+          .map((pt) => ({ time: toChartTime(pt, isIntraday), value: Number(pt.long_ma) }))
       );
     } else {
       shortSeries.setData([]);
@@ -403,10 +440,26 @@ export function PriceSignalChart({
     }
 
     const markers: SeriesMarker<Time>[] = [];
+    if (tradeMarkers) {
+      const byTimestamp = new Map(equityCurve.map((pt) => [pt.timestamp, pt]));
+      for (const fill of [...tradeMarkers].sort((a, b) => a.timestamp - b.timestamp)) {
+        const point = byTimestamp.get(fill.timestamp);
+        if (!point) continue;
+        const buy = fill.side === "BUY";
+        markers.push({
+          time: toChartTime(point, isIntraday),
+          position: buy ? "belowBar" : "aboveBar",
+          color: buy ? "#10b981" : "#ef4444",
+          shape: buy ? "arrowUp" : "arrowDown",
+          text: buy ? "BUY" : "SELL",
+        });
+      }
+    }
     for (const pt of equityCurve) {
+      if (tradeMarkers) break;
       if (pt.position === 1) {
         markers.push({
-          time: pt.date as Time,
+          time: toChartTime(pt, isIntraday),
           position: "belowBar",
           color: "#10b981",
           shape: "arrowUp",
@@ -414,7 +467,7 @@ export function PriceSignalChart({
         });
       } else if (pt.position === -1) {
         markers.push({
-          time: pt.date as Time,
+          time: toChartTime(pt, isIntraday),
           position: "aboveBar",
           color: "#ef4444",
           shape: "arrowDown",
@@ -439,7 +492,7 @@ export function PriceSignalChart({
     if (hasRsi && rsiSeriesRef.current && rsiChartRef.current) {
       const rsiPts = equityCurve
         .filter((pt) => pt.rsi != null)
-        .map((pt) => ({ time: pt.date as Time, value: Number(pt.rsi) }));
+        .map((pt) => ({ time: toChartTime(pt, isIntraday), value: Number(pt.rsi) }));
       rsiSeriesRef.current.setData(rsiPts);
       fitWithPad(rsiChartRef.current, rsiPts.length);
     }
@@ -447,7 +500,7 @@ export function PriceSignalChart({
     if (hasMl && mlSeriesRef.current && mlChartRef.current) {
       const mlPts = equityCurve
         .filter((pt) => pt.ml_prob != null)
-        .map((pt) => ({ time: pt.date as Time, value: Number(pt.ml_prob) }));
+        .map((pt) => ({ time: toChartTime(pt, isIntraday), value: Number(pt.ml_prob) }));
       mlSeriesRef.current.setData(mlPts);
       fitWithPad(mlChartRef.current, mlPts.length);
     }
@@ -457,10 +510,10 @@ export function PriceSignalChart({
         setHover(null);
         return;
       }
-      const pt = lookupMap.get(String(param.time));
+      const pt = lookupMap.get(chartTimeKey(param.time));
       if (pt) {
         setHover({
-          date: pt.date,
+          date: formatChartTimestamp(pt, isIntraday),
           open: pt.open ?? pt.close,
           high: pt.high ?? pt.close,
           low: pt.low ?? pt.close,
@@ -484,7 +537,7 @@ export function PriceSignalChart({
       priceChart.unsubscribeCrosshairMove(onCrosshair);
       priceChart.timeScale().unsubscribeVisibleLogicalRangeChange(syncSubcharts);
     };
-  }, [equityCurve, hasMa, hasRsi, hasMl, hasVol, chartType, showVolume, lookupMap]);
+  }, [equityCurve, hasMa, hasRsi, hasMl, hasVol, chartType, showVolume, lookupMap, isIntraday, tradeMarkers]);
 
   return (
     <div>
@@ -572,7 +625,11 @@ export function PriceSignalChart({
         <>
           <div className="chart-subbar">
             <span>ML Regime Bullish Probability</span>
-            <span className="mono">Threshold {(mlThreshold * 100).toFixed(0)}%</span>
+            <span className="mono">
+              {mlEntryThreshold != null && mlExitThreshold != null
+                ? `Entry ${(mlEntryThreshold * 100).toFixed(0)}% · Exit ${(mlExitThreshold * 100).toFixed(0)}%`
+                : `Threshold ${(mlThreshold * 100).toFixed(0)}%`}
+            </span>
           </div>
           <div className="chart-container" ref={mlElRef} />
         </>

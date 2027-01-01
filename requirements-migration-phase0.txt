@@ -1,0 +1,41 @@
+# Reproducible Phase 0 Migration Environment Spec (CPython 3.14.7, macOS arm64)
+# Created in `.venv-tv-migration` with `include-system-site-packages = false` and NO `polars`.
+# NOTE: Original `requirements.txt` and `.venv` are intentionally untouched in Phase 0.
+#
+# VERIFIED TOOLCHAIN & BUILD REQUIREMENTS (macOS arm64):
+#   - Rust stable: rustup 1.29.4, rustc 1.100.1, cargo 1.100.1 (`$HOME/.cargo/bin`)
+#   - CMake: 4.5.1 (`/opt/homebrew/bin/cmake`), Apple clang 21.0.0 (`/usr/bin/clang`), Perl 5.34.1 (`/usr/bin/perl`)
+#   - Maturin: 1.16.0
+#   - Build env: `MACOSX_DEPLOYMENT_TARGET=11.0`
+#   - IMPORTANT: `PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1` is NOT required (PyO3 0.29.3 builds natively on CPython 3.14.7).
+#   - Local wheel build verified: `tradingview_rs-0.4.7-cp310-abi3-macosx_11_0_arm64.whl`
+#     (6,791,885 bytes, SHA-256: c37a21875c9a7be235e905b357581b7b30425b15bd68f9367d20d288d61562ec)
+#   - Clean remote Git pip install verified separately in disposable venv:
+#     (6,792,370 bytes, SHA-256: a6737c5d6ab50d2ff19b2f6ee0decfc3d8ac766217967f45aaf85aa25505ba12)
+#   - Note: PyPI / crates.io latest is 0.4.5; pin the exact Git commit below until >=0.4.7 is published.
+#   - Linux CI (`manylinux_2_28` + `clang-devel`) and Windows (`NASM`) builds remain NOT TESTED locally.
+
+tradingview-rs @ git+https://github.com/vnquants/tradingview-rs.git@5794fe4a6f0cfc94383d588f59a389b2ab193389#subdirectory=crates/tradingview-py
+
+# Direct runtime / build / verification dependencies (verified in `.venv-tv-migration`, zero `polars`)
+#   - Empirically discovered torch 2.16.0 macOS arm64 regression: nn.LSTM(batch=1, eval, no_grad)
+#     raises `RuntimeError: could not create a primitive`. Pinned `torch==2.15.0` (matches original `.venv`).
+
+numpy==2.5.5
+pandas==3.0.3
+matplotlib==3.11.2
+torch==2.15.0
+scikit-learn==1.10.0
+joblib==1.6.0
+xgboost==3.4.1
+lightgbm==4.7.0
+fastapi==0.168.3
+uvicorn==0.58.0
+pydantic==2.14.4
+pyarrow==26.0.1
+httpx==0.29.0
+python-dotenv==1.2.4
+websockets==17.4
+exchange-calendars==4.13.4
+playwright==1.66.1
+maturin==1.16.0

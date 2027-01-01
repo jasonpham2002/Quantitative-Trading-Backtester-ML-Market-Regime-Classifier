@@ -1,11 +1,13 @@
 import { useMemo, useState } from "react";
 import { ArrowDown, ArrowUp, ArrowUpDown, Download } from "lucide-react";
 import type { TradeRecord } from "../types/backtest";
+import { formatChartTimestamp, formatHoldingDuration, isIntradayInterval } from "../utils/chartTime";
 
 interface TradeLogTableProps {
   trades: TradeRecord[];
   ticker: string;
   strategy: string;
+  interval?: string;
 }
 
 type FilterMode = "all" | "winners" | "losers" | "open";
@@ -33,7 +35,8 @@ function escapeCsv(val: string | number): string {
   return s;
 }
 
-export function TradeLogTable({ trades, ticker, strategy }: TradeLogTableProps) {
+export function TradeLogTable({ trades, ticker, strategy, interval }: TradeLogTableProps) {
+  const isIntraday = isIntradayInterval(interval);
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
   const [search, setSearch] = useState("");
   const [sortField, setSortField] = useState<SortField>("trade_id");
@@ -95,12 +98,14 @@ export function TradeLogTable({ trades, ticker, strategy }: TradeLogTableProps) 
       "gross_pnl",
       "net_pnl",
       "return_pct",
+      "holding_bars",
+      "holding_hours",
       "holding_days",
       "status",
     ];
     const rows = [
       headers.join(","),
-      ...filteredAndSorted.map((row) => headers.map((h) => escapeCsv(row[h])).join(",")),
+      ...filteredAndSorted.map((row) => headers.map((h) => escapeCsv(row[h] ?? "")).join(",")),
     ];
     const blob = new Blob([rows.join("\n")], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
@@ -209,8 +214,8 @@ export function TradeLogTable({ trades, ticker, strategy }: TradeLogTableProps) 
                 <th className="num" onClick={() => toggleSort("return_pct")}>
                   Return {renderSortIcon("return_pct")}
                 </th>
-                <th className="num" onClick={() => toggleSort("holding_days")}>
-                  Days {renderSortIcon("holding_days")}
+                <th className="num" onClick={() => toggleSort(isIntraday ? "holding_bars" : "holding_days")}>
+                  {isIntraday ? "Hold" : "Days"} {renderSortIcon(isIntraday ? "holding_bars" : "holding_days")}
                 </th>
                 <th onClick={() => toggleSort("status")}>Status {renderSortIcon("status")}</th>
               </tr>
@@ -222,8 +227,8 @@ export function TradeLogTable({ trades, ticker, strategy }: TradeLogTableProps) 
                 return (
                   <tr key={t.trade_id}>
                     <td className="num">{t.trade_id}</td>
-                    <td className="mono">{t.entry_date}</td>
-                    <td className="mono">{t.exit_date}</td>
+                    <td className="mono">{formatChartTimestamp({ date: t.entry_date, timestamp: t.entry_timestamp }, isIntraday)}</td>
+                    <td className="mono">{formatChartTimestamp({ date: t.exit_date, timestamp: t.exit_timestamp }, isIntraday)}</td>
                     <td>
                       <span className="badge badge--pos">{t.side}</span>
                     </td>
@@ -243,7 +248,12 @@ export function TradeLogTable({ trades, ticker, strategy }: TradeLogTableProps) 
                       {t.return_pct > 0 ? "+" : ""}
                       {(t.return_pct * 100).toFixed(2)}%
                     </td>
-                    <td className="num">{t.holding_days}</td>
+                    <td
+                      className="num mono"
+                      title={`Bars: ${t.holding_bars ?? "-"} · Hours: ${t.holding_hours ?? "-"} · Days: ${t.holding_days}`}
+                    >
+                      {formatHoldingDuration(t, isIntraday)}
+                    </td>
                     <td>
                       <span
                         className={`badge ${

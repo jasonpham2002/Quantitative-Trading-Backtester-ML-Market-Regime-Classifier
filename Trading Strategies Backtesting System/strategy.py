@@ -9,8 +9,19 @@ class Strategy:
     - execute_trade(): tracks position state changes (1=Buy, -1=Sell, 0=Hold)
     - calculate_returns() / calculate_return(): computes benchmark and strategy return series
     """
-    def __init__(self, asset_data, full_data=None, ticker=None):
+    def __init__(
+        self,
+        asset_data,
+        full_data=None,
+        ticker=None,
+        bar_interval="1D",
+        session_type="regular",
+        calendar_id=None,
+    ):
         self.ticker = ticker
+        self.bar_interval = str(bar_interval or "1D")
+        self.session_type = str(session_type or "regular")
+        self.calendar_id = calendar_id
         self.data = self._extract_single_ticker(asset_data, ticker=ticker)
         self.full_data = self._extract_single_ticker(full_data, ticker=ticker) if full_data is not None else None
 
@@ -183,4 +194,75 @@ class MLHybridStrategy(Strategy):
             )
 
         self.data['signal'] = hybrid_signal
+        return self.data['signal']
+
+
+class PureMLStrategy(Strategy):
+    """
+    Pure ML Regime Strategy:
+    Trades Long (1) / Cash (0) directly from classifier bullish probabilities
+    using causal probability smoothing and an entry/exit hysteresis band:
+    - Enter Long (1) when smoothed P(Bull) >= entry_threshold
+    - Exit to Cash (0) when smoothed P(Bull) <= exit_threshold
+    - Hold prior position while exit_threshold < smoothed P(Bull) < entry_threshold
+    """
+    def __init__(
+        self,
+        asset_data,
+        ml_probabilities,
+        entry_threshold=0.45,
+        exit_threshold=0.35,
+        smooth_window=3,
+        full_data=None,
+        ticker=None,
+    ):
+        super().__init__(asset_data, full_data=full_data, ticker=ticker)
+        self.entry_threshold = float(entry_threshold)
+        self.exit_threshold = float(exit_threshold)
+        self.smooth_window = int(smooth_window)
+
+        if not (0.0 < self.exit_threshold <= self.entry_threshold < 1.0):
+            raise ValueError(
+                f"Thresholds must satisfy 0 < exit_threshold ({self.exit_threshold}) "
+                f"<= entry_threshold ({self.entry_threshold}) < 1."
+            )
+        if self.smooth_window < 1:
+            raise ValueError(f"smooth_window must be >= 1 (got {self.smooth_window}).")
+
+        prob_arr = np.asarray(ml_probabilities, dtype=float).ravel()
+        ref_len = len(self.data) if self.data is not None else len(prob_arr)
+        if len(prob_arr) < ref_len:
+            warnings.warn(
+                f"Length of ml_probabilities ({len(prob_arr)}) is less than asset_data length ({ref_len}). "
+                f"Missing leading {ref_len - len(prob_arr)} days will default to cash (0).",
+                UserWarning,
+                stacklevel=2,
+            )
+            padded = np.zeros(ref_len, dtype=float)
+            if len(prob_arr) > 0:
+                padded[-len(prob_arr):] = prob_arr
+            prob_arr = padded
+        elif len(prob_arr) > ref_len:
+            prob_arr = prob_arr[-ref_len:]
+
+        self.ml_probabilities = np.clip(prob_arr, 0.0, 1.0)
+
+    def generate_signal(self):
+        p_raw = pd.Series(self.ml_probabilities, index=self.data.index)
+        if self.smooth_window > 1:
+            p_smooth = p_raw.rolling(window=self.smooth_window, min_periods=1).mean()
+        else:
+            p_smooth = p_raw
+
+        # When entry == exit, condition 0 (>= entry) and condition 1 (<= exit, only hit if < entry) partition cleanly.
+        conditions = [
+            p_smooth >= self.entry_threshold,
+            p_smooth <= self.exit_threshold,
+        ]
+        choices = [1, 0]
+        sig = pd.Series(np.select(conditions, choices, default=np.nan), index=self.data.index)
+        sig = sig.ffill().fillna(0).astype(int)
+
+        self.data['ml_prob_smooth'] = p_smooth.values
+        self.data['signal'] = sig.values
         return self.data['signal']

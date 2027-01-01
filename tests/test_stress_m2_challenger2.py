@@ -312,7 +312,7 @@ class TestDefensivePipelineChecks(unittest.TestCase):
 
     def test_2_6_split_ratio_valid_boundaries(self):
         """Valid split ratios execute cleanly and partition rows strictly."""
-        pipe = Pipeline(self.base_df, feature_set='basic')
+        pipe = Pipeline(self.base_df, feature_set='basic', split_policy='legacy_v1')
         X_tr, X_val, X_te, y_tr, y_val, y_te = pipe.train_val_test_split_scale(train_ratio=0.65, val_ratio=0.15)
 
         total_rows = len(pipe.clean_df)

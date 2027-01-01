@@ -1,5 +1,26 @@
-import { useMemo, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import type { MlDiagnostics, ThemeMode } from "../types/backtest";
+import { predictionHorizonDescription } from "../utils/phase4Config";
+
+function fcorrBg(r: number): string {
+  const v = Math.max(-1, Math.min(1, r));
+  if (v >= 0) {
+    return `rgba(16, 185, 129, ${(0.08 + 0.52 * v).toFixed(2)})`;
+  }
+  return `rgba(239, 68, 68, ${(0.08 + 0.52 * Math.abs(v)).toFixed(2)})`;
+}
+
+function shortFeatLabel(name: string): string {
+  return name
+    .replace("_norm", "")
+    .replace("intraday_range", "range")
+    .replace("candle_body", "body")
+    .replace("volume_ratio", "volR")
+    .replace("vol_regime", "volRg")
+    .replace("sma50_ratio", "sma50")
+    .replace("sma20_ratio", "sma20")
+    .replace("macd_hist", "mHist");
+}
 
 interface MlDiagnosticsPanelProps {
   diagnostics: MlDiagnostics | null;
@@ -9,9 +30,13 @@ interface MlDiagnosticsPanelProps {
 function LossConvergenceChart({
   lossHistory,
   theme,
+  stepLabel = "Epoch",
+  tickPrefix = "E",
 }: {
   lossHistory: MlDiagnostics["loss_history"];
   theme: ThemeMode;
+  stepLabel?: string;
+  tickPrefix?: string;
 }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
@@ -88,7 +113,7 @@ function LossConvergenceChart({
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
       <div className="mono" style={{ fontSize: 12.5, color: "var(--muted)", display: "flex", gap: 14, flexWrap: "wrap" }}>
-        <span>Epoch {activePt.epoch}</span>
+        <span>{stepLabel} {activePt.epoch}</span>
         <span style={{ color: "var(--action)" }}>Train {activePt.train_loss.toFixed(4)}</span>
         {activePt.val_loss !== null && (
           <span style={{ color: "var(--warn)" }}>Val {activePt.val_loss.toFixed(4)}</span>
@@ -146,7 +171,7 @@ function LossConvergenceChart({
             fontSize={11}
             fontFamily="JetBrains Mono, monospace"
           >
-            E{tk.ep}
+            {tickPrefix}{tk.ep}
           </text>
         ))}
 
@@ -203,6 +228,8 @@ function LossConvergenceChart({
 }
 
 export function MlDiagnosticsPanel({ diagnostics, theme }: MlDiagnosticsPanelProps) {
+  const [corrHover, setCorrHover] = useState<{ i: number; j: number } | null>(null);
+
   if (!diagnostics) {
     return (
       <div className="empty-state">
@@ -213,8 +240,21 @@ export function MlDiagnosticsPanel({ diagnostics, theme }: MlDiagnosticsPanelPro
     );
   }
 
-  const { split, classification, confusion_matrix: cm, feature_weights, hpo, cross_validation: cv } =
-    diagnostics;
+  const {
+    split,
+    classification,
+    confusion_matrix: cm,
+    feature_weights,
+    native_importance: nativeImp,
+    ensemble_summary: ensembleSummary,
+    feature_correlation: featCorr,
+    quant_metrics: qm,
+    permutation_importance: permImp,
+    hpo,
+    cross_validation: cv,
+  } = diagnostics;
+  const isBoosting = diagnostics.model_type === "xgboost" || diagnostics.model_type === "lightgbm";
+  const isTreeHpo = hpo?.hpo_family === "tree";
   const tuneDays = split.tune_days ?? 0;
   const totalDays = Math.max(1, split.train_days + split.val_days + tuneDays + split.test_days);
   const trainWidth = (split.train_days / totalDays) * 100;
@@ -240,6 +280,53 @@ export function MlDiagnosticsPanel({ diagnostics, theme }: MlDiagnosticsPanelPro
             test signals
           </span>
         </div>
+
+        {/* Phase 4 Split Policy, Lookback, Fallback & Multi-Input Provenance Badges */}
+        <div className="legend-row mono" style={{ fontSize: 11, gap: 6, flexWrap: "wrap", marginBottom: 6 }}>
+          <span className="badge badge--neutral">
+            split: {diagnostics.split_policy ?? split.split_policy ?? "purged_v2"}
+          </span>
+          <span className="badge badge--neutral">
+            lookback: {diagnostics.lookback_mode ?? "bar_native"}
+          </span>
+          <span className="badge badge--neutral">
+            {diagnostics.prediction_horizon_description ?? predictionHorizonDescription(diagnostics.prediction_horizon_bars ?? 5, diagnostics.lookback_mode, diagnostics.interval)}
+          </span>
+          {diagnostics.requested_feature_set && (
+            <span
+              className={`badge ${
+                diagnostics.feature_fallback_reason ? "badge--warn" : "badge--pos"
+              }`}
+              title={diagnostics.feature_fallback_reason ?? undefined}
+            >
+              {diagnostics.requested_feature_set === (diagnostics.effective_feature_set ?? diagnostics.feature_set)
+                ? `features: ${diagnostics.effective_feature_set ?? diagnostics.feature_set}`
+                : `fallback: ${diagnostics.requested_feature_set} -> ${diagnostics.effective_feature_set}`}
+            </span>
+          )}
+          {diagnostics.fundamentals_snapshot_sha256 && (
+            <span className="badge badge--neutral" title={diagnostics.fundamentals_snapshot_sha256}>
+              fund {diagnostics.fundamentals_snapshot_sha256.slice(0, 8)}
+            </span>
+          )}
+          {diagnostics.calendar_snapshot_sha256 && (
+            <span className="badge badge--neutral" title={diagnostics.calendar_snapshot_sha256}>
+              cal {diagnostics.calendar_snapshot_sha256.slice(0, 8)}
+            </span>
+          )}
+        </div>
+
+        {diagnostics.feature_fallback_reason && (
+          <div
+            className="validation-banner"
+            style={{ marginBottom: 8, fontSize: 11.5 }}
+            role="status"
+          >
+            <strong>Feature fallback applied:</strong>{" "}
+            <span className="mono">{diagnostics.requested_feature_set}</span> &rarr;{" "}
+            <span className="mono">{diagnostics.effective_feature_set}</span> ({diagnostics.feature_fallback_reason})
+          </div>
+        )}
 
         <div className="ml-split-track" aria-label="Chronological data split">
           <div className="ml-split-seg--train" style={{ width: `${trainWidth}%` }} />
@@ -274,6 +361,32 @@ export function MlDiagnosticsPanel({ diagnostics, theme }: MlDiagnosticsPanelPro
             {split.test_start} → {split.test_end})
           </span>
         </div>
+
+        {diagnostics.purge_summary && (diagnostics.purge_summary.total_purged_rows ?? 0) > 0 && (
+          <div className="field__hint mono" style={{ marginTop: 4, fontSize: 11 }}>
+            Purged total: {diagnostics.purge_summary.total_purged_rows} row(s)
+            {diagnostics.purge_summary.purged_train_to_val ? ` · tr→val ${diagnostics.purge_summary.purged_train_to_val}` : ""}
+            {diagnostics.purge_summary.purged_val_to_tune ? ` · val→tune ${diagnostics.purge_summary.purged_val_to_tune}` : ""}
+            {diagnostics.purge_summary.purged_tune_to_test ? ` · tune→test ${diagnostics.purge_summary.purged_tune_to_test}` : ""}
+            {diagnostics.purge_summary.purged_val_to_test ? ` · val→test ${diagnostics.purge_summary.purged_val_to_test}` : ""}
+            {diagnostics.purge_summary.purged_train_to_test ? ` · tr→test ${diagnostics.purge_summary.purged_train_to_test}` : ""}
+          </div>
+        )}
+
+        {diagnostics.pit_disclosures && diagnostics.pit_disclosures.length > 0 && (
+          <details style={{ marginTop: 8, fontSize: 11.5 }}>
+            <summary style={{ cursor: "pointer", fontWeight: 600, color: "var(--muted)" }}>
+              Point-in-time &amp; data disclosures ({diagnostics.pit_disclosures.length})
+            </summary>
+            <ul style={{ margin: "6px 0 0 18px", padding: 0, display: "flex", flexDirection: "column", gap: 4 }}>
+              {diagnostics.pit_disclosures.map((note, idx) => (
+                <li key={idx} style={{ color: "var(--muted)", lineHeight: 1.4 }}>
+                  {note}
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
       </div>
 
       {/* Classification Metrics Strip */}
@@ -368,16 +481,67 @@ export function MlDiagnosticsPanel({ diagnostics, theme }: MlDiagnosticsPanelPro
               )}
             </div>
           </div>
-          <LossConvergenceChart lossHistory={diagnostics.loss_history} theme={theme} />
+          <LossConvergenceChart
+            lossHistory={diagnostics.loss_history}
+            theme={theme}
+            stepLabel={isBoosting ? "Round" : "Epoch"}
+            tickPrefix={isBoosting ? "R" : "E"}
+          />
         </div>
       </div>
 
-      {/* PyTorch Hyperparameter Tuning Leaderboard (Separated Set) */}
+      {/* Soft-Voting Meta-Ensemble Breakdown */}
+      {ensembleSummary && (
+        <div className="panel">
+          <div className="panel__header">
+            <div className="panel__title-group">
+              <h3 className="panel__title">Soft-Voting Meta-Ensemble member breakdown</h3>
+              <span className="badge badge--pos">
+                {ensembleSummary.weighting === "val_auc" ? "Val-AUC weighted" : "Equal weighted"}
+              </span>
+            </div>
+            <div className="legend-row mono" style={{ fontSize: 12 }}>
+              <span>Agreement: <strong>{(ensembleSummary.agreement_rate * 100).toFixed(1)}%</strong></span>
+              <span>Pairwise corr: <strong>{ensembleSummary.pairwise_prob_corr.toFixed(2)}</strong></span>
+            </div>
+          </div>
+          <div className="table-wrap">
+            <table className="trade-table trade-table--compact">
+              <thead>
+                <tr>
+                  <th>Member</th>
+                  <th className="num">Weight</th>
+                  <th className="num">Val AUC</th>
+                  <th className="num">Test AUC</th>
+                  <th className="num">Test Acc</th>
+                  <th className="num">Test F1</th>
+                </tr>
+              </thead>
+              <tbody>
+                {ensembleSummary.members.map((mem) => (
+                  <tr key={mem.model_type}>
+                    <td>{mem.label}</td>
+                    <td className="num mono">{(mem.weight * 100).toFixed(1)}%</td>
+                    <td className="num mono">{mem.val_auc.toFixed(3)}</td>
+                    <td className="num mono">{mem.test_auc.toFixed(3)}</td>
+                    <td className="num mono">{(mem.test_accuracy * 100).toFixed(1)}%</td>
+                    <td className="num mono">{mem.test_f1.toFixed(3)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Hyperparameter Tuning Leaderboard (Separated Set) */}
       {hpo && hpo.enabled && (
         <div className="panel">
           <div className="panel__header">
             <div className="panel__title-group">
-              <h3 className="panel__title">PyTorch hyperparameter tuning (separated Tune set)</h3>
+              <h3 className="panel__title">
+                {isTreeHpo ? "Tree ensemble" : "PyTorch"} hyperparameter tuning (separated Tune set)
+              </h3>
               <span className="badge badge--pos">
                 Best Trial #{hpo.best_trial_id} · {hpo.metric} {hpo.best_score.toFixed(4)}
               </span>
@@ -389,19 +553,35 @@ export function MlDiagnosticsPanel({ diagnostics, theme }: MlDiagnosticsPanelPro
           <div className="table-wrap">
             <table className="trade-table trade-table--compact">
               <thead>
-                <tr>
-                  <th className="num">Trial</th>
-                  <th className="num">Hid</th>
-                  <th className="num">LR</th>
-                  <th className="num">Drop</th>
-                  <th className="num">Lyr</th>
-                  <th className="num">Seq</th>
-                  <th className="num">AUC</th>
-                  <th className="num">F1</th>
-                  <th className="num">Loss</th>
-                  <th className="num">Ep</th>
-                  <th className="num">Time</th>
-                </tr>
+                {isTreeHpo ? (
+                  <tr>
+                    <th className="num">Trial</th>
+                    <th className="num">Trees</th>
+                    <th className="num">Depth</th>
+                    <th className="num">LR</th>
+                    <th className="num">Sub</th>
+                    <th className="num">Col</th>
+                    <th className="num">Leaves/Leaf</th>
+                    <th className="num">AUC</th>
+                    <th className="num">F1</th>
+                    <th className="num">Loss</th>
+                    <th className="num">Time</th>
+                  </tr>
+                ) : (
+                  <tr>
+                    <th className="num">Trial</th>
+                    <th className="num">Hid</th>
+                    <th className="num">LR</th>
+                    <th className="num">Drop</th>
+                    <th className="num">Lyr</th>
+                    <th className="num">Seq</th>
+                    <th className="num">AUC</th>
+                    <th className="num">F1</th>
+                    <th className="num">Loss</th>
+                    <th className="num">Ep</th>
+                    <th className="num">Time</th>
+                  </tr>
+                )}
               </thead>
               <tbody>
                 {hpo.trials.map((tr) => (
@@ -413,15 +593,28 @@ export function MlDiagnosticsPanel({ diagnostics, theme }: MlDiagnosticsPanelPro
                         `#${tr.trial_id}`
                       )}
                     </td>
-                    <td className="num">{tr.hidden_dim}</td>
-                    <td className="num">{tr.learning_rate}</td>
-                    <td className="num">{tr.dropout}</td>
-                    <td className="num">{tr.num_layers}</td>
-                    <td className="num">{tr.seq_len ?? "—"}</td>
+                    {isTreeHpo ? (
+                      <>
+                        <td className="num">{tr.best_iteration ?? tr.n_estimators ?? "—"}</td>
+                        <td className="num">{tr.max_depth ?? "—"}</td>
+                        <td className="num">{tr.learning_rate}</td>
+                        <td className="num">{tr.subsample ?? "—"}</td>
+                        <td className="num">{tr.colsample_bytree ?? "—"}</td>
+                        <td className="num">{tr.num_leaves ?? tr.min_samples_leaf ?? "—"}</td>
+                      </>
+                    ) : (
+                      <>
+                        <td className="num">{tr.hidden_dim ?? "—"}</td>
+                        <td className="num">{tr.learning_rate}</td>
+                        <td className="num">{tr.dropout ?? "—"}</td>
+                        <td className="num">{tr.num_layers ?? "—"}</td>
+                        <td className="num">{tr.seq_len ?? "—"}</td>
+                      </>
+                    )}
                     <td className="num">{tr.tune_roc_auc.toFixed(3)}</td>
                     <td className="num">{tr.tune_f1.toFixed(3)}</td>
                     <td className="num">{tr.tune_log_loss.toFixed(4)}</td>
-                    <td className="num">{tr.epochs_run}</td>
+                    {!isTreeHpo && <td className="num">{tr.epochs_run}</td>}
                     <td className="num">{tr.duration_ms.toFixed(0)} ms</td>
                   </tr>
                 ))}
@@ -554,6 +747,340 @@ export function MlDiagnosticsPanel({ diagnostics, theme }: MlDiagnosticsPanelPro
                 </div>
               );
             })}
+          </div>
+        </div>
+      )}
+
+      {/* Quant Researcher Diagnostics Strip */}
+      {qm && (
+        <div className="panel" style={{ padding: 14 }}>
+          <div className="panel__header" style={{ marginBottom: 10 }}>
+            <div className="panel__title-group">
+              <h3 className="panel__title">Quant researcher model diagnostics</h3>
+              <span className="badge badge--neutral">Out-of-sample test set</span>
+            </div>
+            <span className="field__hint mono">
+              Q5–Q1 Spread: {(qm.q5_minus_q1_spread * 100 >= 0 ? "+" : "")}
+              {(qm.q5_minus_q1_spread * 100).toFixed(2)}%
+            </span>
+          </div>
+
+          <div className="v3-quant-kpi-grid">
+            <div className="kpi-card">
+              <div className="kpi-card__label">Spearman IC</div>
+              <div className={`kpi-card__value ${qm.spearman_ic > 0 ? "kpi-card__value--pos" : qm.spearman_ic < 0 ? "kpi-card__value--neg" : ""}`} style={{ fontSize: 16 }}>
+                {qm.spearman_ic >= 0 ? "+" : ""}
+                {qm.spearman_ic.toFixed(3)}
+              </div>
+              <div className="kpi-card__sub mono">t = {qm.ic_t_stat.toFixed(2)}</div>
+            </div>
+            <div className="kpi-card">
+              <div className="kpi-card__label">Matthews MCC</div>
+              <div className={`kpi-card__value ${qm.mcc >= 0.2 ? "kpi-card__value--pos" : ""}`} style={{ fontSize: 16 }}>
+                {qm.mcc.toFixed(3)}
+              </div>
+              <div className="kpi-card__sub mono">Imbalance-safe</div>
+            </div>
+            <div className="kpi-card">
+              <div className="kpi-card__label">Balanced acc</div>
+              <div className="kpi-card__value" style={{ fontSize: 16 }}>
+                {(qm.balanced_accuracy * 100).toFixed(1)}%
+              </div>
+              <div className="kpi-card__sub mono">(TPR + TNR) / 2</div>
+            </div>
+            <div className="kpi-card">
+              <div className="kpi-card__label">PR-AUC</div>
+              <div className="kpi-card__value" style={{ fontSize: 16 }}>
+                {qm.pr_auc.toFixed(3)}
+              </div>
+              <div className="kpi-card__sub mono">Precision-Recall</div>
+            </div>
+            <div className="kpi-card">
+              <div className="kpi-card__label">Brier score</div>
+              <div className="kpi-card__value" style={{ fontSize: 16 }}>
+                {qm.brier_score.toFixed(4)}
+              </div>
+              <div className="kpi-card__sub mono">Lower better</div>
+            </div>
+            <div className="kpi-card">
+              <div className="kpi-card__label">Log loss</div>
+              <div className="kpi-card__value" style={{ fontSize: 16 }}>
+                {qm.log_loss.toFixed(4)}
+              </div>
+              <div className="kpi-card__sub mono">ECE {(qm.ece * 100).toFixed(1)}%</div>
+            </div>
+            <div className="kpi-card">
+              <div className="kpi-card__label">Signal flip rate</div>
+              <div className="kpi-card__value" style={{ fontSize: 16 }}>
+                {(qm.flip_rate * 100).toFixed(1)}%
+              </div>
+              <div className="kpi-card__sub mono">Regime turnover</div>
+            </div>
+            <div className="kpi-card">
+              <div className="kpi-card__label">Avg streak</div>
+              <div className="kpi-card__value" style={{ fontSize: 16 }}>
+                {qm.avg_regime_streak.toFixed(1)}d
+              </div>
+              <div className="kpi-card__sub mono">Mean regime hold</div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Probability Quintiles & Calibration Curve */}
+      {qm && (qm.quintiles.length > 0 || qm.calibration_bins.length > 0) && (
+        <div className="v3-two-col-charts">
+          <div className="panel" style={{ padding: 12 }}>
+            <div className="panel__header" style={{ marginBottom: 6 }}>
+              <span className="sidebar-section__title">Prob. quintile 5d forward return</span>
+              <span className="field__hint mono">
+                Q5–Q1: {(qm.q5_minus_q1_spread * 100 >= 0 ? "+" : "")}
+                {(qm.q5_minus_q1_spread * 100).toFixed(2)}%
+              </span>
+            </div>
+            <svg viewBox="0 0 310 155" style={{ width: "100%", height: "auto", display: "block" }}>
+              {(() => {
+                const qs = qm.quintiles;
+                if (qs.length === 0) return null;
+                const vals = qs.map((q) => q.mean_fwd_return * 100);
+                const minY = Math.min(0, ...vals);
+                const maxY = Math.max(0.2, ...vals);
+                const span = Math.max(0.2, maxY - minY);
+                const padL = 38;
+                const padR = 10;
+                const padT = 12;
+                const padB = 24;
+                const plotW = 310 - padL - padR;
+                const plotH = 155 - padT - padB;
+                const yOf = (v: number) => padT + ((maxY - v) / span) * plotH;
+                const zeroY = yOf(0);
+                const stepW = plotW / qs.length;
+                const barW = Math.min(34, stepW * 0.56);
+                const txt = theme === "dark" ? "#8a96a6" : "#526071";
+                const gCol = theme === "dark" ? "rgba(232,240,250,0.08)" : "rgba(15,23,42,0.08)";
+                return (
+                  <g>
+                    <line x1={padL} y1={zeroY} x2={310 - padR} y2={zeroY} stroke={gCol} />
+                    <text x={padL - 4} y={yOf(maxY) + 4} textAnchor="end" fill={txt} fontSize={9.5} fontFamily="JetBrains Mono, monospace">
+                      {maxY.toFixed(1)}%
+                    </text>
+                    <text x={padL - 4} y={yOf(minY)} textAnchor="end" fill={txt} fontSize={9.5} fontFamily="JetBrains Mono, monospace">
+                      {minY.toFixed(1)}%
+                    </text>
+                    {qs.map((q, i) => {
+                      const val = q.mean_fwd_return * 100;
+                      const cx = padL + i * stepW + stepW / 2;
+                      const yTop = val >= 0 ? yOf(val) : zeroY;
+                      const h = Math.abs(yOf(val) - zeroY);
+                      return (
+                        <g key={q.bucket}>
+                          <rect
+                            x={cx - barW / 2}
+                            y={yTop}
+                            width={barW}
+                            height={Math.max(2, h)}
+                            rx={2}
+                            fill={val >= 0 ? "var(--pos)" : "var(--neg)"}
+                            opacity={0.85}
+                          >
+                            <title>{`${q.bucket} (n=${q.count}): mean fwd ${val.toFixed(2)}%, bull ${(q.bullish_rate * 100).toFixed(0)}%`}</title>
+                          </rect>
+                          <text x={cx} y={155 - 6} textAnchor="middle" fill={txt} fontSize={10} fontFamily="JetBrains Mono, monospace">
+                            {q.bucket}
+                          </text>
+                        </g>
+                      );
+                    })}
+                  </g>
+                );
+              })()}
+            </svg>
+          </div>
+
+          <div className="panel" style={{ padding: 12 }}>
+            <div className="panel__header" style={{ marginBottom: 6 }}>
+              <span className="sidebar-section__title">Probability calibration curve</span>
+              <span className="field__hint mono">ECE {(qm.ece * 100).toFixed(1)}%</span>
+            </div>
+            <svg viewBox="0 0 310 155" style={{ width: "100%", height: "auto", display: "block" }}>
+              {(() => {
+                const bins = qm.calibration_bins;
+                const padL = 38;
+                const padR = 14;
+                const padT = 12;
+                const padB = 24;
+                const plotW = 310 - padL - padR;
+                const plotH = 155 - padT - padB;
+                const xOf = (p: number) => padL + Math.max(0, Math.min(1, p)) * plotW;
+                const yOf = (r: number) => padT + (1 - Math.max(0, Math.min(1, r))) * plotH;
+                const txt = theme === "dark" ? "#8a96a6" : "#526071";
+                const gCol = theme === "dark" ? "rgba(232,240,250,0.08)" : "rgba(15,23,42,0.08)";
+                const linePts = bins.map((b) => `${xOf(b.mean_pred_prob).toFixed(1)},${yOf(b.empirical_bull_rate).toFixed(1)}`).join(" ");
+                return (
+                  <g>
+                    {[0, 0.5, 1].map((v) => (
+                      <line key={v} x1={padL} y1={yOf(v)} x2={310 - padR} y2={yOf(v)} stroke={gCol} />
+                    ))}
+                    <line x1={xOf(0)} y1={yOf(0)} x2={xOf(1)} y2={yOf(1)} stroke={txt} strokeDasharray="3 3" opacity={0.6} />
+                    <polyline fill="none" stroke="var(--action)" strokeWidth={2} points={linePts} />
+                    {bins.map((b, i) => (
+                      <circle
+                        key={i}
+                        cx={xOf(b.mean_pred_prob)}
+                        cy={yOf(b.empirical_bull_rate)}
+                        r={3.5}
+                        fill="var(--action)"
+                      >
+                        <title>{`${b.bin_label} (n=${b.count}): Pred ${(b.mean_pred_prob * 100).toFixed(0)}% vs Empirical ${(b.empirical_bull_rate * 100).toFixed(0)}%`}</title>
+                      </circle>
+                    ))}
+                    <text x={padL - 4} y={yOf(1) + 4} textAnchor="end" fill={txt} fontSize={9.5} fontFamily="JetBrains Mono, monospace">100%</text>
+                    <text x={padL - 4} y={yOf(0)} textAnchor="end" fill={txt} fontSize={9.5} fontFamily="JetBrains Mono, monospace">0%</text>
+                    <text x={padL} y={155 - 6} fill={txt} fontSize={9.5} fontFamily="JetBrains Mono, monospace">0.0</text>
+                    <text x={310 - padR} y={155 - 6} textAnchor="end" fill={txt} fontSize={9.5} fontFamily="JetBrains Mono, monospace">1.0</text>
+                  </g>
+                );
+              })()}
+            </svg>
+          </div>
+        </div>
+      )}
+
+      {/* Feature Correlation Heatmap (Train Split Only) */}
+      {featCorr && featCorr.labels.length > 0 && (
+        <div className="panel" style={{ padding: 14 }}>
+          <div className="panel__header" style={{ marginBottom: 8 }}>
+            <div className="panel__title-group">
+              <h3 className="panel__title">Feature correlation heatmap (Train split)</h3>
+              <span className="badge badge--neutral">{featCorr.labels.length}x{featCorr.labels.length}</span>
+            </div>
+            <span className="field__hint mono">
+              {corrHover
+                ? `${featCorr.labels[corrHover.i]} × ${featCorr.labels[corrHover.j]}: r = ${featCorr.matrix[corrHover.i][corrHover.j].toFixed(2)}`
+                : "Hover cell for exact Pearson r"}
+            </span>
+          </div>
+
+          <div
+            className="v3-fcorr-grid"
+            style={{
+              gridTemplateColumns: `76px repeat(${featCorr.labels.length}, minmax(0, 1fr))`,
+            }}
+            onMouseLeave={() => setCorrHover(null)}
+          >
+            <div />
+            {featCorr.labels.map((lbl, cIdx) => (
+              <div key={`fc-h-${cIdx}`} className="v3-fcorr-head mono" title={lbl}>
+                {featCorr.labels.length > 8 ? `F${cIdx + 1}` : shortFeatLabel(lbl)}
+              </div>
+            ))}
+            {featCorr.matrix.map((row, rIdx) => (
+              <Fragment key={`fc-r-${rIdx}`}>
+                <div className="v3-fcorr-rowlbl mono" title={featCorr.labels[rIdx]}>
+                  {featCorr.labels.length > 8
+                    ? `${rIdx < featCorr.labels.length - 1 ? `F${rIdx + 1}` : "TGT"} ${shortFeatLabel(featCorr.labels[rIdx])}`
+                    : shortFeatLabel(featCorr.labels[rIdx])}
+                </div>
+                {row.map((val, cIdx) => (
+                  <div
+                    key={`fc-c-${rIdx}-${cIdx}`}
+                    className="v3-fcorr-cell mono"
+                    style={{ background: fcorrBg(val) }}
+                    onMouseEnter={() => setCorrHover({ i: rIdx, j: cIdx })}
+                    title={`${featCorr.labels[rIdx]} × ${featCorr.labels[cIdx]}: ${val.toFixed(3)}`}
+                  >
+                    {featCorr.labels.length <= 7 ? val.toFixed(2) : ""}
+                  </div>
+                ))}
+              </Fragment>
+            ))}
+          </div>
+
+          {featCorr.high_collinearity_pairs.length > 0 && (
+            <div className="v3-collinear-row">
+              <span className="field__hint">Collinear (|r| &ge; 0.75):</span>
+              {featCorr.high_collinearity_pairs.slice(0, 5).map((p) => (
+                <span key={`${p.feature_a}-${p.feature_b}`} className="badge badge--neutral mono">
+                  {p.feature_a} ~ {p.feature_b} ({p.corr.toFixed(2)})
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Native Tree Feature Importance */}
+      {nativeImp && nativeImp.length > 0 && (
+        <div className="panel" style={{ padding: 14 }}>
+          <div className="panel__header" style={{ marginBottom: 10 }}>
+            <h3 className="panel__title">Native feature importance ({diagnostics.model_label})</h3>
+            <span className="badge badge--neutral">Gain / Split Share</span>
+          </div>
+          <div className="weights-list">
+            {(() => {
+              const maxImp = Math.max(0.0001, ...nativeImp.map((p) => p.importance));
+              return nativeImp.slice(0, 14).map((item) => {
+                const pct = (item.importance / maxImp) * 100;
+                return (
+                  <div key={item.feature} className="weight-row">
+                    <span className="mono" style={{ color: "var(--ink-secondary)" }}>
+                      {item.feature}
+                    </span>
+                    <div className="weight-bar-track">
+                      <div
+                        className="weight-bar-fill"
+                        style={{
+                          width: `${Math.max(2, pct)}%`,
+                          background: "var(--pos)",
+                        }}
+                      />
+                    </div>
+                    <span className="mono" style={{ textAlign: "right", color: "var(--pos)" }}>
+                      {(item.importance * 100).toFixed(1)}%
+                    </span>
+                  </div>
+                );
+              });
+            })()}
+          </div>
+        </div>
+      )}
+
+      {/* Out-of-Sample Permutation Feature Importance */}
+      {permImp && permImp.length > 0 && (
+        <div className="panel" style={{ padding: 14 }}>
+          <div className="panel__header" style={{ marginBottom: 10 }}>
+            <h3 className="panel__title">Permutation feature importance ({diagnostics.model_label})</h3>
+            <span className="badge badge--neutral">&Delta; ROC-AUC (5 shuffles)</span>
+          </div>
+          <div className="weights-list">
+            {(() => {
+              const maxImp = Math.max(0.0001, ...permImp.map((p) => Math.abs(p.auc_drop)));
+              return permImp.slice(0, 10).map((item) => {
+                const pct = (Math.abs(item.auc_drop) / maxImp) * 100;
+                const isPos = item.auc_drop >= 0;
+                return (
+                  <div key={item.feature} className="weight-row">
+                    <span className="mono" style={{ color: "var(--ink-secondary)" }} title={`Prob shift: ${item.prob_shift.toFixed(4)}`}>
+                      {item.feature}
+                    </span>
+                    <div className="weight-bar-track">
+                      <div
+                        className="weight-bar-fill"
+                        style={{
+                          width: `${Math.max(2, pct)}%`,
+                          background: isPos ? "var(--action)" : "var(--bench)",
+                        }}
+                      />
+                    </div>
+                    <span className="mono" style={{ textAlign: "right", color: isPos ? "var(--pos)" : "var(--muted)" }}>
+                      {isPos ? "+" : ""}
+                      {item.auc_drop.toFixed(4)}
+                    </span>
+                  </div>
+                );
+              });
+            })()}
           </div>
         </div>
       )}

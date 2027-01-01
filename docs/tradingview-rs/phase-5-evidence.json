@@ -1,0 +1,881 @@
+{
+  "phase": 5,
+  "pass": "dual_approved_phase5_closeout_on_cc7bee1",
+  "branch": "codex/tradingview-rs-migration",
+  "starting_commit": "3371c65cd05822c84ddb619a5c3c9f4ab9de0319",
+  "phase4_approved_code_commit": "26207e08f0e82d24681641ac55791bf464940c91",
+  "candidate_code_commit": "cc7bee107eaecefdcb3c5cc84169ae509f853d72",
+  "candidate_tree_sha": "273289d7502cc64881b4e8a630eba0c6426bb586",
+  "frozen_v3_commit": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
+  "upstream_tradingview_rs": {
+    "path": "/Users/jasonpham/tradingview-rs/tradingview-rs",
+    "head": "5794fe4a6f0cfc94383d588f59a389b2ab193389",
+    "binding_version": "0.4.7",
+    "clean": true
+  },
+  "commits": [
+    "cc7bee107eaecefdcb3c5cc84169ae509f853d72 Phase 5: preserve BACKFILLING across grace remount, handle post-yield overflow, and track verify_gen",
+    "22194b36920c0894aea8cd83f1e0f774bda43865 Phase 5: fix pending overflow race, backfill EOF, batch rollback/exclusion, and in-flight connect sharing",
+    "9378ca2a2564aebb455fcaf0f2c7eab1217618d5 Phase 5: preserve poll retries on partial advance, safe batch rollback, and reconnect counter guard",
+    "4677fced25eec1e04cfddf1875b04d1966bc9c31 Phase 5: remediate R2 review findings across lock, provider, hub, watchlist, and tests",
+    "8ef5721c7c05d9b15c4d5321668d555c12b34c81 Phase 5: fix bootstrap/reconnect edge cases, extended grace polling, and integration import order",
+    "9fe4ed10ad65d1cb426dd193a37a86182dad73fa Phase 5: add live streaming hub, multiplexed WS/SSE, watchlist bar, and tests"
+  ],
+  "affected_files": [
+    {
+      "path": "Trading Strategies Backtesting System/tv_provider.py",
+      "insertions": 167,
+      "deletions": 0
+    },
+    {
+      "path": "scripts/run_all_tests.py",
+      "insertions": 32,
+      "deletions": 3
+    },
+    {
+      "path": "scripts/run_phase5_browser_smoke.py",
+      "insertions": 422,
+      "deletions": 0
+    },
+    {
+      "path": "tests/test_live_streaming.py",
+      "insertions": 2770,
+      "deletions": 0
+    },
+    {
+      "path": "tests/test_live_tv_integration.py",
+      "insertions": 63,
+      "deletions": 0
+    },
+    {
+      "path": "web/backend/app.py",
+      "insertions": 417,
+      "deletions": 7
+    },
+    {
+      "path": "web/backend/live_manager.py",
+      "insertions": 2530,
+      "deletions": 0
+    },
+    {
+      "path": "web/backend/schemas.py",
+      "insertions": 90,
+      "deletions": 0
+    },
+    {
+      "path": "web/frontend/src/App.tsx",
+      "insertions": 15,
+      "deletions": 0
+    },
+    {
+      "path": "web/frontend/src/api/client.ts",
+      "insertions": 53,
+      "deletions": 0
+    },
+    {
+      "path": "web/frontend/src/api/liveWs.ts",
+      "insertions": 410,
+      "deletions": 0
+    },
+    {
+      "path": "web/frontend/src/components/LiveWatchlistBar.tsx",
+      "insertions": 385,
+      "deletions": 0
+    },
+    {
+      "path": "web/frontend/src/components/TopBar.tsx",
+      "insertions": 21,
+      "deletions": 1
+    },
+    {
+      "path": "web/frontend/src/styles/app.css",
+      "insertions": 196,
+      "deletions": 0
+    },
+    {
+      "path": "web/frontend/src/types/backtest.ts",
+      "insertions": 89,
+      "deletions": 0
+    },
+    {
+      "path": "web/frontend/vite.config.ts",
+      "insertions": 2,
+      "deletions": 1
+    }
+  ],
+  "verification_round": 6,
+  "evidence_dir": "/private/tmp/quant-phase5-round6",
+  "environment": {
+    "migration_python": ".venv-tv-migration/bin/python",
+    "python_version": "3.14.7 (v3.14.7:823f0323ee6, Aug  5 2026, 07:07:01) [Clang 21.0.0 (clang-2100.1.1.101)]",
+    "pandas_version": "3.0.3",
+    "legacy_venv_untouched": ".venv",
+    "isolated_env_vars": [
+      "QUANT_RUNS_DB_PATH",
+      "QUANT_TV_CACHE_ROOT",
+      "MPLCONFIGDIR",
+      "XDG_CACHE_HOME"
+    ]
+  },
+  "verification_suites": {
+    "phase0_offline_contracts": {
+      "source_file": "/private/tmp/quant-phase5-round6/phase0.json",
+      "status": "passed",
+      "exit_code": 0,
+      "elapsed_sec": 30.627,
+      "discovered": 68,
+      "executed": 68,
+      "passed": 68,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0,
+      "per_file_discovered": {
+        "test_tv_contract.py": 31,
+        "test_legacy_regression_baselines.py": 6,
+        "test_runner_safety.py": 20,
+        "test_streaming_failure_paths.py": 11
+      },
+      "flags": {
+        "phase1_only": false,
+        "phase0_only": true,
+        "phase5_only": false,
+        "existing_only": false,
+        "include_live": false,
+        "strict_phase0": false,
+        "evaluate_readiness": false,
+        "evaluate_phase1_readiness": false,
+        "source_mode": "candidate",
+        "workspace_mode": "B",
+        "no_isolate": false,
+        "live_env_enabled": false
+      },
+      "live_tv_integration_status": "skipped"
+    },
+    "phase1_offline_contracts": {
+      "source_file": "/private/tmp/quant-phase5-round6/phase1.json",
+      "status": "passed",
+      "exit_code": 0,
+      "elapsed_sec": 13.777,
+      "discovered": 47,
+      "executed": 47,
+      "passed": 47,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0,
+      "per_file_discovered": {
+        "test_tv_provider_and_cache.py": 16,
+        "test_phase1_hardening.py": 31
+      },
+      "flags": {
+        "phase1_only": true,
+        "phase0_only": false,
+        "phase5_only": false,
+        "existing_only": false,
+        "include_live": false,
+        "strict_phase0": false,
+        "evaluate_readiness": false,
+        "evaluate_phase1_readiness": false,
+        "source_mode": "candidate",
+        "workspace_mode": "B",
+        "no_isolate": false,
+        "live_env_enabled": false
+      },
+      "live_tv_integration_status": "skipped"
+    },
+    "phase2_offline_contracts": {
+      "source_file": "/private/tmp/quant-phase5-round6/phase2.json",
+      "status": "passed",
+      "exit_code": 0,
+      "elapsed_sec": 79.926,
+      "discovered": 53,
+      "executed": 53,
+      "passed": 53,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0,
+      "per_file_discovered": {
+        "test_phase2_daily_migration.py": 21,
+        "test_phase2_hardening.py": 32
+      },
+      "flags": {
+        "phase1_only": false,
+        "phase0_only": false,
+        "phase5_only": false,
+        "existing_only": false,
+        "include_live": false,
+        "strict_phase0": false,
+        "evaluate_readiness": false,
+        "evaluate_phase1_readiness": false,
+        "source_mode": "candidate",
+        "workspace_mode": "B",
+        "no_isolate": false,
+        "live_env_enabled": false
+      },
+      "live_tv_integration_status": "skipped"
+    },
+    "phase3_intraday_and_calendar": {
+      "source_file": "/private/tmp/quant-phase5-round6/phase3.json",
+      "status": "passed",
+      "exit_code": 0,
+      "elapsed_sec": 2.195,
+      "resolved_commit_sha": "cc7bee107eaecefdcb3c5cc84169ae509f853d72",
+      "discovered": 10,
+      "executed": 10,
+      "passed": 10,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    "phase4_offline_contracts": {
+      "source_file": "/private/tmp/quant-phase5-round6/phase4.json",
+      "status": "passed",
+      "exit_code": 0,
+      "elapsed_sec": 328.799,
+      "discovered": 200,
+      "executed": 200,
+      "passed": 200,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0,
+      "per_file_discovered": {
+        "test_ml_leakage_and_quant_features.py": 40,
+        "test_phase4_astra_regressions.py": 7,
+        "test_phase4_ownership_sessions_cv.py": 7,
+        "test_phase4_observable_and_publication.py": 5,
+        "test_phase4_close_schema_inference.py": 4,
+        "test_phase4_durable_replay_diagnostics.py": 5,
+        "test_phase4_replay_settings_job_gc.py": 6,
+        "test_phase4_raw_times_and_derived_gc.py": 5,
+        "test_phase4_decay_containers_horizon.py": 5,
+        "test_phase4_release_time_ownership.py": 6,
+        "test_phase4_graph_cli_contracts.py": 8,
+        "test_phase4_versioned_contracts.py": 8,
+        "test_phase4_review_boundaries.py": 10,
+        "test_phase4_persistence_settings.py": 11,
+        "test_phase4_derived_context.py": 4,
+        "test_phase4_sealed_inference_axes_persistence.py": 69
+      },
+      "flags": {
+        "phase1_only": false,
+        "phase0_only": false,
+        "phase5_only": false,
+        "existing_only": false,
+        "include_live": false,
+        "strict_phase0": false,
+        "evaluate_readiness": false,
+        "evaluate_phase1_readiness": false,
+        "source_mode": "candidate",
+        "workspace_mode": "B",
+        "no_isolate": false,
+        "live_env_enabled": false
+      },
+      "live_tv_integration_status": "skipped"
+    },
+    "phase5_offline_contracts": {
+      "source_file": "/private/tmp/quant-phase5-round6/phase5.json",
+      "status": "passed",
+      "exit_code": 0,
+      "elapsed_sec": 16.844,
+      "discovered": 40,
+      "executed": 40,
+      "passed": 40,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0,
+      "per_file_discovered": {
+        "test_live_streaming.py": 40
+      },
+      "flags": {
+        "phase1_only": false,
+        "phase0_only": false,
+        "phase5_only": true,
+        "existing_only": false,
+        "include_live": false,
+        "strict_phase0": false,
+        "evaluate_readiness": false,
+        "evaluate_phase1_readiness": false,
+        "source_mode": "candidate",
+        "workspace_mode": "B",
+        "no_isolate": false,
+        "live_env_enabled": false
+      },
+      "live_tv_integration_status": "skipped",
+      "discovered_test_ids": [
+        "tests.test_live_streaming.TestLiveStreamingHub.test_01_uninterrupted_1500_events_bar_and_quote_channel_drain",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_02_sustained_5000_events_five_reconnects",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_03_bootstrap_bursts_37_100_140_zero_false_finalized",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_04_multi_symbol_isolation_and_shared_subscriptions",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_05_callback_at_creation_and_exception_isolation",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_06_quote_dedup_invalid_filtering_and_open_vs_closed_staleness",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_07_three_tier_non_timeout_bar_confirmation",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_08_late_correction_and_duplicate_bar_suppression",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_09_extended_session_calendar_aligned_polling",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_10_reconnect_buffered_replay_and_reconcile_overflow_recovery",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_11_forming_update_coalescing_preserves_closed_bars",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_12_idle_grace_reuse_and_expiry",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_13_slow_subscriber_isolation",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_14_single_worker_lock_disable_flags_and_zero_sockets_before_demand",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_15_fastapi_ws_sse_status_phase6_reservation_and_budget_isolation",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_16_provider_stream_bridge_lease_release_on_failure",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_17_sse_http_endpoint_streams_and_cleans_up",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_18_disable_env_returns_503_sse_and_1008_ws",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_19_sync_bootstrap_callback_during_subscribe_bars_setup",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_20_initial_bootstrap_prefetch_failure_retries_without_false_finalized",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_21_reconnect_snapshot_burst_no_false_overflow_or_late_correction",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_22_extended_poll_survives_idle_grace_and_reports_grace_state",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_23_lock_path_symlink_rejected_in_env_and_factory",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_24_verify_retry_superseded_by_tier1_restores_watchdog",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_25_eof_during_idle_grace_cleans_handle_and_resubscribe_reconnects",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_26_extended_poll_bootstrap_failure_bounded_retries_and_gap_recovery",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_27_surviving_forming_bar_timer_restored_after_reconnect",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_28_repeated_overflow_exhaustion_and_reconcile_buffer_coalescing",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_29_out_of_order_quote_rejected_without_clearing_staleness",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_30_provider_orphan_cleanup_future_stop_fallback_and_refresh",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_31_reconnect_ownership_atomic_batch_and_capacity_fail_fast",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_32_subscriber_queue_preserves_finalized_bars_over_disposable_events",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_33_pending_bar_overflow_preserves_pre_overflow_hwm",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_34_eof_during_reconnect_backfill_continues_reconnect",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_35_quote_batch_excludes_requested_idle_symbol_and_rolls_back_cleanly",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_36_capacity_rejected_resubscribe_after_idle_eof_leaks_zero_tasks",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_37_concurrent_same_symbol_subscribe_at_max_capacity_shares_setup",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_38_grace_remount_during_backfill_preserves_reconciliation",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_39_pending_overflow_during_reconnect_completion_opens_third_sub",
+        "tests.test_live_streaming.TestLiveStreamingHub.test_40_stale_verify_task_cancelled_on_drain_dead_and_rescheduled_on_chan2"
+      ]
+    },
+    "offline_total": {
+      "discovered": 418,
+      "passed": 418,
+      "failed": 0,
+      "errors": 0,
+      "skipped": 0
+    }
+  },
+  "baseline_a_dual_venv": {
+    "migration_venv": {
+      "passed": true,
+      "baseline_path": "/Users/jasonpham/PycharmProjects/QuantBacktester/tests/fixtures/legacy_baselines.json",
+      "python": "3.14.7 (v3.14.7:823f0323ee6, Aug  5 2026, 07:07:01) [Clang 21.0.0 (clang-2100.1.1.101)]",
+      "dependencies": {
+        "numpy": "2.5.5",
+        "pandas": "3.0.3",
+        "matplotlib": "3.11.2",
+        "scikit-learn": "1.10.0",
+        "xgboost": "3.4.1",
+        "lightgbm": "4.7.0",
+        "torch": "2.15.0",
+        "yfinance": "1.9.0",
+        "fastapi": "0.168.3",
+        "uvicorn": "0.58.0",
+        "pydantic": "2.14.4"
+      },
+      "checks": 313,
+      "mismatch_count": 0,
+      "mismatches": [],
+      "diffs": []
+    },
+    "legacy_venv": {
+      "passed": true,
+      "baseline_path": "/Users/jasonpham/PycharmProjects/QuantBacktester/tests/fixtures/legacy_baselines.json",
+      "python": "3.14.7 (v3.14.7:823f0323ee6, Aug  5 2026, 07:07:01) [Clang 21.0.0 (clang-2100.1.1.101)]",
+      "dependencies": {
+        "numpy": "2.5.1",
+        "pandas": "3.0.3",
+        "matplotlib": "3.11.0",
+        "scikit-learn": "1.9.0",
+        "xgboost": "3.4.1",
+        "lightgbm": "4.7.0",
+        "torch": "2.15.0",
+        "yfinance": "1.7.0",
+        "fastapi": "0.166.0",
+        "uvicorn": "0.56.0",
+        "pydantic": "2.14.4"
+      },
+      "checks": 313,
+      "mismatch_count": 0,
+      "mismatches": [],
+      "diffs": []
+    }
+  },
+  "frontend_build": {
+    "command": "npm --prefix web/frontend run build",
+    "script": "tsc && vite build",
+    "exit_code": 0,
+    "modules_transformed": 1610,
+    "build_time": "680ms",
+    "assets": [
+      {
+        "asset": "dist/index.html",
+        "size": "0.81 kB",
+        "gzip": "0.45 kB"
+      },
+      {
+        "asset": "dist/assets/index-3g_VadId.css",
+        "size": "29.50 kB",
+        "gzip": "5.55 kB"
+      },
+      {
+        "asset": "dist/assets/index-4X_m5OGy.js",
+        "size": "660.34 kB",
+        "gzip": "191.56 kB"
+      }
+    ],
+    "warnings": [
+      "Some chunks are larger than 500 kB after minification (existing Vite bundle-size warning)."
+    ],
+    "source_file": "/private/tmp/quant-phase5-round6/frontend_build.log"
+  },
+  "existing_regression_both_workspaces": {
+    "source_file": "/private/tmp/quant-phase5-round6/existing_both.json",
+    "log_file": "/private/tmp/quant-phase5-round6/existing_both.log",
+    "command": "scripts/run_all_tests.py --existing-only --workspace-mode both",
+    "wrapper_exit_code": 1,
+    "resolved_commit_sha": "cc7bee107eaecefdcb3c5cc84169ae509f853d72",
+    "flags": {
+      "phase1_only": false,
+      "phase0_only": false,
+      "phase5_only": false,
+      "existing_only": true,
+      "include_live": false,
+      "strict_phase0": false,
+      "evaluate_readiness": false,
+      "evaluate_phase1_readiness": false,
+      "source_mode": "candidate",
+      "workspace_mode": "both",
+      "no_isolate": false,
+      "live_env_enabled": false
+    },
+    "regression_delta": {
+      "known_preexisting_failures": [
+        "workspace_A:tests/challenge_m2_harness.py:line383_SyntaxError",
+        "workspace_B:tests/challenge_m2_harness.py:line383_SyntaxError"
+      ],
+      "new_regressions": [],
+      "changed_signatures": [],
+      "reduced_discovery": [],
+      "has_new_regression": false
+    },
+    "isolated_workspaces": {
+      "workspace_A": {
+        "status": "executed",
+        "disposable_runs_db_created": false,
+        "resolved_commit_sha": "cc7bee107eaecefdcb3c5cc84169ae509f853d72",
+        "git_tree_sha": "273289d7502cc64881b4e8a630eba0c6426bb586",
+        "existing_unit_and_api": {
+          "status": "passed",
+          "exit_code": 0,
+          "elapsed_sec": 362.992,
+          "discovered": 347,
+          "executed": 347,
+          "passed": 347,
+          "failed": 0,
+          "errors": 0,
+          "skipped": 0
+        },
+        "e2e_4tier": {
+          "status": "passed",
+          "exit_code": 0,
+          "elapsed_sec": 5.092,
+          "discovered": 89,
+          "executed": 89,
+          "passed": 89,
+          "failed": 0,
+          "errors": 0,
+          "skipped": 0
+        },
+        "standalone_harnesses": {
+          "tests/challenge_m1_harness.py": {
+            "status": "passed",
+            "exit_code": 0,
+            "elapsed_sec": 0.745
+          },
+          "tests/challenge_m2_harness.py": {
+            "status": "failed",
+            "exit_code": 1,
+            "elapsed_sec": 0.027
+          },
+          "tests/challenge_m3_harness.py": {
+            "status": "passed",
+            "exit_code": 0,
+            "elapsed_sec": 7.907
+          },
+          "tests/challenge_m4_harness.py": {
+            "status": "passed",
+            "exit_code": 0,
+            "elapsed_sec": 6.069
+          },
+          "tests/stress_test_challenger2.py": {
+            "status": "passed",
+            "exit_code": 0,
+            "elapsed_sec": 0.575
+          }
+        }
+      },
+      "workspace_B": {
+        "status": "executed",
+        "disposable_runs_db_created": false,
+        "resolved_commit_sha": "cc7bee107eaecefdcb3c5cc84169ae509f853d72",
+        "git_tree_sha": "273289d7502cc64881b4e8a630eba0c6426bb586",
+        "existing_unit_and_api": {
+          "status": "passed",
+          "exit_code": 0,
+          "elapsed_sec": 355.563,
+          "discovered": 347,
+          "executed": 347,
+          "passed": 347,
+          "failed": 0,
+          "errors": 0,
+          "skipped": 0
+        },
+        "e2e_4tier": {
+          "status": "passed",
+          "exit_code": 0,
+          "elapsed_sec": 5.173,
+          "discovered": 89,
+          "executed": 89,
+          "passed": 89,
+          "failed": 0,
+          "errors": 0,
+          "skipped": 0
+        },
+        "standalone_harnesses": {
+          "tests/challenge_m1_harness.py": {
+            "status": "passed",
+            "exit_code": 0,
+            "elapsed_sec": 0.761
+          },
+          "tests/challenge_m2_harness.py": {
+            "status": "failed",
+            "exit_code": 1,
+            "elapsed_sec": 0.026
+          },
+          "tests/challenge_m3_harness.py": {
+            "status": "passed",
+            "exit_code": 0,
+            "elapsed_sec": 8.067
+          },
+          "tests/challenge_m4_harness.py": {
+            "status": "passed",
+            "exit_code": 0,
+            "elapsed_sec": 6.105
+          },
+          "tests/stress_test_challenger2.py": {
+            "status": "passed",
+            "exit_code": 0,
+            "elapsed_sec": 0.581
+          }
+        }
+      }
+    },
+    "live_tv_integration_status": "skipped",
+    "candidate_snapshot_fingerprint": "690ca96a19cb434331ca19e2076fe5e9a71c3392d18315d3b688e02a51aea8e1",
+    "git_tree_sha": "273289d7502cc64881b4e8a630eba0c6426bb586",
+    "has_pending_modifications": false
+  },
+  "browser_smokes": {
+    "phase2": {
+      "source_file": "/private/tmp/quant-phase5-round6/br_p2.json",
+      "passed": true,
+      "exit_code": 0,
+      "scenarios_count": 21,
+      "page_errors": 0,
+      "console_errors": 0,
+      "scenarios": [
+        "health_ok",
+        "cold_cache_tv_default",
+        "explicit_offline_cache_only_miss",
+        "offline_cache_only_propagates_to_sweep_and_wfa_miss",
+        "symbol_search_autocomplete",
+        "backtest_and_provenance",
+        "history_replay_snapshot",
+        "replay_pin_cache_only_not_propagated_to_sweep_or_wfa",
+        "replay_pin_cleared_on_config_change",
+        "history_rerun_latest",
+        "missing_snapshot_error",
+        "legacy_unknown_load_no_silent_execution",
+        "legacy_unknown_blocks_sweep_and_wfa_views",
+        "view_navigation_preserves_unknown_block_zero_posts",
+        "explicit_legacy_spy_5y_and_csv_routing",
+        "return_from_legacy_to_tradingview",
+        "sweep_and_wfa_preserve_data_source_settings",
+        "legacy_unknown_explicit_dataset_prompt",
+        "warm_cache_tv_default",
+        "offline_cache_only_hit_sweep_wfa_and_derived_launches",
+        "provider_unavailable_no_legacy_fallback"
+      ]
+    },
+    "phase3": {
+      "source_file": "/private/tmp/quant-phase5-round6/br_p3.json",
+      "passed": true,
+      "exit_code": 0,
+      "scenarios_count": 9,
+      "page_errors": 0,
+      "console_errors": 0,
+      "scenarios": [
+        "intraday_1h_backtest_and_ranges",
+        "trade_log_and_regime_bar_units",
+        "stress_mc_and_friction_1h",
+        "extended_session_1h",
+        "intraday_15m_backtest",
+        "weekly_1w_backtest",
+        "sweep_and_wfa_preserve_interval_and_exec",
+        "mixed_calendar_portfolio_reconciliation",
+        "history_compare_mixed_interval_overlay"
+      ]
+    },
+    "phase4": {
+      "source_file": "/private/tmp/quant-phase5-round6/br_p4.json",
+      "passed": true,
+      "exit_code": 0,
+      "scenarios_count": 15,
+      "page_errors": 0,
+      "console_errors": 0,
+      "scenarios": [
+        "sidebar_phase4_controls",
+        "spy_full_quant_fallback_ui",
+        "aapl_full_quant_24f_and_provenance",
+        "sweep_val_tune_and_warning_ui",
+        "history_multi_input_replay",
+        "replay_then_rerun_clears_manifest_id",
+        "sweep_phase4_lookback_forwarded",
+        "wfa_phase4_lookback_and_purge_forwarded",
+        "sweep_cell_and_wfa_fold_clear_saved_pins",
+        "nested_pin_saved_history_rerun_replay_and_strategy_switch",
+        "model_auto_feature_posted_config",
+        "history_load_then_sidebar_phase4_edits_and_model_switch",
+        "full_quant_to_macro_posted_config",
+        "incomplete_saved_inputs_block_exact_replay_allow_latest",
+        "mode_specific_horizon_units_duration_and_metadata"
+      ]
+    },
+    "phase5": {
+      "source_file": "/private/tmp/quant-phase5-round6/br_p5.json",
+      "passed": true,
+      "exit_code": 0,
+      "scenarios_count": 6,
+      "page_errors": 0,
+      "console_errors": 0,
+      "scenarios": [
+        "idle_zero_upstream",
+        "watchlist_ws_stream_and_filters",
+        "ws_reconnect_recovery",
+        "unsubscribe_and_close_cleanup",
+        "sse_fallback",
+        "vite_dev_strictmode_ws_proxy"
+      ],
+      "scenario_details": {
+        "idle_zero_upstream": {
+          "passed": true,
+          "active_upstream": 0
+        },
+        "watchlist_ws_stream_and_filters": {
+          "passed": true,
+          "invalid_filtered": 3,
+          "duplicates_deduped": 3,
+          "unqualified_rejected": true,
+          "capacity_limit_enforced": true
+        },
+        "ws_reconnect_recovery": {
+          "passed": true,
+          "price_after_reconnect": "525.90"
+        },
+        "unsubscribe_and_close_cleanup": {
+          "passed": true,
+          "active_upstream": 0,
+          "pending_drain_tasks": 0
+        },
+        "sse_fallback": {
+          "passed": true,
+          "active_sse_clients": 1
+        },
+        "vite_dev_strictmode_ws_proxy": {
+          "passed": true,
+          "active_ws_clients": 1,
+          "upstream_subs_created": 1
+        }
+      }
+    },
+    "total": {
+      "scenarios_count": 51,
+      "page_errors": 0,
+      "console_errors": 0
+    }
+  },
+  "integrity_and_protected_files": {
+    "candidate_sha": "cc7bee107eaecefdcb3c5cc84169ae509f853d72",
+    "tree_sha": "273289d7502cc64881b4e8a630eba0c6426bb586",
+    "db_integrity": true,
+    "db_integrity_errors": [],
+    "v3_commit": "5bd22a699ab1e949c88b849160f8eb82bbf6f612",
+    "v3_ok": true,
+    "upstream_commit": "5794fe4a6f0cfc94383d588f59a389b2ab193389",
+    "upstream_ok": true,
+    "upstream_status": "## main...origin/main",
+    "agents_md_git_excluded": true,
+    "git_status_porcelain": [
+      "?? data/runs.db.pre_v1.20261222T071633978371Z.bak",
+      "?? data/runs.db.pre_v1.20261222T071633978371Z.bak-shm",
+      "?? data/runs.db.pre_v1.20261222T071633978371Z.bak-wal"
+    ],
+    "live_tv_tests_status": "skipped_pending_explicit_authorization",
+    "clean_close_wal_note_id": "PHASE4-NOTE-20261229-WAL-SIDECAR-CLEAN-CLOSE",
+    "source_file": "/private/tmp/quant-phase5-round6/integrity.json"
+  },
+  "live_integration": {
+    "status": "skipped_pending_explicit_authorization",
+    "test_file": "tests/test_live_tv_integration.py",
+    "env_flag": "LIVE_TV_TESTS=1",
+    "reason": "Live TradingView 5-second quote/bar smoke is implemented and kept strictly separate from offline verification pending explicit user authorization per AGENTS.md."
+  },
+  "review_history": [
+    {
+      "round": 2,
+      "commit": "8ef5721c7c05d9b15c4d5321668d555c12b34c81",
+      "reviewer_1_neon_high": {
+        "model": "antigravity/gemini-4-neon",
+        "thought_level": "high",
+        "verdict": "NEEDS WORK",
+        "critical": 4,
+        "important": 4,
+        "minor": 4,
+        "thread_id": "thread:delegated-task:command%3Amcp%3Aa56b945b-c8d7-4c5c-aa5e-926833060727%3Adelegate-task%3Ap5-review-neon-r2-8ef5721"
+      },
+      "reviewer_2_astra_medium": {
+        "model": "codex/gpt-6.3-astra",
+        "reasoning_effort": "medium",
+        "verdict": "NEEDS WORK",
+        "critical": 1,
+        "important": 9,
+        "minor": 2,
+        "thread_id": "thread:delegated-task:command%3Amcp%3Aa56b945b-c8d7-4c5c-aa5e-926833060727%3Adelegate-task%3Ap5-review-astra-r2-8ef5721"
+      },
+      "remediated_by": [
+        "4677fced25eec1e04cfddf1875b04d1966bc9c31",
+        "9378ca2a2564aebb455fcaf0f2c7eab1217618d5"
+      ]
+    },
+    {
+      "round": 4,
+      "commit": "9378ca2a2564aebb455fcaf0f2c7eab1217618d5",
+      "reviewer_1_neon_high": {
+        "model": "antigravity/gemini-4-neon",
+        "thought_level": "high",
+        "verdict": "NEEDS WORK",
+        "prior_findings_resolved": "12/12",
+        "new_findings": "2 Important (capacity rollback/task leak) + 2 Minor nits",
+        "thread_id": "thread:delegated-task:command%3Amcp%3Aa56b945b-c8d7-4c5c-aa5e-926833060727%3Adelegate-task%3Ap5-review-neon-r4-9378ca2"
+      },
+      "reviewer_2_astra_medium": {
+        "model": "codex/gpt-6.3-astra",
+        "reasoning_effort": "medium",
+        "verdict": "NEEDS WORK",
+        "prior_findings_resolved": "10/12 fixed, 2/12 partially fixed",
+        "new_findings": "1 Critical (pending overflow advances HWM) + 3 Important (EOF during reconnect backfill, failed quote batch slot leak, concurrent same-symbol capacity rejection) + 1 lean nit",
+        "thread_id": "thread:delegated-task:command%3Amcp%3Aa56b945b-c8d7-4c5c-aa5e-926833060727%3Adelegate-task%3Ap5-review-astra-r4-9378ca2"
+      },
+      "remediated_by": [
+        "22194b36920c0894aea8cd83f1e0f774bda43865"
+      ]
+    },
+    {
+      "round": 5,
+      "commit": "22194b36920c0894aea8cd83f1e0f774bda43865",
+      "reviewer_1_neon_high": {
+        "model": "antigravity/gemini-4-neon",
+        "thought_level": "high",
+        "verdict": "NEEDS WORK",
+        "prior_findings_resolved": "4/4",
+        "new_findings": "1 Important (stale-generation verify_task surviving drain_dead) + 1 Minor (liveWs.ts degenerate colon validation)",
+        "thread_id": "thread:delegated-task:command%3Amcp%3Aa56b945b-c8d7-4c5c-aa5e-926833060727%3Adelegate-task%3Ap5-review-neon-r5-22194b3"
+      },
+      "reviewer_2_astra_medium": {
+        "model": "codex/gpt-6.3-astra",
+        "reasoning_effort": "medium",
+        "verdict": "NEEDS WORK",
+        "prior_findings_resolved": "5/5 (unused eviction wrapper removed)",
+        "new_findings": "1 Critical (grace remount overwrites BACKFILLING with GRACE_IDLE) + 1 Important (pending overflow during post-backfill yield stalls reconnect)",
+        "thread_id": "thread:delegated-task:command%3Amcp%3Aa56b945b-c8d7-4c5c-aa5e-926833060727%3Adelegate-task%3Ap5-review-astra-r5-22194b3"
+      },
+      "remediated_by": [
+        "cc7bee107eaecefdcb3c5cc84169ae509f853d72"
+      ]
+    },
+    {
+      "round": 6,
+      "commit": "cc7bee107eaecefdcb3c5cc84169ae509f853d72",
+      "reviewer_1_neon_high": {
+        "model": "antigravity/gemini-4-neon",
+        "thought_level": "high",
+        "verdict": "LGTM",
+        "critical": 0,
+        "important": 0,
+        "minor": 0,
+        "frozen": true,
+        "thread_id": "thread:delegated-task:command%3Amcp%3Aa56b945b-c8d7-4c5c-aa5e-926833060727%3Adelegate-task%3Ap5-review-neon-r6-cc7bee1"
+      },
+      "reviewer_2_astra_medium": {
+        "model": "codex/gpt-6.3-astra",
+        "reasoning_effort": "medium",
+        "verdict": "NITS ONLY",
+        "critical": 0,
+        "important": 0,
+        "minor": 1,
+        "frozen": true,
+        "thread_id": "thread:delegated-task:command%3Amcp%3Aa56b945b-c8d7-4c5c-aa5e-926833060727%3Adelegate-task%3Ap5-review-astra-r6-cc7bee1"
+      }
+    }
+  ],
+  "dual_independent_review_approval": {
+    "freeze_on_pass_policy": "Both reviewers achieved pass verdicts on cc7bee107eaecefdcb3c5cc84169ae509f853d72 in Round 6 and were immediately frozen for Phase 5.",
+    "reviewer_1_neon_high": {
+      "model": "antigravity/gemini-4-neon",
+      "thought_level": "high",
+      "round": 6,
+      "commit": "cc7bee107eaecefdcb3c5cc84169ae509f853d72",
+      "tree_sha": "273289d7502cc64881b4e8a630eba0c6426bb586",
+      "verdict": "LGTM",
+      "critical": 0,
+      "important": 0,
+      "minor": 0,
+      "frozen": true,
+      "independent_test_run": "tests/test_live_streaming.py 40/40 passed in 7.110s",
+      "thread_id": "thread:delegated-task:command%3Amcp%3Aa56b945b-c8d7-4c5c-aa5e-926833060727%3Adelegate-task%3Ap5-review-neon-r6-cc7bee1",
+      "thread_link": "[Phase 5 Follow-up Review R6 \u2014 Gemini 4 Neon High](t3-thread://v2/0ec0b204-625d-4c57-ab4a-8c86c3d2eb2e/thread:delegated-task:command%3Amcp%3Aa56b945b-c8d7-4c5c-aa5e-926833060727%3Adelegate-task%3Ap5-review-neon-r6-cc7bee1)"
+    },
+    "reviewer_2_astra_medium": {
+      "model": "codex/gpt-6.3-astra",
+      "reasoning_effort": "medium",
+      "round": 6,
+      "commit": "cc7bee107eaecefdcb3c5cc84169ae509f853d72",
+      "tree_sha": "273289d7502cc64881b4e8a630eba0c6426bb586",
+      "verdict": "NITS ONLY",
+      "critical": 0,
+      "important": 0,
+      "minor": 1,
+      "frozen": true,
+      "minor_note": "tests/test_live_streaming.py:2631 (test_39): loop.call_soon(_burst) adds an extra scheduling turn; Astra independently verified direct _burst() fails on R5 (22194b3) and passes on R6 (cc7bee1). Recorded as optional non-blocking test nit without modifying approved code.",
+      "thread_id": "thread:delegated-task:command%3Amcp%3Aa56b945b-c8d7-4c5c-aa5e-926833060727%3Adelegate-task%3Ap5-review-astra-r6-cc7bee1",
+      "thread_link": "[Phase 5 Follow-up Review R6 \u2014 GPT 6.3 Astra Medium](t3-thread://v2/0ec0b204-625d-4c57-ab4a-8c86c3d2eb2e/thread:delegated-task:command%3Amcp%3Aa56b945b-c8d7-4c5c-aa5e-926833060727%3Adelegate-task%3Ap5-review-astra-r6-cc7bee1)"
+    }
+  },
+  "known_preexisting_failures": [
+    {
+      "signature": "tests/challenge_m2_harness.py:line383_SyntaxError",
+      "detail": "Pre-existing SyntaxError: invalid decimal literal at line 383; observed in both workspace_A and workspace_B (untouched).",
+      "round6_status": "present_in_both_workspaces"
+    },
+    {
+      "signature": "tests/challenge_m3_harness.py:GRU_ROC_AUC_LT_0.85",
+      "detail": "Pre-existing intermittent GRU ROC-AUC < 0.85 failure; passed in both workspace_A and workspace_B in Round 6, retained as known pre-existing risk.",
+      "round6_status": "passed_in_both_workspaces"
+    }
+  ],
+  "limitations": [
+    "Opt-in live TradingView 5-second quote/bar smoke (LIVE_TV_TESTS=1, tests/test_live_tv_integration.py) was kept separately skipped pending explicit user authorization.",
+    "Real-market extended-session polling cadence, upstream WebSocket reconnect latency, and rate-limit behavior remain unverified offline.",
+    "Paper-trading WebSocket commands (subscribe_paper / unsubscribe_paper) return NOT_IMPLEMENTED_PHASE6; Phase 6 is not started.",
+    "Live streaming requires a single Uvicorn worker guarded by live_owner.lock (--workers 1); QUANT_DISABLE_LIVE and QUANT_DISABLE_LIVE_TRADING disable live mode.",
+    "Existing Vite production bundle >500 kB chunk-size warning remains unchanged."
+  ],
+  "rollback": "Detach the live router/lifespan hooks in web/backend/app.py and LiveWatchlistBar/WS status wiring in web/frontend/src/App.tsx and web/frontend/src/components/TopBar.tsx, or revert commits 3371c65..cc7bee1. Phase 5 introduces no SQLite schema migration and leaves historical backtests, runs, jobs, and SQLite v1 unaffected."
+}

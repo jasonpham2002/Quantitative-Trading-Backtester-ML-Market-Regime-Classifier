@@ -278,7 +278,7 @@ class TestTier1SplitsAndScaling(unittest.TestCase):
     @unittest.skipUnless(HAS_TRAIN_VAL_TEST, "train_val_test_split_scale (M1) not yet implemented")
     def test_chronological_split_exact_row_proportions(self):
         """Test 1.24: 65/15/20 split produces exact shapes (780, 180, 240)."""
-        pipe = Pipeline(self.df, feature_set='extended' if HAS_EXTENDED_PIPELINE else 'basic')
+        pipe = Pipeline(self.df, feature_set='extended' if HAS_EXTENDED_PIPELINE else 'basic', split_policy='legacy_v1')
         X_tr, X_va, X_te, y_tr, y_va, y_te = pipe.train_val_test_split_scale(0.65, 0.15)
         self.assertEqual(len(X_tr), 780)
         self.assertEqual(len(X_va), 180)
@@ -290,7 +290,7 @@ class TestTier1SplitsAndScaling(unittest.TestCase):
     @unittest.skipUnless(HAS_TRAIN_VAL_TEST, "train_val_test_split_scale (M1) not yet implemented")
     def test_chronological_split_date_ordering_no_overlap(self):
         """Test 1.25: Train, Val, and Test splits are strictly strictly chronological with 0 date overlap."""
-        pipe = Pipeline(self.df)
+        pipe = Pipeline(self.df, split_policy='legacy_v1')
         pipe.train_val_test_split_scale(0.65, 0.15)
         tr_dates = pipe.train_df.index
         va_dates = pipe.val_df.index
@@ -304,7 +304,7 @@ class TestTier1SplitsAndScaling(unittest.TestCase):
 
     def test_zero_leakage_mean_std_computed_strictly_on_train(self):
         """Test 1.26: Mean and std are computed strictly from training samples."""
-        pipe = Pipeline(self.df)
+        pipe = Pipeline(self.df, split_policy='legacy_v1')
         X_tr_scaled, X_te_scaled, _, _ = pipe.train_test_split_scale(0.8)
         # Training scaled features must have mean close to 0 and std close to 1
         np.testing.assert_allclose(np.mean(X_tr_scaled, axis=0), 0.0, atol=1e-5)

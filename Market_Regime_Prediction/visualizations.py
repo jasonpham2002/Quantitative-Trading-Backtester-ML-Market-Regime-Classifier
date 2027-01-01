@@ -49,7 +49,9 @@ def plot_feature_correlation_heatmap(df, feature_names, target_col='target', sav
 
     created_fig = False
     if ax is None:
-        fig, ax = plt.subplots(figsize=(12, 10))
+        n_est = max(len(cols), 4)
+        fig_size = max(12.0, min(18.0, 0.65 * n_est)) if n_est > 14 else 12.0
+        fig, ax = plt.subplots(figsize=(fig_size, fig_size * 0.85))
         created_fig = True
     else:
         fig = ax.figure
@@ -68,7 +70,7 @@ def plot_feature_correlation_heatmap(df, feature_names, target_col='target', sav
         for j in range(n_cols):
             val = corr.iloc[i, j]
             text_color = "white" if abs(val) > 0.55 else "black"
-            font_size = 7.5 if n_cols > 12 else 9.0
+            font_size = 6.0 if n_cols > 18 else (7.5 if n_cols > 12 else 9.0)
             ax.text(j, i, f"{val:.2f}", ha="center", va="center", color=text_color, fontsize=font_size)
 
     ax.set_title("Feature & Regime Target Correlation Heatmap", fontsize=13, fontweight='bold', pad=12)

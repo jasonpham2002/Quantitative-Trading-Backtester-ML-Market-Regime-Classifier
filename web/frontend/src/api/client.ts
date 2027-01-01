@@ -3,29 +3,138 @@ import type {
   BacktestResultPayload,
   CompareRunsResponse,
   DatasetInfo,
+  FrictionStressRequest,
+  FrictionStressResultPayload,
+  HealthInfo,
+  InstrumentIdentity,
+  JobDetail,
+  JobSummary,
+  LiveQuoteEvent,
+  LiveStatusResponse,
+  LiveStreamStatusEvent,
+  MonteCarloRequest,
+  MonteCarloResultPayload,
+  PortfolioBuildRequest,
+  PortfolioResultPayload,
   ProgressState,
+  PaperAction,
+  PaperSession,
+  PaperSessionDetail,
+  PaperSessionRequest,
+  PaperUpdateEvent,
   SavedRunSummary,
   StrategySchema,
   SweepRequest,
   SweepResultPayload,
   SweepSchema,
+  WalkForwardRequest,
+  WalkForwardResultPayload,
 } from "../types/backtest";
+
+export class AmbiguousSymbolError extends Error {
+  constructor(message: string, public candidates: InstrumentIdentity[]) {
+    super(message);
+    this.name = "AmbiguousSymbolError";
+  }
+}
+
+function responseError(body: unknown, fallback: string): Error {
+  if (!body || typeof body !== "object") return new Error(fallback);
+  const payload = body as Record<string, unknown>;
+  const detail = payload.detail ?? payload;
+  if (typeof detail === "string") return new Error(detail);
+  if (!detail || typeof detail !== "object") return new Error(fallback);
+  const data = detail as Record<string, unknown>;
+  const message = typeof data.error === "string" ? data.error
+    : typeof data.message === "string" ? data.message : fallback;
+  const candidates = Array.isArray(data.candidates) ? data.candidates.filter(
+    (item): item is InstrumentIdentity => item != null && typeof item === "object"
+      && typeof item.canonical_symbol === "string"
+      && /^[A-Z0-9._-]{1,20}:[A-Z0-9._!&^-]{1,24}$/.test(item.canonical_symbol)
+      && typeof item.provider_symbol === "string" && typeof item.provider_exchange === "string"
+      && typeof item.asset_class === "string"
+      && (item.display_exchange == null || typeof item.display_exchange === "string")
+      && (item.instrument_type == null || typeof item.instrument_type === "string")
+      && (item.quote_currency == null || typeof item.quote_currency === "string")
+  ) : [];
+  return candidates.length ? new AmbiguousSymbolError(message, candidates) : new Error(message);
+}
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   if (!res.ok) {
-    let message = `Request failed (${res.status})`;
+    let error = new Error(`Request failed (${res.status})`);
     try {
-      const body = await res.json();
-      if (body && typeof body.detail === "string") {
-        message = body.detail;
-      }
+      error = responseError(await res.json(), error.message);
     } catch {
       // ignore non-json error bodies
     }
-    throw new Error(message);
+    throw error;
   }
-  return res.json() as Promise<T>;
+  return res.status === 204 ? undefined as T : res.json() as Promise<T>;
+}
+
+export function getPaperSessions(): Promise<PaperSession[]> {
+  return fetchJson("/api/paper/sessions");
+}
+
+export function getPaperSession(sessionId: string): Promise<PaperSessionDetail> {
+  return fetchJson(`/api/paper/sessions/${encodeURIComponent(sessionId)}`);
+}
+
+export function createPaperSession(request: PaperSessionRequest): Promise<PaperSessionDetail> {
+  return fetchJson("/api/paper/sessions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(request),
+  });
+}
+
+export function paperSessionAction(sessionId: string, action: PaperAction): Promise<PaperSessionDetail> {
+  return fetchJson(`/api/paper/sessions/${encodeURIComponent(sessionId)}/${action}`, { method: "POST" });
+}
+
+export function deletePaperSession(sessionId: string): Promise<void> {
+  return fetchJson(`/api/paper/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+}
+
+export function subscribePaperSse(
+  sessionId: string,
+  onUpdate: (event: PaperUpdateEvent) => void,
+  onState: (connected: boolean) => void
+): () => void {
+  const es = new EventSource(`/api/paper/sessions/${encodeURIComponent(sessionId)}/events`);
+  es.onopen = () => onState(true);
+  es.onmessage = (ev: MessageEvent) => {
+    let event: PaperUpdateEvent;
+    try {
+      event = JSON.parse(ev.data) as PaperUpdateEvent;
+    } catch {
+      return;
+    }
+    if (event.type === "paper_update" && event.session_id === sessionId && event.session?.session_id === sessionId) {
+      onUpdate(event);
+    }
+  };
+  es.onerror = () => onState(false);
+  return () => es.close();
+}
+
+export async function getHealth(): Promise<HealthInfo> {
+  return fetchJson<HealthInfo>("/api/health");
+}
+
+export async function searchSymbols(
+  query: string,
+  limit = 15,
+  signal?: AbortSignal
+): Promise<InstrumentIdentity[]> {
+  const params = new URLSearchParams({ q: query, limit: String(limit) });
+  const data = await fetchJson<{ query: string; results: InstrumentIdentity[] }>(
+    `/api/symbols/search?${params.toString()}`,
+    { signal }
+  );
+  return data.results;
 }
 
 export async function getDatasets(): Promise<DatasetInfo[]> {
@@ -103,8 +212,7 @@ async function streamJob<TResult>(
         settled = true;
         cleanup();
         try {
-          const payload = JSON.parse(msgEv.data) as { error?: string; message?: string };
-          reject(new Error(payload.error || payload.message || "Job failed"));
+          reject(responseError(JSON.parse(msgEv.data), "Job failed"));
         } catch {
           reject(new Error("Job failed"));
         }
@@ -120,7 +228,7 @@ async function streamJob<TResult>(
           if (job.status === "completed" && job.result) {
             resolve(job.result);
           } else {
-            reject(new Error(job.error || "Connection to stream lost"));
+            reject(responseError(job, "Connection to stream lost"));
           }
         })
         .catch((err) => {
@@ -172,4 +280,123 @@ export async function updateHistoryLabel(runId: string, label: string): Promise<
 
 export async function deleteHistoryRun(runId: string): Promise<void> {
   await fetchJson(`/api/history/${runId}`, { method: "DELETE" });
+}
+
+export function runWalkForwardStream(
+  request: WalkForwardRequest,
+  onProgress: (progress: ProgressState) => void,
+  signal?: AbortSignal
+): Promise<WalkForwardResultPayload> {
+  return streamJob<WalkForwardResultPayload>("/api/wfa", "/api/wfa", request, onProgress, signal);
+}
+
+export function runMonteCarloStream(
+  request: MonteCarloRequest,
+  onProgress: (progress: ProgressState) => void,
+  signal?: AbortSignal
+): Promise<MonteCarloResultPayload> {
+  return streamJob<MonteCarloResultPayload>("/api/stress/monte-carlo", "/api/jobs", request, onProgress, signal);
+}
+
+export function runFrictionStressStream(
+  request: FrictionStressRequest,
+  onProgress: (progress: ProgressState) => void,
+  signal?: AbortSignal
+): Promise<FrictionStressResultPayload> {
+  return streamJob<FrictionStressResultPayload>("/api/stress/friction", "/api/jobs", request, onProgress, signal);
+}
+
+export function runPortfolioStream(
+  request: PortfolioBuildRequest,
+  onProgress: (progress: ProgressState) => void,
+  signal?: AbortSignal
+): Promise<PortfolioResultPayload> {
+  return streamJob<PortfolioResultPayload>("/api/portfolio/build", "/api/jobs", request, onProgress, signal);
+}
+
+export async function getJobs(limit = 40): Promise<JobSummary[]> {
+  const data = await fetchJson<{ jobs: JobSummary[] }>(`/api/jobs?limit=${limit}`);
+  return data.jobs;
+}
+
+export async function getJobDetail(jobId: string): Promise<JobDetail> {
+  return fetchJson<JobDetail>(`/api/jobs/${jobId}`);
+}
+
+export async function cancelJob(jobId: string): Promise<JobSummary> {
+  return fetchJson<JobSummary>(`/api/jobs/${jobId}/cancel`, { method: "POST" });
+}
+
+export function subscribeJobsStream(
+  onSnapshot: (jobs: JobSummary[]) => void,
+  onJobUpdate: (job: JobSummary) => void
+): () => void {
+  const es = new EventSource("/api/jobs/events");
+  es.addEventListener("jobs_snapshot", (ev: MessageEvent) => {
+    try {
+      const payload = JSON.parse(ev.data) as { jobs: JobSummary[] };
+      onSnapshot(payload.jobs || []);
+    } catch {
+      // ignore malformed snapshot
+    }
+  });
+  es.addEventListener("job_update", (ev: MessageEvent) => {
+    try {
+      const payload = JSON.parse(ev.data) as { job: JobSummary };
+      if (payload.job) onJobUpdate(payload.job);
+    } catch {
+      // ignore malformed update
+    }
+  });
+  return () => es.close();
+}
+
+export async function getLiveStatus(): Promise<LiveStatusResponse> {
+  return fetchJson<LiveStatusResponse>("/api/live/status");
+}
+
+export function subscribeLiveQuotesSse(
+  symbols: string[],
+  handlers: {
+    onQuote: (quote: LiveQuoteEvent) => void;
+    onStatus?: (ev: LiveStreamStatusEvent) => void;
+    onError?: (message: string) => void;
+    onOpen?: () => void;
+  }
+): () => void {
+  const clean = Array.from(new Set(symbols.map((s) => s.trim().toUpperCase()).filter(Boolean)));
+  if (clean.length === 0) {
+    return () => {};
+  }
+  const params = new URLSearchParams({ symbols: clean.join(",") });
+  const es = new EventSource(`/api/live/quotes/events?${params.toString()}`);
+
+  es.onopen = () => {
+    handlers.onOpen?.();
+  };
+
+  es.addEventListener("quote", (ev: MessageEvent) => {
+    try {
+      const q = JSON.parse(ev.data) as LiveQuoteEvent;
+      if (q && typeof q.price === "number" && Number.isFinite(q.price) && q.price > 0) {
+        handlers.onQuote(q);
+      }
+    } catch {
+      // ignore malformed quote frame
+    }
+  });
+
+  es.addEventListener("stream_status", (ev: MessageEvent) => {
+    try {
+      handlers.onStatus?.(JSON.parse(ev.data) as LiveStreamStatusEvent);
+    } catch {
+      // ignore malformed status frame
+    }
+  });
+
+  es.onerror = () => {
+    handlers.onError?.("SSE quote stream interrupted; retrying...");
+  };
+
+  return () => es.close();
 }

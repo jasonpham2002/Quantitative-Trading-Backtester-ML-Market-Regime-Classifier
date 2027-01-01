@@ -4,25 +4,47 @@ import { runSweepStream } from "../api/client";
 import type {
   BacktestConfig,
   DatasetInfo,
+  ExecutionMode,
+  IntervalMode,
+  LookbackMode,
+  NonEquityFallback,
+  ParamValue,
   ProgressState,
   SweepCell,
   SweepResultPayload,
   SweepSchema,
 } from "../types/backtest";
+import { ALL_INTERVALS } from "../utils/chartTime";
+import { hasAnyReplayPin, isLegacyDatasetId, readEffectivePhase4Param, predictionHorizonDescription, predictionHorizonUnit } from "../utils/phase4Config";
 
 interface ParameterSweepViewProps {
   datasets: DatasetInfo[];
   sweepSchemas: SweepSchema[];
   baseConfig: BacktestConfig;
+  unknownSelectionBlocked?: boolean;
+  onConfirmUnknownDataset?: (datasetId: string) => void;
   onLaunchCell: (
     datasetId: string,
     strategy: BacktestConfig["strategy"],
-    params: Record<string, number | string | boolean>,
+    params: Record<string, ParamValue>,
     startDate: string | null,
     endDate: string | null,
     startingCapital: number,
     commissionPct: number,
-    slippageBps: number
+    slippageBps: number,
+    dataSource?: {
+      interval?: BacktestConfig["interval"];
+      execution_mode?: BacktestConfig["execution_mode"];
+      fractional_qty_allowed?: BacktestConfig["fractional_qty_allowed"];
+      qty_step?: BacktestConfig["qty_step"];
+      min_order_notional?: BacktestConfig["min_order_notional"];
+      fallback_half_spread_bps?: BacktestConfig["fallback_half_spread_bps"];
+      adjustment?: BacktestConfig["adjustment"];
+      session_type?: BacktestConfig["session_type"];
+      drop_incomplete_last_bar?: boolean;
+      allow_partial_history?: boolean;
+      cache_only?: boolean;
+    }
   ) => void;
 }
 
@@ -72,17 +94,122 @@ export function ParameterSweepView({
   datasets,
   sweepSchemas,
   baseConfig,
+  unknownSelectionBlocked = false,
+  onConfirmUnknownDataset,
   onLaunchCell,
 }: ParameterSweepViewProps) {
   const cachedDatasets = useMemo(() => datasets.filter((d) => d.cached), [datasets]);
   const [datasetId, setDatasetId] = useState(baseConfig.dataset_id);
   const [strategy, setStrategy] = useState<BacktestConfig["strategy"]>(baseConfig.strategy);
+  const [interval, setIntervalMode] = useState<IntervalMode>((baseConfig.interval as IntervalMode) ?? "1D");
+  const [executionMode, setExecutionMode] = useState<ExecutionMode>(
+    baseConfig.execution_mode ?? "same_bar_close_legacy"
+  );
   const [startDate, setStartDate] = useState<string | null>(baseConfig.start_date);
   const [endDate, setEndDate] = useState<string | null>(baseConfig.end_date);
   const [startingCapital, setStartingCapital] = useState(baseConfig.starting_capital);
   const [commissionPct, setCommissionPct] = useState(baseConfig.commission_pct);
   const [slippageBps, setSlippageBps] = useState(baseConfig.slippage_bps);
-  const [mlModelType, setMlModelType] = useState("logistic_regression");
+  const derivedCacheOnly = Boolean(baseConfig.cache_only && !hasAnyReplayPin(baseConfig));
+  const [cacheOnly, setCacheOnly] = useState(derivedCacheOnly);
+
+  const isLegacyDataset = useMemo(() => {
+    const ds = datasets.find((d) => d.id === datasetId);
+    return ds?.source === "legacy_csv" || ds?.source === "legacy_csv_local" || isLegacyDatasetId(datasetId);
+  }, [datasets, datasetId]);
+
+  useEffect(() => {
+    setDatasetId(baseConfig.dataset_id);
+    setStrategy(baseConfig.strategy);
+    setIntervalMode((baseConfig.interval as IntervalMode) ?? "1D");
+    setExecutionMode(baseConfig.execution_mode ?? "same_bar_close_legacy");
+    setStartDate(baseConfig.start_date);
+    setEndDate(baseConfig.end_date);
+    setStartingCapital(baseConfig.starting_capital);
+    setCommissionPct(baseConfig.commission_pct);
+    setSlippageBps(baseConfig.slippage_bps);
+    setCacheOnly(derivedCacheOnly);
+  }, [
+    baseConfig.dataset_id,
+    baseConfig.strategy,
+    baseConfig.interval,
+    baseConfig.execution_mode,
+    baseConfig.start_date,
+    baseConfig.end_date,
+    baseConfig.starting_capital,
+    baseConfig.commission_pct,
+    baseConfig.slippage_bps,
+    derivedCacheOnly,
+  ]);
+
+  useEffect(() => {
+    if (isLegacyDataset && interval !== "1D") {
+      setIntervalMode("1D");
+    }
+  }, [isLegacyDataset, interval]);
+  const [mlModelType, setMlModelType] = useState(() => String(baseConfig.params?.model_type ?? "xgboost"));
+  const [mlFeatureSet, setMlFeatureSet] = useState<string>(() => String(readEffectivePhase4Param(baseConfig, "feature_set") ?? "extended"));
+  const [sweepEvalSplit, setSweepEvalSplit] = useState<"val_tune" | "test">("val_tune");
+  const [splitPolicy, setSplitPolicy] = useState<"purged_v2" | "legacy_v1">(() => {
+    const sp = readEffectivePhase4Param(baseConfig, "split_policy");
+    return sp === "legacy_v1" && isLegacyDatasetId(baseConfig.dataset_id) ? "legacy_v1" : "purged_v2";
+  });
+  const [lookbackMode, setLookbackMode] = useState<LookbackMode>(
+    () => (readEffectivePhase4Param(baseConfig, "lookback_mode") as LookbackMode | undefined) ?? "bar_native"
+  );
+  const [predictionHorizonBars, setPredictionHorizonBars] = useState<number>(
+    () => Number(readEffectivePhase4Param(baseConfig, "prediction_horizon_bars") ?? 5)
+  );
+  const [fundamentalLagDays, setFundamentalLagDays] = useState<number>(
+    () => Number(readEffectivePhase4Param(baseConfig, "fundamental_lag_days") ?? 45)
+  );
+  const [includeMissingFlags, setIncludeMissingFlags] = useState<boolean>(
+    () => Boolean(readEffectivePhase4Param(baseConfig, "include_missing_flags") ?? false)
+  );
+  const [nonEquityFallback, setNonEquityFallback] = useState<NonEquityFallback>(
+    () => (readEffectivePhase4Param(baseConfig, "non_equity_fallback") as NonEquityFallback | undefined) ?? "macro"
+  );
+  const [ensembleMembers, setEnsembleMembers] = useState<string[]>([
+    "xgboost",
+    "lightgbm",
+    "logistic_regression",
+  ]);
+
+  useEffect(() => {
+    if (baseConfig.params?.model_type) setMlModelType(String(baseConfig.params.model_type));
+    const fs = readEffectivePhase4Param(baseConfig, "feature_set");
+    if (fs != null) setMlFeatureSet(String(fs));
+    const sp = readEffectivePhase4Param(baseConfig, "split_policy");
+    if (sp === "legacy_v1" || sp === "purged_v2") {
+      setSplitPolicy(sp === "legacy_v1" && isLegacyDatasetId(baseConfig.dataset_id) ? "legacy_v1" : "purged_v2");
+    }
+    const lb = readEffectivePhase4Param(baseConfig, "lookback_mode");
+    if (lb != null) setLookbackMode(String(lb) as LookbackMode);
+    const hz = readEffectivePhase4Param(baseConfig, "prediction_horizon_bars");
+    if (hz != null) setPredictionHorizonBars(Number(hz));
+    const lg = readEffectivePhase4Param(baseConfig, "fundamental_lag_days");
+    if (lg != null) setFundamentalLagDays(Number(lg));
+    const mf = readEffectivePhase4Param(baseConfig, "include_missing_flags");
+    if (mf != null) setIncludeMissingFlags(Boolean(mf));
+    const fb = readEffectivePhase4Param(baseConfig, "non_equity_fallback");
+    if (fb != null) setNonEquityFallback(String(fb) as NonEquityFallback);
+  }, [
+    baseConfig.dataset_id,
+    baseConfig.params,
+    baseConfig.feature_set,
+    baseConfig.split_policy,
+    baseConfig.lookback_mode,
+    baseConfig.prediction_horizon_bars,
+    baseConfig.fundamental_lag_days,
+    baseConfig.include_missing_flags,
+    baseConfig.non_equity_fallback,
+  ]);
+
+  useEffect(() => {
+    if (!isLegacyDataset && splitPolicy === "legacy_v1") {
+      setSplitPolicy("purged_v2");
+    }
+  }, [isLegacyDataset, splitPolicy]);
 
   const activeSchema = useMemo(
     () => sweepSchemas.find((s) => s.strategy === strategy) ?? sweepSchemas[0] ?? null,
@@ -153,6 +280,10 @@ export function ParameterSweepView({
   }, [xName, yName, xMin, xMax, yMin, yMax, xSteps, ySteps]);
 
   const handleRunSweep = async () => {
+    if (unknownSelectionBlocked) {
+      setErrorMsg("Execution blocked: select an explicit dataset for this legacy_unknown run before running a parameter sweep.");
+      return;
+    }
     if (!xSpec || !ySpec || validationError) return;
     abortRef.current?.abort();
     const ctrl = new AbortController();
@@ -161,20 +292,27 @@ export function ParameterSweepView({
     setErrorMsg(null);
     setProgress({ stage: "starting", percent: 4, message: "Submitting parameter sweep..." });
 
-    const fixedParams: Record<string, number | string | boolean> =
-      strategy === "MLHybridStrategy"
-        ? {
-            base_strategy: "MACrossover",
-            short_window: 20,
-            long_window: 50,
-            model_type: mlModelType,
-            feature_set: mlModelType === "logistic_regression" ? "basic" : "extended",
-            threshold: 0.22,
-            smooth_window: 3,
-          }
-        : strategy === "RSIMeanReversion"
-        ? { time_window: 14, oversold: 30, overbought: 70 }
-        : { short_window: 20, long_window: 50 };
+    const isMlSweep = strategy === "MLHybridStrategy" || strategy === "PureMLStrategy";
+    const effSplitPolicy = !isLegacyDataset && splitPolicy === "legacy_v1" ? "purged_v2" : splitPolicy;
+    const fixedParams: Record<string, ParamValue> = isMlSweep
+      ? {
+          ...(strategy === "MLHybridStrategy"
+            ? { base_strategy: "MACrossover", short_window: 20, long_window: 50, threshold: 0.22 }
+            : { entry_threshold: 0.45, exit_threshold: 0.35 }),
+          model_type: mlModelType,
+          feature_set: mlFeatureSet,
+          split_policy: effSplitPolicy,
+          lookback_mode: lookbackMode,
+          prediction_horizon_bars: predictionHorizonBars,
+          fundamental_lag_days: fundamentalLagDays,
+          include_missing_flags: includeMissingFlags,
+          non_equity_fallback: nonEquityFallback,
+          smooth_window: 3,
+          ...(mlModelType === "voting_ensemble" ? { ensemble_members: ensembleMembers } : {}),
+        }
+      : strategy === "RSIMeanReversion"
+      ? { time_window: 14, oversold: 30, overbought: 70 }
+      : { short_window: 20, long_window: 50 };
 
     try {
       const payload = await runSweepStream(
@@ -186,6 +324,25 @@ export function ParameterSweepView({
           starting_capital: startingCapital,
           commission_pct: commissionPct,
           slippage_bps: slippageBps,
+          interval,
+          execution_mode: executionMode,
+          fractional_qty_allowed: baseConfig.fractional_qty_allowed,
+          qty_step: baseConfig.qty_step,
+          min_order_notional: baseConfig.min_order_notional,
+          fallback_half_spread_bps: baseConfig.fallback_half_spread_bps,
+          adjustment: baseConfig.adjustment ?? "dividends",
+          session_type: baseConfig.session_type ?? "regular",
+          drop_incomplete_last_bar: baseConfig.drop_incomplete_last_bar ?? true,
+          allow_partial_history: baseConfig.allow_partial_history ?? false,
+          cache_only: cacheOnly,
+          feature_set: isMlSweep ? mlFeatureSet : null,
+          split_policy: effSplitPolicy,
+          lookback_mode: lookbackMode,
+          prediction_horizon_bars: predictionHorizonBars,
+          fundamental_lag_days: fundamentalLagDays,
+          include_missing_flags: includeMissingFlags,
+          non_equity_fallback: nonEquityFallback,
+          sweep_eval_split: sweepEvalSplit,
           params: fixedParams,
           x_axis: {
             name: xSpec.name,
@@ -238,6 +395,10 @@ export function ParameterSweepView({
   }, [result, metricKey]);
 
   const handleCellClick = (cell: SweepCell) => {
+    if (unknownSelectionBlocked) {
+      setErrorMsg("Execution blocked: select an explicit dataset for this legacy_unknown run before launching a sweep cell.");
+      return;
+    }
     if (!result || !cell.valid) return;
     const nextParams = {
       ...result.metadata.base_params,
@@ -252,7 +413,20 @@ export function ParameterSweepView({
       endDate,
       startingCapital,
       commissionPct,
-      slippageBps
+      slippageBps,
+      {
+        interval: (result.metadata.interval as IntervalMode | undefined) ?? interval,
+        execution_mode: result.metadata.execution_mode ?? executionMode,
+        fractional_qty_allowed: result.metadata.fractional_qty_allowed ?? baseConfig.fractional_qty_allowed,
+        qty_step: result.metadata.qty_step ?? baseConfig.qty_step,
+        min_order_notional: result.metadata.min_order_notional ?? baseConfig.min_order_notional,
+        fallback_half_spread_bps: result.metadata.fallback_half_spread_bps ?? baseConfig.fallback_half_spread_bps,
+        adjustment: baseConfig.adjustment ?? "dividends",
+        session_type: (result.metadata.session_type as BacktestConfig["session_type"] | undefined) ?? baseConfig.session_type ?? "regular",
+        drop_incomplete_last_bar: baseConfig.drop_incomplete_last_bar ?? true,
+        allow_partial_history: baseConfig.allow_partial_history ?? false,
+        cache_only: cacheOnly,
+      }
     );
   };
 
@@ -275,16 +449,29 @@ export function ParameterSweepView({
               <select
                 id="sweep-dataset"
                 className="select"
-                value={datasetId}
-                onChange={(e) => setDatasetId(e.target.value)}
+                value={unknownSelectionBlocked ? "" : datasetId}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (!val) return;
+                  setDatasetId(val);
+                  if (unknownSelectionBlocked) {
+                    onConfirmUnknownDataset?.(val);
+                    setErrorMsg(null);
+                  }
+                }}
               >
+                {unknownSelectionBlocked && (
+                  <option value="" disabled>
+                    — Unresolved legacy_unknown (select explicit dataset) —
+                  </option>
+                )}
                 {cachedDatasets.map((ds) => (
                   <option key={ds.id} value={ds.id}>
                     {ds.name}
                   </option>
                 ))}
-                {!cachedDatasets.some((d) => d.id === datasetId) && (
-                  <option value={datasetId}>{datasetId} (yfinance)</option>
+                {!unknownSelectionBlocked && !cachedDatasets.some((d) => d.id === datasetId) && (
+                  <option value={datasetId}>{datasetId} (TradingView)</option>
                 )}
               </select>
             </div>
@@ -302,27 +489,228 @@ export function ParameterSweepView({
                 <option value="MACrossover">Dual MA Crossover</option>
                 <option value="RSIMeanReversion">RSI Mean Reversion</option>
                 <option value="MLHybridStrategy">ML Regime Hybrid (train once)</option>
+                <option value="PureMLStrategy">Pure ML Regime (train once)</option>
               </select>
             </div>
 
-            {strategy === "MLHybridStrategy" && (
+            {(strategy === "MLHybridStrategy" || strategy === "PureMLStrategy") && (
+              <>
+                <div className="field">
+                  <label className="field__label" htmlFor="sweep-ml-model">
+                    ML regime classifier
+                  </label>
+                  <select
+                    id="sweep-ml-model"
+                    className="select"
+                    value={mlModelType}
+                    onChange={(e) => setMlModelType(e.target.value)}
+                  >
+                    <option value="logistic_regression">Logistic Regression (NumPy)</option>
+                    <option value="xgboost">XGBoost (GBDT)</option>
+                    <option value="lightgbm">LightGBM (GBDT)</option>
+                    <option value="random_forest">Random Forest (Ensemble)</option>
+                    <option value="voting_ensemble">Soft-Voting Meta-Ensemble</option>
+                    <option value="mlp">MLP (PyTorch)</option>
+                    <option value="lstm">LSTM (PyTorch)</option>
+                    <option value="gru">GRU (PyTorch)</option>
+                  </select>
+                </div>
+                <div className="field-row-2">
+                  <div className="field">
+                    <label className="field__label" htmlFor="sweep-feature-set">
+                      Feature set
+                    </label>
+                    <select
+                      id="sweep-feature-set"
+                      className="select"
+                      value={mlFeatureSet}
+                      onChange={(e) => setMlFeatureSet(e.target.value)}
+                    >
+                      <option value="basic">Basic (4F)</option>
+                      <option value="extended">Extended (14F)</option>
+                      <option value="macro">Macro (18F)</option>
+                      <option value="full_quant">Full Quant (24F)</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label className="field__label" htmlFor="sweep-split-policy">
+                      Split policy
+                    </label>
+                    <select
+                      id="sweep-split-policy"
+                      className="select"
+                      value={splitPolicy}
+                      onChange={(e) => setSplitPolicy(e.target.value as "purged_v2" | "legacy_v1")}
+                    >
+                      <option value="purged_v2">purged_v2</option>
+                      <option value="legacy_v1" disabled={!isLegacyDataset}>
+                        legacy_v1{!isLegacyDataset ? " (legacy/replay only)" : ""}
+                      </option>
+                    </select>
+                  </div>
+                </div>
+                <div className="field-row-2">
+                  <div className="field">
+                    <label className="field__label" htmlFor="sweep-lookback-mode">
+                      Lookback mode
+                    </label>
+                    <select
+                      id="sweep-lookback-mode"
+                      className="select"
+                      value={lookbackMode}
+                      onChange={(e) => setLookbackMode(e.target.value as LookbackMode)}
+                    >
+                      <option value="bar_native">Bar native</option>
+                      <option value="trading_day_scaled">Trading day scaled</option>
+                      <option value="calendar_time_scaled">Calendar time scaled</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label className="field__label" htmlFor="sweep-non-equity-fallback">
+                      Non-equity fallback
+                    </label>
+                    <select
+                      id="sweep-non-equity-fallback"
+                      className="select"
+                      value={nonEquityFallback}
+                      onChange={(e) => setNonEquityFallback(e.target.value as NonEquityFallback)}
+                    >
+                      <option value="macro">Macro (18F)</option>
+                      <option value="fixed_width_imputed">Fixed-width imputed (24F)</option>
+                      <option value="error">Error</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="field-row-2">
+                  <div className="field">
+                    <label className="field__label" htmlFor="sweep-prediction-horizon">
+                      Prediction horizon ({predictionHorizonUnit(lookbackMode)})
+                    </label>
+                    <input
+                      id="sweep-prediction-horizon"
+                      aria-describedby="sweep-horizon-description"
+                      type="number"
+                      className="input input--mono"
+                      min={1}
+                      max={60}
+                      value={predictionHorizonBars}
+                      onChange={(e) => setPredictionHorizonBars(Math.max(1, Math.min(60, parseInt(e.target.value, 10) || 5)))}
+                    />
+                    <span id="sweep-horizon-description" className="field__hint">{predictionHorizonDescription(predictionHorizonBars, lookbackMode, interval)}</span>
+                  </div>
+                  <div className="field">
+                    <label className="field__label" htmlFor="sweep-fundamental-lag">
+                      Fund. lag (days)
+                    </label>
+                    <input
+                      id="sweep-fundamental-lag"
+                      type="number"
+                      className="input input--mono"
+                      min={0}
+                      max={180}
+                      value={fundamentalLagDays}
+                      onChange={(e) => setFundamentalLagDays(Math.max(0, Math.min(180, parseInt(e.target.value, 10) || 0)))}
+                    />
+                  </div>
+                </div>
+                <label className="toggle-field">
+                  <input
+                    id="sweep-include-missing-flags"
+                    type="checkbox"
+                    checked={includeMissingFlags}
+                    onChange={(e) => setIncludeMissingFlags(e.target.checked)}
+                  />
+                  <span className="field__label">Include missingness flags</span>
+                </label>
+                <div className="field">
+                  <label className="field__label" htmlFor="sweep-eval-split">
+                    Evaluation split
+                  </label>
+                  <select
+                    id="sweep-eval-split"
+                    className="select"
+                    value={sweepEvalSplit}
+                    onChange={(e) => setSweepEvalSplit(e.target.value as "val_tune" | "test")}
+                  >
+                    <option value="val_tune">Val/Tune (Test Sealed)</option>
+                    <option value="test">Test (In-Test Selection Bias)</option>
+                  </select>
+                  {sweepEvalSplit === "test" && (
+                    <div className="validation-banner" role="alert" style={{ marginTop: 6, fontSize: 11.5 }}>
+                      <strong>In-Test Selection Bias Warning:</strong> ranking combinations directly on
+                      the held-out Test partition overfits selection. Prefer Val/Tune.
+                    </div>
+                  )}
+                </div>
+                {mlModelType === "voting_ensemble" && (
+                  <div className="field">
+                    <span className="field__label">Ensemble members (min 2)</span>
+                    <div className="multiselect-grid">
+                      {[
+                        ["xgboost", "XGBoost"],
+                        ["lightgbm", "LightGBM"],
+                        ["random_forest", "Random Forest"],
+                        ["logistic_regression", "LogReg"],
+                        ["mlp", "MLP"],
+                        ["lstm", "LSTM"],
+                      ].map(([val, lbl]) => {
+                        const checked = ensembleMembers.includes(val);
+                        return (
+                          <label key={val} className={`multiselect-chip ${checked ? "multiselect-chip--active" : ""}`}>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                setEnsembleMembers((prev) =>
+                                  prev.includes(val) ? prev.filter((v) => v !== val) : [...prev, val]
+                                )
+                              }
+                            />
+                            <span>{lbl}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+
+            <div className="field-row-2">
               <div className="field">
-                <label className="field__label" htmlFor="sweep-ml-model">
-                  ML regime classifier
+                <label className="field__label" htmlFor="sweep-interval">
+                  Interval
                 </label>
                 <select
-                  id="sweep-ml-model"
+                  id="sweep-interval"
                   className="select"
-                  value={mlModelType}
-                  onChange={(e) => setMlModelType(e.target.value)}
+                  value={isLegacyDataset ? "1D" : interval}
+                  disabled={isLegacyDataset}
+                  title={isLegacyDataset ? "Legacy CSV datasets support 1D only" : "Bar timeframe"}
+                  onChange={(e) => setIntervalMode(e.target.value as IntervalMode)}
                 >
-                  <option value="logistic_regression">Logistic Regression (NumPy)</option>
-                  <option value="mlp">MLP (PyTorch)</option>
-                  <option value="lstm">LSTM (PyTorch)</option>
-                  <option value="gru">GRU (PyTorch)</option>
+                  {ALL_INTERVALS.map((iv) => (
+                    <option key={iv} value={iv} disabled={isLegacyDataset && iv !== "1D"}>
+                      {iv}
+                    </option>
+                  ))}
                 </select>
               </div>
-            )}
+              <div className="field">
+                <label className="field__label" htmlFor="sweep-exec">
+                  Execution
+                </label>
+                <select
+                  id="sweep-exec"
+                  className="select"
+                  value={executionMode}
+                  onChange={(e) => setExecutionMode(e.target.value as ExecutionMode)}
+                >
+                  <option value="same_bar_close_legacy">Same-bar close</option>
+                  <option value="next_bar_open">Next-bar open</option>
+                </select>
+              </div>
+            </div>
 
             <div className="field-row-2">
               <div className="field">
@@ -350,6 +738,16 @@ export function ParameterSweepView({
                 />
               </div>
             </div>
+
+            <label className="toggle-field">
+              <input
+                id="sweep-cache-only"
+                type="checkbox"
+                checked={cacheOnly}
+                onChange={(e) => setCacheOnly(e.target.checked)}
+              />
+              <span className="field__label">Offline (cache-only)</span>
+            </label>
           </section>
 
           <section className="sidebar-section">
@@ -498,15 +896,17 @@ export function ParameterSweepView({
         </div>
 
         <div className="sidebar__footer">
-          {(validationError || errorMsg) && (
+          {(unknownSelectionBlocked || validationError || errorMsg) && (
             <div className="validation-banner" role="alert">
-              {validationError || errorMsg}
+              {unknownSelectionBlocked
+                ? "Execution blocked: select an explicit dataset for this legacy_unknown run before running a parameter sweep."
+                : validationError || errorMsg}
             </div>
           )}
           <button
             type="button"
             className="btn-primary"
-            disabled={isRunning || Boolean(validationError)}
+            disabled={isRunning || unknownSelectionBlocked || Boolean(validationError)}
             onClick={() => void handleRunSweep()}
           >
             {isRunning ? (
@@ -541,9 +941,13 @@ export function ParameterSweepView({
             <div className="panel__title-group">
               <h2 className="panel__title">2D parameter sweep heatmap</h2>
               {result && (
-                <span className="field__hint mono">
-                  {result.metadata.ticker} · {result.metadata.valid_cells}/{result.metadata.total_cells} valid ·{" "}
+                <span className="field__hint mono" title={result.metadata.annualization_basis ?? undefined}>
+                  {result.metadata.ticker} · {result.metadata.interval ?? "1D"} ·{" "}
+                  {result.metadata.valid_cells}/{result.metadata.total_cells} valid ·{" "}
                   {result.metadata.runtime_ms.toFixed(0)} ms
+                  {result.metadata.prediction_horizon_description ? ` · ${result.metadata.prediction_horizon_description}` : ""}
+                  {result.metadata.sweep_eval_split ? ` · eval=${result.metadata.sweep_eval_split}` : ""}
+                  {result.metadata.test_partition_sealed ? " (test sealed)" : ""}
                 </span>
               )}
             </div>
@@ -561,6 +965,12 @@ export function ParameterSweepView({
               ))}
             </div>
           </div>
+
+          {result?.selection_bias_warning && (
+            <div className="validation-banner" role="alert" style={{ marginBottom: 10 }}>
+              {result.selection_bias_warning}
+            </div>
+          )}
 
           {!result ? (
             <div className="empty-state">

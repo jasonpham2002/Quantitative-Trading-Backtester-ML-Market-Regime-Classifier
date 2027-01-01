@@ -1,22 +1,52 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { BacktestResultPayload, ThemeMode } from "../types/backtest";
+import type {
+  BacktestResultPayload,
+  FrictionStressResultPayload,
+  MonteCarloResultPayload,
+  ThemeMode,
+} from "../types/backtest";
 import { TradeLogTable } from "./TradeLogTable";
 import { PriceSignalChart } from "./PriceSignalChart";
+import { RegimeBreakdownPanel } from "./RegimeBreakdownPanel";
+import { StressMonteCarloPanel } from "./StressMonteCarloPanel";
 import { MlDiagnosticsPanel } from "./MlDiagnosticsPanel";
+
+export type WorkbenchTabKey = "trades" | "signals" | "regimes" | "stress" | "ml";
 
 interface LowerWorkbenchProps {
   result: BacktestResultPayload;
   theme: ThemeMode;
+  activeTab?: WorkbenchTabKey;
+  onChangeTab?: (tab: WorkbenchTabKey) => void;
+  mcResult: MonteCarloResultPayload | null;
+  frictionResult: FrictionStressResultPayload | null;
+  onMcResult: (res: MonteCarloResultPayload) => void;
+  onFrictionResult: (res: FrictionStressResultPayload) => void;
 }
 
-type TabKey = "trades" | "signals" | "ml";
+export function LowerWorkbench({
+  result,
+  theme,
+  activeTab: controlledTab,
+  onChangeTab,
+  mcResult,
+  frictionResult,
+  onMcResult,
+  onFrictionResult,
+}: LowerWorkbenchProps) {
+  const [localTab, setLocalTab] = useState<WorkbenchTabKey>("trades");
+  const activeTab = controlledTab ?? localTab;
+  const setActiveTab = (tab: WorkbenchTabKey) => {
+    setLocalTab(tab);
+    onChangeTab?.(tab);
+  };
 
-export function LowerWorkbench({ result, theme }: LowerWorkbenchProps) {
-  const [activeTab, setActiveTab] = useState<TabKey>("trades");
   const listRef = useRef<HTMLDivElement | null>(null);
-  const btnRefs = useRef<Record<TabKey, HTMLButtonElement | null>>({
+  const btnRefs = useRef<Record<WorkbenchTabKey, HTMLButtonElement | null>>({
     trades: null,
     signals: null,
+    regimes: null,
+    stress: null,
     ml: null,
   });
   const [indicator, setIndicator] = useState({ left: 0, width: 0 });
@@ -41,7 +71,10 @@ export function LowerWorkbench({ result, theme }: LowerWorkbenchProps) {
 
   const oversold = Number(result.metadata.params.oversold ?? 30);
   const overbought = Number(result.metadata.params.overbought ?? 70);
+  const isPureMl = result.metadata.strategy === "PureMLStrategy";
   const mlThreshold = Number(result.metadata.params.threshold ?? 0.22);
+  const mlEntryThreshold = isPureMl ? Number(result.metadata.params.entry_threshold ?? 0.45) : undefined;
+  const mlExitThreshold = isPureMl ? Number(result.metadata.params.exit_threshold ?? 0.35) : undefined;
 
   return (
     <section className="panel" aria-label="Detailed backtest workbench">
@@ -76,6 +109,32 @@ export function LowerWorkbench({ result, theme }: LowerWorkbenchProps) {
 
           <button
             ref={(el) => {
+              btnRefs.current.regimes = el;
+            }}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "regimes"}
+            className={`tab-btn ${activeTab === "regimes" ? "tab-btn--active" : ""}`}
+            onClick={() => setActiveTab("regimes")}
+          >
+            <span>Regime breakdown</span>
+          </button>
+
+          <button
+            ref={(el) => {
+              btnRefs.current.stress = el;
+            }}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "stress"}
+            className={`tab-btn ${activeTab === "stress" ? "tab-btn--active" : ""}`}
+            onClick={() => setActiveTab("stress")}
+          >
+            <span>Stress &amp; Monte Carlo</span>
+          </button>
+
+          <button
+            ref={(el) => {
               btnRefs.current.ml = el;
             }}
             type="button"
@@ -103,7 +162,7 @@ export function LowerWorkbench({ result, theme }: LowerWorkbenchProps) {
         </div>
 
         <span className="field__hint mono">
-          Alpha vs B&amp;H:{" "}
+          Alpha:{" "}
           <strong
             style={{
               color:
@@ -125,6 +184,7 @@ export function LowerWorkbench({ result, theme }: LowerWorkbenchProps) {
           trades={result.trades}
           ticker={result.metadata.ticker}
           strategy={result.metadata.strategy}
+          interval={result.metadata.interval}
         />
       )}
 
@@ -132,9 +192,27 @@ export function LowerWorkbench({ result, theme }: LowerWorkbenchProps) {
         <PriceSignalChart
           equityCurve={result.equity_curve}
           theme={theme}
+          interval={result.metadata.interval}
           oversold={oversold}
           overbought={overbought}
           mlThreshold={mlThreshold}
+          mlEntryThreshold={mlEntryThreshold}
+          mlExitThreshold={mlExitThreshold}
+        />
+      )}
+
+      {activeTab === "regimes" && (
+        <RegimeBreakdownPanel regimes={result.regime_breakdown} />
+      )}
+
+      {activeTab === "stress" && (
+        <StressMonteCarloPanel
+          result={result}
+          theme={theme}
+          mcResult={mcResult}
+          frictionResult={frictionResult}
+          onMcResult={onMcResult}
+          onFrictionResult={onFrictionResult}
         />
       )}
 

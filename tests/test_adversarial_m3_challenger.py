@@ -56,7 +56,7 @@ class AdversarialMilestone3ChallengerTest(unittest.TestCase):
         torch.manual_seed(42)
 
         cls.df_raw = load_real_spy_data()
-        cls.pipe = Pipeline(cls.df_raw, ticker='SPY', feature_set='extended')
+        cls.pipe = Pipeline(cls.df_raw, ticker='SPY', feature_set='extended', split_policy='legacy_v1')
         (
             cls.X_tr,
             cls.X_val,

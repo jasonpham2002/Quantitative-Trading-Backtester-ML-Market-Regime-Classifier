@@ -320,7 +320,7 @@ class TestSPYBacktestIntegrationChallenger3(unittest.TestCase):
         self.assertTrue(spy_path.exists(), f"SPY_5_years dataset missing at {spy_path}")
 
         raw_df = pd.read_csv(spy_path, index_col=0, parse_dates=True, header=[0, 1])
-        pipe = Pipeline(raw_df, ticker='SPY', feature_set='extended')
+        pipe = Pipeline(raw_df, ticker='SPY', feature_set='extended', split_policy='legacy_v1')
         X_tr, X_va, X_te, y_tr, y_va, y_te = pipe.train_val_test_split_scale(0.65, 0.15)
 
         self.assertEqual(X_tr.shape, (780, 14))

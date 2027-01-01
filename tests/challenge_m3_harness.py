@@ -50,11 +50,20 @@ class Milestone3RecurrentChallengeHarness(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         """Prepare real SPY datasets, 3D sequences, and pre-fit recurrent models."""
+        # Keep production device selection and check repeatability on that backend.
+        cls.addClassCleanup(torch.set_num_threads, torch.get_num_threads())
+        torch.set_num_threads(1)
+        cls.addClassCleanup(
+            torch.use_deterministic_algorithms,
+            torch.are_deterministic_algorithms_enabled(),
+            warn_only=torch.is_deterministic_algorithms_warn_only_enabled(),
+        )
+        torch.use_deterministic_algorithms(True)
         np.random.seed(42)
         torch.manual_seed(42)
 
         cls.df_raw = load_real_spy_data()
-        cls.pipe = Pipeline(cls.df_raw, ticker='SPY', feature_set='extended')
+        cls.pipe = Pipeline(cls.df_raw, ticker='SPY', feature_set='extended', split_policy='legacy_v1')
         (
             cls.X_tr,
             cls.X_val,
@@ -544,6 +553,19 @@ class Milestone3RecurrentChallengeHarness(unittest.TestCase):
         base_sharpe = float(self.base_ma_metrics["Sharpe Ratio"])
         self.assertGreater(tot_ret, base_ret, f"GRU return {tot_ret:.4f} <= base {base_ret:.4f}")
         self.assertGreater(sharpe, base_sharpe, f"GRU Sharpe {sharpe:.4f} <= base {base_sharpe:.4f}")
+
+    def test_20_gru_training_is_repeatable_without_test_data(self):
+        """Fresh training must reproduce losses, weights, and validation predictions."""
+        replica = copy.deepcopy(self.gru_clf)
+        replica.model = None
+        replica.fit(self.X_tr_s, self.y_tr_s, X_val=self.X_val_s, y_val=self.y_val_s)
+        self.assertEqual(replica.train_loss_history, self.gru_clf.train_loss_history)
+        self.assertEqual(replica.val_loss_history, self.gru_clf.val_loss_history)
+        for name, weights in self.gru_clf.model.state_dict().items():
+            self.assertTrue(torch.equal(replica.model.state_dict()[name], weights), name)
+        np.testing.assert_array_equal(
+            replica.predict_proba(self.X_val_s), self.gru_clf.predict_proba(self.X_val_s)
+        )
 
 
 if __name__ == '__main__':

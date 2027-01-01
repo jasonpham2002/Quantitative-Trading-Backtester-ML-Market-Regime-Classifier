@@ -1,0 +1,161 @@
+{
+  "schema_version": 1,
+  "incident_id": "PHASE2-INC-20261222-RUNS-DB-MIGRATION-V1",
+  "incident_timestamp_utc": "2026-12-22T07:16:33.978371+00:00",
+  "migration_applied_at_utc": "2026-12-22T07:16:34.004692+00:00",
+  "migration_version": 1,
+  "migration_name": "v1_provenance_and_snapshot_refs",
+  "user_decision": "retain_migrated_database",
+  "user_authorization_note": "User explicitly chose Option 1: retain the migrated data/runs.db as the accepted post-migration database state with zero data loss and preserve the pre-v1 backup intact. This does not erase the original import-time protection violation or authorize further production mutations.",
+  "root_cause": "During planning turn task-2434, unittest.TestLoader().discover() imported unguarded tests/test_v2_features.py before import-time DB isolation was enforced; importing web/backend/app.py invoked RunHistoryStore(data/runs.db) and executed additive Migration v1.",
+  "approved_exception_paths": [
+    "data/runs.db",
+    "data/runs.db-wal",
+    "data/runs.db-shm"
+  ],
+  "original_phase0_identities": {
+    "data/runs.db": {
+      "bytes": 18366464,
+      "sha256": "7f79f4cb495f7ceb30d5b4d1c8342e84e66ff320568014054524317d63f0f380"
+    },
+    "data/runs.db-wal": {
+      "bytes": 4206552,
+      "sha256": "dc11718bd8d5e49af25fc957257ddb23aab29677f52c8c37200d601ab42367b9"
+    },
+    "data/runs.db-shm": {
+      "bytes": 32768,
+      "sha256": "1d1022a6f83ad9f64258dd3102587009b9e2fce4753983dc6e12d55028e6e0f8"
+    }
+  },
+  "accepted_post_migration_identities": {
+    "data/runs.db": {
+      "bytes": 18366464,
+      "sha256": "84753203b6c087b194e0d805e811ac3c39f5400b502b007712e2ea8d277d672c"
+    },
+    "data/runs.db-wal": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "data/runs.db-shm": {
+      "bytes": 32768,
+      "sha256": "fd4c9fda9cd3f9ae7c962b0ddf37232294d55580e1aa165aa06129b8549389eb"
+    }
+  },
+  "retained_backup_identities": {
+    "data/runs.db.pre_v1.20261222T071633978371Z.bak": {
+      "bytes": 18366464,
+      "sha256": "8c52ffde65d622f82f5f91f74a7e96ea8361378ac9271b9624dba92074d1c9c4"
+    },
+    "data/runs.db.pre_v1.20261222T071633978371Z.bak-wal": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "data/runs.db.pre_v1.20261222T071633978371Z.bak-shm": {
+      "bytes": 32768,
+      "sha256": "fd4c9fda9cd3f9ae7c962b0ddf37232294d55580e1aa165aa06129b8549389eb"
+    }
+  },
+  "untouched_protected_files_8": {
+    "Trading Strategies Backtesting System/SPY_5_years": {
+      "bytes": 115777,
+      "sha256": "b064ed66db2296ff6d4d8f1751c28d531bf955f110a57da26ea8821352d04237"
+    },
+    "data/SPY.csv": {
+      "bytes": 122043,
+      "sha256": "2adb569c1a52751aa43799cd85ca427f2943af88ceb543102e9cf92e849ea248"
+    },
+    "data/AAPL.csv": {
+      "bytes": 118423,
+      "sha256": "10944d1fe692f4b1dac6891ec9ef0b18966ccc35ed56060d0bc9c0119cc0e07e"
+    },
+    "data/NVDA.csv": {
+      "bytes": 119382,
+      "sha256": "4038960e12e1f3a89727f7830a9129f9c3573c10235eedbd1bbc8efe0a12e890"
+    },
+    "data/AMZN.csv": {
+      "bytes": 114283,
+      "sha256": "dd0587e17eea41a3f8cc08400348cca1c1a65e7e9c0a1c9a26bc9803d776891e"
+    },
+    "data/GOOGL.csv": {
+      "bytes": 521624,
+      "sha256": "f9db90a66d1a976af33d17996a427e334adf07809f8de0927a0213b10a9fe516"
+    },
+    "data/TSLA.csv": {
+      "bytes": 112524,
+      "sha256": "1f92ea3c65381ba8846de4eefbcc49040c50381cf03e4804f501c134fdd0daeb"
+    },
+    ".venv/pyvenv.cfg": {
+      "bytes": 517,
+      "sha256": "408a219bbb15862f688619159bdb67d0a9ab3ed15791e3d99955d16dbd319168"
+    }
+  },
+  "historical_parity_verification": {
+    "verified_on_disposable_copies": true,
+    "backup_integrity_ok": true,
+    "migrated_integrity_ok": true,
+    "backup_tables": [
+      "jobs",
+      "runs"
+    ],
+    "migrated_tables": [
+      "jobs",
+      "runs",
+      "schema_migrations",
+      "snapshot_refs",
+      "sqlite_sequence"
+    ],
+    "rows_backup": 79,
+    "rows_migrated": 79,
+    "original_columns": [
+      "run_id",
+      "created_at",
+      "label",
+      "ticker",
+      "dataset_id",
+      "strategy",
+      "strategy_label",
+      "effective_start",
+      "effective_end",
+      "simulated_days",
+      "config_json",
+      "metrics_json",
+      "metadata_json",
+      "ml_summary_json",
+      "equity_series_json"
+    ],
+    "migrated_columns_count": 25,
+    "original_columns_matched": 15,
+    "only_in_backup_count": 0,
+    "only_in_migrated_count": 0,
+    "row_diffs": 0,
+    "field_diffs": 0,
+    "legacy_unknown_count": 79,
+    "interval_1d_count": 79,
+    "null_canonical_symbol_count": 79,
+    "null_snapshot_sha256_count": 79,
+    "null_replay_manifest_id_count": 79,
+    "null_dataset_version_count": 79,
+    "null_fetched_at_utc_count": 79,
+    "null_provenance_json_count": 79,
+    "snapshot_refs_count": 0,
+    "schema_migrations": [
+      {
+        "version": 1,
+        "name": "v1_provenance_and_snapshot_refs",
+        "applied_at_utc": "2026-12-22T07:16:34.004692+00:00"
+      }
+    ],
+    "json_columns_exact_match": true
+  },
+  "wal_sidecar_clean_close_note": {
+    "event_id": "PHASE4-NOTE-20261229-WAL-SIDECAR-CLEAN-CLOSE",
+    "recorded_at_utc": "2026-12-29T22:02:00Z",
+    "user_authorization": "User explicitly authorized recording the clean-close removal of idle SQLite WAL sidecars (data/runs.db-wal, data/runs.db-shm) and accepting their absence when data/runs.db matches its accepted post-migration SHA-256 and byte size identically.",
+    "cause": "A read-only SELECT inspection of data/runs.db opened SQLite without ?immutable=1 and closed cleanly, causing SQLite to unlink the idle 0-byte data/runs.db-wal and 32768-byte data/runs.db-shm sidecars while leaving data/runs.db (18366464 bytes, SHA-256 84753203b6c087b194e0d805e811ac3c39f5400b502b007712e2ea8d277d672c), all 3 backup files, and all 8 untouched files byte-for-byte unchanged.",
+    "allow_absent_idle_wal_sidecars": true,
+    "allowed_absent_sidecar_paths": [
+      "data/runs.db-wal",
+      "data/runs.db-shm"
+    ]
+  }
+}
